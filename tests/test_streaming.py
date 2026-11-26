@@ -149,6 +149,24 @@ def test_cursor_parser_drops_consolidated_duplicate_and_uses_result():
     ]
 
 
+def test_cursor_single_chunk_snapshot_does_not_duplicate_final_reply():
+    parser = CursorParser()
+    def chunk(text, timestamp):
+        return {"type": "assistant", "timestamp_ms": timestamp,
+                "message": {"content": [{"type": "text", "text": text}]}}
+
+    for line in (chunk("Hello", 1), chunk("Hello", 2)):
+        parser.feed(line)
+    assert parser.feed({"type": "result", "result": "Hello"}) == [("final", {"text": "Hello"})]
+    assert parser.final_text == "Hello"
+
+    # Identical chunks can also be real output: the authoritative result preserves them.
+    parser = CursorParser()
+    for line in (chunk("ha", 1), chunk("ha", 2)):
+        parser.feed(line)
+    assert parser.feed({"type": "result", "result": "haha"}) == [("final", {"text": "haha"})]
+
+
 # ---------- adapters stream live ----------
 
 

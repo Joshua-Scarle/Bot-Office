@@ -431,6 +431,11 @@ class CursorParser(StreamParser):
                 self.error_text = str(result or "error")
                 return [("error", {"message": _clip(self.error_text, 500)})]
             final = self._segment.strip() if self._streamed else result
+            # A one-chunk segment can be followed by a timestamped full snapshot. Two
+            # equal chunks may also be genuine, so use the result to distinguish them.
+            if (self._deltas == 2 and isinstance(result, str) and result.strip()
+                    and final == result.strip() * 2):
+                final = result.strip()
             if isinstance(final, str):
                 self.final_text = final
                 return [("final", {"text": final})]

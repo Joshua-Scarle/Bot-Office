@@ -150,3 +150,22 @@ def test_cursor_short_repeated_delta_is_kept():
     parser, draft, _ = parse([assistant("ha", partial=True), assistant("ha", partial=True),
                               {"type": "result", "result": "haha"}])
     assert draft == parser.final_text == "haha"
+
+
+def test_cursor_single_chunk_snapshot_is_stored_once_in_chat(settings):
+    lines = [assistant("Hello", partial=True), assistant("Hello", partial=True),
+             {"type": "result", "result": "Hello"}]
+    app = create_app(settings, {"codex": CursorReplay(lines)})
+    with TestClient(app) as client:
+        bot_id = client.post("/v1/bots", json={"name": "helper", "instructions": "x"}, headers=H).json()["id"]
+        job_id = client.post(f"/v1/bots/{bot_id}/messages", json={"text": "hi"}, headers=H).json()["job"]["id"]
+        deadline = time.monotonic() + 10
+        while True:
+            messages = client.get(f"/v1/bots/{bot_id}/history?pending=true", headers=H).json()["messages"]
+            replies = [m for m in messages if m["role"] == "assistant" and not m["pending"]]
+            if replies:
+                break
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        assert len(replies) == 1 and replies[0]["text"] == "Hello"
+        assert client.get(f"/v1/jobs/{job_id}", headers=H).json()["job"]["reply_text"] == "Hello"
