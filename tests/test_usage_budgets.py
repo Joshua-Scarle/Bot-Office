@@ -122,10 +122,13 @@ class NoModel(FakeAdapter):
         raise AssertionError("the digest must not call a model")
 
 
-def test_digest_is_built_from_the_database_once_a_day(settings):
+def test_digest_is_built_from_the_database_once_a_day(settings, monkeypatch):
     store = JobStore(settings.data_dir / "db.sqlite3")
     settings.ensure_dirs()
     clock = {"now": datetime(2026, 11, 14, 12, 0, tzinfo=UTC)}  # 7:00 ET
+    # Needs-you windows (72 h / 7 days) use their own clock: pin it too, or the test breaks once the wall clock moves on.
+    import botoffice.needs_you as needs_you_module
+    monkeypatch.setattr(needs_you_module, "now", lambda: clock["now"])
     scheduler = Scheduler(store, settings, {"codex": NoModel()}, clock=lambda: clock["now"])
     ada = store.create_bot("Ada", "", "codex", None)
     store.update_bot(ada.id, digest=1)
