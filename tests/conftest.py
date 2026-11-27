@@ -3,7 +3,11 @@ from pathlib import Path
 
 import pytest
 
-from botoffice.config import Settings
+import live_isolation
+
+live_isolation.isolate()  # first, before any test module or subprocess (see live_isolation.py)
+
+from botoffice.config import Settings  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
