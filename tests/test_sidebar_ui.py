@@ -46,7 +46,8 @@ def test_needs_you_starts_collapsed_and_remembers_its_state():
     _run(STORE + r'''
 const cls = new Set(); const attrs = {};
 const nodes = { "needs-you": { classList: { toggle: (c, on) => (on ? cls.add(c) : cls.delete(c)), contains: (c) => cls.has(c) } },
-                "needs-toggle": { setAttribute: (k, v) => { attrs[k] = v; }, onclick: null } };
+                "needs-toggle": { setAttribute: (k, v) => { attrs[k] = v; }, onclick: null },
+                "needs-clear-all": { onclick: null } };
 const $ = (id) => nodes[id];
 ''' + code + r'''
 assert.strictEqual(cls.has("open"), false); assert.strictEqual(attrs["aria-expanded"], "false");   // collapsed on a fresh profile
