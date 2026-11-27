@@ -963,8 +963,8 @@ def test_the_resume_prompt_says_to_run_the_command_as_written_from_the_new_works
     text = resume_prompt(9, f"Bash: curl -X POST http://192.0.2.1:9/x (in {ws})", ws)
     assert "use the new one" in text and "no `cd ... &&` prefix" in text and "same subfolder" in text
     assert "run exactly that command now, once" in text
-    other = resume_prompt(9, "Bash: make (in /home/u/repo)", ws)
-    assert "/home/u/repo" in other and "a `cd` on its own" in other and "never as `cd ... && command`" in other
+    other = resume_prompt(9, "Bash: make (in /srv/repo)", ws)
+    assert "/srv/repo" in other and "a `cd` on its own" in other and "never as `cd ... && command`" in other
 
 
 def test_the_approved_command_matches_from_the_resume_turns_new_workspace(tmp_path):

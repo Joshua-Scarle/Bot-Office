@@ -9,7 +9,20 @@ import pytest
 import live_isolation
 from botoffice.config import Settings
 
-LIVE_DATA = Path("~/printpilot-agentdesk/data").expanduser().resolve()
+
+
+def _live_data() -> Path:
+    """The main checkout's data dir (a worktree's git common dir sits in the main checkout)."""
+    here = Path(__file__).resolve().parent.parent
+    try:
+        common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=here,
+                                capture_output=True, text=True, check=True).stdout.strip()
+        return (Path(common).parent / "data").resolve()
+    except (OSError, subprocess.CalledProcessError):
+        return (here / "data").resolve()
+
+
+LIVE_DATA = _live_data()
 SUITE_KNOBS = ("BOT_OFFICE_VOICE_FAKE", "BOT_OFFICE_DONE_NEEDS_EVIDENCE")
 
 
