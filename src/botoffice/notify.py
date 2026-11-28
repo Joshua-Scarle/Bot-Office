@@ -192,7 +192,7 @@ def build_batch(store: JobStore, stamp=None, limit: int | None = None) -> tuple[
         top = limit if limit is not None else 1 << 62
         if unrouted is not None:
             top = min(top, unrouted - 1)
-        rows = db.execute("SELECT seq, key, cls, bot_id, ref, kind, route FROM notify_events WHERE seq>? AND seq<=? "
+        rows = db.execute("SELECT seq, key, cls, bot_id, ref, kind, route, route_note FROM notify_events WHERE seq>? AND seq<=? "
                           "ORDER BY seq LIMIT ?", (cursor, top, BATCH + 1)).fetchall()
     more = len(rows) > BATCH
     rows = rows[:BATCH]
@@ -205,10 +205,14 @@ def build_batch(store: JobStore, stamp=None, limit: int | None = None) -> tuple[
             cut = next(i for i, row in enumerate(rows) if (row["key"] or "").startswith(group))
             if cut > 0:
                 rows = rows[:cut]
-    events = [{"seq": row["seq"], "id": event_id(row["key"]), "cls": row["cls"], "bot": bot_label(row["bot_id"]),
-               "job": row["ref"] if isinstance(row["ref"], str) and _REF.match(row["ref"]) else None,
-               "kind": kind_code(row["kind"], row["cls"])}
-              for row in rows if row["cls"] in EVENT_CLASSES and row["route"] == "push"]
+    events = []
+    for row in rows:
+        if row["cls"] not in EVENT_CLASSES or row["route"] != "push":
+            continue
+        cls, kind = email_policy.mail_class(row["cls"], kind_code(row["kind"], row["cls"]), row["route_note"])
+        events.append({"seq": row["seq"], "id": event_id(row["key"]), "cls": cls, "bot": bot_label(row["bot_id"]),
+                       "job": row["ref"] if isinstance(row["ref"], str) and _REF.match(row["ref"]) else None,
+                       "kind": kind_code(kind, cls)})
     upto = rows[-1]["seq"] if rows else cursor
     worker_prefs = {**WORKER_PREFS, "outage": prefs["outage"], "backup": prefs["backup"]}
     payload = {"sent_at": stamp.strftime("%Y-%m-%dT%H:%M:%SZ"), "epoch": _epoch(store), "prefs": worker_prefs,

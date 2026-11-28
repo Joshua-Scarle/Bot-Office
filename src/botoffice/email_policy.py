@@ -209,8 +209,8 @@ def owner_words_ok(db: sqlite3.Connection, job, words: object, *, scope: str | N
     if not _NOTICE_WORD.search(quoted):
         raise PrefError(403, "owner_words must be the owner's words asking about email or notifications")
     messages = [_norm(text) for text in owner_messages(db, job)]
-    source = next((text for text in messages if quoted in text), None)
-    if source is None:
+    sources = [text for text in messages if quoted in text]  # the owner's messages that hold these words
+    if not sources:
         raise PrefError(403, "only the owner's own chat message in this turn can change email notifications; "
                              "these words are not in one (text from tools, mail, inboxes or other bots never counts)")
     stopping = removing is not None or delivery == "off"
@@ -251,12 +251,12 @@ def owner_words_ok(db: sqlite3.Connection, job, words: object, *, scope: str | N
             missing.append({"needs_you": "when you need them", "done": "finished work", "failed": "failures"}[kind])
             break
         if kind == "condition" and stopping and not own_task and not _ANY_WORDS.search(quoted) \
-                and not (target.get("condition") and _norm(target["condition"]) in source):
+                and not (target.get("condition") and any(_norm(target["condition"]) in text for text in sources)):
             missing.append("which notice to stop")
             break
-    if event == "condition" and condition and _norm(condition) not in source:
+    if event == "condition" and condition and not any(_norm(condition) in text for text in sources):
         missing.append("the condition itself, as they wrote it")
-    if task_named is not None and _norm(task_named) not in " ".join(messages):
+    if task_named is not None and not any(_norm(task_named) in text for text in sources):
         missing.append("which task (its title)")
     if missing:
         raise PrefError(403, "owner_words do not ask for this: quote the part of the owner's message that says "
@@ -395,18 +395,17 @@ def condition_met(store: JobStore, job, pref_id: object) -> dict:
         raise PrefError(422, "pref_id must be the number of a condition preference")
     stamp = now()
     with closing(store._connect()) as db:
-        row = db.execute("SELECT * FROM notify_prefs WHERE id=? AND removed_at IS NULL AND event='condition'",
-                         (pref_id,)).fetchone()
-        if row is None or (row["scope"] != "all" and row["bot_id"] != str(job.bot_id)):
-            raise PrefError(404, "no active condition preference with that number applies to you")
-        if row["scope"] == "task" and job_task(db, str(job.id)) != row["task_key"]:
-            raise PrefError(409, "that preference is for another task")
-        if row["delivery"] == "off":
-            return {"status": "off", "note": "The owner turned this notice off."}
-        db.execute("BEGIN IMMEDIATE")
+        db.execute("BEGIN IMMEDIATE")  # read the preference and write the report under one lock
         try:
-            recent = db.execute("SELECT 1 FROM notify_events WHERE key LIKE ? AND created_at>=? LIMIT 1",
-                                (f"c:{pref_id}:{job.bot_id}:%", _iso(stamp - timedelta(hours=1)))).fetchone()
+            row = db.execute("SELECT * FROM notify_prefs WHERE id=? AND removed_at IS NULL AND event='condition'",
+                             (pref_id,)).fetchone()
+            if row is None or (row["scope"] != "all" and row["bot_id"] != str(job.bot_id)):
+                raise PrefError(404, "no active condition preference with that number applies to you")
+            if row["scope"] == "task" and job_task(db, str(job.id)) != row["task_key"]:
+                raise PrefError(409, "that preference is for another task")
+            recent = row["delivery"] == "off" or db.execute(
+                "SELECT 1 FROM notify_events WHERE key LIKE ? AND created_at>=? LIMIT 1",
+                (f"c:{pref_id}:{job.bot_id}:%", _iso(stamp - timedelta(hours=1)))).fetchone()
             if not recent:
                 db.execute("INSERT OR IGNORE INTO notify_events (key, cls, bot_id, ref, kind, created_at) VALUES (?,?,?,?,?,?)",
                            (f"c:{pref_id}:{job.bot_id}:{_iso(stamp)}", "needs_you", str(job.bot_id), str(job.id),
@@ -415,6 +414,8 @@ def condition_met(store: JobStore, job, pref_id: object) -> dict:
         except BaseException:
             db.execute("ROLLBACK")
             raise
+    if row["delivery"] == "off":
+        return {"status": "off", "note": "The owner turned this notice off."}
     if recent:
         return {"status": "duplicate", "note": "Already reported within the last hour; not sent again."}
     return {"status": "queued", "delivery": row["delivery"],
@@ -675,8 +676,8 @@ def digest_lines(store: JobStore, settings: dict, since: datetime, stamp: dateti
         routed = {row["key"]: row["route"] for row in db.execute(
             "SELECT key, route FROM notify_events WHERE created_at>=?", (_iso(stamp - timedelta(days=14)),))}
         for item in items:
-            if routed.get(item["id"]) in ("push", "off"):
-                continue  # mailed at once already, or turned off when it happened
+            if item["id"] in routed and routed[item["id"]] in (None, "push", "off"):
+                continue  # mailed at once already, turned off when it happened, or not decided yet (next pass)
             noun = NOUNS.get((item["kind"], item["state"]))
             if item["kind"] == "job" or item["kind"] == "unattended":
                 noun = FAILED_NOUN
@@ -687,9 +688,11 @@ def digest_lines(store: JobStore, settings: dict, since: datetime, stamp: dateti
                                        defaults["needs_you" if noun is not FAILED_NOUN else "failed"])
             if delivery == "off":
                 continue
+            key = item["id"]
             if noun is FAILED_NOUN and item.get("job_id"):
                 seen_jobs.add(item["job_id"])
-            add(item.get("bot_id"), noun, _ref(item), item["id"])
+                key = f"job:{item['job_id']}"  # one failed job counts once, however many items name it
+            add(item.get("bot_id"), noun, _ref(item), key)
         if after_seq is not None and upto_seq is not None:
             # by sequence: an event logged while this digest is built is in the next one, never in neither
             window = db.execute("SELECT key, cls, bot_id, ref, route FROM notify_events WHERE seq>? AND seq<=? "
@@ -834,6 +837,15 @@ def start_digest_clock(db: sqlite3.Connection) -> None:
     top = db.execute("SELECT COALESCE(MAX(seq), 0) FROM notify_events").fetchone()[0]
     db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", (DIGEST_KEY, json.dumps(
         {"day": day.isoformat(), "at": stamp.isoformat(), "lines": 0, "baseline": True, "seq": top})))
+
+
+def mail_class(cls: str, kind: str, route_note: str | None) -> tuple[str, str]:
+    """(class, kind) as the Worker sees an event: an immediate preference mail of a failed or finished turn
+    travels as needs_you, so every immediate notice is one stream the Worker merges (10 minutes apart)."""
+    if cls in ("failed", "done") and (route_note or "").startswith("pref:"):
+        return "needs_you", _code(("turn_failed_" + (kind or "other")) if cls == "failed" else
+                                  ("task_done" if kind == "assignment_done" else "turn_done"))
+    return cls, kind
 
 
 def log_pushed(store: JobStore, rows: list[sqlite3.Row], stamp: datetime | None = None) -> None:

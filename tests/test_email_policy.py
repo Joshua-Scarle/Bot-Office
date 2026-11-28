@@ -524,9 +524,12 @@ def test_words_that_ask_for_less_never_authorize_more_and_scope_must_be_asked(se
         # another open task must be named by the owner
         assert post(scope="task", task="Quarterly report", event="needs_you", delivery="immediate",
                     owner_words="Email me when you need me") == 403
-        add_message(store, bot, "user", "and for the Quarterly report too", job_id=str(job.id))
+        add_message(store, bot, "user", "and for the Quarterly report too", job_id=str(job.id))  # a separate message
         assert post(scope="task", task="Quarterly report", event="needs_you", delivery="immediate",
-                    owner_words="Email me when you need me") == 200
+                    owner_words="Email me when you need me") == 403
+        add_message(store, bot, "user", "On the Quarterly report, email me when you need me", job_id=str(job.id))
+        assert post(scope="task", task="Quarterly report", event="needs_you", delivery="immediate",
+                    owner_words="email me when you need me") == 200
 
 
 def test_an_open_item_already_mailed_at_once_is_not_listed_again_in_the_digest(settings):
@@ -633,3 +636,24 @@ def test_an_event_logged_while_the_digest_is_built_goes_in_the_next_one(settings
         assert email_policy.build_digest(store, prefs, nxt) >= 1
         kinds = [row["kind"] for row in _sql(store, "SELECT kind, key FROM notify_events WHERE key LIKE 'dg:%'")]
         assert "one_failed_turn" in kinds
+
+
+
+def test_immediate_preference_mails_of_failures_and_finished_work_share_one_mail_stream(settings):
+    with Desk(settings) as desk:
+        store, client = desk.store, desk.client
+        bot = desk.bot("Ada")
+        job, headers = _owner_turn(desk, bot, "from now on email me when you fail or finish anything")
+        for event in ("failed", "done"):
+            assert client.post("/v1/agent/notifications", headers=headers, json={
+                "scope": "bot", "event": event, "delivery": "immediate",
+                "owner_words": "from now on email me when you fail or finish anything"}).status_code == 200
+        _failed(store, bot)
+        ok = store.create("p", "codex", bot_id=bot.id, source="routine")
+        with closing(store._connect()) as db:
+            db.execute("UPDATE jobs SET status='running' WHERE id=?", (str(ok.id),))
+            db.execute("UPDATE jobs SET status='succeeded', finished_at=? WHERE id=?", (email_policy.now().isoformat(), str(ok.id)))
+        notify.prepare(store, NY_7AM)
+        events = _pushed(store)
+        assert {e["cls"] for e in events} == {"needs_you"}
+        assert sorted(e["kind"] for e in events) == ["turn_done", "turn_failed_timeout"]
