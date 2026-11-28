@@ -445,7 +445,7 @@ dialog textarea { min-height: 90px; resize: vertical; }
 .msg .delivery { margin-left: 6px; font-size: 11px; padding: 0 7px; border: 1px solid var(--line); border-radius: 999px; font-style: normal; }
 .msg .delivery.delivered { color: var(--ok); border-color: #2f5a3d; }
 .msg .delivery.pending, .msg .delivery.queued { color: var(--warn); border-color: #5a4f2a; }
-.msg.user.sending { opacity: .8; }
+.msg.user.sending .who { opacity: .8; }   /* 0.12.51: the bubble itself stays opaque, so its text keeps the contrast it was chosen for */
 .msg .delivery-note { font-size: 12px; color: var(--warn); margin-top: 3px; }
 .msg.user.steered .body { border-right: 3px solid var(--accent); }
 .steer-hint { font-size: 12px; color: var(--muted); margin: 0; }

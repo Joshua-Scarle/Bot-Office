@@ -52,6 +52,10 @@ def test_owner_bubble_css_and_wiring():
     assert "var(--owner-bubble" in css and "var(--owner-ink" in css
     assert 'paintOwnerBubbles($("thread"), bot);' in PAGE and 'paintOwnerBubbles($("thread"), null);' in PAGE
     assert ".msg.user .body .md-link, .msg.user .body a { color: inherit; }" in PAGE
+    # nothing fades an owner bubble while it is sending (a translucent bubble would lose the contrast it was picked for)
+    assert ".msg.user.sending { opacity" not in PAGE and ".msg.user.sending .who { opacity: .8; }" in PAGE
+    # attachments are drawn beside the bubble (in the message, not in the colored body), so they keep the page's text color
+    assert "showAttachment(wrap, bot.id, id)" in PAGE
 
 
 def test_white_is_pickable_but_never_derived():
