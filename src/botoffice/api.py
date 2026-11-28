@@ -28,7 +28,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from . import approval_classes, attachments, auto_merge, avatars, baseline, continuation, duet_bridge, git_guard, github_access, grok_bridge, health
-from . import bot_desktops, failures, grouping, isolation, needs_you, notify, recall, safefs, team, vnc
+from . import bot_desktops, email_policy, failures, grouping, isolation, needs_you, notify, recall, safefs, team, vnc
 from . import policy as policy_mod
 from . import sections as sections_mod
 from . import slash as slash_mod
@@ -194,13 +194,41 @@ class ApprovalsBody(BaseModel):
 
 
 class NotificationsBody(BaseModel):
-    """Email classes (0.12.13): each toggle is optional; missing keys keep their value."""
+    """Email classes (0.12.13): each toggle is optional; missing keys keep their value. 0.12.49: needs_you,
+    failed and done = in the daily digest; outage, backup and urgent = immediate alerts; the digest switch,
+    hour and time zone."""
     model_config = ConfigDict(extra="forbid")
     needs_you: bool | None = None
     failed: bool | None = None
     outage: bool | None = None
     backup: bool | None = None
     done: bool | None = None
+    digest: bool | None = None
+    digest_hour: int | None = Field(default=None, ge=0, le=23)
+    timezone: str | None = Field(default=None, max_length=64)
+    urgent: bool | None = None
+
+
+class AgentNotificationSet(BaseModel):
+    """0.12.49 notification_set: one email preference, with the owner's own words that ask for it."""
+    model_config = ConfigDict(extra="forbid")
+    scope: str = Field(max_length=8)
+    event: str = Field(max_length=16)
+    delivery: str = Field(max_length=16)
+    owner_words: str = Field(max_length=email_policy.OWNER_WORDS_MAX)
+    task: str | None = Field(default=None, max_length=200)
+    condition: str | None = Field(default=None, max_length=1000)
+
+
+class AgentNotificationRemove(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ids: list[int] = Field(min_length=1, max_length=50)
+    owner_words: str = Field(max_length=email_policy.OWNER_WORDS_MAX)
+
+
+class AgentNotificationCondition(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pref_id: int
 
 
 class SettingsBody(BaseModel):
@@ -1605,6 +1633,33 @@ def create_app(
     _layer_routes(baseline.SYSTEM, "/v1/baseline", "/v1/system-prompt")
     _layer_routes(baseline.RULES, "/v1/rules-for-all-bots")
 
+    def _notifications_view() -> dict[str, object]:
+        """Settings > Email: the switches, the preferences set by chat, the recent send log, and which bot
+        each pseudonymous mail label stands for (mail never carries bot names)."""
+        with closing(store._connect()) as db:
+            labels = {notify.bot_label(row["id"]): row["name"] for row in db.execute("SELECT id, name FROM bots ORDER BY name")}
+        return {"email": notify.get_prefs(store), "configured": notifier.configured,
+                "preferences": email_policy.list_prefs(store), "sends": email_policy.recent_sends(store),
+                "labels": labels}
+
+    @app.get("/v1/notifications", dependencies=[Depends(auth)])
+    async def get_notifications() -> dict[str, object]:
+        return _notifications_view()
+
+    @app.delete("/v1/notifications/prefs/{pref_id}", dependencies=[Depends(auth)])
+    async def delete_notification_pref(pref_id: int) -> dict[str, object]:
+        try:
+            removed = email_policy.remove_prefs(store, [pref_id], by="owner")
+        except email_policy.PrefError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail) from exc
+        return {"removed": removed, **_notifications_view()}
+
+    @app.post("/v1/notifications/digest", dependencies=[Depends(auth)])
+    async def send_digest_now() -> dict[str, object]:
+        """Write the digest now (it goes out with the next push, within a minute); nothing to report: none."""
+        lines = await asyncio.to_thread(email_policy.build_digest, store, notify.get_prefs(store), force=True)
+        return {"lines": lines, "queued": bool(lines), "configured": notifier.configured}
+
     @app.get("/v1/settings", dependencies=[Depends(auth)])
     async def get_settings() -> dict[str, object]:
         """Settings for all bots (0.11.10). The two layers have their own routes (large texts)."""
@@ -1617,7 +1672,7 @@ def create_app(
                 "auto_continue_defaults": continuation.defaults(),
                 "approvals": {**approval_classes.settings(store), "gates": gates,
                               "unpausable_bots": approval_classes.unpausable_bots(store)},
-                "notifications": {"email": notify.get_prefs(store), "configured": notifier.configured}}
+                "notifications": _notifications_view()}
 
     @app.put("/v1/settings", dependencies=[Depends(auth)])
     async def put_settings(body: SettingsBody) -> dict[str, object]:
@@ -1630,7 +1685,10 @@ def create_app(
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
         if body.notifications is not None:
-            notify.set_prefs(store, body.notifications.model_dump())
+            try:
+                notify.set_prefs(store, body.notifications.model_dump())
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
         if body.approvals is not None:
             change = body.approvals
             try:
@@ -2488,6 +2546,40 @@ def create_app(
         finally:
             if reserved:
                 team.release_wait(store, job)
+
+    # ---- email preferences set by talking to a bot (0.12.49, email_policy.py): job token only ------------
+    def _prefs_call(fn):
+        try:
+            return fn()
+        except email_policy.PrefError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail) from exc
+
+    def _bot_prefs_view(job: Job) -> dict:
+        prefs = notify.get_prefs(store)
+        return {"preferences": email_policy.list_prefs(store, str(job.bot_id)),
+                "defaults": {"digest": prefs["digest"], "digest_hour": prefs["digest_hour"],
+                             "timezone": prefs["timezone"], "urgent": prefs["urgent"],
+                             "in_digest": [key for key in ("needs_you", "failed", "done") if prefs[key]]},
+                "configured": notifier.configured}
+
+    @app.get("/v1/agent/notifications")
+    async def agent_notifications(job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        return _bot_prefs_view(job)
+
+    @app.post("/v1/agent/notifications")
+    async def agent_notification_set(body: AgentNotificationSet, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        pref = _prefs_call(lambda: email_policy.set_pref(store, job, **body.model_dump()))
+        return {"set": pref, "confirm": pref["summary"], **_bot_prefs_view(job)}
+
+    @app.post("/v1/agent/notifications/remove")
+    async def agent_notification_remove(body: AgentNotificationRemove, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        removed = _prefs_call(lambda: email_policy.remove_prefs(store, body.ids, by=f"bot:{job.bot_id}", job=job,
+                                                                owner_words=body.owner_words))
+        return {"removed": removed, **_bot_prefs_view(job)}
+
+    @app.post("/v1/agent/notifications/condition")
+    async def agent_notification_condition(body: AgentNotificationCondition, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        return _prefs_call(lambda: email_policy.condition_met(store, job, body.pref_id))
 
     @app.get("/v1/agent/recall")
     async def agent_recall(q: str = Query(min_length=1, max_length=recall.QUERY_CHARS), scope: str = Query(default="self"),

@@ -1,0 +1,674 @@
+"""0.12.49: what Bot Office emails, and when (the owner's decision of Nov 28, 2026).
+
+One digest a day, plus an immediate mail only for urgent problems or where the owner asked for one.
+
+Every event in ``notify_events`` (logged by the SQL triggers, see store._init_notify_triggers) is ROUTED
+once, before anything is pushed to the watchdog Worker:
+
+- ``push``: mailed now. Urgent problems (below) and events an owner preference says to mail at once.
+  Preference mails are rate limited (IMMEDIATE_PER_BOT_HOUR, IMMEDIATE_PER_DAY) and de-duplicated (the
+  same job, question or approval at most once per DEDUP_WINDOW); what is over a limit goes to the digest.
+- ``digest``: held here and summed up in the next daily digest.
+- ``off``: never mailed (it still shows in the in-app Needs you).
+
+The digest (``build_digest``) is written once a day at the digest hour in the owner's time zone as one
+batch of synthetic events, so the Worker sends it as ONE mail. It is grouped by bot and kind, with counts
+and one reference per group; failed turns are counted once per job; items resolved by then are a count
+only. Nothing to report: nothing is sent.
+
+Urgent (immediate, rate limited by the code that raises them):
+- raised here: one provider failing sign-in (auth / needs_login) or hitting its usage limit for two or
+  more bots at once with no turn of it succeeding (one mail per provider per SYSTEMIC_REPEAT, plus one
+  "ok again" mail); a bot hitting the secrets tripwire TRIPWIRE_BURST times within an hour (one mail
+  per bot per SYSTEMIC_REPEAT). A single tripwire was blocked and is a digest item.
+- raised by the Worker from the heartbeat (ops/watchdog, unchanged): no heartbeat for 15 minutes,
+  controller not answering /healthz, /healthz ok=false (scheduler stopped, database unreachable, disk
+  under 5% free), backup failed, overdue (30 h) or unreadable for 6 h; each once, plus one recovery mail.
+
+Preferences (``notify_prefs``) are set by talking to a bot (the botoffice MCP tools ``notification_*``,
+api.py) or in Settings. A bot can set one only with the owner's own words from a chat message of the
+running turn (``owner_words_ok``): never from tool output, mail, the Duet or Grok inbox or another bot.
+Scope ``task`` (one assignment, else the bot's chat), ``bot`` or ``all``; the most specific one wins.
+
+What leaves for the Worker is still codes, hashed ids and counts only (notify.py); a described condition
+and the owner's words stay in this database.
+"""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import types
+from contextlib import closing
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .store import JobStore, add_columns, now, task_root
+
+SCOPES = ("task", "bot", "all")
+EVENTS = ("needs_you", "done", "failed", "condition")
+DELIVERIES = ("immediate", "digest", "off")
+EVENT_WORDS = {"needs_you": "it needs you (a question, an approval, a stalled or blocked task)",
+               "done": "work is finished", "failed": "a turn fails", "condition": "{condition}"}
+DELIVERY_WORDS = {"immediate": "email you right away", "digest": "put it in the daily digest email",
+                  "off": "not email you"}
+
+IMMEDIATE_PER_BOT_HOUR = 4
+IMMEDIATE_PER_DAY = 30
+DEDUP_WINDOW = timedelta(hours=6)
+SYSTEMIC_WINDOW = timedelta(minutes=30)
+SYSTEMIC_REPEAT = timedelta(hours=4)
+SYSTEMIC_MIN_BOTS = 2
+TRIPWIRE_BURST = 3
+DIGEST_MAX_LINES = 30  # one Worker mail part holds 40
+CONDITION_CHARS = 200
+OWNER_WORDS_MIN = 8
+OWNER_WORDS_MAX = 400
+MAX_ACTIVE_PREFS = 200
+SYSTEMIC_KEY = "notify-systemic"
+ANSWER_PREFIX = "[Answer to your question]"  # api.py answer_question: the bot's question text, then the choice
+DIGEST_KEY = "notify-digest-last"  # the local date of the last digest, and when it was built
+CATEGORY = {"needs_you": "needs_you", "failed": "failed", "done": "done"}
+
+# the owner's words must say something about mail or notices (a guard against quoting an unrelated line)
+_NOTICE_WORD = re.compile(r"e-?mail|\bmail|notif|digest|alert|\bping|let me know|tell me|\bwarn|inform|"
+                          r"\bstop\b|unsubscribe|\bmute|\bremind|what am i getting|\bsilence", re.IGNORECASE)
+_SPACE = re.compile(r"\s+")
+_NUMBERS = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen "
+            "sixteen seventeen eighteen nineteen").split()
+_TENS = {2: "twenty", 3: "thirty", 4: "forty", 5: "fifty", 6: "sixty", 7: "seventy", 8: "eighty", 9: "ninety"}
+
+
+class PrefError(Exception):
+    def __init__(self, status: int, detail: str):
+        super().__init__(detail)
+        self.status, self.detail = status, detail
+
+
+def init_schema(db: sqlite3.Connection) -> None:
+    db.execute("""CREATE TABLE IF NOT EXISTS notify_prefs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, bot_id TEXT, task_key TEXT, task_label TEXT,
+        event TEXT NOT NULL, condition TEXT, delivery TEXT NOT NULL, owner_words TEXT NOT NULL DEFAULT '',
+        set_by TEXT NOT NULL, job_id TEXT, created_at TEXT NOT NULL, removed_at TEXT, removed_by TEXT)""")
+    db.execute("CREATE INDEX IF NOT EXISTS notify_prefs_active ON notify_prefs(removed_at, event)")
+    # what was handed to the Worker for mailing: one row per push of a digest, an urgent or a preference mail
+    db.execute("""CREATE TABLE IF NOT EXISTS notify_sends (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, kind TEXT NOT NULL, lines INTEGER NOT NULL,
+        detail TEXT NOT NULL DEFAULT '')""")
+    # route: NULL (not decided yet), push, digest, off, sent (pushed by an earlier version); note: why
+    add_columns(db, "notify_events", (("route", "TEXT"), ("route_note", "TEXT"), ("routed_at", "TEXT")))
+    db.execute("CREATE INDEX IF NOT EXISTS notify_events_route ON notify_events(route, routed_at)")
+    # a task that is finished (an assignment closed as done): the "task done" event a preference can ask for
+    db.execute("""CREATE TRIGGER IF NOT EXISTS notify_asg_done AFTER UPDATE OF status ON assignments
+        WHEN NEW.status='done' AND OLD.status IS NOT 'done'
+        BEGIN INSERT OR IGNORE INTO notify_events (key, cls, bot_id, ref, kind, created_at)
+        VALUES ('a:' || NEW.id || ':done:' || COALESCE(NEW.closed_at, NEW.updated_at), 'done', NEW.bot_id, NULL,
+                'assignment_done', strftime('%Y-%m-%dT%H:%M:%SZ','now')); END""")
+
+
+def _iso(stamp: datetime) -> str:
+    return stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def spell(n: int) -> str:
+    """A count in words (the Worker carries letters and underscores only): 3 -> three, 42 -> forty_two."""
+    if n < 20:
+        return _NUMBERS[max(0, n)]
+    if n < 100:
+        tens, ones = divmod(n, 10)
+        return _TENS[tens] + (f"_{_NUMBERS[ones]}" if ones else "")
+    return "over_ninety_nine"
+
+
+# ---- preferences --------------------------------------------------------------------------------------
+
+def _row(row: sqlite3.Row, names: dict[str, str] | None = None) -> dict:
+    item = {key: row[key] for key in ("id", "scope", "bot_id", "task_key", "task_label", "event", "condition",
+                                      "delivery", "set_by", "created_at")}
+    if names is not None:
+        item["bot_name"] = names.get(row["bot_id"]) if row["bot_id"] else None
+    item["summary"] = describe(item)
+    return item
+
+
+def describe(pref: dict) -> str:
+    """One plain sentence: what this preference does."""
+    who = ("all bots" if pref["scope"] == "all" else
+           f"{pref.get('bot_name') or 'this bot'}" if pref["scope"] == "bot" else
+           f"{pref.get('bot_name') or 'this bot'} on {pref.get('task_label') or 'this task'}")
+    event = EVENT_WORDS[pref["event"]].format(condition=pref.get("condition") or "the condition you described")
+    return f"When {event}, {who} will {DELIVERY_WORDS[pref['delivery']]}."
+
+
+def list_prefs(store: JobStore, bot_id: str | None = None) -> list[dict]:
+    """Active preferences; with *bot_id* only those that apply to that bot (its own, its tasks', all bots')."""
+    with closing(store._connect()) as db:
+        names = {row["id"]: row["name"] for row in db.execute("SELECT id, name FROM bots")}
+        rows = db.execute("SELECT * FROM notify_prefs WHERE removed_at IS NULL ORDER BY id").fetchall()
+    return [_row(row, names) for row in rows if bot_id is None or row["scope"] == "all" or row["bot_id"] == bot_id]
+
+
+def _norm(text: str) -> str:
+    return _SPACE.sub(" ", (text or "").replace("\u2019", "'")).strip().lower()
+
+
+def owner_messages(db: sqlite3.Connection, job) -> list[str]:
+    """The owner's own chat messages that belong to the running turn *job* (or the turn its resume chain
+    started from): role user, source chat, no sender (bridges, bots and Bot-Office post with a sender or
+    another source), not hidden or withdrawn."""
+    ids = [str(job.id)]
+    root = db.execute("SELECT origin_job_id FROM jobs WHERE id=?", (str(job.id),)).fetchone()
+    seen = set(ids)
+    while root is not None and root[0] and root[0] not in seen and len(ids) < 20:
+        ids.append(root[0])
+        seen.add(root[0])
+        root = db.execute("SELECT origin_job_id FROM jobs WHERE id=?", (root[0],)).fetchone()
+    marks = ",".join("?" * len(ids))
+    rows = db.execute(f"SELECT text FROM messages WHERE bot_id=? AND role='user' AND source='chat' AND sender IS NULL "
+                      f"AND COALESCE(hidden,0)=0 AND archived_at IS NULL AND (job_id IN ({marks}) OR steer_job_id IN ({marks}))",
+                      (str(job.bot_id), *ids, *ids)).fetchall()
+    # an answer to a bot's question repeats the bot's own question text: not the owner's words
+    return [row[0] for row in rows if not row[0].lstrip().startswith(ANSWER_PREFIX)]
+
+
+def owner_words_ok(db: sqlite3.Connection, job, words: object) -> str:
+    """*words* quoted from the owner's own message of this turn, about mail or notices; else PrefError 403."""
+    if not isinstance(words, str) or not OWNER_WORDS_MIN <= len(words.strip()) <= OWNER_WORDS_MAX:
+        raise PrefError(422, f"owner_words must quote the owner's request ({OWNER_WORDS_MIN} to {OWNER_WORDS_MAX} characters)")
+    quoted = _norm(words).strip(" \"'")
+    if not _NOTICE_WORD.search(quoted):
+        raise PrefError(403, "owner_words must be the owner's words asking about email or notifications")
+    if not any(quoted in _norm(text) for text in owner_messages(db, job)):
+        raise PrefError(403, "only the owner's own chat message in this turn can change email notifications; "
+                             "these words are not in one (text from tools, mail, inboxes or other bots never counts)")
+    return words.strip()[:OWNER_WORDS_MAX]
+
+
+def job_task(db: sqlite3.Connection, job_id: str | None) -> str | None:
+    """rules.task_key of a job's task (its resume chain's root): assignment:<id>, chat, or routine/watcher."""
+    if not job_id:
+        return None
+    root = task_root(db, job_id)
+    if root is None:
+        return None
+    from .rules import task_key  # rules imports store, which imports nothing of this module
+    return task_key(types.SimpleNamespace(**root))
+
+
+def _resolve_task(db: sqlite3.Connection, job, task: object) -> tuple[str, str]:
+    """(task_key, label) for the tool's *task*: empty = the turn's own task; else one open assignment of this
+    bot by id or exact title."""
+    if task is None or (isinstance(task, str) and not task.strip()) or task == "current":
+        key = job_task(db, str(job.id)) or "chat"
+    else:
+        if not isinstance(task, str):
+            raise PrefError(422, "task must be an assignment id or title")
+        rows = db.execute("SELECT id FROM assignments WHERE bot_id=? AND (id=? OR lower(title)=lower(?)) "
+                          "AND status NOT IN ('done','dropped')", (str(job.bot_id), task.strip(), task.strip())).fetchall()
+        if len(rows) != 1:
+            raise PrefError(404, "no single open task of yours has that id or title")
+        key = f"assignment:{rows[0][0]}"
+    if key.startswith("assignment:"):
+        row = db.execute("SELECT title FROM assignments WHERE id=?", (key.split(":", 1)[1],)).fetchone()
+        return key, f'the task "{(row[0] if row else "")[:80]}"'
+    return key, "your chat with it" if key == "chat" else "this routine"
+
+
+def set_pref(store: JobStore, job, *, scope: str, event: str, delivery: str, owner_words: object,
+             task: object = None, condition: object = None) -> dict:
+    """Record (or replace) one preference for the bot of the running turn *job*."""
+    if scope not in SCOPES or event not in EVENTS or delivery not in DELIVERIES:
+        raise PrefError(422, f"scope is one of {SCOPES}, event one of {EVENTS}, delivery one of {DELIVERIES}")
+    text = None
+    if event == "condition":
+        if not isinstance(condition, str) or not condition.strip():
+            raise PrefError(422, "a condition preference needs the condition, in a few words")
+        text = _SPACE.sub(" ", condition).strip()[:CONDITION_CHARS]
+    with closing(store._connect()) as db:
+        words = owner_words_ok(db, job, owner_words)
+        bot_id = None if scope == "all" else str(job.bot_id)
+        task_key, label = _resolve_task(db, job, task) if scope == "task" else (None, None)
+        stamp = _iso(now())
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if db.execute("SELECT COUNT(*) FROM notify_prefs WHERE removed_at IS NULL").fetchone()[0] >= MAX_ACTIVE_PREFS:
+                raise PrefError(409, "too many email preferences; remove some first")
+            # the same scope, target and event: the new one replaces it
+            db.execute("UPDATE notify_prefs SET removed_at=?, removed_by=? WHERE removed_at IS NULL AND scope=? "
+                       "AND bot_id IS ? AND task_key IS ? AND event=? AND COALESCE(condition,'')=COALESCE(?,'')",
+                       (stamp, f"replaced:{job.id}", scope, bot_id, task_key, event, text))
+            cur = db.execute("INSERT INTO notify_prefs (scope, bot_id, task_key, task_label, event, condition, delivery, "
+                             "owner_words, set_by, job_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                             (scope, bot_id, task_key, label, event, text, delivery, words, f"bot:{job.bot_id}",
+                              str(job.id), stamp))
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+        row = db.execute("SELECT * FROM notify_prefs WHERE id=?", (cur.lastrowid,)).fetchone()
+        names = {r["id"]: r["name"] for r in db.execute("SELECT id, name FROM bots")}
+    return _row(row, names)
+
+
+def remove_prefs(store: JobStore, ids: list[int], *, by: str, job=None, owner_words: object = None) -> list[dict]:
+    """Remove active preferences by id. A bot (with *job*) needs the owner's words and may remove only those
+    that apply to it; the owner (Settings, master token) any."""
+    with closing(store._connect()) as db:
+        if job is not None:
+            owner_words_ok(db, job, owner_words)
+        names = {r["id"]: r["name"] for r in db.execute("SELECT id, name FROM bots")}
+        removed = []
+        for pref_id in ids:
+            row = db.execute("SELECT * FROM notify_prefs WHERE id=? AND removed_at IS NULL", (int(pref_id),)).fetchone()
+            if row is None:
+                raise PrefError(404, f"no active email preference #{pref_id}")
+            if job is not None and row["scope"] != "all" and row["bot_id"] != str(job.bot_id):
+                raise PrefError(403, f"email preference #{pref_id} belongs to another bot; the owner can remove it in Settings")
+            db.execute("UPDATE notify_prefs SET removed_at=?, removed_by=? WHERE id=?", (_iso(now()), by, row["id"]))
+            removed.append(_row(row, names))
+    return removed
+
+
+def delivery_for(prefs: list[sqlite3.Row], event: str, bot_id: str | None, task_key: str | None,
+                 default: str) -> tuple[str, int | None]:
+    """(delivery, preference id): the most specific active preference for this event, else *default*."""
+    best, rank = None, -1
+    for pref in prefs:
+        if pref["event"] != event:
+            continue
+        if pref["scope"] == "task" and pref["bot_id"] == bot_id and task_key and pref["task_key"] == task_key:
+            level = 2
+        elif pref["scope"] == "bot" and pref["bot_id"] == bot_id:
+            level = 1
+        elif pref["scope"] == "all":
+            level = 0
+        else:
+            continue
+        if level > rank or (level == rank and pref["id"] > best["id"]):
+            best, rank = pref, level
+    return (best["delivery"], best["id"]) if best is not None else (default, None)
+
+
+def condition_met(store: JobStore, job, pref_id: object) -> dict:
+    """A bot reports that the owner's described condition happened: one event, routed by that preference."""
+    if isinstance(pref_id, bool) or not isinstance(pref_id, int):
+        raise PrefError(422, "pref_id must be the number of a condition preference")
+    stamp = now()
+    with closing(store._connect()) as db:
+        row = db.execute("SELECT * FROM notify_prefs WHERE id=? AND removed_at IS NULL AND event='condition'",
+                         (pref_id,)).fetchone()
+        if row is None or (row["scope"] != "all" and row["bot_id"] != str(job.bot_id)):
+            raise PrefError(404, "no active condition preference with that number applies to you")
+        if row["scope"] == "task" and job_task(db, str(job.id)) != row["task_key"]:
+            raise PrefError(409, "that preference is for another task")
+        if row["delivery"] == "off":
+            return {"status": "off", "note": "The owner turned this notice off."}
+        recent = db.execute("SELECT 1 FROM notify_events WHERE key LIKE ? AND created_at>=? LIMIT 1",
+                            (f"c:{pref_id}:{job.bot_id}:%", _iso(stamp - timedelta(hours=1)))).fetchone()
+        if recent:
+            return {"status": "duplicate", "note": "Already reported within the last hour; not sent again."}
+        db.execute("INSERT OR IGNORE INTO notify_events (key, cls, bot_id, ref, kind, created_at) VALUES (?,?,?,?,?,?)",
+                   (f"c:{pref_id}:{job.bot_id}:{_iso(stamp)}", "needs_you", str(job.bot_id), str(job.id),
+                    "owner_condition_met", _iso(stamp)))
+    return {"status": "queued", "delivery": row["delivery"],
+            "note": "Sent now." if row["delivery"] == "immediate" else "It goes in the daily digest."}
+
+
+# ---- routing ------------------------------------------------------------------------------------------
+
+def event_task(db: sqlite3.Connection, key: str, ref: str | None) -> str | None:
+    """The task (rules.task_key) an event belongs to, from its key: q:, p:, a:, j:/d:/u: and c: events."""
+    parts = key.split(":")
+    try:
+        if parts[0] == "q":
+            row = db.execute("SELECT assignment_id, job_id FROM questions WHERE id=?", (parts[1],)).fetchone()
+            if row is None:
+                return None
+            return f"assignment:{row[0]}" if row[0] else job_task(db, row[1])
+        if parts[0] == "p":
+            row = db.execute("SELECT task_key, job_id FROM approvals WHERE id=?", (parts[1],)).fetchone()
+            return (row[0] or job_task(db, row[1])) if row else None
+        if parts[0] == "a":
+            return f"assignment:{parts[1]}"
+        if parts[0] in ("j", "d", "u", "c", "g", "h"):
+            return job_task(db, ref)
+    except (IndexError, sqlite3.Error):
+        return None
+    return None
+
+
+def item_base(key: str) -> str:
+    """What makes two events the same item for de-duplication: a job, question, approval or assignment."""
+    parts = key.split(":")
+    return ":".join(parts[:2]) if parts[0] in ("j", "d", "u", "q", "p", "a") else key
+
+
+def _defaults(settings: dict) -> dict[str, str]:
+    return {cls: ("digest" if settings.get(cls) else "off") for cls in CATEGORY}
+
+
+def route_pending(store: JobStore, settings: dict, stamp: datetime | None = None) -> int:
+    """Decide push / digest / off for every event not routed yet, oldest first. Returns how many."""
+    stamp = stamp or now()
+    defaults = _defaults(settings)
+    done = 0
+    with closing(store._connect()) as db:
+        rows = db.execute("SELECT seq, key, cls, bot_id, ref, kind FROM notify_events WHERE route IS NULL "
+                          "ORDER BY seq LIMIT 500").fetchall()
+        if not rows:
+            return 0
+        prefs = db.execute("SELECT * FROM notify_prefs WHERE removed_at IS NULL").fetchall()
+        for row in rows:
+            route, note = _decide(db, row, prefs, defaults, settings, stamp)
+            db.execute("UPDATE notify_events SET route=?, route_note=?, routed_at=? WHERE seq=? AND route IS NULL",
+                       (route, note, _iso(stamp), row["seq"]))
+            done += 1
+    return done
+
+
+def _decide(db, row, prefs, defaults, settings, stamp) -> tuple[str, str | None]:
+    key, cls, kind = row["key"], row["cls"], row["kind"] or ""
+    if key.startswith("sys:"):  # urgent, raised by detect_urgent (rate limited there)
+        return ("push", "urgent") if settings.get("urgent", True) else ("off", "urgent off")
+    if key.startswith("dg:"):
+        return "push", "digest"
+    if kind == "alert_tripwire" and settings.get("urgent", True) and _tripwire_burst(db, row, stamp):
+        return "push", "urgent:security"
+    if key.startswith("c:"):
+        pref_id = int(key.split(":")[1]) if key.split(":")[1].isdigit() else None
+        pref = next((p for p in prefs if p["id"] == pref_id), None)
+        delivery, pid = (pref["delivery"], pref_id) if pref is not None else ("digest", None)
+    else:
+        event = CATEGORY.get(cls)
+        if event is None:
+            return "off", "unknown class"
+        delivery, pid = delivery_for(prefs, event, row["bot_id"], event_task(db, key, row["ref"]), defaults[event])
+    if delivery != "immediate":
+        return delivery, f"pref:{pid}" if pid else None
+    # immediate, within limits: the same item once per DEDUP_WINDOW, a few per bot an hour, a cap a day
+    base = item_base(key)
+    pushed = "route='push' AND route_note LIKE 'pref:%'"
+    if db.execute(f"SELECT 1 FROM notify_events WHERE {pushed} AND seq<>? AND routed_at>=? AND (key=? OR key LIKE ?) LIMIT 1",
+                  (row["seq"], _iso(stamp - DEDUP_WINDOW), base, base + ":%")).fetchone():
+        return "digest", f"pref:{pid}:duplicate"
+    per_bot = db.execute(f"SELECT COUNT(*) FROM notify_events WHERE {pushed} AND bot_id IS ? AND routed_at>=?",
+                         (row["bot_id"], _iso(stamp - timedelta(hours=1)))).fetchone()[0]
+    per_day = db.execute(f"SELECT COUNT(*) FROM notify_events WHERE {pushed} AND routed_at>=?",
+                         (_iso(stamp - timedelta(days=1)),)).fetchone()[0]
+    if per_bot >= IMMEDIATE_PER_BOT_HOUR or per_day >= IMMEDIATE_PER_DAY:
+        return "digest", f"pref:{pid}:rate_limited"
+    return "push", f"pref:{pid}"
+
+
+def _tripwire_burst(db, row, stamp) -> bool:
+    """TRIPWIRE_BURST secrets tripwires of one bot within an hour, and no such mail for it in SYSTEMIC_REPEAT."""
+    hour = _iso(stamp - timedelta(hours=1))
+    count = db.execute("SELECT COUNT(*) FROM notify_events WHERE kind='alert_tripwire' AND bot_id IS ? AND created_at>=?",
+                       (row["bot_id"], hour)).fetchone()[0]
+    if count < TRIPWIRE_BURST:
+        return False
+    return not db.execute("SELECT 1 FROM notify_events WHERE route_note='urgent:security' AND bot_id IS ? AND routed_at>=? "
+                          "LIMIT 1", (row["bot_id"], _iso(stamp - SYSTEMIC_REPEAT))).fetchone()
+
+
+def detect_urgent(store: JobStore, stamp: datetime | None = None) -> list[str]:
+    """Systemic provider trouble: SYSTEMIC_MIN_BOTS or more bots of one provider failing sign-in (or parked
+    on its usage limit) within SYSTEMIC_WINDOW, with no turn of that provider succeeding since the first
+    failure. One urgent event per provider and problem per SYSTEMIC_REPEAT, and one "ok again" when a turn of
+    that provider succeeds. Returns the keys logged."""
+    stamp = stamp or now()
+    since = (stamp - SYSTEMIC_WINDOW).isoformat()
+    logged: list[str] = []
+    with closing(store._connect()) as db:
+        try:
+            state = json.loads(store.get_meta(SYSTEMIC_KEY) or "{}")
+        except ValueError:
+            state = {}
+        state = state if isinstance(state, dict) else {}
+        bad = {}
+        for problem, where in (("login", "(status='needs_login' OR failure_kind='auth')"),
+                               ("usage", "failure_kind='usage_limit'")):
+            for row in db.execute(f"SELECT provider, COUNT(DISTINCT bot_id) n, MIN(finished_at) first FROM jobs "
+                                  f"WHERE bot_id IS NOT NULL AND finished_at>=? AND {where} GROUP BY provider", (since,)):
+                bad[(row["provider"], problem)] = (row["n"], row["first"])
+        for (provider, problem), (count, first) in bad.items():
+            ok = db.execute("SELECT 1 FROM jobs WHERE provider=? AND status='succeeded' AND finished_at>? LIMIT 1",
+                            (provider, first)).fetchone()
+            name = f"{provider}:{problem}"
+            entry = state.get(name) if isinstance(state.get(name), dict) else None
+            if count < SYSTEMIC_MIN_BOTS or ok or (entry and entry.get("open")):
+                continue
+            last = entry.get("mailed_at") if entry else None
+            if last and last > _iso(stamp - SYSTEMIC_REPEAT):
+                # the same trouble again within the repeat window: tracked, not mailed (nor its recovery)
+                state[name] = {**entry, "open": True, "since": first, "mailed": False}
+                continue
+            key = f"sys:{name}:{_iso(stamp)}"
+            kind = _code(f"{provider}_{'login_failing' if problem == 'login' else 'usage_limit'}_many_bots")
+            any_bot = db.execute("SELECT bot_id FROM jobs WHERE provider=? AND finished_at>=? AND bot_id IS NOT NULL "
+                                 "ORDER BY finished_at DESC LIMIT 1", (provider, since)).fetchone()
+            db.execute("INSERT OR IGNORE INTO notify_events (key, cls, bot_id, ref, kind, created_at) VALUES (?,?,?,?,?,?)",
+                       (key, "needs_you", any_bot[0] if any_bot else None, None, kind, _iso(stamp)))
+            state[name] = {"open": True, "mailed_at": _iso(stamp), "since": first, "mailed": True}
+            logged.append(key)
+        for name, entry in list(state.items()):
+            if not isinstance(entry, dict) or not entry.get("open"):
+                continue
+            provider, problem = name.split(":", 1)
+            ok = db.execute("SELECT bot_id FROM jobs WHERE provider=? AND status='succeeded' AND finished_at>? LIMIT 1",
+                            (provider, entry.get("since") or since)).fetchone()
+            if not ok:
+                continue
+            state[name] = {**entry, "open": False}
+            if entry.get("mailed", True) and entry.get("mailed_at"):
+                key = f"sys:{name}:ok:{_iso(stamp)}"
+                db.execute("INSERT OR IGNORE INTO notify_events (key, cls, bot_id, ref, kind, created_at) VALUES (?,?,?,?,?,?)",
+                           (key, "needs_you", ok[0], None, _code(f"{provider}_{problem}_ok_again"), _iso(stamp)))
+                logged.append(key)
+    store.set_meta(SYSTEMIC_KEY, json.dumps(state))
+    return logged
+
+
+def _code(text: str) -> str:
+    """A Worker kind code: lowercase letters and underscores, at most 32."""
+    code = re.sub(r"[^a-z_]+", "_", text.lower()).strip("_")[:32].rstrip("_")
+    return code if code and code[0].isalpha() else "other"
+
+
+# ---- the daily digest ---------------------------------------------------------------------------------
+
+NOUNS = {  # needs-you item (kind, state) -> (singular, plural); at most 19 characters so a count fits in 32
+    ("question", "open"): ("open_question", "open_questions"),
+    ("approval", "pending"): ("approval_waiting", "approvals_waiting"),
+    ("approval", "expired"): ("expired_approval", "expired_approvals"),
+    ("assignment", "waiting_on_user"): ("task_waiting_on_you", "tasks_waiting_on_you"),
+    ("assignment", "waiting_on_bot"): ("task_on_another_bot", "tasks_on_other_bots"),
+    ("assignment", "blocked"): ("blocked_task", "blocked_tasks"),
+    ("assignment", "stalled"): ("stalled_task", "stalled_tasks"),
+    ("assignment", "overdue"): ("overdue_task", "overdue_tasks"),
+    ("assignment", "dropped_by_bot"): ("dropped_task", "dropped_tasks"),
+    ("repeat", "failing"): ("repeated_failure", "repeated_failures"),
+    ("usage_limit", "parked"): ("usage_limit_hold", "usage_limit_holds"),
+    ("budget", "held"): ("budget_hold", "budget_holds"),
+    ("auto_cap", "held"): ("auto_continue_cap", "auto_continue_caps"),
+    ("watcher", "paused"): ("paused_watcher", "paused_watchers"),
+    ("alert", "tripwire"): ("blocked_secret_read", "blocked_secret_reads"),
+    ("alert", "refused"): ("refused_action", "refused_actions"),
+}
+FAILED_NOUN = ("failed_turn", "failed_turns")
+DONE_NOUN = ("finished_turn", "finished_turns")
+RESOLVED_NOUN = ("resolved_already", "resolved_already")
+ORDER = [*NOUNS.values(), FAILED_NOUN, DONE_NOUN, RESOLVED_NOUN]
+
+
+def _ref(item: dict) -> str | None:
+    for key in ("job_id", "assignment_id"):
+        value = item.get(key)
+        if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", value):
+            return value
+    return None
+
+
+def digest_lines(store: JobStore, settings: dict, since: datetime, stamp: datetime | None = None) -> list[dict]:
+    """The digest as lines {bot_id, kind, ref, count}: open Needs-you items now (minus those a preference
+    turned off), turns that failed since *since* (once per job), finished turns if the owner wants them, and
+    how many items since *since* were resolved before the digest (a count). Empty: nothing to report."""
+    from . import needs_you  # needs_you imports store and others; late to keep this module light
+
+    stamp = stamp or now()
+    defaults = _defaults(settings)
+    items = needs_you.needs_you(store)
+    open_ids = {item["id"] for item in items}
+    groups: dict[tuple[str, tuple[str, str]], dict] = {}
+
+    def add(bot_id, noun, ref, item_key):
+        group = groups.setdefault((bot_id or "", noun), {"keys": set(), "ref": None})
+        group["keys"].add(item_key)
+        group["ref"] = group["ref"] or ref
+
+    with closing(store._connect()) as db:
+        prefs = db.execute("SELECT * FROM notify_prefs WHERE removed_at IS NULL").fetchall()
+        seen_jobs: set[str] = set()
+        for item in items:
+            noun = NOUNS.get((item["kind"], item["state"]))
+            if item["kind"] == "job" or item["kind"] == "unattended":
+                noun = FAILED_NOUN
+            if noun is None:
+                continue
+            delivery, _ = delivery_for(prefs, "needs_you" if noun is not FAILED_NOUN else "failed", item.get("bot_id"),
+                                       event_task(db, item["id"], item.get("job_id")),
+                                       defaults["needs_you" if noun is not FAILED_NOUN else "failed"])
+            if delivery == "off":
+                continue
+            if noun is FAILED_NOUN and item.get("job_id"):
+                seen_jobs.add(item["job_id"])
+            add(item.get("bot_id"), noun, _ref(item), item["id"])
+        window = db.execute("SELECT key, cls, bot_id, ref, route FROM notify_events WHERE created_at>=? AND created_at<=? "
+                            "AND key NOT LIKE 'dg:%' AND key NOT LIKE 'sys:%'",
+                            (_iso(since), _iso(stamp))).fetchall()
+        resolved: dict[str, set[str]] = {}
+        for row in window:
+            if row["route"] == "off":
+                continue
+            if row["cls"] == "failed" and row["ref"] and row["ref"] not in seen_jobs:
+                seen_jobs.add(row["ref"])
+                add(row["bot_id"], FAILED_NOUN, row["ref"], f"job:{row['ref']}")
+            elif row["cls"] == "done" and defaults["done"] != "off" and row["route"] != "off":
+                add(row["bot_id"], DONE_NOUN, row["ref"], item_base(row["key"]))
+            elif row["cls"] == "needs_you" and row["key"] not in open_ids and not row["key"].startswith("c:"):
+                resolved.setdefault(row["bot_id"] or "", set()).add(item_base(row["key"]))
+            elif row["key"].startswith("c:"):
+                add(row["bot_id"], ("condition_reported", "conditions_reported"), None, row["key"])
+    if not groups:
+        return []  # nothing to act on: a digest of only resolved counts is not worth a mail
+    for bot_id, keys in resolved.items():
+        groups[(bot_id, RESOLVED_NOUN)] = {"keys": keys, "ref": None}
+    rank = {noun: index for index, noun in enumerate(ORDER)}
+    lines = []
+    for (bot_id, noun), group in sorted(groups.items(), key=lambda kv: (kv[0][0], rank.get(kv[0][1], 99))):
+        count = len(group["keys"])
+        lines.append({"bot_id": bot_id or None, "kind": _code(f"{spell(count)}_{noun[0] if count == 1 else noun[1]}"),
+                      "ref": group["ref"], "count": count})
+    if len(lines) > DIGEST_MAX_LINES:
+        rest = sum(line["count"] for line in lines[DIGEST_MAX_LINES - 1:])
+        lines = lines[:DIGEST_MAX_LINES - 1] + [{"bot_id": None, "kind": _code(f"{spell(rest)}_more_in_bot_office"),
+                                                  "ref": None, "count": rest}]
+    return lines
+
+
+def local_tz(settings: dict) -> ZoneInfo:
+    try:
+        return ZoneInfo(settings.get("timezone") or "America/New_York")
+    except (ZoneInfoNotFoundError, ValueError):
+        return ZoneInfo("America/New_York")
+
+
+def digest_due(store: JobStore, settings: dict, stamp: datetime | None = None) -> bool:
+    """At or after the digest hour in the owner's time zone, and not built yet on that local day."""
+    if not settings.get("digest", True):
+        return False
+    local = (stamp or now()).astimezone(local_tz(settings))
+    if local.hour < int(settings.get("digest_hour", 8)):
+        return False
+    return _last_digest(store).get("day") != local.date().isoformat()
+
+
+def _last_digest(store: JobStore) -> dict:
+    try:
+        last = json.loads(store.get_meta(DIGEST_KEY) or "{}")
+    except ValueError:
+        last = {}
+    return last if isinstance(last, dict) else {}
+
+
+def build_digest(store: JobStore, settings: dict, stamp: datetime | None = None, *, force: bool = False) -> int:
+    """Write today's digest as synthetic events (one batch, so the Worker sends one mail) and log the send.
+    Marks the local day done even when there is nothing to report. Returns the number of lines (0: none)."""
+    stamp = stamp or now()
+    if not force and not digest_due(store, settings, stamp):
+        return 0
+    last = _last_digest(store)
+    try:
+        since = datetime.fromisoformat(last["at"]) if last.get("at") else stamp - timedelta(days=1)
+    except (TypeError, ValueError):
+        since = stamp - timedelta(days=1)
+    since = max(since, stamp - timedelta(days=3))
+    lines = digest_lines(store, settings, since, stamp)
+    day = stamp.astimezone(local_tz(settings)).date().isoformat()
+    with closing(store._connect()) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            for index, line in enumerate(lines):
+                db.execute("INSERT INTO notify_events (key, cls, bot_id, ref, kind, created_at, route, route_note, "
+                           "routed_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                           (f"dg:{stamp.isoformat()}:{index}", "needs_you", line["bot_id"] or "bot-office", line["ref"],
+                            line["kind"], _iso(stamp), "push", "digest", _iso(stamp)))
+            if lines:
+                db.execute("INSERT INTO notify_sends (at, kind, lines, detail) VALUES (?,?,?,?)",
+                           (_iso(stamp), "digest", len(lines), json.dumps(
+                               {"items": sum(line["count"] for line in lines), "forced": force, "day": day})))
+            db.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                       (DIGEST_KEY, json.dumps({"day": day, "at": stamp.isoformat(), "lines": len(lines)})))
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+    return len(lines)
+
+
+def start_digest_clock(db: sqlite3.Connection) -> None:
+    """A new install or an upgrade from before 0.12.49: the first digest is the next one at the digest hour,
+    covering from now (not one at once, the moment the service starts after the hour)."""
+    row = db.execute("SELECT value FROM meta WHERE key='notify-email'").fetchone()
+    try:
+        stored = json.loads(row[0]) if row else {}
+    except ValueError:
+        stored = {}
+    tz = local_tz(stored if isinstance(stored, dict) else {})
+    stamp = now()
+    db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", (DIGEST_KEY, json.dumps(
+        {"day": stamp.astimezone(tz).date().isoformat(), "at": stamp.isoformat(), "lines": 0, "baseline": True})))
+
+
+def log_pushed(store: JobStore, rows: list[sqlite3.Row], stamp: datetime | None = None) -> None:
+    """One send-log row per kind of mail the Worker just acknowledged (urgent, preference); digests are
+    logged when built."""
+    kinds: dict[str, int] = {}
+    for row in rows:
+        note = row["route_note"] or ""
+        if note == "digest":
+            continue
+        kind = "urgent" if note.startswith("urgent") else "immediate" if note.startswith("pref:") else "other"
+        kinds[kind] = kinds.get(kind, 0) + 1
+    if not kinds:
+        return
+    with closing(store._connect()) as db:
+        for kind, count in kinds.items():
+            db.execute("INSERT INTO notify_sends (at, kind, lines, detail) VALUES (?,?,?,?)",
+                       (_iso(stamp or now()), kind, count, ""))
+
+
+def recent_sends(store: JobStore, limit: int = 20) -> list[dict]:
+    with closing(store._connect()) as db:
+        return [dict(row) for row in db.execute("SELECT at, kind, lines, detail FROM notify_sends ORDER BY id DESC LIMIT ?",
+                                                (limit,))]

@@ -123,7 +123,8 @@ within your permissions (a local step, a draft in outbox/, another allowed comma
 action itself. Only when nothing allowed is left, say plainly which command waits, why it needs approval and that it \
 runs once approved, and end with BOT-OFFICE-STATUS: waiting_on_user — approval #N. Never say you can't while an \
 allowed way remains. Protected controller files are off limits.
-11. `desk say "<short note>"` sends the owner a chat message without ending your turn (max 500 chars, one per 10 s, 10 per turn); it is the only way to reach them mid-turn. For work that takes more than a few minutes, send one short acknowledgement first (what you will do). After that, only for a real milestone: a result, a blocker, a decision or a changed plan; never for routine steps. It never replaces your final reply or the status line."""
+11. `desk say "<short note>"` sends the owner a chat message without ending your turn (max 500 chars, one per 10 s, 10 per turn); it is the only way to reach them mid-turn. For work that takes more than a few minutes, send one short acknowledgement first (what you will do). After that, only for a real milestone: a result, a blocker, a decision or a changed plan; never for routine steps. It never replaces your final reply or the status line.
+12. The owner gets one daily digest email, plus an immediate email only for urgent problems. When the owner's own message asks to change what they are emailed about (for this task, for you, or for all bots; "stop emailing me about this"; "what am I getting emailed about?"), use the botoffice tools notification_set, notification_remove or notification_list with their exact words in owner_words, then confirm in one plain sentence what you set. Without those tools, point them to Settings > Email notifications. Never email the owner yourself."""
 
 
 OWN_DESKTOP_MD = """# Desktop helper
@@ -172,6 +173,7 @@ that the task needs one. These still work:
 SELF_FIELDS = ("name", "engine", "model", "effort", "cli_access", "instructions")
 SELF_SNAPSHOT = "self.sha256"
 RULES_SNAPSHOT = "rules.sha256"
+OFFICE_RULES_SNAPSHOT = "office-rules.sha256"  # Bot-Office's own RULES (workspace.RULES) a session last saw
 STANDING_RULES_NOTICE = ("Joshua's standing rules: read shared-memory.md (RULES) before acting; "
                          "they override your defaults except your own bot-specific safety rules")
 
@@ -187,6 +189,20 @@ def rules_note(shared: str, bot_dir: Path) -> str:
 def save_rules_snapshot(shared: str, bot_dir: Path) -> None:
     safefs.write_text(isolation.state_dir(bot_dir) / RULES_SNAPSHOT, hashlib.sha256(shared.encode()).hexdigest(),
                       isolation.file_mode(), dir_mode=isolation.dir_mode())
+    safefs.write_text(isolation.state_dir(bot_dir) / OFFICE_RULES_SNAPSHOT, hashlib.sha256(RULES.encode()).hexdigest(),
+                      isolation.file_mode(), dir_mode=isolation.dir_mode())
+
+
+def office_rules_note(bot_dir: Path) -> str:
+    """0.12.49: a resumed session keeps the Bot-Office rules it started with; when they changed since its last
+    completed turn, it is told the newest rule once (the email-preferences rule)."""
+    try:
+        previous = safefs.read_bytes(isolation.state_dir(bot_dir) / OFFICE_RULES_SNAPSHOT).decode()
+    except (OSError, UnicodeError):
+        previous = None
+    if previous == hashlib.sha256(RULES.encode()).hexdigest():
+        return ""
+    return "\nBot-Office added a rule since your session began:\n" + RULES.rsplit("\n12. ", 1)[-1].join(("12. ", "\n"))
 
 
 def _self_fields(bot: Bot) -> dict[str, str]:
@@ -963,7 +979,7 @@ def prepare_bot_workspace(
               + status_block + brief)
     layer_notes = "".join(layer.resume_note(layers[layer.key], memory.bot_dir(bot.id)) for layer in baseline_mod.LAYERS)
     resume_prompt = (build_resume_prompt(job) + clock + retry + steered + status_block + settings_note(bot, memory.bot_dir(bot.id), stable_extra)
-                     + rules_note(shared, memory.bot_dir(bot.id)) + layer_notes
+                     + rules_note(shared, memory.bot_dir(bot.id)) + office_rules_note(memory.bot_dir(bot.id)) + layer_notes
                      + brief)
     note = "\n" + images_note(store, bot) + "\n" if indexed or all_paths else ""
     prompt += note

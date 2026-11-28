@@ -92,6 +92,41 @@ class TeamClient:
         return self.call("POST", "/v1/agent/team/ask", {"to": bot, "body": text, "timeout_s": timeout_s},
                          timeout=timeout_s + 20)
 
+    def notifications(self) -> dict:
+        return self.call("GET", "/v1/agent/notifications")
+
+    def notification_set(self, args: dict) -> dict:
+        return self.call("POST", "/v1/agent/notifications", args)
+
+    def notification_remove(self, ids: list, owner_words: str) -> dict:
+        return self.call("POST", "/v1/agent/notifications/remove", {"ids": ids, "owner_words": owner_words})
+
+    def notification_raise(self, pref_id: int) -> dict:
+        return self.call("POST", "/v1/agent/notifications/condition", {"pref_id": pref_id})
+
+
+def render_notifications(data: dict) -> str:
+    """What the bot reads back: the confirmation first (to repeat to the owner), then what is active."""
+    lines = []
+    if data.get("confirm"):
+        lines.append(f"Set (#{data['set']['id']}): {data['confirm']} Tell the owner this in one plain sentence.")
+    for item in data.get("removed") or []:
+        lines.append(f"Removed #{item['id']}: {item['summary']}")
+    if "status" in data:
+        lines.append(f"{data['status']}: {data.get('note', '')}".strip())
+    prefs = data.get("preferences")
+    if prefs is not None:
+        defaults = data.get("defaults") or {}
+        lines.append("Default: " + (f"one daily digest email at {defaults.get('digest_hour', 8)}:00 "
+                                    f"{defaults.get('timezone', '')} with " + (", ".join(defaults.get('in_digest') or []) or "nothing")
+                                    if defaults.get("digest") else "no daily digest")
+                     + "; immediate email only for urgent problems" + ("" if defaults.get("urgent", True) else " (off)") + ".")
+        if not data.get("configured", True):
+            lines.append("Note: email is not set up on this server (no watchdog), so nothing is mailed yet.")
+        lines.append("Preferences that apply to you:" if prefs else "No email preferences set by the owner apply to you.")
+        lines += [f"- #{item['id']}: {item['summary']}" for item in prefs]
+    return "\n".join(lines)
+
 
 # ---- rendering: what the bot reads -----------------------------------------------------------------------
 

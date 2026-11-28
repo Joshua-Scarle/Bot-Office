@@ -1078,6 +1078,15 @@ class JobStore:
                             strftime('%Y-%m-%dT%H:%M:%SZ','now')); END""")
             _init_control_tables(db)
             _init_notify_triggers(db)
+            from . import email_policy  # late: it imports this module
+
+            fresh_routes = "route" not in {row[1] for row in db.execute("PRAGMA table_info(notify_events)")}
+            email_policy.init_schema(db)
+            if fresh_routes:
+                email_policy.start_digest_clock(db)
+                # 0.12.49: what an earlier version already handed to the Worker is never routed again
+                db.execute("UPDATE notify_events SET route='sent' WHERE route IS NULL AND seq <= "
+                           "COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key='notify-cursor'), 0)")
 
     def _import_bridge_json(self, db: sqlite3.Connection) -> None:
         """One-time: import the pre-0.9.0 bridge JSON files, then rename them ``*.imported``."""

@@ -27,7 +27,9 @@ SERVER_NAME = "botoffice"
 TOOL_PREFIX = f"mcp__{SERVER_NAME}__"
 READ_TOOLS = ("team_list", "team_status", "team_read", "context_recall")
 SEND_TOOLS = ("team_message", "team_ask")
-TOOLS = READ_TOOLS + SEND_TOOLS
+# 0.12.49: the owner's email preferences, changed only with the owner's own words (email_policy.py)
+NOTIFY_TOOLS = ("notification_list", "notification_set", "notification_remove", "notification_raise")
+TOOLS = READ_TOOLS + SEND_TOOLS + NOTIFY_TOOLS
 
 TRANSCRIPT_LIMIT = 50
 TRANSCRIPT_CHARS = 20_000  # total text of one team_read
@@ -45,7 +47,7 @@ def enabled(environ: dict | None = None) -> bool:
 
 
 def is_first_party_tool(tool: str, job=None, environ: dict | None = None) -> bool:
-    """Exactly the five tools of the controller-written ``botoffice`` MCP server (rules.py exemption), and
+    """Exactly the tools (TOOLS) of the controller-written ``botoffice`` MCP server (rules.py exemption), and
     only for a job the controller registered that server for: a Claude job of a bot with the kill switch
     off-state not set. Without a *job* only the name is checked (the pure classification). Any other name
     under that prefix, every other MCP tool, and a job without the registration (kill switch, another
