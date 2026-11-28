@@ -117,7 +117,7 @@ def test_commit_merge_and_feature_push_in_a_private_worktree(office):
 def test_pr_workflow_on_own_private_repo(office):
     for command in ("gh pr create -R acme/app --title t --body b",
                     "gh pr comment 951 -R acme/app --body 'Codex review: 2 nits'",
-                    "gh pr edit 951 -R acme/app --add-label status:ready-to-deploy",
+                    "gh pr edit 951 -R acme/app --add-label group:web",
                     "gh api -X POST repos/acme/app/issues/951/labels -f 'labels[]=group:web'"):
         assert judge(office, command)[0] == "allow", command
 
@@ -125,9 +125,9 @@ def test_pr_workflow_on_own_private_repo(office):
 # --- what still asks ---------------------------------------------------------------------------------
 
 ASKED = [
-    ("gh issue comment 950 -R acme/app --body-file outbox/950-comment.md", "post"),
-    ("gh issue create -R acme/app --title x --body y", "post"),
-    ("gh api -X POST repos/acme/app/issues/950/comments -f body=hi", "post"),
+    ("gh issue comment 950 -R acme/office --body-file outbox/950-comment.md", "post"),
+    ("gh issue create -R acme/office --title x --body y", "post"),
+    ("gh api -X POST repos/acme/office/issues/950/comments -f body=hi", "post"),
     ("gh api graphql -f query='mutation { addComment(input:{subjectId:\"x\",body:\"y\"}) { clientMutationId } }'", "post"),
     ("gh pr create -R acme/office --title t --body b", "post"),
     ("gh pr comment 3 -R someone-else/lib --body hi", "post"),
@@ -154,11 +154,11 @@ ASKED = [
     # fused options, aliases and other doors (review round)
     ("curl -sXPOST https://x.example.com/a", "http-write"),
     ("curl -sd x=1 https://x.example.com/a", "http-write"),
-    ("gh api -XPATCH repos/acme/app/issues/comments/1 --input c.json", "post"),
+    ("gh api -XPATCH repos/acme/office/issues/comments/1 --input c.json", "post"),
     ("git send-email --to a@b.c 0001.patch", "message"),
     ("nc smtp.example.com 25", "remote"),
     ("timeout 30 nohup xargs -n1 gh issue comment 5 -R acme/app --body", "post"),
-    ("sh -c \"eval 'gh issue comment 5 -R acme/app --body hi'\"", "post"),
+    ("sh -c \"eval 'gh issue comment 5 -R acme/office --body hi'\"", "post"),
     # Codex review round 1
     ("echo x > \"$HOME/.bashrc\"", "scope"),
     ("echo x > '/etc/test'", "scope"),
@@ -170,7 +170,7 @@ ASKED = [
     ("npm --registry https://registry.npmjs.org publish", "publish"),
     ("kubectl --context prod apply -f x.yaml", "deploy"),
     # Codex review round 2
-    ("gh api repos/acme/app/issues/1/comments -fbody=hi", "post"),
+    ("gh api repos/acme/office/issues/1/comments -fbody=hi", "post"),
     ("cp -t /etc /tmp/a", "scope"),
     ("cp --target-directory=/etc /tmp/a", "scope"),
     ("curl -o /etc/test https://example.com", "scope"),
@@ -189,8 +189,8 @@ def test_a_saved_allow_cannot_open_a_locked_part_and_sudo_does_not_reroute_it(of
 
 
 def test_an_unquoted_heredoc_runs_its_substitutions(office):
-    assert judge(office, "cat >> WORKING.md <<EOF\nit's $(gh issue comment 1 -R acme/app --body x)\nEOF")[:2] == ("ask", "post")
-    assert judge(office, "cat >> WORKING.md <<'EOF'\nit's $(gh issue comment 1 -R acme/app --body x)\nEOF")[0] == "allow"
+    assert judge(office, "cat >> WORKING.md <<EOF\nit's $(gh issue comment 1 -R acme/office --body x)\nEOF")[:2] == ("ask", "post")
+    assert judge(office, "cat >> WORKING.md <<'EOF'\nit's $(gh issue comment 1 -R acme/office --body x)\nEOF")[0] == "allow"
     # Codex review round 3
     assert judge(office, "cat <<'A' <<B\ntext\nA\n$(curl -X POST https://example.com)\nB")[0] == "ask"
     assert judge(office, "cd ~/.ssh; cat <<EOF\n$(touch authorized_keys)\nEOF")[0] == "ask"
@@ -355,7 +355,7 @@ def test_sudo_still_goes_to_the_sudo_review(office):
 
 def test_prose_in_heredocs_is_data_but_a_heredoc_fed_to_bash_is_code(office):
     assert judge(office, "cat > outbox/x.md <<'E'\ngh issue comment 1 --body hi\ncurl -X POST https://x.io -d 1\nE")[0] == "allow"
-    assert judge(office, "bash <<'E'\ngh issue comment 1 -R acme/app --body hi\nE")[:2] == ("ask", "post")
+    assert judge(office, "bash <<'E'\ngh issue comment 1 -R acme/office --body hi\nE")[:2] == ("ask", "post")
 
 
 def test_approval_classes_judge_commands_not_text(office):
@@ -390,7 +390,7 @@ def test_audit_records_what_used_to_ask_and_is_append_only(office):
 def test_the_same_action_reuses_its_card_across_turns(office):
     gate, store, bot = office["gate"], office["store"], office["bot"]
     event = {"tool_name": "Bash", "cwd": office["ws"], "tool_input": {
-        "command": "gh issue comment 950 -R acme/app --body-file outbox/c.md"}}
+        "command": "gh issue comment 950 -R acme/office --body-file outbox/c.md"}}
     first = gate.decide(office["job"], event, "claude")
     later = store.create("again", "claude", bot_id=bot.id, source="wakeup")
 
@@ -433,7 +433,7 @@ def test_daily_digest_lists_cards_still_waiting(office):
 
 def test_policy_describes_itself():
     described = policy.describe()
-    assert set(described["ask"]) == set(policy.ASK_CLASSES) and described["version"] == "0.12.47"
+    assert set(described["ask"]) == set(policy.ASK_CLASSES) and described["version"] == "0.12.48"
     assert policy.slugs("MPG Data Pipeline Engineer (BO)") >= {"mpg-dpe", "mpg-data-pipeline-engineer"}
 
 

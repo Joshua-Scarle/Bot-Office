@@ -12,8 +12,8 @@ settings, and since 0.12.45 any push to a public or unverified GitHub repo) > th
 texts, DMs) > THIS POLICY (``judge``) > the owner's own ask rules > the sudo auto-review > allow rules
 > approval classes > the strict profile (watcher runs).
 
-ASK (``ASK_CLASSES``): GitHub posts people read (issue comments and issues anywhere; PR comments,
-reviews and edits on public or other people's repos), messages to people through Grok (`desk grok send`
+ASK (``ASK_CLASSES``): GitHub posts people read (issue and PR comments, issues and edits on public or
+other people's repos; 0.12.48: issue lock/delete/transfer and the status:ready-to-deploy label anywhere), messages to people through Grok (`desk grok send`
 other than a result/FYI report), HTTP writes to other hosts, remote shells (ssh/scp/rsync to a host),
 publishing packages/images/releases/gists, deploys and service control (unless a saved allow rule
 covers that exact command), desktop and printer control, connector (MCP) writes, deleting or moving
@@ -24,7 +24,8 @@ roots.
 
 ALLOW: everything else, notably reads of any kind (gh list/view/api GET, git fetch/pull/clone, curl
 GET), local edits, git commit/merge/rebase/cherry-pick in worktrees, feature pushes to private repos,
-PR workflow writes on the owner's own private repos, nested claude -p / codex exec runs in work dirs,
+PR workflow writes and (0.12.48) issue comments/edits on the owner's own private repos,
+`deploy_prod.py --dry-run`, nested claude -p / codex exec runs in work dirs,
 build-artefact cleanup and bot-to-bot messages. When one of those would have asked under the old E8
 rules (``legacy_asks``), rules.py writes it to the append-only ``policy_audit`` table (GET
 /v1/policy/audit), so the owner can see what Bot-Office now does on its own.
@@ -40,12 +41,13 @@ from dataclasses import dataclass, field
 
 from . import git_guard
 
-VERSION = "0.12.47"
+VERSION = "0.12.48"
 
 # key -> (label, what it covers); every key is also the card's preset
 ASK_CLASSES: dict[str, tuple[str, str]] = {
-    "post": ("Posting on GitHub", "issue comments and new issues on any repo; PR comments, reviews and edits on "
-                                  "public or other people's repos; releases, gists, labels, new repos"),
+    "post": ("Posting on GitHub", "issue and PR comments, new issues and edits on public or other people's repos "
+                                  "(0.12.48: the owner's private repos need no card, except lock/delete/transfer and "
+                                  "adding the status:ready-to-deploy label); releases, gists, labels, new repos"),
     "message": ("Messaging people", "desk grok send other than a result/FYI report (questions and blockers to the owner)"),
     "http-write": ("Web writes", "curl/wget/httpie POST, PUT, PATCH, DELETE or uploads to a host other than this one"),
     "remote": ("Other computers", "ssh, scp, sftp and rsync to another machine"),
@@ -127,6 +129,7 @@ class Scope:
     own_owners: tuple[str, ...] = OWN_OWNERS_DEFAULT
     own_job_dir: object = None  # callable(job_id: str) -> bool, or None (only the current workspace is own)
     home: str = field(default_factory=lambda: os.path.expanduser("~"))
+    gh_env: bool = False  # 0.12.48: the command names GH_REPO/GH_HOST (gh may act on another repo or host)
 
     def expand(self, path: str) -> str:
         if path == "~" or path.startswith("~/"):
@@ -523,6 +526,7 @@ class Verdict:
     key: str  # an ASK_CLASSES key, or the allow reason's key
     reason: str
     keys: frozenset = frozenset()  # every class a part of the action hit (ask)
+    locked: bool = False  # 0.12.48: a tripwire inside its class that no saved allow rule opens
 
     @property
     def all_keys(self) -> frozenset:
@@ -531,11 +535,11 @@ class Verdict:
     @property
     def overridable(self) -> bool:
         """An allow rule may open it only when every class it hit may be opened."""
-        return self.effect == "ask" and self.all_keys <= OVERRIDABLE
+        return self.effect == "ask" and not self.locked and self.all_keys <= OVERRIDABLE
 
 
-def _ask(key: str, reason: str) -> Verdict:
-    return Verdict("ask", key, reason)
+def _ask(key: str, reason: str, locked: bool = False) -> Verdict:
+    return Verdict("ask", key, reason, locked=locked)
 
 
 def judge(tool: str, command: str, paths: list[str], data: dict, scope: Scope, first_party: bool = False) -> Verdict:
@@ -553,6 +557,8 @@ def judge(tool: str, command: str, paths: list[str], data: dict, scope: Scope, f
                 return found
     if not command:
         return Verdict("allow", "no-command", "")
+    if re.search(r"GH_(?:REPO|HOST|ENTERPRISE_TOKEN)", command):
+        scope = Scope(**{**scope.__dict__, "gh_env": True})
     parsed = parse(command, scope)
     if parsed.unreadable:
         return _ask("scope", "a command too long or too nested to check")
@@ -577,9 +583,10 @@ def judge(tool: str, command: str, paths: list[str], data: dict, scope: Scope, f
     if findings:
         # every part is judged; the strictest finding names the card: a locked class (no allow rule opens
         # it) before one no rule may open, before the rest, so a harmless-looking first part cannot mask it
-        findings.sort(key=lambda v: (v.key not in LOCKED_CLASSES, v.key in OVERRIDABLE))
+        findings.sort(key=lambda v: (v.key not in LOCKED_CLASSES, v.key in OVERRIDABLE and not v.locked))
         first = findings[0]
-        return Verdict("ask", first.key, first.reason, keys=frozenset(v.key for v in findings))
+        return Verdict("ask", first.key, first.reason, keys=frozenset(v.key for v in findings),
+                       locked=any(v.locked for v in findings))
     return Verdict("allow", allow_notes[0] if allow_notes else "ordinary", "; ".join(dict.fromkeys(allow_notes)))
 
 
@@ -626,6 +633,8 @@ def _command(cmd: Cmd, scope: Scope, notes: list[str]) -> Verdict | None:
     found = _publish(program, args) or _deploy(program, args) or _system(program, args)
     if found:
         return found
+    if deploy_dry_run(program, args):
+        notes.append("deploy_prod.py --dry-run")
     if program in ("prusa-link", "prusalink", "octoprint", "octoprint-cli", "octocmd"):
         return _ask("devices", f"{program} (3D printer control)")
     if program in RM_LIKE or program in ("mv", "cp", "install", "ln", "tee", "touch", "sed", "chmod", "chown",
@@ -767,27 +776,96 @@ _GH_ISSUE_WRITES = frozenset({"comment", "create", "edit", "close", "reopen", "l
                               "pin", "unpin", "develop"})
 _GH_PR_FLOW = frozenset({"create", "edit", "ready", "review", "comment"})
 _GH_PR_WRITES = _GH_PR_FLOW | {"close", "reopen", "lock", "unlock"}
+# 0.12.48 (Grok Bot parity): comments and issue edits on the owner's own private repos need no card; lock,
+# unlock, delete, transfer, pin, unpin and develop keep it
+_GH_ISSUE_FLOW = frozenset({"comment", "create", "edit", "close", "reopen"})
 _GH_REPO_FLAGS = ("-R", "--repo")
+# 0.12.48: the status:ready-to-deploy label needs the owner's own words (any spelling of ready-to-deploy)
+_READY_LABEL = re.compile(r"(?i)ready[\W_]*to[\W_]*deploy")
+_READY_REASON = "adding the status:ready-to-deploy label (only the owner approves that label)"
 
 
-def _gh_repo(args: list[str], cmd: Cmd) -> tuple[str, str] | None:
-    named = _option(args, "-R") or _option(args, "--repo")
-    if named:
-        text = named.strip()
-        if "://" not in text and text.count("/") == 1:
-            text = "github.com/" + text
-        hub = git_guard.github_repo(git_guard.normalise_remote(text if "://" in text else "https://" + text))
-        return hub
+def _options(args: list[str], names: tuple[str, ...]) -> list[str]:
+    """Every value given to any of *names* (`--x v`, `--x=v`, a fused short `-xv`)."""
+    out = []
+    for index, arg in enumerate(args):
+        for name in names:
+            if arg == name and index + 1 < len(args):
+                out.append(args[index + 1])
+            elif arg.startswith(name + "=") or (len(name) == 2 and not arg.startswith("--") and
+                                                 arg.startswith(name) and len(arg) > 2):
+                out.append(arg[len(name) + 1:] if arg.startswith(name + "=") else arg[2:])
+    return out
+
+
+def _hub_repo(text: str) -> tuple[str, str] | None:
+    """owner/repo of an OWNER/REPO, HOST/OWNER/REPO or URL naming a GitHub repo (or an issue/PR in it)."""
+    text = text.strip()
+    if "://" not in text and text.count("/") == 1:
+        text = "github.com/" + text
+    found = re.match(r"^(?:www\.)?github\.com/([\w.-]+)/([\w.-]+)(?:/|$)",
+                     git_guard.normalise_remote(text if "://" in text else "https://" + text))
+    return (found.group(1), found.group(2).removesuffix(".git")) if found else None
+
+
+def _gh_repo(args: list[str], cmd: Cmd, positional: list[str] = ()) -> tuple[str, str] | None:
+    """The repo a gh command acts on, or None when it is not known for sure (0.12.48: -R given twice, an
+    issue/PR URL naming another repo, GH_REPO/GH_HOST in the command, a clone with more remotes than origin:
+    gh may pick another one)."""
+    named = _options(args, _GH_REPO_FLAGS)
+    urls = [p for p in positional if "://" in p or p.lower().startswith(("github.com/", "www.github.com/"))]
+    if named or urls:
+        found = [_hub_repo(text) for text in [*named, *urls]]
+        if None in found or len({(o.lower(), r.lower()) for o, r in found}) != 1:
+            return None
+        return found[0]
     if not cmd.cwd:
         return None
-    url = git_guard.remote_url(cmd.cwd, "origin")
-    return git_guard.github_repo(git_guard.normalise_remote(url)) if url else None
+    dirs = git_guard._git_dirs(cmd.cwd)
+    config = git_guard._config(dirs[1]) if dirs else {}
+    remotes = {name: entry for (section, name), entry in config.items() if section == "remote"}
+    if set(remotes) != {"origin"} or any("gh-resolved" in entry for entry in remotes.values()):
+        return None  # gh prefers an upstream/github remote, or the one `gh repo set-default` chose
+    hubs = {_hub_repo(url) for url in (remotes["origin"].get("url"), remotes["origin"].get("pushurl")) if url}
+    return next(iter(hubs)) if len(hubs) == 1 else None
 
 
 def _own_private(repo: tuple[str, str] | None, scope: Scope) -> bool:
-    if repo is None or repo[0].lower() not in {owner.lower() for owner in scope.own_owners}:
+    if scope.gh_env or repo is None or repo[0].lower() not in {owner.lower() for owner in scope.own_owners}:
         return False
     return git_guard.repo_visibility(*repo) == "private"
+
+
+def _read_text(cmd: Cmd, scope: Scope, value: str) -> str | None:
+    """A file a gh flag reads (--input, -F k=@f, --recover), or None when it cannot be read here."""
+    path = _path(cmd.cwd, value, scope) if value not in ("", "-") and "$" not in value else None
+    if not path or not os.path.isfile(path):  # a FIFO or /dev/stdin would block the gate
+        return None
+    try:
+        with open(path or "", encoding="utf-8", errors="replace") as handle:
+            return handle.read(512 * 1024)
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _ready_label(values: list[str]) -> bool:
+    """A label list (comma separated, quoted or not) that adds status:ready-to-deploy, or one filled in at
+    run time ($VAR, $(...))."""
+    return any(_READY_LABEL.search(value) or "$" in value or "`" in value for value in values)
+
+
+def _gh_label_tripwire(group: str, action: str, args: list[str], cmd: Cmd, scope: Scope) -> Verdict | None:
+    """gh pr/issue create/edit that adds the status:ready-to-deploy label: a card on any repo (0.12.48)."""
+    if cmd.fed:  # xargs/parallel may add --add-label at run time
+        return _ask("post", f"gh {group} {action} with arguments filled in at run time ({_READY_REASON})", locked=True)
+    if _ready_label(_options(args, ("--add-label", "--label", "-l"))):
+        return _ask("post", f"gh {group} {action}: {_READY_REASON}", locked=True)
+    for value in _options(args, ("--recover",)):
+        text = _read_text(cmd, scope, value)
+        if text is None or _READY_LABEL.search(text):
+            return _ask("post", f"gh {group} {action} --recover {value}: may add the status:ready-to-deploy label "
+                                "(only the owner approves that label)", locked=True)
+    return None
 
 
 def _gh(args: list[str], cmd: Cmd, scope: Scope, notes: list[str]) -> Verdict | None:
@@ -808,12 +886,19 @@ def _gh(args: list[str], cmd: Cmd, scope: Scope, notes: list[str]) -> Verdict | 
     low = [p.lower() for p in positional]
     group = low[0] if low else ""
     action = low[1] if len(low) > 1 else ""
-    repo = _gh_repo(args, cmd)
-    named = f"{repo[0]}/{repo[1]}" if repo else "a repo not named"
+    repo = _gh_repo(args, cmd, positional[2:] if group in ("issue", "pr") else ())
+    named = f"{repo[0]}/{repo[1]}" if repo else "a repo not named or not known for sure"
+    if group in ("issue", "pr") and action in ("create", "edit"):
+        found = _gh_label_tripwire(group, action, args, cmd, scope)
+        if found:
+            return found
     if group == "issue" and action in _GH_ISSUE_WRITES:
-        return _ask("post", f"gh issue {action} on {named} (people read issues)")
+        if action in _GH_ISSUE_FLOW and not cmd.fed and _own_private(repo, scope):
+            notes.append(f"gh issue {action} on the owner's private repo {named}")
+            return None
+        return _ask("post", f"gh issue {action} on {named} ({'people read issues' if action not in _GH_ISSUE_FLOW else 'public, another owner or not verified private' if repo else 'repo unknown'})")
     if group == "pr" and action in _GH_PR_WRITES:
-        if action in _GH_PR_FLOW and _own_private(repo, scope):
+        if action in _GH_PR_FLOW and not cmd.fed and _own_private(repo, scope):
             notes.append(f"gh pr {action} on the owner's private repo {named}")
             return None
         return _ask("post", f"gh pr {action} on {named} ({'public or not verified private' if repo else 'repo unknown'})")
@@ -849,6 +934,47 @@ def _gh(args: list[str], cmd: Cmd, scope: Scope, notes: list[str]) -> Verdict | 
 
 _API_PR_FLOW = re.compile(r"^/?repos/([^/]+)/([^/]+)/(?:pulls(?:/\d+(?:/(?:reviews(?:/\d+/events)?|comments(?:/\d+/replies)?"
                           r"|requested_reviewers))?)?|issues/\d+/(?:labels|assignees)|statuses/[0-9a-f]+|check-runs(?:/\d+)?)$")
+# 0.12.48: issues on the owner's private repos: create (POST issues), edit (PATCH issues/<n>), comment (POST
+# issues/<n>/comments), edit a comment (PATCH issues/comments/<id>). DELETE never.
+_API_ISSUE_FLOW = re.compile(r"^/?repos/([^/]+)/([^/]+)/issues(?:/(\d+)(/comments)?|/comments/(\d+))?$")
+_GH_API_FIELDS = ("-f", "-F", "--field", "--raw-field")
+
+
+def _api_issue_method(found: re.Match) -> str:
+    """The one write each issue endpoint may make without a card."""
+    if found.group(3):
+        return "POST" if found.group(4) else "PATCH"  # a comment / an edit of the issue
+    return "PATCH" if found.group(5) else "POST"  # an edit of a comment / a new issue
+
+
+def _api_label_tripwire(method: str, path: str, endpoint: str, args: list[str], cmd: Cmd,
+                        scope: Scope) -> Verdict | None:
+    """A gh api write that may add status:ready-to-deploy (0.12.48): a labels endpoint asks unless every label
+    it names inline is clearly another; a new or edited issue asks when its labels or its --input name it."""
+    labels_endpoint = path.rstrip("/").endswith("/labels")
+    issue = _API_ISSUE_FLOW.match(path)
+    if method not in ("POST", "PUT", "PATCH") or not (labels_endpoint or (issue and not issue.group(4)
+                                                                           and not issue.group(5))):
+        return None
+    reason = f"gh api {method} {path}: {_READY_REASON}"
+    values = [endpoint.partition("?")[2]]  # labels[]=... in the query string
+    for field in _options(args, _GH_API_FIELDS):
+        key, _, value = field.partition("=")
+        if labels_endpoint or key.lower().startswith("labels"):
+            if value.startswith("@"):
+                text = _read_text(cmd, scope, value[1:])
+                if text is None:
+                    return _ask("post", f"{reason} (labels read from a file that cannot be read here)", locked=True)
+                value = text
+            values.append(value)
+    for value in _options(args, ("--input",)):
+        text = _read_text(cmd, scope, value)
+        if text is None:
+            return _ask("post", f"{reason} (--input {value} cannot be read here)", locked=True)
+        values.append(text)
+    if cmd.fed or _ready_label(values):
+        return _ask("post", reason, locked=True)
+    return None
 
 
 def _gh_api(args: list[str], positional: list[str], cmd: Cmd, scope: Scope, notes: list[str],
@@ -890,9 +1016,19 @@ def _gh_api(args: list[str], positional: list[str], cmd: Cmd, scope: Scope, note
     path = endpoint.split("?", 1)[0]
     if repo and "{owner}" in path:
         path = path.replace("{owner}", repo[0]).replace("{repo}", repo[1])
+    found = _api_label_tripwire(method, path, endpoint, args, cmd, scope)
+    if found:
+        return found
+    hostname = _options(args, ("--hostname",))
+    if any(h.lower() not in ("github.com", "www.github.com") for h in hostname) or cmd.fed:
+        return _ask("post", f"gh api {method} {endpoint or '(no endpoint)'}")
     found = _API_PR_FLOW.match(path)
     if found and method in ("POST", "PATCH", "PUT") and _own_private((found.group(1), found.group(2)), scope):
         notes.append(f"gh api {method} {path} (PR workflow on the owner's private repo)")
+        return None
+    found = _API_ISSUE_FLOW.match(path)
+    if found and method == _api_issue_method(found) and _own_private((found.group(1), found.group(2)), scope):
+        notes.append(f"gh api {method} {path} (issues on the owner's private repo)")
         return None
     return _ask("post", f"gh api {method} {endpoint or '(no endpoint)'}")
 
@@ -1078,6 +1214,27 @@ _SERVICE_WRITES = frozenset({"start", "stop", "restart", "reload", "try-restart"
                              "thaw", "clean", "bind", "mount-image"})
 
 
+# 0.12.48: `deploy_prod.py --dry-run` runs every check and pushes nothing; any of these words makes it a real run
+_DRY_RUN_SPOILERS = re.compile(r"(?i)skip|push|force|no[-_]?dry|apply|execute|confirm|commit|merge|promote|^--?y(?:es)?$")
+_PYTHON = re.compile(r"^python[\d.]*$")
+_PYTHON_FLAGS = frozenset({"-u", "-B", "-E", "-I", "-s", "-S", "-O", "-OO", "-q"})
+
+
+def deploy_dry_run(program: str, args: list[str]) -> bool:
+    """`deploy_prod.py --dry-run` run directly or by python/bash/sh: read-only, no card (0.12.48). --dry-run must
+    be one whole word; --skip-gates or a push-like word anywhere keeps the card."""
+    if program != "deploy_prod.py":
+        if not (_PYTHON.match(program) or program in ("bash", "sh")):
+            return False
+        index = 0
+        while index < len(args) and args[index] in (_PYTHON_FLAGS if _PYTHON.match(program) else ("-e", "-u")):
+            index += 1
+        if index >= len(args) or git_guard._base(args[index]) != "deploy_prod.py" or "$" in args[index]:
+            return False
+        args = args[index + 1:]
+    return "--dry-run" in args and not any(_DRY_RUN_SPOILERS.search(a) or "$" in a or "`" in a for a in args)
+
+
 def _deploy(program: str, args: list[str]) -> Verdict | None:
     positional = [a for a in args if not a.startswith("-")]
     first = positional[0].lower() if positional else ""
@@ -1086,10 +1243,16 @@ def _deploy(program: str, args: list[str]) -> Verdict | None:
         verb = next((v for v in _DEPLOY_VERBS[program] if v in lowered), None)
         if verb:
             return _ask("deploy", f"{program} {verb}")
+    if deploy_dry_run(program, args):
+        return None
     if _DEPLOY_SCRIPT.match(program):
         return _ask("deploy", f"{program} (a deploy script)")
     if program in git_guard.SHELLS and positional and _DEPLOY_SCRIPT.match(git_guard._base(positional[0])):
         return _ask("deploy", f"{program} {positional[0]} (a deploy script)")
+    if _PYTHON.match(program):  # 0.12.48: python3 deploy_prod.py is a deploy script too
+        script = next((a for a in args if a not in _PYTHON_FLAGS), "")
+        if not script.startswith("-") and _DEPLOY_SCRIPT.match(git_guard._base(script)):
+            return _ask("deploy", f"{program} {script} (a deploy script)")
     if program in ("make", "just", "task") and any(re.match(r"^deploy", p) for p in positional):
         return _ask("deploy", f"{program} deploy")
     if program in ("npm", "pnpm", "yarn") and first == "run" and len(positional) > 1 and positional[1].startswith("deploy"):
