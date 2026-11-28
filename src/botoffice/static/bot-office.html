@@ -173,7 +173,13 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .msg .who { font-size: 12px; color: var(--muted); margin-bottom: 3px; }
 .msg .body { white-space: pre-wrap; overflow-wrap: anywhere; padding: 10px 14px; border-radius: 14px; }
 .msg.user { align-self: flex-end; align-items: flex-end; }
-.msg.user .body { background: #263248; border-bottom-right-radius: 4px; }
+.msg.user .body { background: var(--owner-bubble, #4b5563); color: var(--owner-ink, #fff); border-bottom-right-radius: 4px; }
+/* 0.12.51: inside an owner bubble everything follows the bubble's ink (black or white, chosen by contrast) */
+.msg.user .body .md-link, .msg.user .body a { color: inherit; }
+.msg.user .body blockquote { color: inherit; border-left-color: currentColor; }
+.msg.user .body code, .msg.user .body th { background: rgba(127,127,127,.22); }
+[data-owner-ink="dark"] .msg.user .body pre.md-code { background: rgba(255,255,255,.4); }
+.msg.user .body th, .msg.user .body td, .msg.user .body hr { border-color: currentColor; }
 .msg.assistant { align-self: flex-start; }
 .msg.assistant .body { background: var(--panel); border: 1px solid var(--line); border-bottom-left-radius: 4px; }
 .msg.system { align-self: center; max-width: 95%; }
@@ -352,7 +358,7 @@ dialog textarea { min-height: 90px; resize: vertical; }
 .char-grid button { padding: 2px; border-radius: 12px; aspect-ratio: 1; border: 2px solid transparent; background: var(--panel); }
 .char-grid button[aria-pressed="true"] { border-color: var(--accent); }
 .char-grid svg { width: 100%; height: 100%; display: block; }
-.char-colors { display: grid; grid-template-columns: repeat(10, 1fr); gap: 6px; margin: 2px 0 6px; }
+.char-colors { display: grid; grid-template-columns: repeat(11, 1fr); gap: 6px; margin: 2px 0 6px; }
 .char-colors button { padding: 0; border-radius: 50%; aspect-ratio: 1; border: 2px solid var(--line); }
 .char-colors button[aria-pressed="true"] { border-color: var(--text); box-shadow: 0 0 0 2px var(--accent); }
 .preset-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; margin: 2px 0 6px; }
@@ -968,7 +974,7 @@ async function iconUrl(bot) {
 const CHAR_SHAPES = ["square", "circle", "blob", "hexagon", "cloud", "pill", "star", "diamond", "squircle", "droplet", "shield", "triangle"];
 const CHAR_ALIASES = {ghost: "droplet"};   // retired shape names: a stored "char|ghost|<color>" draws as the droplet
 const CHAR_COLORS = {blue: "#3b82f6", violet: "#8b5cf6", pink: "#ec4899", red: "#ef4444", orange: "#f97316", yellow: "#facc15",
-  green: "#22c55e", teal: "#14b8a6", cyan: "#22d3ee", slate: "#94a3b8"};
+  green: "#22c55e", teal: "#14b8a6", cyan: "#22d3ee", slate: "#94a3b8", white: "#f8fafc"};
 const EXPRESSIONS = ["idle", "working", "waiting", "done", "error", "sleeping"];
 const EXPRESSION_LABEL = {idle: "idle", working: "working", waiting: "waiting for you", done: "done", error: "error", sleeping: "asleep (engine offline)"};
 const DONE_MS = 20000;
@@ -1808,11 +1814,13 @@ function renderHeader() {
     const box = el("div", "empty");
     box.append(el("p", "", state.bots.length ? "Select a bot." : "Create your first bot with + New bot."));
     $("thread").replaceChildren(box);
+    paintOwnerBubbles($("thread"), null);
     $("jump-latest").hidden = true;
     state.msgSig = "";
     return;
   }
   fillAvatar($("head-icon"), bot);
+  paintOwnerBubbles($("thread"), bot);
   setDot($("head-dot"), bot);
   $("head-name").textContent = bot.name;
   $("head-desc").textContent = bot.description || "";
@@ -1922,6 +1930,33 @@ function agentGroups(messages) {
 function botByName(name) {
   const label = name || "another bot";
   return (state.bots || []).find((b) => b && b.name === label) || { id: "peer:" + label, name: label, icon: null };
+}
+/* 0.12.51: the owner's bubbles take the colour of the bot they are written to (its character colour). A white or
+   near-white bot, a bot without a character colour (emoji or uploaded picture) and a view with no one bot addressed
+   get a neutral grey. The text is black or white, whichever has the higher WCAG contrast on that bubble: with pure
+   black and white one of the two always reaches 4.5:1 (AA), on any colour, so the text is readable in every theme. */
+const OWNER_BUBBLE_GREY = "#4b5563";
+const NEAR_WHITE_LUMINANCE = 0.75;   // #fde68a-and-lighter pastels and light greys count as white
+function hexLuminance(hex) {
+  const m = /^#([0-9a-f]{6})$/i.exec(String(hex || ""));
+  if (!m) return null;
+  const n = parseInt(m[1], 16), lin = (v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+  return 0.2126 * lin((n >> 16) & 255) + 0.7152 * lin((n >> 8) & 255) + 0.0722 * lin(n & 255);
+}
+function contrastRatio(a, b) { return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05); }
+// {bg, ink, grey}: the bubble colour for the owner's messages to *bot* (null: no one bot addressed)
+function ownerBubbleColors(bot) {
+  const ch = charOf(bot), base = ch ? CHAR_COLORS[ch.color] : null, lum = hexLuminance(base);
+  const grey = lum === null || lum >= NEAR_WHITE_LUMINANCE;
+  const bg = grey ? OWNER_BUBBLE_GREY : base, bgLum = hexLuminance(bg);
+  const ink = contrastRatio(bgLum, 1) >= contrastRatio(bgLum, 0) ? "#ffffff" : "#000000";
+  return { bg, ink, grey };
+}
+function paintOwnerBubbles(node, bot) {
+  const c = ownerBubbleColors(bot);
+  node.style.setProperty("--owner-bubble", c.bg);
+  node.style.setProperty("--owner-ink", c.ink);
+  node.dataset.ownerInk = c.ink === "#ffffff" ? "light" : "dark";
 }
 function accentColor(name) {
   let h = 0;
@@ -4407,7 +4442,7 @@ async function openDialog(bot) {
   releaseStash();
   state.kind = kindOf(bot);
   if (!bot) {   // a new bot starts with a random character (its face shows its status)
-    const shape = CHAR_SHAPES[Math.floor(Math.random() * CHAR_SHAPES.length)], colors = Object.keys(CHAR_COLORS);
+    const shape = CHAR_SHAPES[Math.floor(Math.random() * CHAR_SHAPES.length)], colors = Object.keys(CHAR_COLORS).filter((c) => c !== "white");
     state.pendingChar = shape + ":" + colors[Math.floor(Math.random() * colors.length)];
   }
   buildCharPicker();
