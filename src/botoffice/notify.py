@@ -240,8 +240,9 @@ def _pushed_rows(store: JobStore, after: int, upto: int) -> list:
 def prune(store: JobStore, keep: timedelta = KEEP_ACKED) -> None:
     """Delete ACKNOWLEDGED events older than *keep*. Unacknowledged ones are never deleted."""
     with closing(store._connect()) as db:
-        db.execute("DELETE FROM notify_events WHERE seq<=? AND created_at<?",
-                   (_cursor(store), (now() - keep).strftime("%Y-%m-%dT%H:%M:%SZ")))
+        # a row the Worker passed over but the next digest still has to sum up is kept until it has
+        db.execute("DELETE FROM notify_events WHERE seq<=? AND created_at<? AND (route IS NOT 'digest' OR seq<=?)",
+                   (_cursor(store), (now() - keep).strftime("%Y-%m-%dT%H:%M:%SZ"), email_policy.digest_floor(db)))
 
 
 def _ack(store: JobStore, ack: object, upto: int) -> None:
@@ -249,8 +250,8 @@ def _ack(store: JobStore, ack: object, upto: int) -> None:
     if isinstance(ack, int) and not isinstance(ack, bool) and cursor < ack <= upto:
         store.set_meta(CURSOR_KEY, str(ack))
         with closing(store._connect()) as db:
-            db.execute("DELETE FROM notify_events WHERE seq<=? AND created_at<?",
-                       (ack, (now() - KEEP_ACKED).strftime("%Y-%m-%dT%H:%M:%SZ")))
+            db.execute("DELETE FROM notify_events WHERE seq<=? AND created_at<? AND (route IS NOT 'digest' OR seq<=?)",
+                       (ack, (now() - KEEP_ACKED).strftime("%Y-%m-%dT%H:%M:%SZ"), email_policy.digest_floor(db)))
 
 
 def read_secret(path: Path) -> str:

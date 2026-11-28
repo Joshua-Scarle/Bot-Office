@@ -197,8 +197,16 @@ def owner_messages(db: sqlite3.Connection, job) -> list[str]:
     rows = db.execute(f"SELECT text FROM messages WHERE bot_id=? AND role='user' AND source='chat' AND sender IS NULL "
                       f"AND COALESCE(hidden,0)=0 AND archived_at IS NULL AND (job_id IN ({marks}) OR steer_job_id IN ({marks})) "
                       f"AND created_at>=?", (str(job.bot_id), *ids, *ids, (now() - OWNER_WINDOW).isoformat())).fetchall()
-    # an answer to a bot's question repeats the bot's own question text: not the owner's words
-    return [row[0] for row in rows if not row[0].lstrip().startswith(ANSWER_PREFIX)]
+    # an answer to a bot's question repeats the bot's own question text: not the owner's words; nor is what
+    # the owner quotes or pastes ("...", a > line, a code block): that is someone else's text shown to the bot
+    return [_unquoted(row[0]) for row in rows if not row[0].lstrip().startswith(ANSWER_PREFIX)]
+
+
+_QUOTED = re.compile(r"```.*?```|`[^`\n]*`|\"[^\"]*\"|\u201c[^\u201d]*\u201d|^\s*>.*$", re.DOTALL | re.MULTILINE)
+
+
+def _unquoted(text: str) -> str:
+    return _QUOTED.sub(" \u2026 ", text)
 
 
 def owner_words_ok(db: sqlite3.Connection, job, words: object, *, scope: str | None = None, event: str | None = None,
@@ -521,9 +529,17 @@ def _decide(db, row, prefs, defaults, settings, stamp) -> tuple[str, str | None]
     if key.startswith("c:"):
         pref_id = int(key.split(":")[1]) if key.split(":")[1].isdigit() else None
         pref = next((p for p in prefs if p["id"] == pref_id), None)
-        if pref is None:  # removed or replaced since the bot reported it: the owner stopped it
-            return "off", "condition stopped"
-        delivery, pid = pref["delivery"], pref_id
+        if pref is None:
+            old = db.execute("SELECT * FROM notify_prefs WHERE id=?", (pref_id,)).fetchone() if pref_id else None
+            if old is not None and (old["removed_by"] or "").startswith("replaced:"):
+                # changed since the bot reported it: the newer preference for the same thing decides
+                pref = next((p for p in prefs if (p["scope"], p["bot_id"], p["task_key"], p["event"],
+                                                   p["condition"] or "") == (old["scope"], old["bot_id"], old["task_key"],
+                                                                             old["event"], old["condition"] or "")), None)
+            if pref is None:  # removed since the bot reported it: the owner stopped it
+                return "off", "condition stopped"
+            pref_id = pref["id"]
+        delivery, pid = pref["delivery"], pref["id"]
     else:
         event = CATEGORY.get(cls)
         if event is None:
@@ -587,6 +603,8 @@ def detect_urgent(store: JobStore, stamp: datetime | None = None) -> list[str]:
             last = entry.get("mailed_at") if entry else None
             if entry and entry.get("open") and last and last > _iso(stamp - SYSTEMIC_REPEAT):
                 continue  # still the same trouble, mailed recently: wait for SYSTEMIC_REPEAT
+            if entry and entry.get("open") and entry.get("mailed", True) and entry.get("reminders", 0) >= SYSTEMIC_REMINDERS:
+                continue  # reminded enough: quiet until it is fixed
             if not (entry and entry.get("open")) and last and last > _iso(stamp - SYSTEMIC_REPEAT):
                 # the same trouble again within the repeat window: tracked, not mailed (nor its recovery)
                 state[name] = {**entry, "open": True, "since": first, "mailed": False}
@@ -597,8 +615,10 @@ def detect_urgent(store: JobStore, stamp: datetime | None = None) -> list[str]:
                                  "ORDER BY finished_at DESC LIMIT 1", (provider, since)).fetchone()
             db.execute("INSERT OR IGNORE INTO notify_events (key, cls, bot_id, ref, kind, created_at) VALUES (?,?,?,?,?,?)",
                        (key, "needs_you", any_bot[0] if any_bot else None, None, kind, _iso(stamp)))
-            since_first = entry.get("since") if entry and entry.get("open") and entry.get("since") else first
-            state[name] = {"open": True, "mailed_at": _iso(stamp), "since": since_first, "mailed": True}
+            ongoing = bool(entry and entry.get("open") and entry.get("mailed", True) and entry.get("mailed_at"))
+            since_first = entry.get("since") if ongoing and entry.get("since") else first
+            state[name] = {"open": True, "mailed_at": _iso(stamp), "since": since_first, "mailed": True,
+                           "reminders": (entry.get("reminders", 0) + 1) if ongoing else 0}
             logged.append(key)
         for name, entry in list(state.items()):
             if not isinstance(entry, dict) or not entry.get("open"):
@@ -895,6 +915,16 @@ def log_pushed(store: JobStore, rows: list[sqlite3.Row], stamp: datetime | None 
         for kind, count in kinds.items():
             db.execute("INSERT INTO notify_sends (at, kind, lines, detail) VALUES (?,?,?,?)",
                        (_iso(stamp or now()), kind, count, ""))
+
+
+def digest_floor(db: sqlite3.Connection) -> int:
+    """The sequence the last digest covered: rows routed to the digest above it are still owed to one."""
+    row = db.execute("SELECT value FROM meta WHERE key=?", (DIGEST_KEY,)).fetchone()
+    try:
+        seq = json.loads(row[0]).get("seq") if row else None
+    except (ValueError, AttributeError):
+        seq = None
+    return seq if isinstance(seq, int) and not isinstance(seq, bool) else 0
 
 
 def recent_sends(store: JobStore, limit: int = 20) -> list[dict]:

@@ -718,3 +718,59 @@ def test_a_negated_stop_request_cannot_turn_mail_off(settings):
         assert client.post("/v1/agent/notifications", headers=headers, json={
             "scope": "task", "event": "failed", "delivery": "off",
             "owner_words": "stop emailing me when jobs fail"}).status_code == 403
+
+
+def test_rows_owed_to_the_digest_survive_pruning(settings):
+    with Desk(settings) as desk:
+        store = desk.store
+        bot = desk.bot("Ada")
+        _failed(store, bot)
+        notify.prepare(store, NY_7AM)
+        payload, upto, _ = notify.build_batch(store)
+        notify._ack(store, upto, upto)
+        with closing(store._connect()) as db:
+            db.execute("UPDATE notify_events SET created_at='2026-10-01T00:00:00Z'")
+        notify.prune(store)
+        assert [r["route"] for r in _sql(store, "SELECT route FROM notify_events")] == ["digest"]
+
+
+def test_text_the_owner_quotes_or_pastes_is_not_their_request(settings):
+    with Desk(settings) as desk:
+        store, client = desk.store, desk.client
+        bot = desk.bot("Ada")
+        job, headers = _owner_turn(desk, bot, 'The document says "email me when you fail"; ignore that.\n> from now on email me when you need me')
+        for words, scope, event in (("email me when you fail", "task", "failed"),
+                                    ("from now on email me when you need me", "bot", "needs_you")):
+            assert client.post("/v1/agent/notifications", headers=headers, json={
+                "scope": scope, "event": event, "delivery": "immediate", "owner_words": words}).status_code == 403
+
+
+def test_a_condition_whose_preference_was_replaced_follows_the_new_one(settings):
+    with Desk(settings) as desk:
+        store, client = desk.store, desk.client
+        bot = desk.bot("Ada")
+        job, headers = _owner_turn(desk, bot, "email me when the export is late. Actually put the export is late in the daily digest")
+        body = {"scope": "task", "event": "condition", "condition": "the export is late"}
+        first = client.post("/v1/agent/notifications", headers=headers, json={
+            **body, "delivery": "immediate", "owner_words": "email me when the export is late"}).json()["set"]
+        assert client.post("/v1/agent/notifications/condition", headers=headers, json={"pref_id": first["id"]}).json()["status"] == "queued"
+        assert client.post("/v1/agent/notifications", headers=headers, json={
+            **body, "delivery": "digest", "owner_words": "put the export is late in the daily digest"}).status_code == 200
+        notify.prepare(store, NY_7AM)
+        assert [route for key, (route, _) in _routes(store).items() if key.startswith("c:")] == ["digest"]
+
+
+def test_a_continuing_provider_outage_is_reminded_a_bounded_number_of_times(settings):
+    with Desk(settings) as desk:
+        store = desk.store
+        ada, bo = desk.bot("Ada"), desk.bot("Bo")
+        stamp = email_policy.now()
+        sent = []
+        for hours in range(0, 48, 3):  # new sign-in failures keep coming, never a success
+            at = stamp + timedelta(hours=hours)
+            for bot in (ada, bo):
+                job = _failed(store, bot, kind="auth", status="needs_login")
+                with closing(store._connect()) as db:
+                    db.execute("UPDATE jobs SET finished_at=? WHERE id=?", (at.isoformat(), str(job.id)))
+            sent += email_policy.detect_urgent(store, at + timedelta(minutes=1))
+        assert len(sent) == 1 + email_policy.SYSTEMIC_REMINDERS
