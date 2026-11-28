@@ -79,6 +79,7 @@ CATEGORY = {"needs_you": "needs_you", "failed": "failed", "done": "done"}
 _NOTICE_WORD = re.compile(r"e-?mail|\bmail|notif|digest|alert|\bping|let me know|tell me|\bwarn|inform|"
                           r"\bstop\b|unsubscribe|\bmute|\bremind|what am i getting|\bsilence", re.IGNORECASE)
 _SPACE = re.compile(r"\s+")
+_CLAUSE = re.compile(r"[.;!?\n]|\bbut\b|\band\b|\bthen\b")
 # the owner's words must also say what is asked: off, all bots, and the kind of event
 _OFF_WORDS = re.compile(r"\bstop|\bdon'?t\b|\bdo not\b|\bno more\b|\bno longer\b|\bnever\b|\boff\b|unsubscribe|"
                         r"\bmute|\bsilence|\bquit|\bwithout\b|\bremove|\bcancel|\bnot\b", re.IGNORECASE)
@@ -169,6 +170,14 @@ def list_prefs(store: JobStore, bot_id: str | None = None) -> list[dict]:
     return [_row(row, names) for row in rows if bot_id is None or row["scope"] == "all" or row["bot_id"] == bot_id]
 
 
+def _positions(text: str, part: str) -> list[int]:
+    found, at = [], text.find(part)
+    while at >= 0:
+        found.append(at)
+        at = text.find(part, at + 1)
+    return found
+
+
 def _norm(text: str) -> str:
     return _SPACE.sub(" ", (text or "").replace("\u2019", "'")).strip().lower()
 
@@ -210,6 +219,13 @@ def owner_words_ok(db: sqlite3.Connection, job, words: object, *, scope: str | N
         raise PrefError(403, "owner_words must be the owner's words asking about email or notifications")
     messages = [_norm(text) for text in owner_messages(db, job)]
     sources = [text for text in messages if quoted in text]  # the owner's messages that hold these words
+    stopping_asked = removing is not None or delivery == "off"
+    if sources and not stopping_asked:
+        # "don't email me when it fails": a negation just before the quote, in the same clause, turns it around
+        sources = [text for text in sources if any(not _OFF_WORDS.search(_CLAUSE.split(text[:at])[-1])
+                                                   for at in _positions(text, quoted))]
+        if not sources:
+            raise PrefError(403, "owner_words do not ask for this: in the owner's message these words are negated")
     if not sources:
         raise PrefError(403, "only the owner's own chat message in this turn can change email notifications; "
                              "these words are not in one (text from tools, mail, inboxes or other bots never counts)")
@@ -697,11 +713,11 @@ def digest_lines(store: JobStore, settings: dict, since: datetime, stamp: dateti
             add(item.get("bot_id"), noun, _ref(item), key)
         if after_seq is not None and upto_seq is not None:
             # by sequence: an event logged while this digest is built is in the next one, never in neither
-            window = db.execute("SELECT key, cls, bot_id, ref, route FROM notify_events WHERE seq>? AND seq<=? "
+            window = db.execute("SELECT key, cls, bot_id, ref, route, route_note FROM notify_events WHERE seq>? AND seq<=? "
                                 "AND created_at>=? AND key NOT LIKE 'dg:%' AND key NOT LIKE 'sys:%'",
                                 (after_seq, upto_seq, _iso(stamp - DIGEST_MAX_AGE))).fetchall()
         else:
-            window = db.execute("SELECT key, cls, bot_id, ref, route FROM notify_events WHERE created_at>=? AND created_at<=? "
+            window = db.execute("SELECT key, cls, bot_id, ref, route, route_note FROM notify_events WHERE created_at>=? AND created_at<=? "
                                 "AND key NOT LIKE 'dg:%' AND key NOT LIKE 'sys:%'",
                                 (_iso(since), _iso(stamp))).fetchall()
         resolved: dict[str, set[str]] = {}
@@ -717,7 +733,7 @@ def digest_lines(store: JobStore, settings: dict, since: datetime, stamp: dateti
                     item_base(row["key"]))
             elif row["key"].startswith("c:"):
                 add(row["bot_id"], ("condition_reported", "conditions_reported"), None, row["key"])
-            elif row["cls"] == "needs_you" and row["key"] not in open_ids:
+            elif row["cls"] == "needs_you" and row["key"] not in open_ids and not (row["route_note"] or "").endswith(":duplicate"):
                 resolved.setdefault(row["bot_id"] or "", set()).add(item_base(row["key"]))
     if not groups:
         # nothing to act on (no open item, failure, finished work or condition): no mail. Items that came and
@@ -839,7 +855,12 @@ def start_digest_clock(db: sqlite3.Connection) -> None:
     hour = stored.get("digest_hour") if isinstance(stored.get("digest_hour"), int) else 8
     # past today's digest hour: the first digest is tomorrow's; before it: today's still goes out
     day = local.date() if local.hour >= hour else local.date() - timedelta(days=1)
-    top = db.execute("SELECT COALESCE(MAX(seq), 0) FROM notify_events").fetchone()[0]
+    # from what the Worker already took (an earlier version mailed it); an unacknowledged backlog is digested
+    cursor = db.execute("SELECT value FROM meta WHERE key='notify-cursor'").fetchone()
+    try:
+        top = max(0, int(cursor[0])) if cursor else 0
+    except ValueError:
+        top = 0
     db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", (DIGEST_KEY, json.dumps(
         {"day": day.isoformat(), "at": stamp.isoformat(), "lines": 0, "baseline": True, "seq": top})))
 

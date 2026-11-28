@@ -675,3 +675,36 @@ def test_repeated_condition_reports_are_deduplicated_for_six_hours(settings):
         notify.prepare(store, NY_7AM)
         routes = sorted(route for key, (route, _) in _routes(store).items() if key.startswith("c:"))
         assert routes == ["digest", "push"]
+
+
+def test_a_negated_request_cannot_be_quoted_without_its_negation(settings):
+    with Desk(settings) as desk:
+        store, client = desk.store, desk.client
+        bot = desk.bot("Ada")
+        job, headers = _owner_turn(desk, bot, "Don't email me when a task fails; tell me when it's done.")
+        assert client.post("/v1/agent/notifications", headers=headers, json={
+            "scope": "task", "event": "failed", "delivery": "immediate",
+            "owner_words": "email me when a task fails"}).status_code == 403
+        assert client.post("/v1/agent/notifications", headers=headers, json={
+            "scope": "task", "event": "failed", "delivery": "off",
+            "owner_words": "Don't email me when a task fails"}).status_code == 200
+
+
+def test_an_unacknowledged_backlog_at_upgrade_still_reaches_the_digest(settings):
+    with Desk(settings) as desk:
+        store = desk.store
+        bot = desk.bot("Ada")
+        _failed(store, bot)
+        with closing(store._connect()) as db:
+            db.execute("DROP INDEX IF EXISTS notify_events_route")
+            for column in ("route", "route_note", "routed_at"):
+                db.execute(f"ALTER TABLE notify_events DROP COLUMN {column}")
+            db.execute("DELETE FROM meta WHERE key=?", (email_policy.DIGEST_KEY,))
+        store.set_meta(notify.CURSOR_KEY, "0")  # the Worker never took it
+        from botoffice.store import JobStore
+        store = JobStore(store.path)
+        store.initialize()
+        notify.prepare(store, NY_7AM)
+        assert email_policy.build_digest(store, notify.get_prefs(store), NY_9AM + timedelta(days=1)) >= 1
+        kinds = [row["kind"] for row in _sql(store, "SELECT kind FROM notify_events WHERE key LIKE 'dg:%'")]
+        assert "one_failed_turn" in kinds
