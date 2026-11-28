@@ -1,4 +1,4 @@
-# Bot-Office permissions (0.12.45, 0.12.47, 0.12.48): the Grok-Bot-style approval policy
+# Bot-Office permissions (0.12.45, 0.12.47, 0.12.48, 0.12.49): the Grok-Bot-style approval policy
 
 The owner, Nov 26 2026: "I only ask for approval for things like send emails or irreversible outbound
 actions that are risky ... or other costly or highly risky actions ... commit should never be blocked."
@@ -36,7 +36,7 @@ the shell commands it spells out as string literals are judged).
 | `http-write` | curl/wget/httpie POST/PUT/PATCH/DELETE/uploads to any host but this machine; inline code that posts |
 | `remote` | ssh, scp, sftp, rsync to another host |
 | `publish` | npm/pypi/cargo/gem publish, docker/podman push, GitHub releases, gists |
-| `deploy` | deploy scripts (also `python3 deploy_prod.py`; only `deploy_prod.py --dry-run` runs, 0.12.48), `make deploy`, railway up, kubectl apply, terraform apply, helm, vercel --prod, `gh workflow run`, systemctl start/stop/restart, systemd-run, crontab edits, `at` |
+| `deploy` | deploy scripts (also `python3 deploy_prod.py`; only `deploy_prod.py --dry-run` runs, 0.12.48, and Head of DevOps's verified ready-to-deploy run, 0.12.49), `make deploy`, railway up/redeploy/down/delete/add and variable writes (except the 0.12.49 allows), kubectl apply, terraform apply, helm, vercel --prod, `gh workflow run`, systemctl start/stop/restart, systemd-run, crontab edits, `at` |
 | `devices` | `desk type` of what may be a secret or password (a variable, `$(...)`, a file read, a secret word, a token prefix, one word mixing letters with digits or symbols, no visible text), desk input on a shared pool desktop (`--slot`, or pool mode), and 3D printer control. Input on the bot's own sandbox desktop runs (0.12.47) |
 | `connector` | an MCP tool that changes something, or reads secrets (`list_variables`); reads pass |
 | `credentials` | deleting, moving or overwriting a credential or key file |
@@ -91,7 +91,10 @@ Reads of any kind (`gh pr/issue list/view/status/checks`, `gh api` GET, `git fet
 cherry-pick in worktrees; feature-branch pushes to private repos; PR create/edit/ready/review/comment and
 labels on the owner's own private repos (not `status:ready-to-deploy`); issue comment/create/edit/close/reopen
 on the owner's own private repos and the matching `gh api` issue writes (0.12.48); `deploy_prod.py --dry-run`
-(0.12.48); PR merges that pass the auto-merge check; nested `claude -p` /
+(0.12.48); Head of DevOps (Web) (BO)'s live `deploy_prod.py --commit <sha>` and `railway redeploy` of a
+PrintPilot service for a verified `status:ready-to-deploy` PR, from its own work root (0.12.49); `railway add`
+of a runner-named service and `railway variable set` on a runner service in the three PrintPilot runner
+projects, any bot (0.12.49); PR merges that pass the auto-merge check; nested `claude -p` /
 `codex exec` runs in the work roots; build-artefact cleanup (`__pycache__`, `.pytest_cache`,
 `node_modules`, `dist` ...); test runs with the office variables unset (`env -u BOT_OFFICE_* ... python -m
 pytest`); bot-to-bot messages (`bot-msg`, `desk message`, `desk grok send --kind result|fyi`); connector reads.
@@ -124,6 +127,65 @@ less proven. Three changes:
    `|`) is judged on its own. Every other deploy run still asks, and `python3 deploy_prod.py` (which ran without
    a card before 0.12.48) now asks too. Accepted residual: Bot-Office judges the script by its name, not its
    code.
+
+## 0.12.49 Grok-matched deploy and Railway runner allows
+
+The owner, 28 Nov 2026: drop the remaining deploy and Railway runner cards so Bot-Office matches Grok's saved
+allow rules (exported 21 Nov 2026: A17, A19, A20) exactly, and no wider. The checks live in `policy.py`
+(`grok_allow`, `railway_tool_allow`); no saved shell allow rule was added, so a regex cannot open more.
+Every check must pass; one that fails or cannot be made (GitHub down, no credential) keeps the card.
+
+1. **A17, Head of DevOps (Web) (BO) only** (bot name exactly that, or bot id
+   `84844838-f6d0-43ed-bf54-b4ea169d8af2`), the command's directory (and the script, symlinks resolved) inside
+   its own work root `~/bot-office-work/head-of-devops-web-bo`:
+   - a live `deploy_prod.py --commit <40-hex sha>` (directly or by python/python3/bash/sh), or
+   - `railway redeploy -p <PrintPilot project> -s <service> --commit <40-hex sha>` (`-e`, `-y/--yes`, `--json`
+     allowed),
+
+   when GitHub (the controller's credential, `auto_merge.ready_to_deploy`) says the sha is the head of a
+   `Joshua-Scarle/PrintPilot` PR (repo verified private) that carries `status:ready-to-deploy` now, open or
+   merged.
+2. **A19 and A20, any bot**, in the runner-allowed projects only: `railway add -s <runner name> -p <project>`
+   (`-e`, `-v KEY=VALUE`, `--image`, `--repo`, `--json` allowed) and `railway variable set K=V ... -s <runner>
+   -p <project>` / `railway variables --set K=V` / `railway variable --set K=V` (`-e`, `--skip-deploys`,
+   `--json` allowed). A runner is a service named (any case) `runner`, `job-worker`, `jobworker`, starting with
+   `runner` or `job-`, ending with `runner`/`job-worker`/`jobworker`, or containing `-job-` (`mpg-job-worker`,
+   `pp-ci-runner`, `ms-job-runner`), or the known runner service id below.
+3. **Railway MCP tools** (server name contains `railway`) with create-service, set-variables or redeploy names
+   (`create_service`/`create-service`, `set_variables`/`setVariables`/`variable_set`, `redeploy`) are judged by
+   their arguments (`projectId`, `serviceId`/`name`, `variables`, `commitSha`) by the same rules; any other
+   tool, unknown argument or mismatch keeps today's connector card.
+
+The allowlist (hard-coded in `policy.py`):
+
+| Project | Id | Allowed |
+|---------|----|---------|
+| PrintPilot website (Railway name `capable-caring`) | `caa4d0ff-41b6-4bc1-a3c3-d1a2108e5715` | HoD redeploy of an existing service; runner-named create and runner variables |
+| mpg-ml-compute | `f6c61b1a-a18e-4c8a-8eca-0874fcab74c3` | runner create and variables (`mpg-job-worker` = `3e7e05c4-e01b-43f8-af24-ffdb158358a8` is a runner) |
+| pp-ci-runner | `5a1cd318-dd12-4348-8319-be45657a6924` | runner create and variables |
+
+The production app service `58f6ce62-bae7-42c3-8ae4-019504155ed5` is never a runner (no create, no variables,
+no down/delete); only HoD's verified redeploy touches it. `-p` may also be one of the names `capable-caring`,
+`mpg-ml-compute`, `pp-ci-runner`; any other name or id asks. A linked project (`railway link`, no `-p`/`-s`)
+asks: the link is not read.
+
+Still a card (or blocked):
+
+- adding the `status:ready-to-deploy` label (0.12.48 tripwire, unchanged); `--skip-gates` and the other
+  real-run words; `deploy_prod.py` without `--commit` (never origin/main by default), with a short, upper-case,
+  variable or repeated sha; a GitHub error, no credential, a public or unverified repo, a missing label, a sha
+  that is not a ready PR's head;
+- other bots (or an empty bot identity) running a live `deploy_prod.py` or `railway redeploy`; HoD from
+  `~/bo-work`, another bot's dir, the live checkout, `/tmp`, or an unknown directory;
+- `railway up`, `deploy`, `down`, `delete`, `add -d/--database`, `add` without a runner name or project,
+  `redeploy --from-source`, and any Railway write in another project (chrome-tunnel, pathfinder-sims,
+  ty-miner, ...) or on a non-runner service (the prod app service, `web` ...);
+- variable names `TY_PAUSED`, `REPLAY_ENABLED`, and any matching
+  `(?i)(STRIPE_|SECRET|PASSWORD|PRIVATE_KEY|GITHUB_TOKEN|RAILWAY_TOKEN)`, even on a runner; a key without a
+  value, `--stdin`/`--set-from-stdin`, `variable delete`/`edit`; a value or option filled in at run time;
+- (new) `railway add` and `railway variable edit`, which ran without a card before 0.12.49, now ask unless
+  they are an allow above;
+- repo deletion, Administration and the git guard (unchanged).
 
 ## Bot-Office safeguards (the owner trusts Bot-Office less than Grok Bot)
 

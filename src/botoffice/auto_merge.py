@@ -725,3 +725,38 @@ class Checker:
             except (OSError, ValueError):
                 return False
         return True
+
+
+# 0.12.49: the ready-to-deploy check for a routine PrintPilot deploy (policy.py, Grok rule A17)
+READY_TO_DEPLOY = "status:ready-to-deploy"
+
+
+def ready_to_deploy(owner: str, repo: str, sha: str, fetch: Callable[[str, str], object] | None = None) -> str | None:
+    """None when *sha* is the head commit of a PR on owner/repo (private, verified) that carries the
+    status:ready-to-deploy label now (open, or merged); else why not. Any GitHub error is a why-not."""
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        return "no full commit SHA"
+    checker = Checker(fetch=fetch)
+    if checker.private(owner, repo) is not True:
+        return "the repository is public, or GitHub did not say it is private"
+    base = f"/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(repo)}"
+    try:
+        pulls = checker._read(f"{base}/commits/{sha}/pulls?per_page=100")
+        if not isinstance(pulls, list):
+            raise ValueError("not a list")
+        for item in pulls:
+            number = item.get("number") if isinstance(item, dict) else None
+            if type(number) is not int:
+                continue
+            pr = checker._read(f"{base}/pulls/{number}")  # the PR's current head and labels
+            if not isinstance(pr, dict):
+                raise ValueError("not a PR")
+            target = str(((pr.get("base") or {}).get("repo") or {}).get("full_name") or "")
+            labels = {str(label.get("name") or "").lower() for label in pr.get("labels") or []
+                      if isinstance(label, dict)}
+            if (target.lower() == f"{owner}/{repo}".lower() and (pr.get("head") or {}).get("sha") == sha
+                    and READY_TO_DEPLOY in labels and (pr.get("state") == "open" or pr.get("merged_at"))):
+                return None
+    except (urllib.error.URLError, OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+        return f"GitHub could not be read ({type(exc).__name__})"
+    return f"no PR with head {sha[:12]} carries {READY_TO_DEPLOY}"

@@ -25,7 +25,9 @@ roots.
 ALLOW: everything else, notably reads of any kind (gh list/view/api GET, git fetch/pull/clone, curl
 GET), local edits, git commit/merge/rebase/cherry-pick in worktrees, feature pushes to private repos,
 PR workflow writes and (0.12.48) issue comments/edits on the owner's own private repos,
-`deploy_prod.py --dry-run`, nested claude -p / codex exec runs in work dirs,
+`deploy_prod.py --dry-run`, (0.12.49, Grok rules A17/A19/A20) Head of DevOps's live deploy_prod.py and
+railway redeploy for a verified status:ready-to-deploy PR from its own work root, and any bot's runner-service
+create and variables in the PrintPilot runner projects, nested claude -p / codex exec runs in work dirs,
 build-artefact cleanup and bot-to-bot messages. When one of those would have asked under the old E8
 rules (``legacy_asks``), rules.py writes it to the append-only ``policy_audit`` table (GET
 /v1/policy/audit), so the owner can see what Bot-Office now does on its own.
@@ -41,7 +43,7 @@ from dataclasses import dataclass, field
 
 from . import git_guard
 
-VERSION = "0.12.48"
+VERSION = "0.12.49"
 
 # key -> (label, what it covers); every key is also the card's preset
 ASK_CLASSES: dict[str, tuple[str, str]] = {
@@ -547,7 +549,7 @@ def judge(tool: str, command: str, paths: list[str], data: dict, scope: Scope, f
     git guard and the send class)."""
     lowered = tool.lower()
     if lowered.startswith("mcp") and not first_party:
-        found = _connector(tool)
+        found = _connector(tool, data, scope)
         if found:
             return found
     if lowered in WRITE_TOOLS:
@@ -630,6 +632,10 @@ def _command(cmd: Cmd, scope: Scope, notes: list[str]) -> Verdict | None:
     if program == "rsync":
         if any(re.match(r"^[^/\s]*[^/\s:]:", a) or a.startswith("rsync://") for a in args if not a.startswith("-")):
             return _ask("remote", "rsync to another machine")
+    allowed = grok_allow(cmd, scope)  # 0.12.49
+    if allowed:
+        notes.append(allowed)
+        return None
     found = _publish(program, args) or _deploy(program, args) or _system(program, args)
     if found:
         return found
@@ -1220,18 +1226,28 @@ _PYTHON = re.compile(r"^python[\d.]*$")
 _PYTHON_FLAGS = frozenset({"-u", "-B", "-E", "-I", "-s", "-S", "-O", "-OO", "-q"})
 
 
+def _deploy_prod_call(program: str, args: list[str]) -> tuple[str | None, list[str]] | None:
+    """(the script word, its arguments) when this runs deploy_prod.py directly or by python/bash/sh, else None.
+    The script word is None when it runs directly (the program word is the script)."""
+    if program == "deploy_prod.py":
+        return None, args
+    if not (_PYTHON.match(program) or program in ("bash", "sh")):
+        return None
+    index = 0
+    while index < len(args) and args[index] in (_PYTHON_FLAGS if _PYTHON.match(program) else ("-e", "-u")):
+        index += 1
+    if index >= len(args) or git_guard._base(args[index]) != "deploy_prod.py" or "$" in args[index]:
+        return None
+    return args[index], args[index + 1:]
+
+
 def deploy_dry_run(program: str, args: list[str]) -> bool:
     """`deploy_prod.py --dry-run` run directly or by python/bash/sh: read-only, no card (0.12.48). --dry-run must
     be one whole word; --skip-gates or a push-like word anywhere keeps the card."""
-    if program != "deploy_prod.py":
-        if not (_PYTHON.match(program) or program in ("bash", "sh")):
-            return False
-        index = 0
-        while index < len(args) and args[index] in (_PYTHON_FLAGS if _PYTHON.match(program) else ("-e", "-u")):
-            index += 1
-        if index >= len(args) or git_guard._base(args[index]) != "deploy_prod.py" or "$" in args[index]:
-            return False
-        args = args[index + 1:]
+    call = _deploy_prod_call(program, args)
+    if call is None:
+        return False
+    args = call[1]
     return "--dry-run" in args and not any(_DRY_RUN_SPOILERS.search(a) or "$" in a or "`" in a for a in args)
 
 
@@ -1257,8 +1273,10 @@ def _deploy(program: str, args: list[str]) -> Verdict | None:
         return _ask("deploy", f"{program} deploy")
     if program in ("npm", "pnpm", "yarn") and first == "run" and len(positional) > 1 and positional[1].startswith("deploy"):
         return _ask("deploy", f"{program} run {positional[1]}")
-    if program == "railway" and first in ("up", "redeploy", "down", "delete", "deploy", "variables", "variable") and not (
-            first in ("variables", "variable") and not any(a in ("--set", "set", "delete") for a in args)):
+    # 0.12.49: railway add (new services, databases) and every variable write (edit, --stdin ...) ask too
+    if program == "railway" and (first in ("up", "redeploy", "down", "delete", "deploy", "add") or (
+            first in ("variables", "variable") and any(a in _RAILWAY_VARIABLE_WRITES or a.startswith(("--set", "--stdin"))
+                                                       for a in args))):
         return _ask("deploy", f"railway {first}")
     if program in ("kubectl", "oc") and first in ("apply", "rollout", "delete", "scale", "edit", "patch", "replace",
                                                   "create", "set", "drain", "cordon"):
@@ -1284,6 +1302,209 @@ def _deploy(program: str, args: list[str]) -> Verdict | None:
     if program == "at" or program == "batch":
         return _ask("deploy", f"{program} (schedules a command)")
     return None
+
+
+_RAILWAY_VARIABLE_WRITES = frozenset({"set", "delete", "edit", "rm", "remove", "unset", "--set", "--set-from-stdin",
+                                      "--stdin"})
+
+
+# --- 0.12.49: the Grok-matched deploy and Railway runner allows (Grok rules A17, A19, A20) --------------
+# Every check must pass, or the usual checks judge the command (the card). Grok's saved rules, no wider.
+
+HOD_BOT_NAME = "Head of DevOps (Web) (BO)"
+HOD_BOT_ID = "84844838-f6d0-43ed-bf54-b4ea169d8af2"
+HOD_WORK_ROOT = "~/bot-office-work/head-of-devops-web-bo"  # its own VPS worktrees (not ~/bo-work, not the laptop)
+PRINTPILOT_REPO = ("Joshua-Scarle", "PrintPilot")
+PRINTPILOT_PROJECT = "caa4d0ff-41b6-4bc1-a3c3-d1a2108e5715"  # Railway name: capable-caring
+PRINTPILOT_PROD_SERVICE = "58f6ce62-bae7-42c3-8ae4-019504155ed5"  # never a runner: no create, no variables
+MPG_ML_COMPUTE_PROJECT = "f6c61b1a-a18e-4c8a-8eca-0874fcab74c3"
+PP_CI_RUNNER_PROJECT = "5a1cd318-dd12-4348-8319-be45657a6924"
+# the only project Head of DevOps may `railway redeploy` in (A17)
+REDEPLOY_PROJECTS = frozenset({PRINTPILOT_PROJECT})
+# projects where any bot may create runner-named services and set their variables (A19, A20)
+RUNNER_PROJECTS = frozenset({PRINTPILOT_PROJECT, MPG_ML_COMPUTE_PROJECT, PP_CI_RUNNER_PROJECT})
+RAILWAY_PROJECT_NAMES = {"capable-caring": PRINTPILOT_PROJECT, "mpg-ml-compute": MPG_ML_COMPUTE_PROJECT,
+                         "pp-ci-runner": PP_CI_RUNNER_PROJECT}
+RUNNER_SERVICE_IDS = frozenset({"3e7e05c4-e01b-43f8-af24-ffdb158358a8"})  # mpg-job-worker in mpg-ml-compute
+NON_RUNNER_SERVICE_IDS = frozenset({PRINTPILOT_PROD_SERVICE})
+# prod app config and secrets: a card even on a runner service
+_PROD_VARIABLES = frozenset({"TY_PAUSED", "REPLAY_ENABLED"})
+_SECRET_VARIABLE = re.compile(r"(?i)(STRIPE_|SECRET|PASSWORD|PRIVATE_KEY|GITHUB_TOKEN|RAILWAY_TOKEN)")
+_VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_SHA = re.compile(r"[0-9a-f]{40}")
+_SERVICE_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
+_RAILWAY_OPTS = {"-p": "project", "--project": "project", "-s": "service", "--service": "service",
+                 "-e": "environment", "--environment": "environment", "--commit": "commit", "-v": "variables",
+                 "--variables": "variables", "--set": "set", "--image": "image", "--repo": "repo", "-d": "database",
+                 "--database": "database"}
+
+
+def is_head_of_devops(scope: Scope) -> bool:
+    return scope.bot_name == HOD_BOT_NAME or scope.bot_id == HOD_BOT_ID
+
+
+def in_hod_root(path: str | None, scope: Scope) -> bool:
+    """*path* is inside Head of DevOps's own work root (as written and with symlinks resolved)."""
+    if not path or not posixpath.isabs(path) or "$" in path or "`" in path:
+        return False
+    root = posixpath.normpath(scope.expand(HOD_WORK_ROOT))
+    path = posixpath.normpath(path)
+    return _within(path, root) and _within(_real(path), _real(root))
+
+
+def runner_service(service: str) -> bool:
+    """A runner service by name (runner, job-worker, ...-runner, runner-..., job-..., ...-job-...) or known id."""
+    lowered = service.lower()
+    if lowered in NON_RUNNER_SERVICE_IDS or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", lowered):
+        return False
+    return (lowered in RUNNER_SERVICE_IDS or lowered in ("runner", "job-worker", "jobworker")
+            or lowered.startswith(("runner", "job-")) or lowered.endswith(("runner", "job-worker", "jobworker"))
+            or "-job-" in lowered)
+
+
+def runner_variable(assignment: str) -> bool:
+    """KEY=VALUE an ordinary runner job variable may be set to (not prod app config, not a secret)."""
+    key, sep, _value = assignment.partition("=")
+    return bool(sep) and bool(_VARIABLE_NAME.fullmatch(key)) and key.upper() not in _PROD_VARIABLES \
+        and not _SECRET_VARIABLE.search(key)
+
+
+def railway_project(value: str | None) -> str | None:
+    """A known project's id from -p (its id, or one of the three known names); None for any other."""
+    if not value:
+        return None
+    lowered = value.lower()
+    if lowered in RUNNER_PROJECTS:
+        return lowered
+    return RAILWAY_PROJECT_NAMES.get(lowered)
+
+
+def ready_to_deploy(sha: str | None) -> bool:
+    """*sha* is the head of a Joshua-Scarle/PrintPilot PR (private, verified) labeled status:ready-to-deploy now.
+    Any error, an unverified repo or a missing label is False (the card)."""
+    if not isinstance(sha, str) or not _SHA.fullmatch(sha):
+        return False
+    try:
+        from . import auto_merge
+        return auto_merge.ready_to_deploy(*PRINTPILOT_REPO, sha) is None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _railway_args(args: list[str]) -> tuple[list[str], dict[str, list[str]], set[str]] | None:
+    """(positional words, option values by name, bare flags); None when it cannot be read for sure."""
+    positional: list[str] = []
+    values: dict[str, list[str]] = {}
+    flags: set[str] = set()
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if "$" in word or "`" in word or word == "--":
+            return None
+        if word.startswith("--") and "=" in word:
+            name, value = word.split("=", 1)
+        elif word in _RAILWAY_OPTS:
+            if index + 1 >= len(args):
+                return None
+            name, value = word, args[index + 1]
+            index += 1
+        elif word.startswith("-"):
+            flags.add(word)
+            index += 1
+            continue
+        else:
+            positional.append(word)
+            index += 1
+            continue
+        if name not in _RAILWAY_OPTS:
+            return None
+        values.setdefault(_RAILWAY_OPTS[name], []).append(value)
+        index += 1
+    return positional, values, flags
+
+
+def _one(values: dict[str, list[str]], name: str) -> str | None:
+    found = set(values.get(name, ()))
+    return next(iter(found)) if len(found) == 1 and all(found) else None
+
+
+def _railway_allow(args: list[str], cmd: Cmd, scope: Scope) -> str | None:
+    parsed = _railway_args(args)
+    if parsed is None or not parsed[0]:
+        return None
+    positional, values, flags = parsed
+    verb = positional[0].lower()
+    project = railway_project(_one(values, "project"))
+    service = _one(values, "service")
+    if project is None or not service or not _SERVICE_WORD.fullmatch(service):
+        return None
+    if verb == "redeploy":  # A17: Head of DevOps, from its own worktree, an existing PrintPilot service
+        if positional[1:] or set(values) - {"project", "service", "environment", "commit"} \
+                or flags - {"-y", "--yes", "--json"}:
+            return None
+        if project not in REDEPLOY_PROJECTS or not is_head_of_devops(scope) or not in_hod_root(cmd.cwd, scope):
+            return None
+        return "railway redeploy (Head of DevOps, ready-to-deploy PR)" if ready_to_deploy(_one(values, "commit")) else None
+    if project not in RUNNER_PROJECTS or not runner_service(service):
+        return None
+    if verb == "add":  # A19: a runner-named service (never a database)
+        if positional[1:] or set(values) - {"project", "service", "environment", "variables", "image", "repo"} \
+                or flags - {"--json"} or not all(runner_variable(v) for v in values.get("variables", ())):
+            return None
+        return "railway add (a runner service)"
+    if verb in ("variable", "variables"):  # A20: variables on a runner service
+        rest = [word.lower() for word in positional[1:]]
+        if verb == "variable" and rest[:1] == ["set"]:
+            assignments = positional[2:] + values.get("set", [])
+        elif not rest:
+            assignments = values.get("set", [])
+        else:
+            return None
+        if set(values) - {"project", "service", "environment", "set"} or flags - {"--json", "--skip-deploys"} \
+                or not assignments or not all(runner_variable(a) for a in assignments):
+            return None
+        return "railway variable set (a runner service)"
+    return None
+
+
+def _deploy_live_allow(script: str, rest: list[str], cmd: Cmd, scope: Scope) -> str | None:
+    """A17: a live deploy_prod.py run by Head of DevOps in its own worktree for a ready-to-deploy PR's head."""
+    if not is_head_of_devops(scope) or not in_hod_root(cmd.cwd, scope):
+        return None
+    path = _path(cmd.cwd, script, scope)
+    if not path or not in_hod_root(path, scope):
+        return None
+    commits: list[str] = []
+    other: list[str] = []
+    index = 0
+    while index < len(rest):
+        word = rest[index]
+        if word == "--commit" and index + 1 < len(rest):
+            commits.append(rest[index + 1])
+            index += 2
+            continue
+        if word.startswith("--commit="):
+            commits.append(word.split("=", 1)[1])
+        else:
+            other.append(word)
+        index += 1
+    if len(set(commits)) != 1 or any(_DRY_RUN_SPOILERS.search(a) or "$" in a or "`" in a for a in other):
+        return None  # no --commit (never origin/main by default), --skip-gates, a real-run word, a variable
+    return "deploy_prod.py (Head of DevOps, ready-to-deploy PR)" if ready_to_deploy(commits[0]) else None
+
+
+def grok_allow(cmd: Cmd, scope: Scope) -> str | None:
+    """The allow note when this command is one of the 0.12.49 Grok-matched allows, else None."""
+    if cmd.fed or not cmd.words:
+        return None
+    program = git_guard._base(cmd.words[0])
+    args = cmd.words[1:]
+    if program == "railway":
+        return _railway_allow(args, cmd, scope)
+    call = _deploy_prod_call(program, args)
+    if call is None or "--dry-run" in call[1]:
+        return None
+    return _deploy_live_allow(call[0] or cmd.words[0], call[1], cmd, scope)
 
 
 def _system(program: str, args: list[str]) -> Verdict | None:
@@ -1565,9 +1786,81 @@ _WRITE_WORDS = frozenset({"create", "update", "delete", "set", "send", "post", "
                           "modify", "insert", "replace", "approve", "invite", "pay", "purchase", "order", "book"})
 
 
-def _connector(tool: str) -> Verdict | None:
+# 0.12.49: Railway MCP tools judged by their arguments like the CLI (A17, A19, A20); any other tool or
+# argument shape keeps the card. The remote server's tool names are not in the repo: the obvious spellings.
+_MCP_CREATE_SERVICE = frozenset({"create_service", "service_create"})
+_MCP_SET_VARIABLES = frozenset({"set_variables", "set_variable", "variable_set", "variables_set", "upsert_variables"})
+_MCP_REDEPLOY = frozenset({"redeploy", "redeploy_service", "service_redeploy"})
+_MCP_PROJECT = ("projectId", "project_id", "project")
+_MCP_SERVICE = ("serviceId", "service_id", "service", "serviceName", "service_name", "name")
+_MCP_COMMIT = ("commitSha", "commit_sha", "commit", "sha")
+_MCP_COMMON = frozenset({*_MCP_PROJECT, *_MCP_SERVICE, "environmentId", "environment_id", "environment"})
+
+
+def _mcp_value(data: dict, names: tuple[str, ...]) -> str | None:
+    """The one string the call gives under any of *names*; None when absent, not a string or two disagree."""
+    found = {data[name] for name in names if name in data}
+    if len(found) != 1:
+        return None
+    value = next(iter(found))
+    return value if isinstance(value, str) and value and "$" not in value else None
+
+
+def _mcp_assignments(value) -> list[str] | None:
+    """KEY=VALUE strings from {"KEY": "v"}, [{"name"/"key": .., "value": ..}] or ["KEY=v"]; None if unreadable."""
+    if isinstance(value, dict):
+        items = list(value.items())
+    elif isinstance(value, list):
+        items = []
+        for item in value:
+            if isinstance(item, str) and "=" in item:
+                items.append(tuple(item.split("=", 1)))
+            elif isinstance(item, dict) and set(item) <= {"name", "key", "value"} and "value" in item:
+                items.append((item.get("name", item.get("key")), item["value"]))
+            else:
+                return None
+    else:
+        return None
+    if not all(isinstance(k, str) and isinstance(v, (str, int, float, bool)) for k, v in items):
+        return None
+    return [f"{key}={val}" for key, val in items]
+
+
+def railway_tool_allow(action: str, data: dict, scope: Scope) -> bool:
+    """A Railway MCP create-service / set-variables / redeploy call that matches a 0.12.49 allow exactly."""
+    if not isinstance(data, dict):
+        return False
+    project = railway_project(_mcp_value(data, _MCP_PROJECT))
+    service = _mcp_value(data, _MCP_SERVICE)
+    if project is None or not service or not _SERVICE_WORD.fullmatch(service):
+        return False
+    if action in _MCP_REDEPLOY:
+        return (not set(data) - _MCP_COMMON - set(_MCP_COMMIT) and project in REDEPLOY_PROJECTS
+                and is_head_of_devops(scope) and in_hod_root(scope.cwd, scope)
+                and ready_to_deploy(_mcp_value(data, _MCP_COMMIT)))
+    if project not in RUNNER_PROJECTS or not runner_service(service):
+        return False
+    if action in _MCP_CREATE_SERVICE:
+        if set(data) - _MCP_COMMON - {"image", "repo", "source", "variables"}:
+            return False
+        if "source" in data and not isinstance(data["source"], (str, dict)):
+            return False
+        assignments = _mcp_assignments(data["variables"]) if "variables" in data else []
+        return assignments is not None and all(runner_variable(a) for a in assignments)
+    if action in _MCP_SET_VARIABLES:
+        if set(data) - _MCP_COMMON - {"variables", "skipDeploys", "skip_deploys"}:
+            return False
+        assignments = _mcp_assignments(data.get("variables"))
+        return bool(assignments) and all(runner_variable(a) for a in assignments)
+    return False
+
+
+def _connector(tool: str, data: dict | None = None, scope: Scope | None = None) -> Verdict | None:
     action = tool.split("__")[-1] if "__" in tool else re.sub(r"^mcp[_\-.:/]*", "", tool, flags=re.IGNORECASE)
     words = [w.lower() for w in re.split(r"[^A-Za-z0-9]+", re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", action)) if w]
+    server = tool.split("__")[1].lower() if tool.count("__") >= 2 else ""
+    if "railway" in server and scope is not None and railway_tool_allow("_".join(words), data or {}, scope):
+        return None
     if set(words) & {"variable", "variables", "secret", "secrets", "token", "tokens", "credential", "credentials",
                      "password", "passwords", "env"}:
         return _ask("connector", f"connector tool {tool} reads or changes secrets")
@@ -1621,7 +1914,11 @@ def describe() -> dict:
                       "local edits in the workspace and work roots", "here-document text, echo text, grep patterns, "
                       "commit messages", "git commit, local merge/rebase/cherry-pick in worktrees",
                       "feature-branch pushes to private repos", "PR create/edit/review/comment on the owner's private repos",
-                      "PR merges that pass the auto-merge check", "nested claude -p / codex exec in work roots",
+                      "PR merges that pass the auto-merge check",
+                      "Head of DevOps (Web) (BO): live deploy_prod.py --commit <sha> and railway redeploy of a "
+                      "PrintPilot service for a verified status:ready-to-deploy PR, from its own work root (0.12.49)",
+                      "railway add of a runner service and runner variables in the PrintPilot runner projects (0.12.49)",
+                      "nested claude -p / codex exec in work roots",
                       "build-artefact cleanup (__pycache__, .pytest_cache, node_modules, dist ...)",
                       "bot-to-bot messages (bot-msg, desk message, desk grok send --kind result|fyi)",
                       "connector reads"],
