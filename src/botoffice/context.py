@@ -158,7 +158,7 @@ def open_items(db: sqlite3.Connection, bot_id: str, now: datetime) -> list[str]:
                           "AND due_at<=? ORDER BY due_at LIMIT 8", (str(bot_id), horizon)):
         out.append(f"- Wake-up {et_label(row['due_at'])}: {_flat(row['note'], ITEM_CHARS)}")
     out.extend(_routine_lines(db, bot_id, now))
-    try:  # 0.12.49: the owner asked to be emailed when something happens; the bot reports it (notification_raise)
+    try:  # 0.12.50: the owner asked to be emailed when something happens; the bot reports it (notification_raise)
         for row in db.execute("SELECT id, condition, scope FROM notify_prefs WHERE removed_at IS NULL AND event='condition' "
                               "AND delivery<>'off' AND (scope='all' OR bot_id=?) ORDER BY id LIMIT 8", (str(bot_id),)):
             out.append(f"- Email watch #{row['id']} ({'all bots' if row['scope'] == 'all' else row['scope']}): when "

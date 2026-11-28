@@ -27,7 +27,7 @@ SERVER_NAME = "botoffice"
 TOOL_PREFIX = f"mcp__{SERVER_NAME}__"
 READ_TOOLS = ("team_list", "team_status", "team_read", "context_recall")
 SEND_TOOLS = ("team_message", "team_ask")
-# 0.12.49: the owner's email preferences, changed only with the owner's own words (email_policy.py)
+# 0.12.50: the owner's email preferences, changed only with the owner's own words (email_policy.py)
 NOTIFY_TOOLS = ("notification_list", "notification_set", "notification_remove", "notification_raise")
 TOOLS = READ_TOOLS + SEND_TOOLS + NOTIFY_TOOLS
 

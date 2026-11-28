@@ -1,4 +1,4 @@
-"""0.12.49: what Bot Office emails, and when (the owner's decision of Nov 28, 2026).
+"""0.12.50: what Bot Office emails, and when (the owner's decision of Nov 28, 2026).
 
 One digest a day, plus an immediate mail only for urgent problems or where the owner asked for one.
 
@@ -867,7 +867,7 @@ def _build_digest(store: JobStore, settings: dict, stamp: datetime, force: bool)
 
 
 def start_digest_clock(db: sqlite3.Connection) -> None:
-    """A new install or an upgrade from before 0.12.49: the first digest is the next one at the digest hour,
+    """A new install or an upgrade from before 0.12.50: the first digest is the next one at the digest hour,
     covering from now (not one at once, the moment the service starts after the hour)."""
     row = db.execute("SELECT value FROM meta WHERE key='notify-email'").fetchone()
     try:

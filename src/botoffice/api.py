@@ -194,7 +194,7 @@ class ApprovalsBody(BaseModel):
 
 
 class NotificationsBody(BaseModel):
-    """Email classes (0.12.13): each toggle is optional; missing keys keep their value. 0.12.49: needs_you,
+    """Email classes (0.12.13): each toggle is optional; missing keys keep their value. 0.12.50: needs_you,
     failed and done = in the daily digest; outage, backup and urgent = immediate alerts; the digest switch,
     hour and time zone."""
     model_config = ConfigDict(extra="forbid")
@@ -210,7 +210,7 @@ class NotificationsBody(BaseModel):
 
 
 class AgentNotificationSet(BaseModel):
-    """0.12.49 notification_set: one email preference, with the owner's own words that ask for it."""
+    """0.12.50 notification_set: one email preference, with the owner's own words that ask for it."""
     model_config = ConfigDict(extra="forbid")
     scope: str = Field(max_length=8)
     event: str = Field(max_length=16)
@@ -2547,7 +2547,7 @@ def create_app(
             if reserved:
                 team.release_wait(store, job)
 
-    # ---- email preferences set by talking to a bot (0.12.49, email_policy.py): job token only ------------
+    # ---- email preferences set by talking to a bot (0.12.50, email_policy.py): job token only ------------
     def _prefs_call(fn):
         try:
             return fn()

@@ -30,7 +30,7 @@ def _no_ambient_config(monkeypatch, tmp_path):
 
 
 def _legacy_route(store, settings=None, stamp=None):
-    """The pre-0.12.49 rule (every event of a class that is on is mailed at once): these tests check the
+    """The pre-0.12.50 rule (every event of a class that is on is mailed at once): these tests check the
     transport (codes only, cursor, acks, backlog); the routing itself is tested in test_email_policy.py."""
     prefs = notify.get_prefs(store)
     with closing(store._connect()) as db:

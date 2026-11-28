@@ -1084,7 +1084,7 @@ class JobStore:
             email_policy.init_schema(db)
             if fresh_routes:
                 email_policy.start_digest_clock(db)
-                # 0.12.49: what an earlier version already handed to the Worker is never routed again
+                # 0.12.50: what an earlier version already handed to the Worker is never routed again
                 db.execute("UPDATE notify_events SET route='sent' WHERE route IS NULL AND seq <= "
                            "COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key='notify-cursor'), 0)")
 

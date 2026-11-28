@@ -194,7 +194,7 @@ def save_rules_snapshot(shared: str, bot_dir: Path) -> None:
 
 
 def office_rules_note(bot_dir: Path) -> str:
-    """0.12.49: a resumed session keeps the Bot-Office rules it started with; when they changed since its last
+    """0.12.50: a resumed session keeps the Bot-Office rules it started with; when they changed since its last
     completed turn, it is told the newest rule once (the email-preferences rule)."""
     try:
         previous = safefs.read_bytes(isolation.state_dir(bot_dir) / OFFICE_RULES_SNAPSHOT).decode()

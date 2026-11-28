@@ -17,7 +17,7 @@ acknowledges just that, the rest stays queued here. An unacknowledged event is N
 BACKLOG_LIMIT the queue is kept and surfaced (a Needs-you item, `notify_backlog` in /healthz, a log line). Classes: needs_you, failed, outage, backup (default
 on), done (default off); outage and backup are raised by the Worker from the heartbeat.
 
-0.12.49 (email_policy.py): every event is routed first (push / digest / off) and only ``push`` rows are sent:
+0.12.50 (email_policy.py): every event is routed first (push / digest / off) and only ``push`` rows are sent:
 urgent problems and owner "email me right away" preferences, plus the daily digest (one batch of synthetic
 lines at the digest hour). The class toggles now mean "in the digest" (needs_you, failed, done) and "urgent
 alert" (outage, backup). The Worker is told every event class is on: what reaches it is already decided.
@@ -50,7 +50,7 @@ EPOCH_KEY = "notify-epoch"
 FREEZE_KEY = "notify-freeze"
 OFF_FILE = "NOTIFY_OFF"  # in the data dir: no new detection, nothing past the sequence seen first is pushed
 DEFAULT_PREFS = {"needs_you": True, "failed": True, "outage": True, "backup": True, "done": False}
-# 0.12.49: the daily digest (on, at 8 in the owner's time zone) and the controller's urgent alerts
+# 0.12.50: the daily digest (on, at 8 in the owner's time zone) and the controller's urgent alerts
 DEFAULT_SCHEDULE = {"digest": True, "digest_hour": 8, "timezone": "America/New_York", "urgent": True}
 WORKER_PREFS = {"needs_you": True, "failed": True, "done": True}
 EVENT_CLASSES = ("needs_you", "failed", "done")

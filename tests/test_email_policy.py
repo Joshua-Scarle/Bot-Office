@@ -1,4 +1,4 @@
-"""0.12.49: one daily digest, immediate mail only for urgent problems, and owner email preferences set by chat."""
+"""0.12.50: one daily digest, immediate mail only for urgent problems, and owner email preferences set by chat."""
 import json
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
