@@ -355,4 +355,4 @@ def test_dry_run_does_not_hide_a_post_in_the_same_command(office):
 
 
 def test_policy_version(office):
-    assert policy.VERSION == "0.12.48" and policy.describe()["version"] == "0.12.48"
+    assert policy.VERSION == "0.12.49" and policy.describe()["version"] == "0.12.49"  # bumped by 0.12.49
