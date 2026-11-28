@@ -568,8 +568,8 @@ def _decide(db, row, prefs, defaults, settings, stamp) -> tuple[str, str | None]
 def _tripwire_burst(db, row, stamp) -> bool:
     """TRIPWIRE_BURST secrets tripwires of one bot within an hour, and no such mail for it in SYSTEMIC_REPEAT."""
     hour = _iso(stamp - timedelta(hours=1))
-    count = db.execute("SELECT COUNT(*) FROM notify_events WHERE kind='alert_tripwire' AND bot_id IS ? AND created_at>=?",
-                       (row["bot_id"], hour)).fetchone()[0]
+    count = db.execute("SELECT COUNT(*) FROM notify_events WHERE kind='alert_tripwire' AND bot_id IS ? AND created_at>=? "
+                       "AND created_at<=?", (row["bot_id"], hour, _iso(stamp))).fetchone()[0]
     if count < TRIPWIRE_BURST:
         return False
     return not db.execute("SELECT 1 FROM notify_events WHERE route_note='urgent:security' AND bot_id IS ? AND routed_at>=? "
