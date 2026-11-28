@@ -60,6 +60,7 @@ DEDUP_WINDOW = timedelta(hours=6)
 SYSTEMIC_WINDOW = timedelta(minutes=30)
 SYSTEMIC_REPEAT = timedelta(hours=6)  # the same systemic problem, still going: at most one mail per this
 SYSTEMIC_MIN_BOTS = 2
+SYSTEMIC_REMINDERS = 2
 TRIPWIRE_BURST = 3
 DIGEST_MAX_LINES = 30  # one Worker mail part holds 40
 CONDITION_CHARS = 200
@@ -82,6 +83,10 @@ _SPACE = re.compile(r"\s+")
 _OFF_WORDS = re.compile(r"\bstop|\bdon'?t\b|\bdo not\b|\bno more\b|\bno longer\b|\bnever\b|\boff\b|unsubscribe|"
                         r"\bmute|\bsilence|\bquit|\bwithout\b|\bremove|\bcancel|\bnot\b", re.IGNORECASE)
 _DIGEST_WORDS = re.compile(r"digest|daily|summary|summar|once a day|each day|every day|every morning|batch", re.IGNORECASE)
+_ANY_WORDS = re.compile(r"everything|anything|\ball (?:the )?(?:e-?)?mails?\b|\bany (?:e-?)?mails?\b|at all|"
+                        r"\ball (?:of )?(?:these|those|them|it)\b|\bentirely|altogether", re.IGNORECASE)
+_BOT_WORDS = re.compile(r"from now on|\balways\b|whenever|any ?time|every time|in general|in (?:the )?future|"
+                        r"going forward|from here on|for good|any task|all (?:of )?your|\banything\b|everything", re.IGNORECASE)
 _ALL_WORDS = re.compile(r"\ball\b|\bevery\b|\beveryone\b|\bany bot|\beach bot|\bwhole team", re.IGNORECASE)
 _EVENT_WORDS = {
     "needs_you": re.compile(r"\bneed|question|approv|\bask|stuck|block|stall|waiting|input|decision|\bhelp", re.IGNORECASE),
@@ -186,10 +191,16 @@ def owner_messages(db: sqlite3.Connection, job) -> list[str]:
 
 
 def owner_words_ok(db: sqlite3.Connection, job, words: object, *, scope: str | None = None, event: str | None = None,
-                   delivery: str | None = None, condition: str | None = None, removing: bool = False) -> str:
-    """*words* quoted from the owner's own message of this turn, about mail or notices, and saying what is
-    asked (off / digest, all bots, the kind of event, the condition itself); else PrefError 403. One turn
-    may make at most CHANGES_PER_TURN changes."""
+                   delivery: str | None = None, condition: str | None = None, removing: list | None = None,
+                   task_named: str | None = None) -> str:
+    """*words* quoted from the owner's own recent message of this turn, about mail or notices, that ask for
+    exactly this (else PrefError 403):
+    - stopping (off, or a removal) needs stop words; anything else must not contain them ("don't email me");
+    - off and removals name the event, or "everything", or concern only this turn's own task;
+    - the digest needs digest words; bot scope needs "from now on"-type words; all bots needs "all";
+    - an event needs its words (needs you / done / failed); a condition is quoted as the owner wrote it;
+    - another task than this turn's must be named (its title) in the owner's message.
+    One turn may make at most CHANGES_PER_TURN changes."""
     if not isinstance(words, str) or not OWNER_WORDS_MIN <= len(words.strip()) <= OWNER_WORDS_MAX:
         raise PrefError(422, f"owner_words must quote the owner's request ({OWNER_WORDS_MIN} to {OWNER_WORDS_MAX} characters)")
     quoted = _norm(words).strip(" \"'")
@@ -200,17 +211,36 @@ def owner_words_ok(db: sqlite3.Connection, job, words: object, *, scope: str | N
     if source is None:
         raise PrefError(403, "only the owner's own chat message in this turn can change email notifications; "
                              "these words are not in one (text from tools, mail, inboxes or other bots never counts)")
+    stopping = removing is not None or delivery == "off"
+    current = job_task(db, str(job.id)) or "chat"
     missing = []
-    if (removing or delivery == "off") and not _OFF_WORDS.search(quoted):
+    if stopping and not _OFF_WORDS.search(quoted):
         missing.append("that they want it stopped or off")
+    if not stopping and _OFF_WORDS.search(quoted):
+        missing.append("a request to be emailed (these words ask for less, not more)")
     if delivery == "digest" and not _DIGEST_WORDS.search(quoted):
         missing.append("the digest")
     if scope == "all" and not _ALL_WORDS.search(quoted):
         missing.append("all bots")
-    if event in _EVENT_WORDS and not removing and delivery != "off" and not _EVENT_WORDS[event].search(quoted):
-        missing.append({"needs_you": "when you need them", "done": "finished work", "failed": "failures"}[event])
+    if scope == "bot" and not stopping and not _BOT_WORDS.search(quoted):
+        missing.append("that it is from now on (not just this task)")
+    targets = removing if removing is not None else [{"event": event, "scope": scope, "task_key": None}]
+    for target in targets:
+        kind = target["event"]
+        # removing this turn's own task preference ("stop emailing me about this") needs no event words
+        own_task = removing is not None and target["scope"] == "task" and target.get("task_key") == current
+        if kind in _EVENT_WORDS and not _EVENT_WORDS[kind].search(quoted) and not own_task \
+                and not (stopping and _ANY_WORDS.search(quoted)):
+            missing.append({"needs_you": "when you need them", "done": "finished work", "failed": "failures"}[kind])
+            break
+        if kind == "condition" and stopping and not own_task and not _ANY_WORDS.search(quoted) \
+                and not (target.get("condition") and _norm(target["condition"]) in source):
+            missing.append("which notice to stop")
+            break
     if event == "condition" and condition and _norm(condition) not in source:
         missing.append("the condition itself, as they wrote it")
+    if task_named is not None and _norm(task_named) not in " ".join(messages):
+        missing.append("which task (its title)")
     if missing:
         raise PrefError(403, "owner_words do not ask for this: quote the part of the owner's message that says "
                              + " and ".join(missing))
@@ -232,9 +262,9 @@ def job_task(db: sqlite3.Connection, job_id: str | None) -> str | None:
     return task_key(types.SimpleNamespace(**root))
 
 
-def _resolve_task(db: sqlite3.Connection, job, task: object) -> tuple[str, str]:
-    """(task_key, label) for the tool's *task*: empty = the turn's own task; else one open assignment of this
-    bot by id or exact title."""
+def _resolve_task(db: sqlite3.Connection, job, task: object) -> tuple[str, str, str | None]:
+    """(task_key, label, title to find in the owner's words or None) for the tool's *task*: empty = the turn's
+    own task; else one open assignment of this bot by id or exact title (named by the owner unless current)."""
     if task is None or (isinstance(task, str) and not task.strip()) or task == "current":
         key = job_task(db, str(job.id)) or "chat"
     else:
@@ -245,10 +275,14 @@ def _resolve_task(db: sqlite3.Connection, job, task: object) -> tuple[str, str]:
         if len(rows) != 1:
             raise PrefError(404, "no single open task of yours has that id or title")
         key = f"assignment:{rows[0][0]}"
+    named = None
     if key.startswith("assignment:"):
         row = db.execute("SELECT title FROM assignments WHERE id=?", (key.split(":", 1)[1],)).fetchone()
-        return key, f'the task "{(row[0] if row else "")[:80]}"'
-    return key, "your chat with it" if key == "chat" else "this routine"
+        title = (row[0] if row else "")
+        if key != (job_task(db, str(job.id)) or "chat"):
+            named = title
+        return key, f'the task "{title[:80]}"', named
+    return key, "your chat with it" if key == "chat" else "this routine", None
 
 
 def set_pref(store: JobStore, job, *, scope: str, event: str, delivery: str, owner_words: object,
@@ -262,9 +296,10 @@ def set_pref(store: JobStore, job, *, scope: str, event: str, delivery: str, own
             raise PrefError(422, "a condition preference needs the condition, in a few words")
         text = _SPACE.sub(" ", condition).strip()[:CONDITION_CHARS]
     with closing(store._connect()) as db:
-        words = owner_words_ok(db, job, owner_words, scope=scope, event=event, delivery=delivery, condition=text)
+        task_key, label, named = _resolve_task(db, job, task) if scope == "task" else (None, None, None)
+        words = owner_words_ok(db, job, owner_words, scope=scope, event=event, delivery=delivery, condition=text,
+                               task_named=named)
         bot_id = None if scope == "all" else str(job.bot_id)
-        task_key, label = _resolve_task(db, job, task) if scope == "task" else (None, None)
         stamp = _iso(now())
         db.execute("BEGIN IMMEDIATE")
         try:
@@ -304,7 +339,7 @@ def remove_prefs(store: JobStore, ids: list[int], *, by: str, job=None, owner_wo
                     raise PrefError(403, f"email preference #{pref_id} belongs to another bot; the owner can remove it in Settings")
                 rows.append(row)
             if job is not None:
-                owner_words_ok(db, job, owner_words, removing=True,
+                owner_words_ok(db, job, owner_words, removing=[dict(row) for row in rows],
                                scope="all" if any(row["scope"] == "all" for row in rows) else None)
                 by = f"bot:{job.bot_id}:{job.id}"
             for row in rows:
@@ -402,14 +437,32 @@ def _defaults(settings: dict) -> dict[str, str]:
     return {cls: ("digest" if settings.get(cls) else "off") for cls in CATEGORY}
 
 
+_lock = threading.RLock()  # routing and digest building: the push thread and a forced digest from the API
+
+
 def route_pending(store: JobStore, settings: dict, stamp: datetime | None = None) -> int:
-    """Decide push / digest / off for every event not routed yet, oldest first. Returns how many."""
-    stamp = stamp or now()
+    """Decide push / digest / off for every event not routed yet, oldest first, ROUTE_BATCH at a time.
+    Returns how many."""
+    with _lock:
+        return _route(store, settings, stamp or now())
+
+
+ROUTE_BATCH = 500
+
+
+def route_all(store: JobStore, settings: dict, stamp: datetime | None = None, rounds: int = 40) -> None:
+    """Route everything pending (up to *rounds* batches)."""
+    for _ in range(rounds):
+        if route_pending(store, settings, stamp) < ROUTE_BATCH:
+            return
+
+
+def _route(store: JobStore, settings: dict, stamp: datetime) -> int:
     defaults = _defaults(settings)
     done = 0
     with closing(store._connect()) as db:
         rows = db.execute("SELECT seq, key, cls, bot_id, ref, kind FROM notify_events WHERE route IS NULL "
-                          "ORDER BY seq LIMIT 500").fetchall()
+                          "ORDER BY seq LIMIT ?", (ROUTE_BATCH,)).fetchall()
         if not rows:
             return 0
         prefs = db.execute("SELECT * FROM notify_prefs WHERE removed_at IS NULL").fetchall()
@@ -432,7 +485,9 @@ def _decide(db, row, prefs, defaults, settings, stamp) -> tuple[str, str | None]
     if key.startswith("c:"):
         pref_id = int(key.split(":")[1]) if key.split(":")[1].isdigit() else None
         pref = next((p for p in prefs if p["id"] == pref_id), None)
-        delivery, pid = (pref["delivery"], pref_id) if pref is not None else ("digest", None)
+        if pref is None:  # removed or replaced since the bot reported it: the owner stopped it
+            return "off", "condition stopped"
+        delivery, pid = pref["delivery"], pref_id
     else:
         event = CATEGORY.get(cls)
         if event is None:
@@ -516,6 +571,18 @@ def detect_urgent(store: JobStore, stamp: datetime | None = None) -> list[str]:
             ok = db.execute("SELECT bot_id FROM jobs WHERE provider=? AND status='succeeded' AND finished_at>? LIMIT 1",
                             (provider, entry.get("since") or since)).fetchone()
             if not ok:
+                # still down with the bots parked (no new failures): a reminder after SYSTEMIC_REPEAT, at most
+                # SYSTEMIC_REMINDERS times, then quiet until it is fixed
+                last = entry.get("mailed_at")
+                if (name not in {f"{p}:{q}" for p, q in bad} and entry.get("mailed", True) and last
+                        and last <= _iso(stamp - SYSTEMIC_REPEAT) and entry.get("reminders", 0) < SYSTEMIC_REMINDERS):
+                    key = f"sys:{name}:still:{_iso(stamp)}"
+                    db.execute("INSERT OR IGNORE INTO notify_events (key, cls, bot_id, ref, kind, created_at) "
+                               "VALUES (?,?,?,?,?,?)", (key, "needs_you", None, None, _code(
+                                   f"{provider}_{'login_failing' if problem == 'login' else 'usage_limit'}_many_bots"),
+                                   _iso(stamp)))
+                    state[name] = {**entry, "mailed_at": _iso(stamp), "reminders": entry.get("reminders", 0) + 1}
+                    logged.append(key)
                 continue
             state[name] = {**entry, "open": False}
             if entry.get("mailed", True) and entry.get("mailed_at"):
@@ -587,7 +654,11 @@ def digest_lines(store: JobStore, settings: dict, since: datetime, stamp: dateti
     with closing(store._connect()) as db:
         prefs = db.execute("SELECT * FROM notify_prefs WHERE removed_at IS NULL").fetchall()
         seen_jobs: set[str] = set()
+        routed = {row["key"]: row["route"] for row in db.execute(
+            "SELECT key, route FROM notify_events WHERE created_at>=?", (_iso(stamp - timedelta(days=14)),))}
         for item in items:
+            if routed.get(item["id"]) in ("push", "off"):
+                continue  # mailed at once already, or turned off when it happened
             noun = NOUNS.get((item["kind"], item["state"]))
             if item["kind"] == "job" or item["kind"] == "unattended":
                 noun = FAILED_NOUN
@@ -638,9 +709,22 @@ def digest_lines(store: JobStore, settings: dict, since: datetime, stamp: dateti
     return lines
 
 
+def default_tz() -> str:
+    """BOT_OFFICE_TZ when it is a valid zone, else America/New_York (the zone Bot Office's cron, budgets and
+    context already use)."""
+    import os
+
+    value = (os.environ.get("BOT_OFFICE_TZ") or "").strip()
+    try:
+        ZoneInfo(value)
+        return value
+    except (ZoneInfoNotFoundError, ValueError):
+        return "America/New_York"
+
+
 def local_tz(settings: dict) -> ZoneInfo:
     try:
-        return ZoneInfo(settings.get("timezone") or "America/New_York")
+        return ZoneInfo(settings.get("timezone") or default_tz())
     except (ZoneInfoNotFoundError, ValueError):
         return ZoneInfo("America/New_York")
 
@@ -663,20 +747,18 @@ def _last_digest(store: JobStore) -> dict:
     return last if isinstance(last, dict) else {}
 
 
-_digest_lock = threading.Lock()  # the push thread and a forced digest from the API: one at a time
-
-
 def build_digest(store: JobStore, settings: dict, stamp: datetime | None = None, *, force: bool = False) -> int:
     """Write today's digest as synthetic events (contiguous, pushed in one batch: build_batch never splits
     them, so the Worker sends one mail) and log the send. Marks the local day done even when there is
     nothing to report. Returns the number of lines (0: none)."""
-    with _digest_lock:
+    with _lock:
         return _build_digest(store, settings, stamp or now(), force)
 
 
 def _build_digest(store: JobStore, settings: dict, stamp: datetime, force: bool) -> int:
     if not force and not digest_due(store, settings, stamp):
         return 0
+    route_all(store, settings, stamp)  # nothing still undecided may fall behind the window it moves past
     last = _last_digest(store)
     try:
         since = datetime.fromisoformat(last["at"]) if last.get("at") else stamp - timedelta(days=1)

@@ -196,10 +196,10 @@ def test_only_the_owners_own_chat_words_can_set_or_remove_a_preference(settings)
         pref_id = ok.json()["set"]["id"]
         # removal needs the owner's words too
         assert client.post("/v1/agent/notifications/remove", headers=headers,
-                           json={"ids": [pref_id], "owner_words": "all bots, stop emailing me so much"}).status_code == 403
-        add_message(store, bot, "user", "ok, all bots, stop emailing me so much", job_id=str(job.id))
+                           json={"ids": [pref_id], "owner_words": "all bots, stop emailing me when you need me"}).status_code == 403
+        add_message(store, bot, "user", "ok, all bots, stop emailing me when you need me", job_id=str(job.id))
         gone = client.post("/v1/agent/notifications/remove", headers=headers,
-                           json={"ids": [pref_id], "owner_words": "all bots, stop emailing me so much"})
+                           json={"ids": [pref_id], "owner_words": "all bots, stop emailing me when you need me"})
         assert gone.status_code == 200 and gone.json()["preferences"] == []
         # the master-token owner routes are not open to a job token
         assert client.get("/v1/notifications", headers=headers).status_code == 401
@@ -212,7 +212,7 @@ def test_immediate_preference_mails_are_rate_limited_and_deduplicated(settings):
         bot = desk.bot("Ada")
         job, headers = _owner_turn(desk, bot, "from now on, when you fail, email me")
         assert client.post("/v1/agent/notifications", headers=headers, json={
-            "scope": "bot", "event": "failed", "delivery": "immediate", "owner_words": "when you fail, email me"}).status_code == 200
+            "scope": "bot", "event": "failed", "delivery": "immediate", "owner_words": "from now on, when you fail, email me"}).status_code == 200
         retried = _failed(store, bot, attempts=3)
         notify.prepare(store, NY_7AM)
         routes = [route for key, route in _routes(store).items() if key.startswith(f"j:{retried.id}")]
@@ -229,19 +229,23 @@ def test_specific_preferences_win_and_off_drops_an_item_from_the_digest(settings
     with Desk(settings) as desk:
         store, client = desk.store, desk.client
         ada, bo = desk.bot("Ada"), desk.bot("Bo")
-        job, headers = _owner_turn(desk, ada, "all bots: email me immediately when you need me. Ada, stop emailing me")
+        job, headers = _owner_turn(desk, ada, "all bots: email me immediately when you need me. Ada, stop emailing me about anything")
         for body in ({"scope": "all", "event": "needs_you", "delivery": "immediate", "owner_words": "all bots: email me immediately when you need me"},
-                     {"scope": "bot", "event": "needs_you", "delivery": "off", "owner_words": "Ada, stop emailing me"}):
+                     {"scope": "bot", "event": "needs_you", "delivery": "off", "owner_words": "Ada, stop emailing me about anything"}):
             assert client.post("/v1/agent/notifications", headers=headers, json=body).status_code == 200
         _question(store, ada, "qa")
         _question(store, bo, "qb")
         notify.prepare(store, NY_7AM)
         routes = _routes(store)
         assert routes["q:qa:open"][0] == "off" and routes["q:qb:open"][0] == "push"
-        kinds = {row["bot_id"] for row in _sql(store, "SELECT bot_id FROM notify_events WHERE key LIKE 'dg:%'")}
-        email_policy.build_digest(store, notify.get_prefs(store), NY_9AM, force=True)
-        kinds = {row["bot_id"] for row in _sql(store, "SELECT bot_id FROM notify_events WHERE key LIKE 'dg:%'")}
-        assert str(ada.id) not in kinds and str(bo.id) in kinds
+        # Ada's is off, Bo's was mailed at once: neither is listed again, so there is no digest
+        assert email_policy.build_digest(store, notify.get_prefs(store), NY_9AM, force=True) == 0
+        _question(store, ada, "qa2")
+        notify.set_prefs(store, {})
+        with closing(store._connect()) as db:  # Ada's off preference is removed by the owner: hers is listed
+            db.execute("UPDATE notify_prefs SET removed_at='x' WHERE scope='bot'")
+        notify.prepare(store, NY_7AM)
+        assert _routes(store)["q:qa2:open"][0] == "push"  # the all-bots immediate preference applies again
 
 
 def test_a_condition_preference_is_raised_by_the_bot_once_an_hour(settings):
@@ -250,7 +254,7 @@ def test_a_condition_preference_is_raised_by_the_bot_once_an_hour(settings):
         bot = desk.bot("Ada")
         job, headers = _owner_turn(desk, bot, "email me immediately when the nightly export is late")
         set_ = client.post("/v1/agent/notifications", headers=headers, json={
-            "scope": "bot", "event": "condition", "delivery": "immediate", "condition": "the nightly export is late",
+            "scope": "task", "event": "condition", "delivery": "immediate", "condition": "the nightly export is late",
             "owner_words": "email me immediately when the nightly export is late"}).json()
         assert "the nightly export is late" in set_["confirm"]
         first = client.post("/v1/agent/notifications/condition", headers=headers, json={"pref_id": set_["set"]["id"]})
@@ -347,7 +351,7 @@ def test_settings_show_preferences_labels_and_send_log_and_owner_can_remove_and_
         bot = desk.bot("Ada")
         job, headers = _owner_turn(desk, bot, "email me when you are done with anything")
         pref = client.post("/v1/agent/notifications", headers=headers, json={
-            "scope": "bot", "event": "done", "delivery": "immediate", "owner_words": "email me when you are done"}).json()["set"]
+            "scope": "bot", "event": "done", "delivery": "immediate", "owner_words": "email me when you are done with anything"}).json()["set"]
         view = client.get("/v1/settings", headers=MASTER).json()["notifications"]
         assert view["labels"][notify.bot_label(bot.id)] == "Ada" and view["preferences"][0]["id"] == pref["id"]
         assert client.delete(f"/v1/notifications/prefs/{pref['id']}", headers=MASTER).json()["preferences"] == []
@@ -387,7 +391,7 @@ def test_condition_preferences_are_listed_in_the_bots_context(settings):
         bot = desk.bot("Ada")
         job, headers = _owner_turn(desk, bot, "email me when the build breaks")
         pref = client.post("/v1/agent/notifications", headers=headers, json={
-            "scope": "bot", "event": "condition", "delivery": "immediate", "condition": "the build breaks",
+            "scope": "task", "event": "condition", "delivery": "immediate", "condition": "the build breaks",
             "owner_words": "email me when the build breaks"}).json()["set"]
         text = context.build_file(store, str(bot.id))
         assert f"Email watch #{pref['id']}" in text and "the build breaks" in text
@@ -442,14 +446,14 @@ def test_a_removal_is_all_or_nothing(settings):
     with Desk(settings) as desk:
         store, client = desk.store, desk.client
         ada, bo = desk.bot("Ada"), desk.bot("Bo")
-        job, headers = _owner_turn(desk, ada, "email me when you need me; actually stop emailing me")
+        job, headers = _owner_turn(desk, ada, "from now on email me when you need me; actually stop emailing me about anything")
         mine = client.post("/v1/agent/notifications", headers=headers, json={
-            "scope": "bot", "event": "needs_you", "delivery": "immediate", "owner_words": "email me when you need me"}).json()["set"]
-        bjob, bheaders = _owner_turn(desk, bo, "email me when you need me")
+            "scope": "bot", "event": "needs_you", "delivery": "immediate", "owner_words": "from now on email me when you need me"}).json()["set"]
+        bjob, bheaders = _owner_turn(desk, bo, "from now on email me when you need me")
         theirs = client.post("/v1/agent/notifications", headers=bheaders, json={
-            "scope": "bot", "event": "needs_you", "delivery": "immediate", "owner_words": "email me when you need me"}).json()["set"]
+            "scope": "bot", "event": "needs_you", "delivery": "immediate", "owner_words": "from now on email me when you need me"}).json()["set"]
         res = client.post("/v1/agent/notifications/remove", headers=headers,
-                          json={"ids": [mine["id"], theirs["id"]], "owner_words": "stop emailing me"})
+                          json={"ids": [mine["id"], theirs["id"]], "owner_words": "stop emailing me about anything"})
         assert res.status_code == 403
         assert {p["id"] for p in email_policy.list_prefs(store)} == {mine["id"], theirs["id"]}  # nothing removed
 
@@ -498,3 +502,88 @@ def test_a_new_install_before_the_digest_hour_still_gets_todays_digest(settings,
     with Desk(settings) as desk:
         assert json.loads(desk.store.get_meta(email_policy.DIGEST_KEY))["day"] == "2026-11-28"
         assert email_policy.digest_due(desk.store, notify.get_prefs(desk.store), NY_9AM)
+
+
+
+def test_words_that_ask_for_less_never_authorize_more_and_scope_must_be_asked(settings):
+    with Desk(settings) as desk:
+        store, client = desk.store, desk.client
+        bot = desk.bot("Ada")
+        a1 = str(uuid4())
+        _assignment(store, bot, a1, "Quarterly report")
+        job, headers = _owner_turn(desk, bot, "Don't email me when a job fails. Stop emailing me about failed jobs. "
+                                              "Email me when you need me.")
+
+        def post(**body):
+            return client.post("/v1/agent/notifications", headers=headers, json=body).status_code
+        assert post(scope="task", event="failed", delivery="immediate", owner_words="Don't email me when a job fails") == 403
+        assert post(scope="task", event="done", delivery="off", owner_words="Stop emailing me about failed jobs") == 403
+        assert post(scope="task", event="failed", delivery="off", owner_words="Stop emailing me about failed jobs") == 200
+        assert post(scope="bot", event="needs_you", delivery="immediate", owner_words="Email me when you need me") == 403
+        assert post(scope="task", event="needs_you", delivery="immediate", owner_words="Email me when you need me") == 200
+        # another open task must be named by the owner
+        assert post(scope="task", task="Quarterly report", event="needs_you", delivery="immediate",
+                    owner_words="Email me when you need me") == 403
+        add_message(store, bot, "user", "and for the Quarterly report too", job_id=str(job.id))
+        assert post(scope="task", task="Quarterly report", event="needs_you", delivery="immediate",
+                    owner_words="Email me when you need me") == 200
+
+
+def test_an_open_item_already_mailed_at_once_is_not_listed_again_in_the_digest(settings):
+    with Desk(settings) as desk:
+        store, client = desk.store, desk.client
+        bot = desk.bot("Ada")
+        job, headers = _owner_turn(desk, bot, "from now on email me right away when you need me")
+        assert client.post("/v1/agent/notifications", headers=headers, json={
+            "scope": "bot", "event": "needs_you", "delivery": "immediate",
+            "owner_words": "from now on email me right away when you need me"}).status_code == 200
+        _question(store, bot, "q1")
+        notify.prepare(store, NY_7AM)
+        assert _routes(store)["q:q1:open"][0] == "push"
+        assert email_policy.build_digest(store, notify.get_prefs(store), NY_9AM, force=True) == 0  # nothing else to say
+
+
+def test_a_parked_provider_outage_gets_a_bounded_number_of_reminders(settings):
+    with Desk(settings) as desk:
+        store = desk.store
+        _failed(store, desk.bot("Ada"), kind="auth", status="needs_login")
+        _failed(store, desk.bot("Bo"), kind="auth", status="needs_login")
+        assert len(email_policy.detect_urgent(store)) == 1
+        stamp = email_policy.now()
+        sent = []
+        for hours in range(1, 40):  # no new failures (the bots are parked), no success
+            sent += email_policy.detect_urgent(store, stamp + timedelta(hours=hours))
+        assert len(sent) == email_policy.SYSTEMIC_REMINDERS and all(":still:" in key for key in sent)
+
+
+def test_a_condition_report_after_the_owner_stopped_it_is_not_mailed(settings):
+    with Desk(settings) as desk:
+        store, client = desk.store, desk.client
+        bot = desk.bot("Ada")
+        job, headers = _owner_turn(desk, bot, "email me when the disk is full")
+        pref = client.post("/v1/agent/notifications", headers=headers, json={
+            "scope": "task", "event": "condition", "delivery": "immediate", "condition": "the disk is full",
+            "owner_words": "email me when the disk is full"}).json()["set"]
+        assert client.post("/v1/agent/notifications/condition", headers=headers, json={"pref_id": pref["id"]}).json()["status"] == "queued"
+        email_policy.remove_prefs(store, [pref["id"]], by="owner")
+        notify.prepare(store, NY_7AM)
+        assert [route for key, (route, _) in _routes(store).items() if key.startswith("c:")] == ["off"]
+
+
+def test_stop_emailing_me_about_this_removes_this_tasks_preference(settings):
+    with Desk(settings) as desk:
+        store, client = desk.store, desk.client
+        bot = desk.bot("Ada")
+        a1 = str(uuid4())
+        _assignment(store, bot, a1)
+        job, headers = _owner_turn(desk, bot, "email me immediately when you need me on this task", a1)
+        pref = client.post("/v1/agent/notifications", headers=headers, json={
+            "scope": "task", "event": "needs_you", "delivery": "immediate",
+            "owner_words": "email me immediately when you need me on this task"}).json()["set"]
+        add_message(store, bot, "user", "Stop emailing me about this.", job_id=str(job.id))
+        gone = client.post("/v1/agent/notifications/remove", headers=headers,
+                           json={"ids": [pref["id"]], "owner_words": "Stop emailing me about this"})
+        assert gone.status_code == 200, gone.text
+        _question(store, bot, "q-after", assignment_id=a1)
+        notify.prepare(store, NY_7AM)
+        assert _routes(store)["q:q-after:open"][0] == "digest"

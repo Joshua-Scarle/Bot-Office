@@ -98,7 +98,7 @@ def get_prefs(store: JobStore) -> dict:
     hour = stored.get("digest_hour")
     prefs["digest_hour"] = hour if isinstance(hour, int) and not isinstance(hour, bool) and 0 <= hour <= 23 \
         else DEFAULT_SCHEDULE["digest_hour"]
-    prefs["timezone"] = stored["timezone"] if _valid_tz(stored.get("timezone")) else DEFAULT_SCHEDULE["timezone"]
+    prefs["timezone"] = stored["timezone"] if _valid_tz(stored.get("timezone")) else email_policy.default_tz()
     return prefs
 
 
@@ -223,7 +223,7 @@ def prepare(store: JobStore, stamp=None) -> None:
     record_needs_you(store)
     if prefs["urgent"]:
         email_policy.detect_urgent(store, stamp)
-    email_policy.route_pending(store, prefs, stamp)
+    email_policy.route_all(store, prefs, stamp)
     email_policy.build_digest(store, prefs, stamp)
 
 
