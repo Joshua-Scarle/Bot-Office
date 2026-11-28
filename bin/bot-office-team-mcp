@@ -54,8 +54,9 @@ TOOLS = [
      "(this task: your assignment, else your chat), bot (you, from now on) or all (every bot). event: needs_you "
      "(questions, approvals, blocked or stalled tasks), done, failed, or condition (with condition: what to watch "
      "for, in a few words; you then call notification_raise when it happens). delivery: immediate, digest or off. "
-     "owner_words: the owner's exact words asking for it (copied from their message; checked). The result gives "
-     "the sentence to confirm back to the owner.",
+     "owner_words: the part of the owner's message that asks for it, copied exactly; it must say what is asked "
+     "(e.g. \"when you need me\", \"all bots\", \"stop\", \"in the digest\") and is checked. The result gives the "
+     "sentence to confirm back to the owner.",
      "inputSchema": {"type": "object", "properties": {
          "scope": {"type": "string", "enum": ["task", "bot", "all"]},
          "event": {"type": "string", "enum": ["needs_you", "done", "failed", "condition"]},

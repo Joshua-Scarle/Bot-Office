@@ -196,6 +196,15 @@ def build_batch(store: JobStore, stamp=None, limit: int | None = None) -> tuple[
                           "ORDER BY seq LIMIT ?", (cursor, top, BATCH + 1)).fetchall()
     more = len(rows) > BATCH
     rows = rows[:BATCH]
+    if more:
+        # a digest goes to the Worker whole, in one push, so it is one mail: a batch that would end inside one
+        # stops before it (it fits in the next batch: DIGEST_MAX_LINES < BATCH)
+        tail = rows[-1]["key"] or ""
+        if tail.startswith("dg:"):
+            group = tail.rsplit(":", 1)[0] + ":"
+            cut = next(i for i, row in enumerate(rows) if (row["key"] or "").startswith(group))
+            if cut > 0:
+                rows = rows[:cut]
     events = [{"seq": row["seq"], "id": event_id(row["key"]), "cls": row["cls"], "bot": bot_label(row["bot_id"]),
                "job": row["ref"] if isinstance(row["ref"], str) and _REF.match(row["ref"]) else None,
                "kind": kind_code(row["kind"], row["cls"])}
