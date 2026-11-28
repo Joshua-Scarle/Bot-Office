@@ -175,10 +175,10 @@ def test_deny_endpoint_takes_a_note(settings):
         assert d.client.post(f"/v1/approvals/{approval}/deny", headers=MASTER).status_code == 409
 
 
-# --- item 4: labels and Reviewed-by lines on private PRs stay card-free ---
+# --- item 4: labels and Reviewed-by lines on private PRs stay card-free (0.12.48: status:ready-to-deploy asks) ---
 
 @pytest.mark.parametrize("command", [
-    "gh pr edit 951 -R acme/app --add-label status:ready-to-deploy",
+    "gh pr edit 951 -R acme/app --add-label status:needs-review,group:web",
     "gh pr review 951 -R acme/app --comment -b 'Reviewed-by: Web Lead (BO) at abc1234'",
     "gh pr review 951 -R acme/app --approve -b 'Reviewed-by: Web Lead (BO)'",
     "gh pr comment 951 -R acme/app --body 'Reviewed-by: Web Lead (BO)'",

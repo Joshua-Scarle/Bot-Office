@@ -1,4 +1,4 @@
-# Bot-Office permissions (0.12.45, 0.12.47): the Grok-Bot-style approval policy
+# Bot-Office permissions (0.12.45, 0.12.47, 0.12.48): the Grok-Bot-style approval policy
 
 The owner, Nov 26 2026: "I only ask for approval for things like send emails or irreversible outbound
 actions that are risky ... or other costly or highly risky actions ... commit should never be blocked."
@@ -31,12 +31,12 @@ the shell commands it spells out as string literals are judged).
 
 | Class | What |
 |-------|------|
-| `post` | Issue comments and new issues on **any** repo (people read issues: decided Nov 26, consistent with the Grok Bot rule "outbound to people asks"); PR comments/reviews/edits/new PRs on public or other people's repos; `gh api` writes other than the PR workflow on the owner's private repos; GraphQL mutations; new repos, forks, labels, rulesets, secrets |
+| `post` | Issue and PR comments, new issues and PRs, issue and PR edits on public or other people's repos, or on a repo Bot-Office cannot name or verify private (0.12.48; before that issues asked on every repo); issue lock/unlock/delete/transfer/pin/unpin/develop on any repo; **adding the `status:ready-to-deploy` label on any repo** (0.12.48 tripwire, no saved allow rule opens it); `gh api` writes other than the PR and issue workflow on the owner's private repos, and every `gh api` DELETE; GraphQL mutations; new repos, forks, label definitions, rulesets, secrets |
 | `message` | `desk grok send` other than a plain `--kind result|fyi` report (questions and blockers go to the owner) |
 | `http-write` | curl/wget/httpie POST/PUT/PATCH/DELETE/uploads to any host but this machine; inline code that posts |
 | `remote` | ssh, scp, sftp, rsync to another host |
 | `publish` | npm/pypi/cargo/gem publish, docker/podman push, GitHub releases, gists |
-| `deploy` | deploy scripts, `make deploy`, railway up, kubectl apply, terraform apply, helm, vercel --prod, `gh workflow run`, systemctl start/stop/restart, systemd-run, crontab edits, `at` |
+| `deploy` | deploy scripts (also `python3 deploy_prod.py`; only `deploy_prod.py --dry-run` runs, 0.12.48), `make deploy`, railway up, kubectl apply, terraform apply, helm, vercel --prod, `gh workflow run`, systemctl start/stop/restart, systemd-run, crontab edits, `at` |
 | `devices` | `desk type` of what may be a secret or password (a variable, `$(...)`, a file read, a secret word, a token prefix, one word mixing letters with digits or symbols, no visible text), desk input on a shared pool desktop (`--slot`, or pool mode), and 3D printer control. Input on the bot's own sandbox desktop runs (0.12.47) |
 | `connector` | an MCP tool that changes something, or reads secrets (`list_variables`); reads pass |
 | `credentials` | deleting, moving or overwriting a credential or key file |
@@ -89,10 +89,41 @@ Reads of any kind (`gh pr/issue list/view/status/checks`, `gh api` GET, `git fet
 `curl` GET), local edits and writes in the job workspace, the bot's older workspaces and the work roots
 (`~/bo-work`, `~/bot-office-work`, `~/bot-office-reports`, `/tmp`); git commit, merge, rebase,
 cherry-pick in worktrees; feature-branch pushes to private repos; PR create/edit/ready/review/comment and
-labels on the owner's own private repos; PR merges that pass the auto-merge check; nested `claude -p` /
+labels on the owner's own private repos (not `status:ready-to-deploy`); issue comment/create/edit/close/reopen
+on the owner's own private repos and the matching `gh api` issue writes (0.12.48); `deploy_prod.py --dry-run`
+(0.12.48); PR merges that pass the auto-merge check; nested `claude -p` /
 `codex exec` runs in the work roots; build-artefact cleanup (`__pycache__`, `.pytest_cache`,
 `node_modules`, `dist` ...); test runs with the office variables unset (`env -u BOT_OFFICE_* ... python -m
 pytest`); bot-to-bot messages (`bot-msg`, `desk message`, `desk grok send --kind result|fyi`); connector reads.
+
+## 0.12.48 Grok parity
+
+The owner: Bot-Office bots get the same permissions as Grok Bot, with extra guardrails because Bot-Office is
+less proven. Three changes:
+
+1. **Issues on the owner's own private repos need no card.** `gh issue comment|create|edit|close|reopen`, and
+   `gh api` `POST repos/<o>/<r>/issues` (new issue), `PATCH .../issues/<n>` (edit), `POST .../issues/<n>/comments`,
+   `PATCH .../issues/comments/<id>`, run when the repo is the owner's and GitHub says it is private.
+   Still a card: lock, unlock, delete, transfer, pin, unpin, develop; any
+   `gh api` DELETE; any issue write on a public, internal or another owner's repo.
+   Guardrail (fail safe): the repo must be known for sure. It asks when the repo is not named and the clone has
+   any remote besides `origin` or a `gh repo set-default` choice (gh may pick an upstream); when `-R` is given
+   twice or an issue/PR URL names another repo; when the command mentions `GH_REPO`/`GH_HOST`; when GitHub's
+   visibility is not known; for `gh api --hostname` other than github.com; and when xargs may add
+   arguments at run time. These rules now guard the PR workflow too.
+2. **The `status:ready-to-deploy` label needs the owner's own words** (tripwire inside `post`, not opened by a
+   saved allow rule, on any repo). It asks for `gh pr|issue edit --add-label`, `gh pr|issue create
+   --label/-l` whose list names it (any case, quoted or not, inside a comma list, or filled in at run time from
+   `$VAR`/`$(...)`), `--recover` files that name it or cannot be read, and `gh api` POST/PUT/PATCH to a
+   `.../labels` endpoint (or a new/edited issue's `labels` field or `--input` body) that names it, reads labels
+   from a file that cannot be read here, or takes `--input -`. Removing the label and adding any other label
+   stay allowed on the owner's private repos. Bodies and comments that only mention the label are text.
+3. **`deploy_prod.py --dry-run` needs no card** (run directly or by python/bash; it runs every check and pushes
+   nothing). `--dry-run` must be its own word, and any of `--skip-gates`, a push/force/apply/confirm/`--yes`-like
+   word or an argument filled in at run time keeps the card. Every other part of a chained command (`&&`, `;`,
+   `|`) is judged on its own. Every other deploy run still asks, and `python3 deploy_prod.py` (which ran without
+   a card before 0.12.48) now asks too. Accepted residual: Bot-Office judges the script by its name, not its
+   code.
 
 ## Bot-Office safeguards (the owner trusts Bot-Office less than Grok Bot)
 
