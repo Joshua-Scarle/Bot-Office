@@ -16,6 +16,11 @@ and removed from the queue only when the Worker acknowledges a sequence number (
 acknowledges just that, the rest stays queued here. An unacknowledged event is NEVER deleted by age: past
 BACKLOG_LIMIT the queue is kept and surfaced (a Needs-you item, `notify_backlog` in /healthz, a log line). Classes: needs_you, failed, outage, backup (default
 on), done (default off); outage and backup are raised by the Worker from the heartbeat.
+
+0.12.50 (email_policy.py): every event is routed first (push / digest / off) and only ``push`` rows are sent:
+urgent problems and owner "email me right away" preferences, plus the daily digest (one batch of synthetic
+lines at the digest hour). The class toggles now mean "in the digest" (needs_you, failed, done) and "urgent
+alert" (outage, backup). The Worker is told every event class is on: what reaches it is already decided.
 """
 from __future__ import annotations
 
@@ -34,7 +39,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
-from . import failures, health, needs_you
+from . import email_policy, failures, health, needs_you
 from .store import JobStore, now
 
 log = logging.getLogger(__name__)
@@ -45,6 +50,9 @@ EPOCH_KEY = "notify-epoch"
 FREEZE_KEY = "notify-freeze"
 OFF_FILE = "NOTIFY_OFF"  # in the data dir: no new detection, nothing past the sequence seen first is pushed
 DEFAULT_PREFS = {"needs_you": True, "failed": True, "outage": True, "backup": True, "done": False}
+# 0.12.50: the daily digest (on, at 8 in the owner's time zone) and the controller's urgent alerts
+DEFAULT_SCHEDULE = {"digest": True, "digest_hour": 8, "timezone": "America/New_York", "urgent": True}
+WORKER_PREFS = {"needs_you": True, "failed": True, "done": True}
 EVENT_CLASSES = ("needs_you", "failed", "done")
 URL_ENV = "WATCHDOG_URL"
 SECRET_FILE_ENV = "WATCHDOG_SECRET_FILE"
@@ -66,19 +74,50 @@ class ConfigError(Exception):
     pass
 
 
-def get_prefs(store: JobStore) -> dict[str, bool]:
+def _valid_tz(value: object) -> bool:
+    if not isinstance(value, str) or not value or len(value) > 64:
+        return False
+    try:
+        email_policy.ZoneInfo(value)
+    except (email_policy.ZoneInfoNotFoundError, ValueError):
+        return False
+    return True
+
+
+def get_prefs(store: JobStore) -> dict:
+    """The class toggles (bools), the digest switch, its hour (0-23) and time zone, and the urgent switch."""
     try:
         stored = json.loads(store.get_meta(META_KEY) or "{}")
     except ValueError:
         stored = {}
     stored = stored if isinstance(stored, dict) else {}
-    return {key: stored[key] if isinstance(stored.get(key), bool) else default
-            for key, default in DEFAULT_PREFS.items()}
+    prefs: dict = {key: stored[key] if isinstance(stored.get(key), bool) else default
+                   for key, default in DEFAULT_PREFS.items()}
+    for key in ("digest", "urgent"):
+        prefs[key] = stored[key] if isinstance(stored.get(key), bool) else DEFAULT_SCHEDULE[key]
+    hour = stored.get("digest_hour")
+    prefs["digest_hour"] = hour if isinstance(hour, int) and not isinstance(hour, bool) and 0 <= hour <= 23 \
+        else DEFAULT_SCHEDULE["digest_hour"]
+    prefs["timezone"] = stored["timezone"] if _valid_tz(stored.get("timezone")) else email_policy.default_tz()
+    return prefs
 
 
-def set_prefs(store: JobStore, changes: dict[str, bool | None]) -> dict[str, bool]:
+def set_prefs(store: JobStore, changes: dict) -> dict:
+    """Apply the given keys (None = unchanged). A bad hour or time zone is a ValueError, nothing is saved."""
     prefs = get_prefs(store)
-    prefs.update({key: bool(value) for key, value in changes.items() if key in DEFAULT_PREFS and value is not None})
+    for key, value in changes.items():
+        if value is None:
+            continue
+        if key in DEFAULT_PREFS or key in ("digest", "urgent"):
+            prefs[key] = bool(value)
+        elif key == "digest_hour":
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 23:
+                raise ValueError("digest_hour must be a whole hour from 0 to 23")
+            prefs[key] = value
+        elif key == "timezone":
+            if not _valid_tz(value):
+                raise ValueError("timezone must be an IANA time zone name such as America/New_York")
+            prefs[key] = value
     store.set_meta(META_KEY, json.dumps(prefs))
     return prefs
 
@@ -142,32 +181,68 @@ def _cursor(store: JobStore) -> int:
 
 
 def build_batch(store: JobStore, stamp=None, limit: int | None = None) -> tuple[dict, int, bool]:
-    """(payload, upto, more): the next events after the cursor. Events of a class that is switched off
-    are skipped (covered by `upto`, never sent). Payload fields are codes, ids and counts only."""
+    """(payload, upto, more): the next events after the cursor. Only events routed ``push`` are sent; the
+    rest (digest, off, sent by an earlier version) are covered by `upto`, never sent. Nothing at or past the
+    first event not routed yet is covered. Payload fields are codes, ids and counts only."""
     stamp = stamp or now()
     prefs = get_prefs(store)
     cursor = _cursor(store)
     with closing(store._connect()) as db:
-        rows = db.execute("SELECT seq, key, cls, bot_id, ref, kind FROM notify_events WHERE seq>? AND seq<=? "
-                          "ORDER BY seq LIMIT ?", (cursor, limit if limit is not None else 1 << 62, BATCH + 1)).fetchall()
+        top = limit if limit is not None else 1 << 62
+        # one statement, one snapshot: the batch ends before the first row not routed yet, so a row a trigger
+        # inserts meanwhile can never be covered (acknowledged) without being decided
+        rows = db.execute("SELECT seq, key, cls, bot_id, ref, kind, route, route_note FROM notify_events WHERE seq>? AND seq<=? "
+                          "AND seq < COALESCE((SELECT MIN(seq) FROM notify_events WHERE route IS NULL AND seq>?), ?) "
+                          "ORDER BY seq LIMIT ?", (cursor, top, cursor, 1 << 62, BATCH + 1)).fetchall()
     more = len(rows) > BATCH
     rows = rows[:BATCH]
-    events = [{"seq": row["seq"], "id": event_id(row["key"]), "cls": row["cls"], "bot": bot_label(row["bot_id"]),
-               "job": row["ref"] if isinstance(row["ref"], str) and _REF.match(row["ref"]) else None,
-               "kind": kind_code(row["kind"], row["cls"])}
-              for row in rows if row["cls"] in EVENT_CLASSES and prefs[row["cls"]]]
+    if more:
+        # a digest goes to the Worker whole, in one push, so it is one mail: a batch that would end inside one
+        # stops before it (it fits in the next batch: DIGEST_MAX_LINES < BATCH)
+        tail = rows[-1]["key"] or ""
+        if tail.startswith("dg:"):
+            group = tail.rsplit(":", 1)[0] + ":"
+            cut = next(i for i, row in enumerate(rows) if (row["key"] or "").startswith(group))
+            if cut > 0:
+                rows = rows[:cut]
+    events = []
+    for row in rows:
+        if row["cls"] not in EVENT_CLASSES or row["route"] != "push":
+            continue
+        cls, kind = email_policy.mail_class(row["cls"], kind_code(row["kind"], row["cls"]), row["route_note"])
+        events.append({"seq": row["seq"], "id": event_id(row["key"]), "cls": cls, "bot": bot_label(row["bot_id"]),
+                       "job": row["ref"] if isinstance(row["ref"], str) and _REF.match(row["ref"]) else None,
+                       "kind": kind_code(kind, cls)})
     upto = rows[-1]["seq"] if rows else cursor
-    payload = {"sent_at": stamp.strftime("%Y-%m-%dT%H:%M:%SZ"), "epoch": _epoch(store), "prefs": prefs,
+    worker_prefs = {**WORKER_PREFS, "outage": prefs["outage"], "backup": prefs["backup"]}
+    payload = {"sent_at": stamp.strftime("%Y-%m-%dT%H:%M:%SZ"), "epoch": _epoch(store), "prefs": worker_prefs,
                "backup_reason": health.backup_reason() if prefs["backup"] else None,
                "upto": upto, "events": events}
     return payload, upto, more
 
 
+def prepare(store: JobStore, stamp=None) -> None:
+    """Before a push: log time-driven items, raise systemic alerts, route new events, write a due digest."""
+    prefs = get_prefs(store)
+    record_needs_you(store)
+    if prefs["urgent"]:
+        email_policy.detect_urgent(store, stamp)
+    email_policy.route_all(store, prefs, stamp)
+    email_policy.build_digest(store, prefs, stamp)
+
+
+def _pushed_rows(store: JobStore, after: int, upto: int) -> list:
+    with closing(store._connect()) as db:
+        return db.execute("SELECT route_note FROM notify_events WHERE seq>? AND seq<=? AND route='push'",
+                          (after, upto)).fetchall()
+
+
 def prune(store: JobStore, keep: timedelta = KEEP_ACKED) -> None:
     """Delete ACKNOWLEDGED events older than *keep*. Unacknowledged ones are never deleted."""
     with closing(store._connect()) as db:
-        db.execute("DELETE FROM notify_events WHERE seq<=? AND created_at<?",
-                   (_cursor(store), (now() - keep).strftime("%Y-%m-%dT%H:%M:%SZ")))
+        # a row the Worker passed over but the next digest still has to sum up is kept until it has
+        db.execute("DELETE FROM notify_events WHERE seq<=? AND created_at<? AND (route IS NOT 'digest' OR seq<=?)",
+                   (_cursor(store), (now() - keep).strftime("%Y-%m-%dT%H:%M:%SZ"), email_policy.digest_floor(db)))
 
 
 def _ack(store: JobStore, ack: object, upto: int) -> None:
@@ -175,8 +250,8 @@ def _ack(store: JobStore, ack: object, upto: int) -> None:
     if isinstance(ack, int) and not isinstance(ack, bool) and cursor < ack <= upto:
         store.set_meta(CURSOR_KEY, str(ack))
         with closing(store._connect()) as db:
-            db.execute("DELETE FROM notify_events WHERE seq<=? AND created_at<?",
-                       (ack, (now() - KEEP_ACKED).strftime("%Y-%m-%dT%H:%M:%SZ")))
+            db.execute("DELETE FROM notify_events WHERE seq<=? AND created_at<? AND (route IS NOT 'digest' OR seq<=?)",
+                       (ack, (now() - KEEP_ACKED).strftime("%Y-%m-%dT%H:%M:%SZ"), email_policy.digest_floor(db)))
 
 
 def read_secret(path: Path) -> str:
@@ -232,7 +307,7 @@ class Notifier:
             secret = read_secret(self.secret_file)
             limit = self._freeze()
             if limit is None:
-                record_needs_you(self.store)
+                prepare(self.store)
             prune(self.store)
             self._watch_backlog()
             body, upto, more = build_batch(self.store, limit=limit)
@@ -249,6 +324,8 @@ class Notifier:
                 before = _cursor(self.store)
                 _ack(self.store, ack, upto)
                 after = _cursor(self.store)
+                if after > before:
+                    email_policy.log_pushed(self.store, _pushed_rows(self.store, before, after))
                 # push again at once only while the Worker took something and more is queued
                 more = (more or after < upto) and after > before
             else:

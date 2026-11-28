@@ -143,6 +143,16 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 0.12.50
+
+**Email: one daily digest, immediate mail only for urgent problems, and email preferences you set by talking to a bot.**
+
+- **One digest a day.** At 8:00 in your time zone (Settings > Email notifications: hour and time zone; default America/New_York, or `BOT_OFFICE_TZ`), one mail sums up what still needs you, grouped by bot and kind with counts ("bot-1a2b3c: three open questions", "one failed turn (job ...)"). A failed job counts once, however often it was retried; items that came and were resolved before the digest show only as a count; nothing to report means no mail. Questions, approvals, stalled tasks and single failed turns no longer mail you one by one (they still show in Needs you). Settings has "Send digest now" and the list of recent sends, plus which bot each mail label stands for (mail never carries bot names).
+- **Immediate mail only for urgent problems.** From the watchdog, unchanged: no heartbeat for 15 minutes, the controller not answering `/healthz` or reporting `ok=false` (scheduler stopped, database unreachable, disk under 5% free), the backup failed, overdue or unreadable; each once, plus one recovery note. New, from the controller: one provider failing sign-in or hitting its usage limit for two or more bots at once with no turn of it succeeding (one mail, at most two reminders six hours apart, one "ok again"), and a bot hitting the protected-file tripwire three times within an hour (one mail per bot per six hours; a single blocked attempt goes in the digest).
+- **Tell a bot what you want emailed.** "Email me right away when you need me on this task", "from now on, email me when you finish something", "make all bots email me when they need me", "stop emailing me about this", "what am I getting emailed about?". Bots use new `botoffice` tools (`notification_set`, `notification_list`, `notification_remove`, and `notification_raise` for a condition you describe) and confirm in one sentence. Scope: one task, one bot or all bots; event: needs you, done, failed or a described condition; delivery: immediate, digest or off; the most specific preference wins. Only your own chat message in that turn can change them: the bot must quote your words, and they must say what is asked (stop, all bots, the kind of event, the condition as you wrote it). Text from tools, files, mail, the Duet or Grok inbox, other bots, an answer card or text you paste in quotes never counts. Immediate mails from preferences are limited to 4 per bot per hour and 30 a day, and the same job, question or approval is mailed at most once in six hours; the rest goes to the digest. Settings lists them with a Remove button.
+- **Every bot knows.** A new Bot-Office rule (12) tells every bot about the digest and the tools; sessions already running are told once.
+- **The watchdog Worker is unchanged.** The controller decides what to push and when; the Worker still mails what arrives. Its subjects and line format are fixed, so the digest arrives as "[Bot Office] N items need you" with one line per bot and kind.
+
 ## What changed in 0.12.48
 
 **Duet bridge: bot names with spaces, and no silent fallback.**
@@ -442,7 +452,7 @@ Deployed 2026-11-21, no job running or queued at the restart (rechecked in the s
 
 **Health check, outage alerts and email notifications.** An external watchdog (a Cloudflare Worker with one Durable Object, `ops/watchdog/`) mails the owner when something needs attention. It is read-only with respect to Bot Office: it receives pushes, it never calls the controller.
 
-**What is mailed** (each class has a toggle in Settings, "Email notifications"; the first four are on by default, "done" is off):
+**What is mailed** (0.12.50: one daily digest plus urgent alerts, see "What changed in 0.12.50"; the toggles in Settings, "Email notifications", now choose what the digest includes (needs you, failed turns; finished turns off by default) and which immediate alerts are on (outage, backup, and the controller's systemic and security alerts). Before 0.12.50 every class below was mailed as it happened):
 
 | Class | Trigger | Detected by |
 |---|---|---|

@@ -14,7 +14,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from botoffice import health, notify
+from botoffice import email_policy, health, notify
 from botoffice.api import create_app
 from botoffice.providers.fake import FakeAdapter
 from botoffice.store import now
@@ -27,6 +27,30 @@ SECRET_TEXT = "Bearer abcdefghijklmnop1234 and token=zzzzzzzz9999"
 def _no_ambient_config(monkeypatch, tmp_path):
     monkeypatch.delenv(notify.URL_ENV, raising=False)
     monkeypatch.setenv(health.BACKUP_STATUS_ENV, str(tmp_path / "status.json"))
+
+
+def _legacy_route(store, settings=None, stamp=None):
+    """The pre-0.12.50 rule (every event of a class that is on is mailed at once): these tests check the
+    transport (codes only, cursor, acks, backlog); the routing itself is tested in test_email_policy.py."""
+    prefs = notify.get_prefs(store)
+    with closing(store._connect()) as db:
+        for cls in notify.EVENT_CLASSES:
+            db.execute("UPDATE notify_events SET route=? WHERE route IS NULL AND cls=?", ("push" if prefs[cls] else "off", cls))
+    return 0
+
+
+@pytest.fixture(autouse=True)
+def _legacy_routing(monkeypatch):
+    monkeypatch.setitem(notify.DEFAULT_SCHEDULE, "digest", False)
+    monkeypatch.setitem(notify.DEFAULT_SCHEDULE, "urgent", False)
+    monkeypatch.setattr(email_policy, "route_pending", _legacy_route)
+    real = notify.build_batch
+
+    def build_batch(store, *args, **kwargs):
+        _legacy_route(store)
+        return real(store, *args, **kwargs)
+
+    monkeypatch.setattr(notify, "build_batch", build_batch)
 
 
 def _client(settings):
@@ -49,17 +73,18 @@ def test_prefs_default_on_for_the_four_alert_classes_and_off_for_done(settings):
     with _client(settings) as client:
         store = client.app.state.store
         assert notify.get_prefs(store) == {"needs_you": True, "failed": True, "outage": True, "backup": True,
-                                           "done": False}
+                                           "done": False, "digest": False, "digest_hour": 8,
+                                           "timezone": "America/New_York", "urgent": False}
         got = client.get("/v1/settings", headers=H).json()["notifications"]
         assert got["email"]["needs_you"] is True and got["email"]["done"] is False and got["configured"] is False
         put = client.put("/v1/settings", headers=H, json={"notifications": {"failed": False, "done": True}})
         assert put.status_code == 200
-        assert put.json()["notifications"]["email"] == {"needs_you": True, "failed": False, "outage": True,
-                                                         "backup": True, "done": True}
+        assert put.json()["notifications"]["email"].items() >= {"needs_you": True, "failed": False, "outage": True,
+                                                                "backup": True, "done": True}.items()
         # persisted, and a partial update leaves the rest alone
         client.put("/v1/settings", headers=H, json={"notifications": {"outage": False}})
-        assert notify.get_prefs(store) == {"needs_you": True, "failed": False, "outage": False, "backup": True,
-                                           "done": True}
+        assert notify.get_prefs(store).items() >= {"needs_you": True, "failed": False, "outage": False, "backup": True,
+                                                   "done": True}.items()
         assert client.put("/v1/settings", headers=H, json={"notifications": {"bogus": True}}).status_code == 422
         assert client.put("/v1/settings", json={"notifications": {"done": False}}).status_code in (401, 403)
 
@@ -465,7 +490,7 @@ def test_overdue_is_logged_by_the_detector_once_and_stays_after_it_is_done(setti
         _assignment(store, bot, "late", due_at="2020-01-01T00:00:00+00:00", updated_at="2026-11-20T10:00:00+00:00")
         assert notify.record_needs_you(store) == 1 and notify.record_needs_you(store) == 0
         _sql(store, "UPDATE assignments SET status='done' WHERE id='late'")
-        assert [r["kind"] for r in _rows(store)] == ["assignment_overdue"]
+        assert [r["kind"] for r in _rows(store) if r["cls"] != "done"] == ["assignment_overdue"]
 
 
 def test_repeated_drops_and_budget_holds_each_log_their_own_incident(settings):
@@ -483,7 +508,7 @@ def test_repeated_drops_and_budget_holds_each_log_their_own_incident(settings):
             _sql(store, "UPDATE jobs SET status='queued', failure_kind='budget' WHERE id=?", str(job.id))  # a rewrite: not new
             _sql(store, "UPDATE jobs SET status='running', failure_kind=NULL WHERE id=?", str(job.id))
             time.sleep(0.01)
-        kinds = [r["kind"] for r in _rows(store)]
+        kinds = [r["kind"] for r in _rows(store) if r["cls"] != "done"]
     assert kinds.count("assignment_dropped_by_bot") == 3 and kinds.count("budget_held") == 3
 
 
@@ -494,7 +519,7 @@ def test_an_assignment_that_goes_overdue_and_closes_between_polls_is_still_logge
         _assignment(store, bot, "late", status="active", due_at="2020-01-01T00:00:00+00:00")
         _assignment(store, bot, "ontime", status="active", due_at="2999-01-01T00:00:00+00:00")
         _sql(store, "UPDATE assignments SET status='done' WHERE id IN ('late','ontime')")
-        assert [r["kind"] for r in _rows(store)] == ["assignment_overdue"]
+        assert [r["kind"] for r in _rows(store) if r["cls"] != "done"] == ["assignment_overdue"]
         assert notify.record_needs_you(store) == 0
         # the same assignment overdue again after a new due time is a new episode
         _assignment(store, bot, "again", status="active", due_at="2020-01-01T00:00:00+00:00")

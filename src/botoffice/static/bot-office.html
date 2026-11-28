@@ -619,13 +619,21 @@ dialog textarea { min-height: 90px; resize: vertical; }
     </section>
     <section class="settings-section" id="set-notify" aria-labelledby="set-notify-title">
       <h3 id="set-notify-title">Email notifications</h3>
-      <p class="muted">Bot Office can email you through its external watchdog (set up on the server; see the README). The mail carries only counts, bot names, job ids and a short reason, never message text. One mail per kind, and a digest when several arrive together. <span id="notify-configured" class="muted" role="status"></span></p>
-      <label class="check"><input id="notify-needs_you" type="checkbox"> A new item needs you</label>
-      <label class="check"><input id="notify-failed" type="checkbox"> A bot's turn failed</label>
-      <label class="check"><input id="notify-outage" type="checkbox"> The server or controller is down or not answering</label>
+      <p class="muted">Bot Office emails you through its external watchdog (set up on the server; see the README): one daily digest, plus an immediate email only for urgent problems (the server or controller down, the backup failing, a provider failing sign-in for several bots at once, a bot repeatedly trying to read protected files). The mail carries only counts, bot labels, job ids and short reason codes, never message text or bot names. <span id="notify-configured" class="muted" role="status"></span></p>
+      <label class="check"><input id="notify-digest" type="checkbox"> Send a daily digest (nothing to report: no mail)</label>
+      <label class="inline">Digest at <input id="notify-digest_hour" type="number" min="0" max="23" aria-label="Digest hour"> :00 in time zone <input id="notify-timezone" maxlength="64" aria-label="Digest time zone" placeholder="America/New_York"></label>
+      <p class="muted">In the digest:</p>
+      <label class="check"><input id="notify-needs_you" type="checkbox"> Items that need you (questions, approvals, stalled or blocked tasks)</label>
+      <label class="check"><input id="notify-failed" type="checkbox"> Failed turns (each job once)</label>
+      <label class="check"><input id="notify-done" type="checkbox"> Finished turns (off by default)</label>
+      <p class="muted">Immediate emails:</p>
+      <label class="check"><input id="notify-outage" type="checkbox"> The server or controller is down or unhealthy</label>
       <label class="check"><input id="notify-backup" type="checkbox"> The nightly backup failed or is overdue</label>
-      <label class="check"><input id="notify-done" type="checkbox"> A summary of finished turns (off by default)</label>
-      <div class="tools-bar"><button id="notify-save" type="button" class="primary">Save</button><span id="notify-state" class="muted" role="status"></span></div>
+      <label class="check"><input id="notify-urgent" type="checkbox"> A provider failing for several bots at once, repeated protected-file attempts</label>
+      <p class="muted">Ask any bot in chat to change this for one task, for that bot, or for all bots ("email me right away when you need me on this task", "stop emailing me about this"). What you set that way:</p>
+      <ul id="notify-prefs" class="plain-list"></ul>
+      <details><summary>Mail labels and recent sends</summary><p class="muted">The mail names bots by label:</p><ul id="notify-labels" class="plain-list"></ul><p class="muted">Recently handed to the watchdog for mailing:</p><ul id="notify-sends" class="plain-list"></ul></details>
+      <div class="tools-bar"><button id="notify-save" type="button" class="primary">Save</button><button id="notify-digest-now" type="button">Send digest now</button><span id="notify-state" class="muted" role="status"></span></div>
     </section>
     <section class="settings-section" id="set-approvals" aria-labelledby="set-approvals-title">
       <h3 id="set-approvals-title">Approvals</h3>
@@ -4799,11 +4807,33 @@ function showLayer(prefix, data) {
   $(prefix + "-state").textContent = data.customized ? "Customized" : "Default";
   $(prefix + "-reset").disabled = !data.customized;
 }
-const NOTIFY_KEYS = ["needs_you", "failed", "outage", "backup", "done"];
+const NOTIFY_KEYS = ["needs_you", "failed", "outage", "backup", "done", "digest", "urgent"];
 function showNotify(data) {
-  const note = data.notifications || {email: {}, configured: false};
-  for (const key of NOTIFY_KEYS) $("notify-" + key).checked = !!note.email[key];
+  const note = data.notifications || data;
+  const email = note.email || {};
+  for (const key of NOTIFY_KEYS) $("notify-" + key).checked = !!email[key];
+  $("notify-digest_hour").value = email.digest_hour ?? 8;
+  $("notify-timezone").value = email.timezone || "";
   $("notify-configured").textContent = note.configured ? "" : "The watchdog is not configured on this server, so no mail is sent yet.";
+  const list = $("notify-prefs");
+  list.replaceChildren();
+  for (const pref of note.preferences || []) {
+    const li = document.createElement("li");
+    li.textContent = `#${pref.id} ${pref.summary} `;
+    const remove = document.createElement("button");
+    remove.type = "button"; remove.className = "ghost"; remove.textContent = "Remove";
+    remove.onclick = async () => {
+      try { showNotify(await api(`/v1/notifications/prefs/${pref.id}`, {method: "DELETE"})); $("notify-state").textContent = "Removed."; }
+      catch (e) { $("notify-state").textContent = e.message; }
+    };
+    li.append(remove);
+    list.append(li);
+  }
+  if (!list.children.length) { const li = document.createElement("li"); li.className = "muted"; li.textContent = "None: the defaults above apply."; list.append(li); }
+  $("notify-labels").replaceChildren(...Object.entries(note.labels || {}).map(([label, name]) => {
+    const li = document.createElement("li"); li.textContent = `${label} = ${name}`; return li; }));
+  $("notify-sends").replaceChildren(...(note.sends || []).map((send) => {
+    const li = document.createElement("li"); li.textContent = `${send.at} ${send.kind} (${send.lines} line${send.lines === 1 ? "" : "s"})`; return li; }));
 }
 function showBehavior(data) {
   const auto = data.auto_continue;
@@ -4924,9 +4954,18 @@ $("behavior-save").onclick = async () => {
 };
 $("notify-save").onclick = async () => {
   const notifications = Object.fromEntries(NOTIFY_KEYS.map((key) => [key, $("notify-" + key).checked]));
+  notifications.digest_hour = Number($("notify-digest_hour").value);
+  if ($("notify-timezone").value.trim()) notifications.timezone = $("notify-timezone").value.trim();
   try {
     showNotify(await api("/v1/settings", {method: "PUT", body: JSON.stringify({notifications})}));
     $("notify-state").textContent = "Saved.";
+  } catch (e) { $("notify-state").textContent = e.message; }
+};
+$("notify-digest-now").onclick = async () => {
+  try {
+    const sent = await api("/v1/notifications/digest", {method: "POST"});
+    $("notify-state").textContent = sent.queued ? `Digest queued (${sent.lines} lines); it goes out within a few minutes.` : "Nothing to report, so no digest was sent.";
+    showNotify(await api("/v1/notifications"));
   } catch (e) { $("notify-state").textContent = e.message; }
 };
 $("approvals-save").onclick = () => {
