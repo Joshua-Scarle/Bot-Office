@@ -188,12 +188,12 @@ def build_batch(store: JobStore, stamp=None, limit: int | None = None) -> tuple[
     prefs = get_prefs(store)
     cursor = _cursor(store)
     with closing(store._connect()) as db:
-        unrouted = db.execute("SELECT MIN(seq) FROM notify_events WHERE route IS NULL AND seq>?", (cursor,)).fetchone()[0]
         top = limit if limit is not None else 1 << 62
-        if unrouted is not None:
-            top = min(top, unrouted - 1)
+        # one statement, one snapshot: the batch ends before the first row not routed yet, so a row a trigger
+        # inserts meanwhile can never be covered (acknowledged) without being decided
         rows = db.execute("SELECT seq, key, cls, bot_id, ref, kind, route, route_note FROM notify_events WHERE seq>? AND seq<=? "
-                          "ORDER BY seq LIMIT ?", (cursor, top, BATCH + 1)).fetchall()
+                          "AND seq < COALESCE((SELECT MIN(seq) FROM notify_events WHERE route IS NULL AND seq>?), ?) "
+                          "ORDER BY seq LIMIT ?", (cursor, top, cursor, 1 << 62, BATCH + 1)).fetchall()
     more = len(rows) > BATCH
     rows = rows[:BATCH]
     if more:

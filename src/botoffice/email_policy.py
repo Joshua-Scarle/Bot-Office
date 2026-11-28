@@ -202,7 +202,8 @@ def owner_messages(db: sqlite3.Connection, job) -> list[str]:
     return [_unquoted(row[0]) for row in rows if not row[0].lstrip().startswith(ANSWER_PREFIX)]
 
 
-_QUOTED = re.compile(r"```.*?```|`[^`\n]*`|\"[^\"]*\"|\u201c[^\u201d]*\u201d|^\s*>.*$", re.DOTALL | re.MULTILINE)
+_QUOTED = re.compile(r"```.*?```|`[^`\n]*`|\"[^\"]*\"|\u201c[^\u201d]*\u201d|\u2018[^\u2019\n]*\u2019|^\s*>.*$|"
+                     r"(?:(?<=^)|(?<=[\s:(\[]))'[^'\n]{3,}'(?=$|[\s.,;:!?)\]])", re.DOTALL | re.MULTILINE)
 
 
 def _unquoted(text: str) -> str:
