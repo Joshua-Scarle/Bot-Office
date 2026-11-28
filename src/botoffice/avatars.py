@@ -52,7 +52,10 @@ CHAR_SHAPES = ("square", "circle", "blob", "hexagon", "cloud", "pill", "star", "
 # hash that landed on it now lands on the droplet and every other derived shape is unchanged). A stored
 # "char|ghost|<color>" still means something: it is read as the droplet, by the server and by the page.
 CHAR_SHAPE_ALIASES = {"ghost": "droplet"}
-CHAR_COLORS = ("blue", "violet", "pink", "red", "orange", "yellow", "green", "teal", "cyan", "slate")
+# DERIVED_COLORS is the list a bot id hashes into: it never changes, so an id keeps the character it always had.
+# 0.12.51 added "white" as a color the owner can pick (not one a hash gives); its chat bubbles are grey.
+DERIVED_COLORS = ("blue", "violet", "pink", "red", "orange", "yellow", "green", "teal", "cyan", "slate")
+CHAR_COLORS = DERIVED_COLORS + ("white",)
 CHAR_EXPRESSIONS = ("idle", "working", "waiting", "done", "error", "sleeping")
 
 
@@ -102,7 +105,7 @@ def derived_character(key) -> str:
     the 0.12.12 migration replaces a generated pattern (the same id always gives the same character)."""
     digest = hashlib.sha256(("botoffice-char:" + str(key)).encode()).digest()
     shape = CHAR_SHAPES[int.from_bytes(digest[:4], "big") % len(CHAR_SHAPES)]
-    color = CHAR_COLORS[int.from_bytes(digest[4:8], "big") % len(CHAR_COLORS)]
+    color = DERIVED_COLORS[int.from_bytes(digest[4:8], "big") % len(DERIVED_COLORS)]
     return f"{CHAR_PREFIX}{shape}|{color}"
 
 

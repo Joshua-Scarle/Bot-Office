@@ -143,6 +143,14 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 0.12.51
+
+**Your messages are shown in the bot's color.**
+
+- **In a bot's chat, your bubbles take that bot's character color** (the color picked under Bot settings > Character). A white or near-white bot (any color about as light as a pale pastel, not only pure white), a bot with an emoji or an uploaded picture instead of a character, and any view with no single bot addressed get a neutral grey.
+- **Always readable.** The text in your bubbles is black or white, whichever contrasts more with that bubble (WCAG AA, at least 4.5:1, holds for every color). A message that is still sending, or an archived one, keeps its full color (archived ones get a dashed outline) instead of fading, so the contrast holds there too.
+- **White is a new character color** you can pick. Bots that got their character automatically keep exactly the one they had: white is never assigned by chance.
+
 ## What changed in 0.12.50
 
 **Email: one daily digest, immediate mail only for urgent problems, and email preferences you set by talking to a bot.**
