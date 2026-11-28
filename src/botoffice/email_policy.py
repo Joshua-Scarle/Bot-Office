@@ -716,9 +716,9 @@ def digest_lines(store: JobStore, settings: dict, since: datetime, stamp: dateti
             add(item.get("bot_id"), noun, _ref(item), key)
         if after_seq is not None and upto_seq is not None:
             # by sequence: an event logged while this digest is built is in the next one, never in neither
+            # (no age cap: after a long stop the first digest sums up all of it, grouped and capped in lines)
             window = db.execute("SELECT key, cls, bot_id, ref, route, route_note FROM notify_events WHERE seq>? AND seq<=? "
-                                "AND created_at>=? AND key NOT LIKE 'dg:%' AND key NOT LIKE 'sys:%'",
-                                (after_seq, upto_seq, _iso(stamp - DIGEST_MAX_AGE))).fetchall()
+                                "AND key NOT LIKE 'dg:%' AND key NOT LIKE 'sys:%'", (after_seq, upto_seq)).fetchall()
         else:
             window = db.execute("SELECT key, cls, bot_id, ref, route, route_note FROM notify_events WHERE created_at>=? AND created_at<=? "
                                 "AND key NOT LIKE 'dg:%' AND key NOT LIKE 'sys:%'",
