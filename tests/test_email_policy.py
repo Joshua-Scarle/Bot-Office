@@ -657,3 +657,21 @@ def test_immediate_preference_mails_of_failures_and_finished_work_share_one_mail
         events = _pushed(store)
         assert {e["cls"] for e in events} == {"needs_you"}
         assert sorted(e["kind"] for e in events) == ["turn_done", "turn_failed_timeout"]
+
+
+def test_repeated_condition_reports_are_deduplicated_for_six_hours(settings):
+    with Desk(settings) as desk:
+        store, client = desk.store, desk.client
+        bot = desk.bot("Ada")
+        job, headers = _owner_turn(desk, bot, "email me when the queue backs up")
+        pref = client.post("/v1/agent/notifications", headers=headers, json={
+            "scope": "task", "event": "condition", "delivery": "immediate", "condition": "the queue backs up",
+            "owner_words": "email me when the queue backs up"}).json()["set"]
+        assert client.post("/v1/agent/notifications/condition", headers=headers, json={"pref_id": pref["id"]}).json()["status"] == "queued"
+        notify.prepare(store, NY_7AM)
+        with closing(store._connect()) as db:  # reported again two hours later (past the hourly limit)
+            db.execute("UPDATE notify_events SET created_at='2026-11-28T00:00:00Z' WHERE key LIKE 'c:%'")
+        assert client.post("/v1/agent/notifications/condition", headers=headers, json={"pref_id": pref["id"]}).json()["status"] == "queued"
+        notify.prepare(store, NY_7AM)
+        routes = sorted(route for key, (route, _) in _routes(store).items() if key.startswith("c:"))
+        assert routes == ["digest", "push"]

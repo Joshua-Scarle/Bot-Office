@@ -408,7 +408,7 @@ def condition_met(store: JobStore, job, pref_id: object) -> dict:
                 (f"c:{pref_id}:{job.bot_id}:%", _iso(stamp - timedelta(hours=1)))).fetchone()
             if not recent:
                 db.execute("INSERT OR IGNORE INTO notify_events (key, cls, bot_id, ref, kind, created_at) VALUES (?,?,?,?,?,?)",
-                           (f"c:{pref_id}:{job.bot_id}:{_iso(stamp)}", "needs_you", str(job.bot_id), str(job.id),
+                           (f"c:{pref_id}:{job.bot_id}:{stamp.isoformat()}", "needs_you", str(job.bot_id), str(job.id),
                             "owner_condition_met", _iso(stamp)))
             db.execute("COMMIT")
         except BaseException:
@@ -448,6 +448,8 @@ def event_task(db: sqlite3.Connection, key: str, ref: str | None) -> str | None:
 def item_base(key: str) -> str:
     """What makes two events the same item for de-duplication: a job, question, approval or assignment."""
     parts = key.split(":")
+    if parts[0] == "c":  # a condition report: the same preference and bot, whenever reported
+        return ":".join(parts[:3])
     return ":".join(parts[:2]) if parts[0] in ("j", "d", "u", "q", "p", "a") else key
 
 
@@ -785,6 +787,9 @@ def build_digest(store: JobStore, settings: dict, stamp: datetime | None = None,
 def _build_digest(store: JobStore, settings: dict, stamp: datetime, force: bool) -> int:
     if not force and not digest_due(store, settings, stamp):
         return 0
+    from . import notify  # late: notify imports this module
+
+    notify.record_needs_you(store)  # time-driven items (overdue) are logged first, so they are routed like the rest
     route_all(store, settings, stamp)  # nothing still undecided may fall behind the window it moves past
     last = _last_digest(store)
     try:
