@@ -143,6 +143,12 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 0.12.67
+
+**GitHub repository deletion, archival and transfer are blocked without an approval card.**
+
+- **Hard deny across routes.** The policy catches repository delete, archive and transfer through `gh`, GitHub API requests, GraphQL mutations and connector operations, including request bodies and inline interpreter commands. Read-only queries and repository sub-resource operations retain their existing decisions.
+
 ## What changed in 0.12.66
 
 **Bots can create bots from the CLI.**

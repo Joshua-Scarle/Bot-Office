@@ -6,7 +6,9 @@ blocked". Bots keep full CLI access; this module judges what they do, by the com
 (never the prose around them: here-document bodies written to files, echo/printf text, grep
 patterns, commit messages, report text and bot-to-bot messages are data).
 
-Order in rules.Rules.evaluate (strictest first): the secrets tripwire (never) > never rules > the git
+0.12.67: GitHub repository deletion, archival and transfer are never allowed and never raise a card.
+
+Order in rules.Rules.evaluate (strictest first): the secrets tripwire (never) > repo deletion (never) > never rules > the git
 guard (git_guard.py: default-branch pushes, merges, force-push, deletes outside the bot's scope, repo
 settings, and since 0.12.45 any push to a public or unverified GitHub repo) > the send class (email,
 texts, DMs) > THIS POLICY (``judge``) > the owner's own ask rules > the sudo auto-review > allow rules
@@ -43,7 +45,7 @@ from dataclasses import dataclass, field
 
 from . import git_guard
 
-VERSION = "0.12.49"
+VERSION = "0.12.67"
 
 # key -> (label, what it covers); every key is also the card's preset
 ASK_CLASSES: dict[str, tuple[str, str]] = {

@@ -467,4 +467,4 @@ def test_0_12_48_behaviour_is_unchanged(office):
 
 
 def test_policy_version():
-    assert policy.VERSION == "0.12.49" and policy.describe()["version"] == "0.12.49"
+    assert policy.VERSION == "0.12.67" and policy.describe()["version"] == "0.12.67"

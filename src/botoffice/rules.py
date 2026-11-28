@@ -871,6 +871,10 @@ class Rules:
         marker = secret_hit(action, bot_id, self.extra_secrets)
         if marker:
             return "never", "secrets", f"protected path ({marker})"
+        from . import repo_delete
+        reason = repo_delete.detect(action.tool, action.command, action.data, self.scope(job, action))
+        if reason:
+            return "never", "repo-delete", reason
         stripped = memory_note_command(action)
         if stripped is not None:
             # 0.12.39: a note written to the bot's own memory is data; judge only the command that writes it
