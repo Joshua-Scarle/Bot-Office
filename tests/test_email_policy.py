@@ -587,3 +587,49 @@ def test_stop_emailing_me_about_this_removes_this_tasks_preference(settings):
         _question(store, bot, "q-after", assignment_id=a1)
         notify.prepare(store, NY_7AM)
         assert _routes(store)["q:q-after:open"][0] == "digest"
+
+
+def test_words_about_this_task_cannot_widen_to_the_bot_or_all_bots(settings):
+    with Desk(settings) as desk:
+        store, client = desk.store, desk.client
+        bot = desk.bot("Ada")
+        a1, a2 = str(uuid4()), str(uuid4())
+        _assignment(store, bot, a1, "Alpha")
+        _assignment(store, bot, a2, "Beta")
+        job, headers = _owner_turn(desk, bot, "Stop emailing me about all failures on this task.", a1)
+        words = "Stop emailing me about all failures on this task"
+        for scope in ("bot", "all"):
+            assert client.post("/v1/agent/notifications", headers=headers, json={
+                "scope": scope, "event": "failed", "delivery": "off", "owner_words": words}).status_code == 403
+        assert client.post("/v1/agent/notifications", headers=headers, json={
+            "scope": "task", "event": "failed", "delivery": "off", "owner_words": words}).status_code == 200
+        # another task's preference cannot be removed by words about this one
+        with closing(store._connect()) as db:
+            cur = db.execute("INSERT INTO notify_prefs (scope, bot_id, task_key, task_label, event, delivery, owner_words, "
+                             "set_by, created_at) VALUES ('task',?,?,'the task \"Beta\"','failed','immediate','x','bot',?)",
+                             (str(bot.id), f"assignment:{a2}", "2026-11-28T00:00:00Z"))
+        other = {"id": cur.lastrowid}
+        assert client.post("/v1/agent/notifications/remove", headers=headers, json={
+            "ids": [other["id"]], "owner_words": words}).status_code == 403
+
+
+def test_an_event_logged_while_the_digest_is_built_goes_in_the_next_one(settings, monkeypatch):
+    with Desk(settings) as desk:
+        store = desk.store
+        bot = desk.bot("Ada")
+        prefs = notify.get_prefs(store)
+        _question(store, bot, "q1")
+        real = email_policy.digest_lines
+
+        def racing(*args, **kwargs):
+            out = real(*args, **kwargs)
+            _failed(store, bot)  # logged after routing, before the digest moves on: not routed yet
+            return out
+        monkeypatch.setattr(email_policy, "digest_lines", racing)
+        assert email_policy.build_digest(store, prefs, NY_9AM, force=True) >= 1
+        monkeypatch.setattr(email_policy, "digest_lines", real)
+        notify.prepare(store, NY_9AM)
+        nxt = NY_9AM + timedelta(days=1)
+        assert email_policy.build_digest(store, prefs, nxt) >= 1
+        kinds = [row["kind"] for row in _sql(store, "SELECT kind, key FROM notify_events WHERE key LIKE 'dg:%'")]
+        assert "one_failed_turn" in kinds

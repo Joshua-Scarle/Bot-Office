@@ -87,7 +87,9 @@ _ANY_WORDS = re.compile(r"everything|anything|\ball (?:the )?(?:e-?)?mails?\b|\b
                         r"\ball (?:of )?(?:these|those|them|it)\b|\bentirely|altogether", re.IGNORECASE)
 _BOT_WORDS = re.compile(r"from now on|\balways\b|whenever|any ?time|every time|in general|in (?:the )?future|"
                         r"going forward|from here on|for good|any task|all (?:of )?your|\banything\b|everything", re.IGNORECASE)
-_ALL_WORDS = re.compile(r"\ball\b|\bevery\b|\beveryone\b|\bany bot|\beach bot|\bwhole team", re.IGNORECASE)
+_ALL_WORDS = re.compile(r"\ball (?:the |of the |my |your )?(?:bots|agents)\b|\bevery (?:bot|agent)\b|\beveryone\b|"
+                        r"\ball of you\b|\bany bot|\beach bot|\bwhole (?:team|office)", re.IGNORECASE)
+_TASK_WORDS = re.compile(r"\bthis (?:task|job|assignment|one|work|project)\b|\b(?:on|for|about) this\b|\bhere\b", re.IGNORECASE)
 _EVENT_WORDS = {
     "needs_you": re.compile(r"\bneed|question|approv|\bask|stuck|block|stall|waiting|input|decision|\bhelp", re.IGNORECASE),
     "done": re.compile(r"\bdone\b|finish|complet|\bready\b|wrap|\bend", re.IGNORECASE),
@@ -220,13 +222,28 @@ def owner_words_ok(db: sqlite3.Connection, job, words: object, *, scope: str | N
         missing.append("a request to be emailed (these words ask for less, not more)")
     if delivery == "digest" and not _DIGEST_WORDS.search(quoted):
         missing.append("the digest")
+    if delivery == "immediate" and _DIGEST_WORDS.search(quoted):
+        missing.append("mail right away (these words ask for the digest)")
     if scope == "all" and not _ALL_WORDS.search(quoted):
         missing.append("all bots")
     if scope == "bot" and not stopping and not _BOT_WORDS.search(quoted):
         missing.append("that it is from now on (not just this task)")
+    if scope in ("bot", "all") and _TASK_WORDS.search(quoted) and not _ALL_WORDS.search(quoted) \
+            and not (scope == "bot" and _BOT_WORDS.search(quoted)):
+        missing.append("more than this task (these words are about this task only)")
     targets = removing if removing is not None else [{"event": event, "scope": scope, "task_key": None}]
+    titles = " ".join(messages)
     for target in targets:
         kind = target["event"]
+        if removing is not None and target["scope"] == "task" and target.get("task_key") != current:
+            label = (target.get("task_label") or "").removeprefix("the task ").strip('"')
+            if not label or _norm(label) not in titles:
+                missing.append("which task (its title), for another task's preference")
+                break
+        if removing is not None and target["scope"] in ("bot", "all") and _TASK_WORDS.search(quoted) \
+                and not _ANY_WORDS.search(quoted) and not _ALL_WORDS.search(quoted) and not _BOT_WORDS.search(quoted):
+            missing.append("more than this task (these words are about this task only)")
+            break
         # removing this turn's own task preference ("stop emailing me about this") needs no event words
         own_task = removing is not None and target["scope"] == "task" and target.get("task_key") == current
         if kind in _EVENT_WORDS and not _EVENT_WORDS[kind].search(quoted) and not own_task \
@@ -634,7 +651,8 @@ def _ref(item: dict) -> str | None:
     return None
 
 
-def digest_lines(store: JobStore, settings: dict, since: datetime, stamp: datetime | None = None) -> list[dict]:
+def digest_lines(store: JobStore, settings: dict, since: datetime, stamp: datetime | None = None,
+                 after_seq: int | None = None, upto_seq: int | None = None) -> list[dict]:
     """The digest as lines {bot_id, kind, ref, count}: open Needs-you items now (minus those a preference
     turned off), turns that failed since *since* (once per job), finished turns if the owner wants them, and
     how many items since *since* were resolved before the digest (a count). Empty: nothing to report."""
@@ -672,9 +690,15 @@ def digest_lines(store: JobStore, settings: dict, since: datetime, stamp: dateti
             if noun is FAILED_NOUN and item.get("job_id"):
                 seen_jobs.add(item["job_id"])
             add(item.get("bot_id"), noun, _ref(item), item["id"])
-        window = db.execute("SELECT key, cls, bot_id, ref, route FROM notify_events WHERE created_at>=? AND created_at<=? "
-                            "AND key NOT LIKE 'dg:%' AND key NOT LIKE 'sys:%'",
-                            (_iso(since), _iso(stamp))).fetchall()
+        if after_seq is not None and upto_seq is not None:
+            # by sequence: an event logged while this digest is built is in the next one, never in neither
+            window = db.execute("SELECT key, cls, bot_id, ref, route FROM notify_events WHERE seq>? AND seq<=? "
+                                "AND created_at>=? AND key NOT LIKE 'dg:%' AND key NOT LIKE 'sys:%'",
+                                (after_seq, upto_seq, _iso(stamp - DIGEST_MAX_AGE))).fetchall()
+        else:
+            window = db.execute("SELECT key, cls, bot_id, ref, route FROM notify_events WHERE created_at>=? AND created_at<=? "
+                                "AND key NOT LIKE 'dg:%' AND key NOT LIKE 'sys:%'",
+                                (_iso(since), _iso(stamp))).fetchall()
         resolved: dict[str, set[str]] = {}
         for row in window:
             # what was routed to the digest; mailed at once (push) or off it is not repeated here
@@ -765,7 +789,11 @@ def _build_digest(store: JobStore, settings: dict, stamp: datetime, force: bool)
     except (TypeError, ValueError):
         since = stamp - timedelta(days=1)
     since = max(since, stamp - DIGEST_MAX_AGE)
-    lines = digest_lines(store, settings, since, stamp)
+    with closing(store._connect()) as db:
+        top = db.execute("SELECT COALESCE(MIN(seq) - 1, (SELECT COALESCE(MAX(seq), 0) FROM notify_events)) "
+                         "FROM notify_events WHERE route IS NULL").fetchone()[0]
+    after = last.get("seq") if isinstance(last.get("seq"), int) and not isinstance(last.get("seq"), bool) else None
+    lines = digest_lines(store, settings, since, stamp, after, top if after is not None else None)
     day = stamp.astimezone(local_tz(settings)).date().isoformat()
     with closing(store._connect()) as db:
         db.execute("BEGIN IMMEDIATE")
@@ -780,7 +808,7 @@ def _build_digest(store: JobStore, settings: dict, stamp: datetime, force: bool)
                            (_iso(stamp), "digest", len(lines), json.dumps(
                                {"items": sum(line["count"] for line in lines), "forced": force, "day": day})))
             db.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                       (DIGEST_KEY, json.dumps({"day": day, "at": stamp.isoformat(), "lines": len(lines)})))
+                       (DIGEST_KEY, json.dumps({"day": day, "at": stamp.isoformat(), "lines": len(lines), "seq": top})))
             db.execute("COMMIT")
         except BaseException:
             db.execute("ROLLBACK")
@@ -803,8 +831,9 @@ def start_digest_clock(db: sqlite3.Connection) -> None:
     hour = stored.get("digest_hour") if isinstance(stored.get("digest_hour"), int) else 8
     # past today's digest hour: the first digest is tomorrow's; before it: today's still goes out
     day = local.date() if local.hour >= hour else local.date() - timedelta(days=1)
+    top = db.execute("SELECT COALESCE(MAX(seq), 0) FROM notify_events").fetchone()[0]
     db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", (DIGEST_KEY, json.dumps(
-        {"day": day.isoformat(), "at": stamp.isoformat(), "lines": 0, "baseline": True})))
+        {"day": day.isoformat(), "at": stamp.isoformat(), "lines": 0, "baseline": True, "seq": top})))
 
 
 def log_pushed(store: JobStore, rows: list[sqlite3.Row], stamp: datetime | None = None) -> None:
