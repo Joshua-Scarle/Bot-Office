@@ -708,3 +708,13 @@ def test_an_unacknowledged_backlog_at_upgrade_still_reaches_the_digest(settings)
         assert email_policy.build_digest(store, notify.get_prefs(store), NY_9AM + timedelta(days=1)) >= 1
         kinds = [row["kind"] for row in _sql(store, "SELECT kind FROM notify_events WHERE key LIKE 'dg:%'")]
         assert "one_failed_turn" in kinds
+
+
+def test_a_negated_stop_request_cannot_turn_mail_off(settings):
+    with Desk(settings) as desk:
+        store, client = desk.store, desk.client
+        bot = desk.bot("Ada")
+        job, headers = _owner_turn(desk, bot, "Please don't stop emailing me when jobs fail.")
+        assert client.post("/v1/agent/notifications", headers=headers, json={
+            "scope": "task", "event": "failed", "delivery": "off",
+            "owner_words": "stop emailing me when jobs fail"}).status_code == 403

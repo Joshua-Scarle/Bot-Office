@@ -219,9 +219,9 @@ def owner_words_ok(db: sqlite3.Connection, job, words: object, *, scope: str | N
         raise PrefError(403, "owner_words must be the owner's words asking about email or notifications")
     messages = [_norm(text) for text in owner_messages(db, job)]
     sources = [text for text in messages if quoted in text]  # the owner's messages that hold these words
-    stopping_asked = removing is not None or delivery == "off"
-    if sources and not stopping_asked:
-        # "don't email me when it fails": a negation just before the quote, in the same clause, turns it around
+    if sources:
+        # "don't email me when it fails", "please don't stop emailing me": a negation just before the quote, in
+        # the same clause, turns it around (for a request to stop as much as for one to be emailed)
         sources = [text for text in sources if any(not _OFF_WORDS.search(_CLAUSE.split(text[:at])[-1])
                                                    for at in _positions(text, quoted))]
         if not sources:
@@ -691,11 +691,14 @@ def digest_lines(store: JobStore, settings: dict, since: datetime, stamp: dateti
     with closing(store._connect()) as db:
         prefs = db.execute("SELECT * FROM notify_prefs WHERE removed_at IS NULL").fetchall()
         seen_jobs: set[str] = set()
-        routed = {row["key"]: row["route"] for row in db.execute(
-            "SELECT key, route FROM notify_events WHERE created_at>=?", (_iso(stamp - timedelta(days=14)),))}
+        routed = {row["key"]: (row["route"], row["seq"]) for row in db.execute(
+            "SELECT key, route, seq FROM notify_events WHERE created_at>=?", (_iso(stamp - timedelta(days=14)),))}
         for item in items:
-            if item["id"] in routed and routed[item["id"]] in (None, "push", "off"):
-                continue  # mailed at once already, turned off when it happened, or not decided yet (next pass)
+            route, seq = routed.get(item["id"], ("", 0))
+            if route is None or route == "off":
+                continue  # not decided yet (the next digest has it), or turned off when it happened
+            if route in ("push", "sent") and (after_seq is None or seq > after_seq):
+                continue  # already mailed since the last digest; still open by the next one, it is listed then
             noun = NOUNS.get((item["kind"], item["state"]))
             if item["kind"] == "job" or item["kind"] == "unattended":
                 noun = FAILED_NOUN
@@ -725,6 +728,8 @@ def digest_lines(store: JobStore, settings: dict, since: datetime, stamp: dateti
             # what was routed to the digest; mailed at once (push) or off it is not repeated here
             if row["route"] != "digest":
                 continue
+            if (row["route_note"] or "").endswith(":duplicate"):
+                continue  # the same item, already mailed at once
             if row["cls"] == "failed" and row["ref"] and row["ref"] not in seen_jobs:
                 seen_jobs.add(row["ref"])
                 add(row["bot_id"], FAILED_NOUN, row["ref"], f"job:{row['ref']}")
