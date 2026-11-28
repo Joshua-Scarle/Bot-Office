@@ -257,6 +257,11 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .msg .foot.cut button { margin-left: 8px; }
 .pill.notverified { color: #1a1300; background: var(--warn); border-color: var(--warn); font-weight: 600; }
 .msg.archived { opacity: .5; }
+/* 0.12.51: an archived owner message is not faded (a translucent colored bubble would lose its contrast): it turns
+   into an outline in the bot's color with the page's own text color, and only its "who" line fades */
+.msg.user.archived { opacity: 1; }
+.msg.user.archived .who { opacity: .5; }
+.msg.user.archived .body { background: transparent; color: var(--muted); border: 1px dashed var(--owner-bubble, #4b5563); }
 .msg.archived .who::after { content: " · archived"; }
 .edit-box { display: grid; gap: 6px; width: min(640px, 80vw); }
 .edit-box textarea { min-height: 80px; resize: vertical; }

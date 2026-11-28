@@ -44,6 +44,10 @@ for (let v = 0; v < 0x1000000; v += 0x010307) {
   assert.ok(Math.max(contrastRatio(l, 1), contrastRatio(l, 0)) >= 4.5, v.toString(16));
 }
 assert.equal(hexLuminance("red"), null);
+// a near-white palette color (as another install might add) gives the grey bubble; a saturated light one keeps its color
+CHAR_COLORS.cream = "#fde68a"; CHAR_COLORS.mist = "#e5e7eb"; CHAR_COLORS.lemon = "#fef08a"; CHAR_COLORS.sun = "#facc15";
+for (const c of ["cream", "mist", "lemon"]) assert.equal(ownerBubbleColors(bot("char|star|" + c)).bg, OWNER_BUBBLE_GREY, c);
+assert.deepEqual(ownerBubbleColors(bot("char|star|sun")), {bg: "#facc15", ink: "#000000", grey: false});
 ''')
 
 
@@ -56,6 +60,9 @@ def test_owner_bubble_css_and_wiring():
     assert ".msg.user.sending { opacity" not in PAGE and ".msg.user.sending .who { opacity: .8; }" in PAGE
     # attachments are drawn beside the bubble (in the message, not in the colored body), so they keep the page's text color
     assert "showAttachment(wrap, bot.id, id)" in PAGE
+    # an archived owner message is an opaque outline, not a faded colored bubble
+    assert ".msg.user.archived { opacity: 1; }" in PAGE
+    assert re.search(r"\.msg\.user\.archived \.body \{[^}]*background: transparent;[^}]*color: var\(--muted\)", PAGE)
 
 
 def test_white_is_pickable_but_never_derived():
