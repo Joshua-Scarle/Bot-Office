@@ -3,10 +3,15 @@ no-bot views get a neutral grey; the text is black or white by WCAG contrast (no
 
 import re
 
+from fastapi.testclient import TestClient
+
 from botoffice import avatars
-from botoffice.api import CHAT_PAGE
+from botoffice.api import CHAT_PAGE, create_app
+from botoffice.providers.fake import FakeAdapter
 
 from test_characters import _node, _slice
+
+H = {"Authorization": "Bearer test-token"}
 
 PAGE = CHAT_PAGE.read_text()
 
@@ -62,7 +67,8 @@ def test_owner_bubble_css_and_wiring():
     assert "showAttachment(wrap, bot.id, id)" in PAGE
     # an archived owner message is an opaque outline, not a faded colored bubble
     assert ".msg.user.archived { opacity: 1; }" in PAGE
-    assert re.search(r"\.msg\.user\.archived \.body \{[^}]*background: transparent;[^}]*color: var\(--muted\)", PAGE)
+    archived = re.search(r"\.msg\.user\.archived \.body \{([^}]*)\}", PAGE).group(1)
+    assert "outline" in archived and "background" not in archived and "color:" not in archived and "opacity" not in archived
 
 
 def test_white_is_pickable_but_never_derived():
@@ -70,3 +76,23 @@ def test_white_is_pickable_but_never_derived():
     assert avatars.character_seed("pill", "white") == "char|pill|white"
     assert all(not avatars.derived_character(f"id-{i}").endswith("|white") for i in range(500))
     assert 'Object.keys(CHAR_COLORS).filter((c) => c !== "white")' in PAGE   # a new bot's random pick
+
+
+def test_existing_ids_keep_the_character_they_had():
+    # values from 0.12.50 (before white existed): adding a pickable color must not move any derived character
+    assert avatars.derived_character("a") == "char|blob|slate"
+    assert avatars.derived_character("bot-1") == "char|square|green"
+    assert avatars.derived_character("x") == "char|square|orange"
+    assert avatars.derived_character("50accb00-3575-4594-bf73-a5d10d021322") == "char|droplet|cyan"
+
+
+def test_a_white_character_saves_and_reads_back(settings):
+    with TestClient(create_app(settings, {"codex": FakeAdapter()})) as client:
+        bot = client.post("/v1/bots", headers=H, json={"name": "W"}).json()
+        r = client.put(f"/v1/bots/{bot['id']}/avatar/character", headers=H, json={"shape": "pill", "color": "white"})
+        assert r.status_code == 200, r.text
+        assert r.json()["avatar_seed"] == "char|pill|white"
+        got = next(b for b in client.get("/v1/bots", headers=H).json() if b["id"] == bot["id"])
+        assert got["avatar_seed"] == "char|pill|white"
+        bad = client.put(f"/v1/bots/{bot['id']}/avatar/character", headers=H, json={"shape": "pill", "color": "ivory"})
+        assert bad.status_code == 400
