@@ -184,8 +184,8 @@ def _norm(text: str) -> str:
 
 def owner_messages(db: sqlite3.Connection, job) -> list[str]:
     """The owner's own chat messages that belong to the running turn *job* (or the turn its resume chain
-    started from): role user, source chat, no sender (bridges, bots and Bot-Office post with a sender or
-    another source), not hidden or withdrawn."""
+    started from): role user, source chat or (the owner's Reply on a task) assignment, no sender (bridges,
+    bots and Bot-Office post with a sender or another source), not hidden or withdrawn."""
     ids = [str(job.id)]
     root = db.execute("SELECT origin_job_id FROM jobs WHERE id=?", (str(job.id),)).fetchone()
     seen = set(ids)
@@ -194,7 +194,9 @@ def owner_messages(db: sqlite3.Connection, job) -> list[str]:
         seen.add(root[0])
         root = db.execute("SELECT origin_job_id FROM jobs WHERE id=?", (root[0],)).fetchone()
     marks = ",".join("?" * len(ids))
-    rows = db.execute(f"SELECT text FROM messages WHERE bot_id=? AND role='user' AND source='chat' AND sender IS NULL "
+    # source chat: a chat post or steer; source assignment with no sender: the owner's Reply on a task
+    # (Bot-Office's own assignment turns carry the sender "Bot-Office", another bot's hand-over its name)
+    rows = db.execute(f"SELECT text FROM messages WHERE bot_id=? AND role='user' AND source IN ('chat','assignment') AND sender IS NULL "
                       f"AND COALESCE(hidden,0)=0 AND archived_at IS NULL AND (job_id IN ({marks}) OR steer_job_id IN ({marks})) "
                       f"AND created_at>=?", (str(job.bot_id), *ids, *ids, (now() - OWNER_WINDOW).isoformat())).fetchall()
     # an answer to a bot's question repeats the bot's own question text: not the owner's words; nor is what

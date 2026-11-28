@@ -785,3 +785,28 @@ def test_single_quoted_pasted_text_is_not_the_owners_request_but_apostrophes_are
             "scope": "task", "event": "failed", "delivery": "immediate", "owner_words": "email me when you fail"}).status_code == 403
         assert client.post("/v1/agent/notifications", headers=headers, json={
             "scope": "task", "event": "done", "delivery": "immediate", "owner_words": "email me when you're done"}).status_code == 200
+
+
+def test_the_owners_reply_on_a_task_counts_but_bot_office_task_turns_do_not(settings):
+    from botoffice.assignments import Assignments
+
+    with Desk(settings) as desk:
+        store, client = desk.store, desk.client
+        bot = desk.bot("Ada")
+        made = client.post(f"/v1/bots/{bot.id}/assignments", headers=MASTER, json={
+            "title": "Email me about it", "goal": "from now on email me when you need me"})
+        assert made.status_code == 201, made.text
+        aid = made.json()["id"]
+        Assignments(store).reply(aid, "Email me right away when you need me on this task.")
+        with closing(store._connect()) as db:
+            rows = db.execute("SELECT job_id, source, sender, text FROM messages WHERE bot_id=? ORDER BY id", (str(bot.id),)).fetchall()
+            reply_job = [r["job_id"] for r in rows if r["text"].startswith("Email me right away")][0]
+            db.execute("UPDATE jobs SET status='cancelled' WHERE bot_id=? AND id<>?", (str(bot.id), reply_job))
+            db.execute("UPDATE jobs SET status='running' WHERE id=?", (reply_job,))
+        job = store.get(reply_job)
+        headers = {"Authorization": "Bearer " + store.issue_agent_token(job)}
+        ok = client.post("/v1/agent/notifications", headers=headers, json={
+            "scope": "task", "event": "needs_you", "delivery": "immediate",
+            "owner_words": "Email me right away when you need me on this task"})
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["set"]["task_key"] == f"assignment:{aid}"
