@@ -638,6 +638,7 @@ dialog textarea { min-height: 90px; resize: vertical; }
       <label class="inline">Once a bot's context reaches <input id="compact-soft-pct" type="number" min="1" max="95" aria-label="Soft threshold, percent of the hard limit"> % of the hard limit</label>
       <label class="inline">Not again within <input id="compact-cooldown" type="number" min="0" max="1440" aria-label="Minutes between smart compactions of one bot"> minutes of a bot's last compaction</label>
       <label class="check"><input id="compact-bot-requests" type="checkbox"> Bots may ask for it (<code>desk compact</code>) when they finish a task</label>
+      <label class="check"><input id="compact-nudge" type="checkbox"> Past the threshold, ask the bot every turn to compact at its next break or say in one line why that would hurt its current work (saying nothing counts as compact)</label>
       <p class="muted">Only at a natural break: the turn finished and the bot has nothing else queued or running, no message waiting, no open question or approval and no task in progress. It runs as a short turn of its own with the keep/drop policy; the chat shows one line with the tokens before and after. Cursor, Antigravity and OpenCode compact on their own.</p>
       <div class="tools-bar"><button id="behavior-save" type="button" class="primary">Save</button><span id="behavior-state" class="muted" role="status"></span></div>
     </section>
@@ -4508,6 +4509,8 @@ async function showContextMeter(bot) {   // 0.12.54: per-bot context use (GET /v
   const last = data.last_compaction;
   if (last) parts.push(`last compacted ${new Date(last.at).toLocaleString()} (${last.trigger}${last.before != null && last.after != null ? ", " + compactTokens(last.before) + " → " + compactTokens(last.after) : ""})`);
   if (data.requested) parts.push("a compaction the bot asked for is pending");
+  const dec = data.decision;   // 0.12.56: the bot's latest answer to "compact or say why not"
+  if (dec) parts.push(`latest decision ${new Date(dec.at).toLocaleString()}: ${dec.decision === "defer" ? "deferred" : "compact"}${dec.by === "default" ? " (no answer, the default)" : ""}${dec.decision === "defer" && dec.reason ? " because " + dec.reason : ""} → ${dec.outcome}`);
   $("context-text").textContent = parts.join(" · ");
   const button = $("context-compact");
   button.hidden = false; button.disabled = false; button.textContent = "Compact now";
@@ -4980,6 +4983,7 @@ function showBehavior(data) {
     $("compact-soft-pct").value = compact.soft_pct;
     $("compact-cooldown").value = compact.cooldown_min;
     $("compact-bot-requests").checked = !!compact.bot_requests;
+    $("compact-nudge").checked = !!compact.nudge;
     $("compact-hard").textContent = `Claude and Codex bots compact their conversation by themselves at the hard limit: ${Number(compact.hard_tokens).toLocaleString()} tokens (BOT_OFFICE_COMPACT_TOKENS on the server), or 90% of a smaller model window.`;
   }
 }
@@ -5133,7 +5137,8 @@ $("behavior-save").onclick = async () => {
     evidence_min: Number($("auto-evidence-min").value), hold_hours: Number($("auto-hold-hours").value)};
   try {
     const compaction = {smart: $("compact-smart").checked, soft_pct: Number($("compact-soft-pct").value),
-      cooldown_min: Number($("compact-cooldown").value), bot_requests: $("compact-bot-requests").checked};
+      cooldown_min: Number($("compact-cooldown").value), bot_requests: $("compact-bot-requests").checked,
+      nudge: $("compact-nudge").checked};
     showBehavior(await api("/v1/settings", {method: "PUT", body: JSON.stringify({auto_continue, compaction})}));
     $("behavior-state").textContent = "Saved.";
   } catch (e) { $("behavior-state").textContent = e.message; }

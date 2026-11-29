@@ -24,7 +24,7 @@ from . import slash as slash_mod
 from . import usage as budgets
 from .assignments import BOT_ROUTINE_MIN_GAP, Assignments
 from .catalog import ENGINE_LABELS
-from .compaction import WORKING_FILE, cap_working, hard_limit, window_for
+from .compaction import WORKING_FILE, cap_working
 from .config import Settings
 from .cron import cron_matches, to_cron_time
 from .domain import Bot, Job, JobStatus, Routine
@@ -868,19 +868,46 @@ class Scheduler:
 
     def _maybe_compact(self, job: Job, status: JobStatus) -> str:
         """After a finished turn: queue a compaction turn if the bot asked for one (``desk compact``) or its
-        context passed the soft threshold, and only at a natural break (smart_compact.decide). Returns why."""
+        context passed the soft threshold, and only at a natural break (smart_compact.decide). Returns why.
+
+        0.12.56: a turn whose prompt asked the bot to decide (smart_compact.nudge) logs its decision: the bot's
+        ``desk compact`` / ``desk compact --defer`` answer, or compact by default when it said nothing."""
         assert job.bot_id
         bot = self.store.get_bot(job.bot_id)
         if bot is None:
             return "no bot"
         bot_dir = self.memory.bot_dir(bot.id)
         asked = smart_compact.take_request(bot_dir, str(job.id))
+        nudged = smart_compact.take_nudge(bot_dir, str(job.id))
         if (slash_mod.decode_slash(job.slash) or {}).get("trigger"):
             return "a compaction turn"
+        if not nudged:
+            return self._queue_compaction(job, status, bot, asked)
+        if asked and asked.get("defer"):
+            decision, by, reason = "defer", "bot", asked.get("reason") or ""
+            outcome = "deferred: no early compaction after this turn"
+        else:
+            decision, by = "compact", "bot" if asked else "default"
+            reason = asked.get("reason") if asked else "no answer this turn: compacting is the default"
+            outcome = self._queue_compaction(job, status, bot, asked, nudged=True)
+        with contextlib.suppress(Exception):
+            smart_compact.log_decision(self.settings.data_dir, bot_dir, bot_id=str(bot.id), job_id=str(job.id),
+                                       asked=nudged, decision=decision, by=by, reason=reason or "", outcome=outcome)
+        log.info("compaction decision of bot %s in job %s: %s by %s (%s): %s", bot.id, job.id, decision, by,
+                 reason, outcome)
+        return outcome
+
+    def _queue_compaction(self, job: Job, status: JobStatus, bot: Bot, asked: dict | None,
+                          nudged: bool = False) -> str:
+        """Queue the compaction turn (or say why not). *nudged*: the bot was asked this turn and chose (or by
+        default got) compact, so neither a task in progress nor the automatic continuation of this turn (or
+        unfinished turn) holds it back: the compaction is queued ahead of that continuation. A refusal is
+        logged with the decision instead of a chat line each turn."""
+        bot_dir = self.memory.bot_dir(bot.id)
         trigger = "bot" if asked else "smart"
 
         def skipped(why: str) -> str:
-            if asked:  # the bot asked: say why it did not happen
+            if asked and not nudged:  # the bot asked: say why it did not happen
                 with contextlib.suppress(Exception):
                     self.store.add_message(bot.id, "system", f"Compaction asked by the bot not run: {why}.",
                                            source=job.source)
@@ -888,7 +915,8 @@ class Scheduler:
 
         if bot.default_provider not in smart_compact.ENGINES or job.provider != bot.default_provider:
             return skipped("this engine compacts on its own")
-        if status not in (JobStatus.SUCCEEDED, JobStatus.INCOMPLETE) or (status == JobStatus.INCOMPLETE and not asked):
+        if status not in (JobStatus.SUCCEEDED, JobStatus.INCOMPLETE) or (status == JobStatus.INCOMPLETE
+                                                                          and not (asked or nudged)):
             return skipped("the turn did not finish")
         if self._stopping or self.paused():
             return skipped("Bot Office is pausing")
@@ -901,11 +929,15 @@ class Scheduler:
             return skipped("there is no saved session to compact")
         state = smart_compact.read_state(bot_dir)
         same = state.get("engine") == bot.default_provider
-        observed = state.get("window") if same and state.get("model") == bot.model else None
-        hard = hard_limit(window_for(bot.default_provider, observed, bot.model))
+        hard, _soft = smart_compact.limits(self.store, bot, state)
+        # the chains this turn's automatic continuation belongs to (its root: this job or the chain's)
+        chain = (str(job.id), str(job.continued_from or job.id)) if nudged else ()
+        # an asked turn's compact (the bot's or the default) follows the bot-request rules: no smart cooldown or
+        # thrash guard, only the two-minute guard and a minimum size
         go, why = smart_compact.decide(
-            trigger, tokens=state.get("tokens") if same else None, hard=hard, settings=smart_compact.get(self.store),
-            blockers=self.store.compaction_blockers(bot.id, job.id), last=state.get("last"), now=datetime.now(UTC))
+            "bot" if nudged else trigger, tokens=state.get("tokens") if same else None, hard=hard, settings=smart_compact.get(self.store),
+            blockers=self.store.compaction_blockers(bot.id, job.id, task_ok=nudged, chain=chain), last=state.get("last"),
+            now=datetime.now(UTC))
         if not go:
             log.info("no early compaction for bot %s after job %s: %s", bot.id, job.id, why)
             return skipped(why)
@@ -914,9 +946,12 @@ class Scheduler:
         def mark(db, new_job: Job) -> None:
             # checked again inside the enqueue transaction (BEGIN IMMEDIATE): a turn, question or task that
             # arrived since the check above cancels it, so nothing can slip in ahead of the compaction
-            late = self.store.compaction_blockers(bot.id, new_job.id, db=db)
+            late = self.store.compaction_blockers(bot.id, new_job.id, db=db, task_ok=nudged, chain=chain)
             if late:
                 raise _NotABreak(", ".join(late))
+            if nudged:  # oldest first: it runs before this turn's automatic continuation, queued just before
+                db.execute("UPDATE jobs SET created_at=(SELECT created_at FROM jobs WHERE id=?) WHERE id=?",
+                           (str(job.id), str(new_job.id)))
             db.execute("UPDATE jobs SET slash=? WHERE id=?", (encoded, str(new_job.id)))
             new_job.slash = encoded
             # the chat shows the result line, not a "/compact" the owner never typed

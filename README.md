@@ -143,6 +143,16 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 0.12.56
+
+**Bots past the compaction threshold must decide each turn: compact, or say why not.**
+
+- Once a Claude or Codex bot's context is past the soft threshold (60% of the hard limit), every turn's prompt asks it to decide. The default is to compact at the next break with `desk compact`. Only if compacting would meaningfully hurt its current work does it run `desk compact --defer "<one-line reason>"`. Saying nothing counts as compact.
+- The bot itself judged that compacting won't hurt its work, so a task in progress no longer holds that compaction back. Another queued turn, a waiting message, an open question or a pending approval still do. A deferral also skips the smart compaction after that turn.
+- The bot is asked again every turn until it compacts or the CLI compacts at the hard limit. There is no reminder below the threshold.
+- Each decision (compact or defer, by the bot or by default, its reason and what happened) goes to `data/compaction-decisions.jsonl` (0600). The latest is shown under the context meter in the bot's settings.
+- Switch: Settings > Bot behavior > Context compaction ("ask the bot every turn"), `{"compaction": {"nudge": false}}`, or `BOT_OFFICE_COMPACT_NUDGE=off`.
+
 ## What changed in 0.12.54
 
 **Compaction at 400k tokens, and earlier when it cannot hurt the work.**
@@ -1199,7 +1209,7 @@ Compaction is done by each CLI's native auto-compaction, with a keep/drop policy
 - it is at a natural break: the turn succeeded and the bot has no other turn queued or running, no message waiting to steer, no open `desk ask` question, no pending approval card and no task in progress (`active` or `waiting_on_bot`).
 It is also skipped within `cooldown_min` (10) minutes of the bot's last compaction, and when the last compaction could not bring the context below the threshold (until it has grown by another quarter of the hard limit).
 
-A bot can ask for it itself with `desk compact [--reason TEXT]` (`POST /v1/agent/compact`, job token) when it judges it is at a good break, typically right after finishing a task. The request is carried out after that turn ends, regardless of the threshold, but only at a natural break (same rules; at most once every two minutes); if it cannot be, the chat says why in one line. The owner can compact any time: **Compact now** in the bot's settings, or `/compact` in the chat box (Codex too).
+A bot can ask for it itself with `desk compact [--reason TEXT]` (`POST /v1/agent/compact`, job token) when it judges it is at a good break, typically right after finishing a task. The request is carried out after that turn ends, regardless of the threshold, but only at a natural break (same rules; at most once every two minutes); if it cannot be, the chat says why in one line. Past the soft threshold (0.12.56), every turn's prompt asks the bot to decide: compact at the next break (`desk compact`, the default, also when it says nothing) or, only if that would meaningfully hurt its current work, `desk compact --defer "<one-line reason>"`. A compaction the bot chose this way is not held back by a task in progress; a deferral skips the smart compaction after that turn. Decisions are logged to `data/compaction-decisions.jsonl` and the latest shows under the meter. The owner can compact any time: **Compact now** in the bot's settings, or `/compact` in the chat box (Codex too).
 
 The compaction is a turn of its own, between turns, never inside one: Claude Code runs `/compact` (the `PreCompact` hook adds the policy); Codex (`codex exec` has no `/compact`) gets a one-line checkpoint turn with `model_auto_compact_token_limit` set to half its current context, so Codex's own pre-turn compaction runs with the policy, then it answers "OK". A compaction turn takes no steer (it is a slash turn): a message sent meanwhile becomes the next turn. Settings > Bot behavior > Context compaction, or `PUT /v1/settings` with `{"compaction": {"smart": true, "soft_pct": 60, "cooldown_min": 10, "bot_requests": true}}`; env defaults `BOT_OFFICE_SMART_COMPACT`, `BOT_OFFICE_SMART_COMPACT_PCT`, `BOT_OFFICE_SMART_COMPACT_COOLDOWN_MIN`, `BOT_OFFICE_BOT_COMPACT`.
 
