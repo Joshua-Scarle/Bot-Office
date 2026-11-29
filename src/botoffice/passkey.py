@@ -365,7 +365,11 @@ class PasskeyStore:
     def is_cached(self, token: str) -> bool:
         """True when session(token) answers from memory (no database read)."""
         cached = self._cache.get(digest(token)) if isinstance(token, str) and 20 <= len(token) <= 100 else None
-        return cached is not None and self.clock() - cached[0] < CACHE_SECONDS
+        now = self.clock()
+        if cached is None or now - cached[0] >= CACHE_SECONDS:
+            return False
+        # a session due for its idle-expiry write is not "cached": that write runs off the event loop too
+        return cached[1] is None or now - self._touched.get(cached[1].id, 0.0) < SESSION_TOUCH_SECONDS
 
     def session_by_id(self, sid: str) -> Session | None:
         """Re-check of a session already in use (streams, websockets): cached like session()."""

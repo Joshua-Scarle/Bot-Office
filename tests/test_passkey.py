@@ -263,3 +263,16 @@ def test_session_lookups_run_off_the_event_loop(tmp_path):
         return first, second
     first, second = asyncio.run(go())
     assert first and second and seen == [False, True]
+
+
+def test_a_due_touch_is_not_answered_inline(tmp_path):
+    clock = Clock()
+    store = make_store(tmp_path, clock)
+    token, _ = store.new_session(add_passkey(store), HOST)
+    assert not store.is_cached(token)
+    store.session(token, HOST)
+    assert store.is_cached(token)
+    clock.t += passkey.CACHE_SECONDS - 1
+    assert store.is_cached(token)
+    store._touched.clear()                       # the touch interval passed: a write is due
+    assert not store.is_cached(token)

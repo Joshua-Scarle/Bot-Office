@@ -13,6 +13,7 @@ POST /auth/logout                      ends this browser's session (server-side)
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import logging
 from http.cookies import SimpleCookie
@@ -39,6 +40,10 @@ COMMON_HEADERS = [
     (b"cross-origin-opener-policy", b"same-origin"),
 ]
 MAX_PENDING = 16   # database / WebAuthn work waiting off the event loop at once; more get 503 at once
+MAX_LOGOUT_PENDING = 8
+# own small pools (never the default executor the app uses): auth work, and capacity reserved for logout
+_AUTH_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="botoffice-passkey")
+_LOGOUT_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="botoffice-logout")
 GENERIC_FAIL = "That did not work. Try again, or ask for a new enrollment link."
 
 
@@ -75,7 +80,8 @@ class PasskeyGate:
         self.security = security
         self.limiter = limiter or passkey.RateLimiter()
         self.ceremonies = ceremonies or passkey.Ceremonies()
-        self._pending = 0   # touched only on the event loop
+        self._pending = 0          # touched only on the event loop
+        self._logout_pending = 0
 
     async def off_loop(self, fn, *args):
         """Run blocking work (SQLite, signature checks) in a worker thread, at most MAX_PENDING at once, so
@@ -84,12 +90,13 @@ class PasskeyGate:
             raise PasskeyBusy("auth work queue full")
         self._pending += 1
         try:
-            return await asyncio.to_thread(fn, *args)
+            return await asyncio.get_running_loop().run_in_executor(_AUTH_POOL, fn, *args)
         finally:
             self._pending -= 1
 
     async def identify_async(self, token: str | None, host: str):
-        """identify(), answered from memory when the session is cached, else off the event loop."""
+        """identify(), answered from memory when the session is cached and no write (touch) is due, else
+        off the event loop."""
         if token and self.store.is_cached(token):
             return self.identify(token, host)
         return await self.off_loop(self.identify, token, host)
@@ -213,8 +220,18 @@ class PasskeyGate:
             self.security.record("signed_out", ip, found.id)
 
     async def _logout(self, send, host: str, ip: str, headers) -> None:
-        # not through off_loop's cap: a flood must never stop the owner from ending a session
-        await asyncio.to_thread(self._end_session, session_token(headers) or "", host, ip)
+        # its own reserved, bounded capacity (not off_loop's): a login flood never stops the owner from
+        # ending a session, and a logout flood is bounded too. No plausible cookie: nothing to look up.
+        token = session_token(headers) or ""
+        if 20 <= len(token) <= 100:
+            if self._logout_pending >= MAX_LOGOUT_PENDING:
+                await self._json(send, 503, {"detail": "Busy. Try again in a minute."}, extra=[(b"retry-after", b"5")])
+                return
+            self._logout_pending += 1
+            try:
+                await asyncio.get_running_loop().run_in_executor(_LOGOUT_POOL, self._end_session, token, host, ip)
+            finally:
+                self._logout_pending -= 1
         await self._json(send, 200, {"ok": True}, extra=[(b"set-cookie", clear_cookie())])
 
     # -- plumbing

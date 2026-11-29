@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
 
-from botoffice import passkey
+from botoffice import passkey, passkey_web
 from botoffice import remote_access as ra
 from botoffice.api import create_app
 
@@ -373,3 +373,16 @@ def test_security_log_is_bounded_under_flood(tmp_path):
     clock.t += passkey.LOCKOUT_SECONDS + 1
     rl.hit("192.0.2.1")
     assert len(rl._locked) <= 1000
+
+
+def test_logout_without_a_plausible_cookie_does_no_lookup(app_client, monkeypatch):
+    c = app_client
+    gate = c.app_state.passkey_gate
+    calls = []
+    monkeypatch.setattr(gate, "_end_session", lambda *a: calls.append(a))
+    assert c.post("/auth/logout", headers=post_headers()).status_code == 200
+    assert c.post("/auth/logout", headers=post_headers(**jar("short"))).status_code == 200
+    assert calls == []
+    gate._logout_pending = passkey_web.MAX_LOGOUT_PENDING
+    assert c.post("/auth/logout", headers=post_headers(**jar("v" * 43))).status_code == 503
+    gate._logout_pending = 0
