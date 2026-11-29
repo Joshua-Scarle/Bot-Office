@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 
 from .. import house_style, isolation, safefs
@@ -22,7 +23,16 @@ REJECTED_FLAG_PHRASES = (
 SESSION_FILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{7,199}")
 
 
-def read_rollout(path: Path, offset: int, limit: int, prior: int | None = None) -> dict | None:
+def _stamp(value) -> datetime:
+    try:
+        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return datetime.max.replace(tzinfo=UTC)  # unreadable: count it
+    return stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)
+
+
+def read_rollout(path: Path, offset: int, limit: int, prior: int | None = None,
+                 since: datetime | None = None) -> dict | None:
     """What a Codex rollout file says after *offset*: the context of the last model call (tokens), the
     window, and each compaction ({trigger "hard", before, after}). Reads at most *limit* bytes from the
     end (a longer gap starts at the next full line). None if the file cannot be read."""
@@ -54,6 +64,8 @@ def read_rollout(path: Path, offset: int, limit: int, prior: int | None = None) 
         if not isinstance(obj, dict):
             continue
         if obj.get("type") == "compacted":
+            if since is not None and _stamp(obj.get("timestamp")) < since:
+                continue  # an earlier job's compaction (first read of this thread)
             pending = {"trigger": "hard", "before": tokens, "after": None, "duration_ms": None}
             compactions.append(pending)
             continue
@@ -222,7 +234,11 @@ class CodexAdapter(CliAdapter):
 
         known = smart_compact.read_state(self._bot_dir(workspace, job))
         prior = known.get("tokens") if known.get("engine") == self.name and known.get("session") == thread else None
-        report = read_rollout(path, offset, self.ROLLOUT_READ_LIMIT, prior if isinstance(prior, int) else None)
+        started = job.started_at
+        if started is not None and started.tzinfo is None:
+            started = started.replace(tzinfo=UTC)
+        report = read_rollout(path, offset, self.ROLLOUT_READ_LIMIT, prior if isinstance(prior, int) else None,
+                              since=started)
         if report is None:
             return None
         with contextlib.suppress(OSError):
