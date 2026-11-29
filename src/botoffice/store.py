@@ -1572,16 +1572,24 @@ class JobStore:
                               (str(job_id),)).fetchone() is not None
 
     def compaction_blockers(self, bot_id: UUID | str, job_id: UUID | str | None = None,
-                            db: sqlite3.Connection | None = None, *, task_ok: bool = False) -> list[str]:
+                            db: sqlite3.Connection | None = None, *, task_ok: bool = False,
+                            chain: tuple[str, ...] = ()) -> list[str]:
         """0.12.54: why *bot_id* is not at a natural break for an early compaction (empty: it is).
         Another queued or running turn (any but *job_id*), a pending steer, an open ``desk ask`` question,
         a pending approval card, or a task it is working on (active, or waiting on another bot). With *db*,
         checked on that connection (inside the caller's transaction). With *task_ok* (0.12.56: the bot itself
-        decided compacting would not hurt its current work) a task in progress does not count."""
+        decided compacting would not hurt its current work) a task in progress does not count, nor does a
+        queued automatic continuation (auto_kind 'chat') of the chains *chain* (the caller runs the
+        compaction ahead of it)."""
         bot, skip = str(bot_id), str(job_id or "")
+        roots = [str(root) for root in chain if root]
+        # (COALESCE: an owner's turn has no auto_kind and must still count; NOT NULL would drop it)
+        own = (" AND NOT COALESCE(status='queued' AND auto_kind='chat' AND continued_from IN "
+               f"({','.join('?' * len(roots))}), 0)" if roots else "")
         checks = (
             ("another turn is queued or running",
-             "SELECT 1 FROM jobs WHERE bot_id=? AND status IN ('queued','running') AND id!=? LIMIT 1", (bot, skip)),
+             "SELECT 1 FROM jobs WHERE bot_id=? AND status IN ('queued','running') AND id!=?" + own + " LIMIT 1",
+             (bot, skip, *roots)),
             ("a message is waiting to steer a turn",
              "SELECT 1 FROM messages WHERE bot_id=? AND steer_status='pending' AND archived_at IS NULL LIMIT 1", (bot,)),
             ("a question is open", "SELECT 1 FROM questions WHERE bot_id=? AND status='open' LIMIT 1", (bot,)),

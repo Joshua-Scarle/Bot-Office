@@ -997,7 +997,8 @@ def prepare_bot_workspace(
                      + rules_note(shared, memory.bot_dir(bot.id)) + office_rules_note(memory.bot_dir(bot.id)) + layer_notes
                      + brief)
     # 0.12.56: past the early-compaction threshold, every turn asks the bot to compact or say why not
-    nudge = compact_nudge_note(store, memory, bot, job)
+    # (not when this turn starts a fresh session: the context it last reported is the old session's)
+    nudge = "" if handoff or (current and seed is not None) else compact_nudge_note(store, memory, bot, job)
     prompt += nudge
     resume_prompt += nudge
     note = "\n" + images_note(store, bot) + "\n" if indexed or all_paths else ""

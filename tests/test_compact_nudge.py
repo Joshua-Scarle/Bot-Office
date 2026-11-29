@@ -119,7 +119,7 @@ def test_an_explicit_compact_decision_is_logged_and_a_refusal_adds_no_chat_line(
     assert not [t for t in _system(store, bot) if "Compaction asked by the bot" in t]
 
 
-def test_no_reminder_at_the_hard_limit_when_turned_off_or_after_a_compaction_that_could_not_help(settings, monkeypatch):
+def test_no_reminder_at_the_hard_limit_or_when_turned_off(settings, monkeypatch):
     monkeypatch.delenv("BOT_OFFICE_COMPACT_TOKENS", raising=False)
     adapter = ContextAdapter(reports=[{"tokens": 300_000}] * 4)
     store, scheduler, bot = _setup(settings, adapter)
@@ -138,7 +138,8 @@ def test_no_reminder_at_the_hard_limit_when_turned_off_or_after_a_compaction_tha
     assert smart_compact.nudge(store, bot, bot_dir, other) is None  # not the bot's own engine
     smart_compact._change_state(bot_dir, lambda d: d.update(last={"at": "2026-11-29T00:00:00+00:00",
                                                                   "trigger": "smart", "after": 250_000}))
-    assert smart_compact.nudge(store, bot, bot_dir, fake) is None  # another compaction would not help
+    # a compaction that left it high: still asked every turn (the bot decides)
+    assert smart_compact.nudge(store, bot, bot_dir, fake)["tokens"] == 300_000
 
 
 def test_the_compaction_turn_itself_is_never_asked(settings):
@@ -184,3 +185,41 @@ def test_defer_api_desk_and_meter(settings, monkeypatch, capsys):
 def test_reminder_stays_short():
     note = smart_compact.nudge_note({"tokens": 250_000, "soft": 240_000, "hard": 400_000})
     assert len(note.split()) <= 70
+
+
+def test_compact_decision_runs_ahead_of_the_turns_automatic_continuation(settings, monkeypatch):
+    monkeypatch.delenv("BOT_OFFICE_COMPACT_TOKENS", raising=False)
+    not_done = "Step 1 of 3 done.\nBOT-OFFICE-STATUS: not_done — two more steps"
+    adapter = ContextAdapter(reports=[{"tokens": 300_000, "reply": not_done}, {"tokens": 300_000, "reply": not_done},
+                                      {"tokens": 20_000, "compactions": [{"trigger": "manual", "before": 300_000,
+                                                                          "after": 20_000}]},
+                                      {"tokens": 25_000}])
+    store, scheduler, bot = _setup(settings, adapter)
+    scheduler.turns.post_message(bot, "do the three steps")
+    first = _run_one(store, scheduler)  # not asked yet (no usage known); continued automatically
+    assert first.status == JobStatus.INCOMPLETE
+    [cont] = _queued(store, bot)
+    assert cont["auto_kind"] == "chat" and cont["slash"] is None
+    second = _run_one(store, scheduler)  # asked: silent, so compact, ahead of the next continuation
+    assert second.status == JobStatus.INCOMPLETE
+    assert MARK in _user_turns(adapter)[-1].resume_prompt
+    [entry] = _decisions(settings, bot)
+    assert (entry["decision"], entry["by"], entry["outcome"]) == ("compact", "default", "queued")
+    assert sorted(bool(q["slash"]) for q in _queued(store, bot)) == [False, True]
+    _run_one(store, scheduler)
+    assert adapter.jobs[-1].prompt == "/compact"  # the compaction ran first
+    third = _run_one(store, scheduler)
+    assert third.auto_kind == "chat" and MARK not in adapter.jobs[-1].resume_prompt
+
+
+def test_owner_turn_queued_still_blocks_a_compact_decision(settings):
+    adapter = ContextAdapter(reports=[{"tokens": 300_000}, {"tokens": 300_000}])
+    store, scheduler, bot = _setup(settings, adapter)
+    scheduler.turns.post_message(bot, "one")
+    scheduler.turns.post_message(bot, "two")
+    _run_one(store, scheduler)
+    scheduler.turns.post_message(bot, "three")
+    _run_one(store, scheduler)  # asked, silent; the owner's "three" is queued
+    [entry] = _decisions(settings, bot)
+    assert entry["outcome"] == "not at a natural break: another turn is queued or running"
+    assert [q["slash"] for q in _queued(store, bot)] == [None]

@@ -20,8 +20,8 @@ decide (``nudge_note``): compacting at the next break is the default (``desk com
 would meaningfully hurt its current work does it say why in one line (``desk compact --defer "<reason>"``).
 Saying nothing counts as compact. The decision and its outcome go to ``<data>/compaction-decisions.jsonl``
 and the latest is shown with the meter. Because the bot itself judged that compacting does not hurt its work,
-a task in progress does not hold such a compaction back; another queued turn, a steer, an open question or
-an approval still do. A deferral also holds back the smart compaction after that turn. The bot is asked again
+neither a task in progress nor the turn's own automatic continuation holds such a compaction back (it is queued
+ahead of the continuation); another queued turn, a steer, an open question or an approval still do. A deferral also holds back the smart compaction after that turn. The bot is asked again
 every turn until it compacts (the context drops below the threshold) or the CLI compacts at the hard limit.
 
 State: ``<state dir>/context.json`` per bot (last reported usage, window, the last compaction and a
@@ -242,7 +242,7 @@ def nudge(store, bot, bot_dir: Path, job) -> dict[str, Any] | None:
     if not isinstance(tokens, int):
         return None
     hard, soft = limits(store, bot, data)
-    if not soft <= tokens < hard or _thrashing(tokens, soft, hard, data.get("last")):
+    if not soft <= tokens < hard:  # asked every turn, also when a compaction left it high (the bot decides)
         return None
     asked = {"job_id": str(job.id), "tokens": tokens, "soft": soft, "hard": hard, "at": _now()}
     _change_state(bot_dir, lambda state: state.update(nudge=asked))
