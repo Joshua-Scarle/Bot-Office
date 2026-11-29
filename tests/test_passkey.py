@@ -163,12 +163,16 @@ def test_security_log_alerts_on_bursts_only(tmp_path):
     for _ in range(passkey.BURST_FAILURES - 1):
         sec.record("auth_failed", "198.51.100.1", "x", failure=True)
     sec.record("signed_in", "198.51.100.1")
+    sec.flush()
     assert alerts == []
     sec.record("auth_failed", "198.51.100.1", "x", failure=True)
+    sec.flush()
     assert alerts == ["remote_login_failure_burst"]
     sec.record("auth_failed", "198.51.100.1", "x", failure=True)
+    sec.flush()
     assert alerts == ["remote_login_failure_burst"]      # once per ALERT_REPEAT_SECONDS
     sec.record("lockout", "198.51.100.1")
+    sec.flush()
     assert alerts[-1] == "remote_login_lockout"
     lines = (tmp_path / "sec.jsonl").read_text().splitlines()
     assert all(json.loads(line)["kind"] for line in lines)
@@ -276,3 +280,24 @@ def test_a_due_touch_is_not_answered_inline(tmp_path):
     assert store.is_cached(token)
     store._touched.clear()                       # the touch interval passed: a write is due
     assert not store.is_cached(token)
+
+
+def test_queue_slot_held_until_worker_finishes(tmp_path):
+    import asyncio
+    import threading
+    gate = passkey_web.PasskeyGate(make_store(tmp_path), passkey.SecurityLog(None))
+    release = threading.Event()
+
+    async def go():
+        task = asyncio.ensure_future(gate.off_loop(release.wait, 10))
+        await asyncio.sleep(0.05)
+        task.cancel()                                   # the client went away
+        await asyncio.sleep(0.05)
+        held = gate._pending                            # the worker still runs: its slot is still taken
+        release.set()
+        for _ in range(100):
+            if gate._pending == 0:
+                break
+            await asyncio.sleep(0.02)
+        return held, gate._pending
+    assert asyncio.run(go()) == (1, 0)

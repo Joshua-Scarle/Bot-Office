@@ -282,6 +282,7 @@ def test_auth_rate_limit_and_lockout(app_client):
     assert c.post("/auth/login/options", headers=post_headers("198.51.100.10"), json={}).status_code == 200
     # the lockout queued one urgent security mail (0.12.50 path: a sys: event routed push)
     from contextlib import closing
+    c.app_state.passkey_gate.security.flush()
     with closing(c.app_state.store._connect()) as db:
         rows = db.execute("SELECT key, kind FROM notify_events WHERE key LIKE 'sys:security:%'").fetchall()
     assert [r["kind"] for r in rows] == ["remote_login_lockout"]
@@ -363,6 +364,7 @@ def test_security_log_is_bounded_under_flood(tmp_path):
     sec = passkey.SecurityLog(tmp_path / "sec.jsonl", alerts.append, clock)
     for i in range(5000):
         sec.record("bad_key", f"198.51.{i % 250}.{i % 200}", "x", failure=True)
+    sec.flush()
     assert len(sec._failures) == passkey.BURST_FAILURES
     assert len((tmp_path / "sec.jsonl").read_text().splitlines()) <= passkey.LOG_PER_MINUTE + 1
     assert alerts == ["remote_login_failure_burst"]

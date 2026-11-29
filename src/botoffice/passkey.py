@@ -26,6 +26,7 @@ import hmac
 import json
 import logging
 import os
+import queue
 import re
 import secrets
 import sqlite3
@@ -515,6 +516,10 @@ class SecurityLog:
         self._alerted: dict[str, float] = {}
         self._lock = threading.Lock()
         self._minute = (0, 0, 0)   # (minute, lines written, lines dropped)
+        # file writes and the alert run on one background thread, never on the event loop (codex review r5);
+        # the queue is bounded, so a stalled disk drops lines instead of growing memory
+        self._queue: queue.Queue = queue.Queue(maxsize=1000)
+        self._writer: threading.Thread | None = None
 
     def record(self, kind: str, ip: str, reason: str = "", failure: bool = False) -> None:
         now = self.clock()
@@ -538,10 +543,35 @@ class SecurityLog:
         if burst:
             self._write({"ts": round(now, 3), "kind": "alert", "ip": "", "reason": burst})
             if self.alert:
-                try:
-                    self.alert(burst)
-                except Exception as exc:   # noqa: BLE001  the mail path never breaks a login
-                    log.warning("security alert could not be queued (%s)", type(exc).__name__)
+                self._enqueue(("alert", burst))
+
+    def _enqueue(self, item: tuple) -> None:
+        with self._lock:
+            if self._writer is None or not self._writer.is_alive():
+                self._writer = threading.Thread(target=self._drain, name="botoffice-security-log", daemon=True)
+                self._writer.start()
+        try:
+            self._queue.put_nowait(item)
+        except queue.Full:
+            pass   # a stalled disk: drop, never block a request
+
+    def _drain(self) -> None:
+        while True:
+            kind, value = self._queue.get()
+            try:
+                if kind == "alert":
+                    try:
+                        self.alert(value)
+                    except Exception as exc:   # noqa: BLE001  the mail path never breaks a login
+                        log.warning("security alert could not be queued (%s)", type(exc).__name__)
+                else:
+                    self._write_now(value)
+            finally:
+                self._queue.task_done()
+
+    def flush(self) -> None:
+        """Wait until everything queued is written (tests, shutdown)."""
+        self._queue.join()
 
     def _may_log(self, now: float) -> bool:
         """At most LOG_PER_MINUTE lines a minute: a flood cannot turn into unbounded disk or journal I/O.
@@ -561,15 +591,16 @@ class SecurityLog:
             return True
 
     def _write(self, entry: dict) -> None:
-        if self.path is None:
-            return
-        try:
-            with self._lock:
-                if self.path.exists() and self.path.stat().st_size > SECURITY_LOG_MAX_BYTES:
-                    os.replace(self.path, self.path.with_suffix(".jsonl.1"))
-                fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                with os.fdopen(fd, "a", encoding="utf-8") as handle:
-                    handle.write(json.dumps(entry) + "\n")
+        if self.path is not None:
+            self._enqueue(("line", entry))
+
+    def _write_now(self, entry: dict) -> None:
+        try:   # only the writer thread gets here: no lock, so a slow disk never holds up record()
+            if self.path.exists() and self.path.stat().st_size > SECURITY_LOG_MAX_BYTES:
+                os.replace(self.path, self.path.with_suffix(".jsonl.1"))
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry) + "\n")
         except OSError as exc:
             log.warning("security log not written (%s)", type(exc).__name__)
 

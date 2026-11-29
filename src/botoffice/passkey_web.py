@@ -88,11 +88,21 @@ class PasskeyGate:
         no flood of unauthenticated requests can stall the event loop (codex review r3)."""
         if self._pending >= MAX_PENDING:
             raise PasskeyBusy("auth work queue full")
-        self._pending += 1
+        return await self._submit(_AUTH_POOL, "_pending", fn, *args)
+
+    async def _submit(self, pool, counter: str, fn, *args):
+        """The slot is released when the worker is really done, not when the request goes away: a client
+        that disconnects can never pile up work behind the cap (codex review r5)."""
+        loop = asyncio.get_running_loop()
+        setattr(self, counter, getattr(self, counter) + 1)
         try:
-            return await asyncio.get_running_loop().run_in_executor(_AUTH_POOL, fn, *args)
-        finally:
-            self._pending -= 1
+            work = pool.submit(fn, *args)
+        except BaseException:
+            setattr(self, counter, getattr(self, counter) - 1)
+            raise
+        work.add_done_callback(lambda _f: loop.call_soon_threadsafe(
+            lambda: setattr(self, counter, getattr(self, counter) - 1)))
+        return await asyncio.wrap_future(work)
 
     async def identify_async(self, token: str | None, host: str):
         """identify(), answered from memory when the session is cached and no write (touch) is due, else
@@ -227,11 +237,7 @@ class PasskeyGate:
             if self._logout_pending >= MAX_LOGOUT_PENDING:
                 await self._json(send, 503, {"detail": "Busy. Try again in a minute."}, extra=[(b"retry-after", b"5")])
                 return
-            self._logout_pending += 1
-            try:
-                await asyncio.get_running_loop().run_in_executor(_LOGOUT_POOL, self._end_session, token, host, ip)
-            finally:
-                self._logout_pending -= 1
+            await self._submit(_LOGOUT_POOL, "_logout_pending", self._end_session, token, host, ip)
         await self._json(send, 200, {"ok": True}, extra=[(b"set-cookie", clear_cookie())])
 
     # -- plumbing
