@@ -513,6 +513,13 @@ ICON_FILE = "icon"
 _sniff_image = attachments.sniff_image
 
 
+class PasswordChange(BaseModel):
+    """0.12.53: Settings > Password."""
+    current: str = Field(max_length=1024)
+    new: str = Field(max_length=1024)
+    confirm: str = Field(max_length=1024)
+
+
 def _page_with_csp() -> tuple[str, str]:
     """Return the page and a CSP that allows only its own inline script and style."""
     html = CHAT_PAGE.read_text(encoding="utf-8")
@@ -794,7 +801,8 @@ def create_app(
         if who.via == "passkey":
             # 0.12.52: the page sends this back as X-Bot-Office-CSRF on every state-changing request; only a
             # same-origin script can read it (no CORS), so a cross-site form or fetch cannot
-            out.update(via="passkey", csrf=who.binding[1], session=who.binding[0])
+            out.update(via="passkey", csrf=who.binding[1], session=who.binding[0],
+                       method="password" if who.binding[2:] == (passkey.PASSWORD_CREDENTIAL,) else "passkey")
         return out
 
     def _passkeys() -> passkey.PasskeyStore:
@@ -811,9 +819,56 @@ def create_app(
         who = remote_access.current_remote_identity.get()
         current = who.binding[0] if who is not None and who.via == "passkey" else None
         passkeys, sessions = await asyncio.to_thread(lambda: (pk.list_credentials(), pk.list_sessions()))
+        info = await asyncio.to_thread(pk.password_info)
         for item in sessions:
             item["current"] = item["id"] == current
-        return {"public_host": host, "passkeys": passkeys, "sessions": sessions}
+        return {"public_host": host, "passkeys": passkeys, "sessions": sessions,
+                "password": {"set": info is not None, "set_at": info["set_at"] if info else None}}
+
+    @app.post("/v1/owner-password", dependencies=[Depends(auth)])
+    async def change_owner_password(body: PasswordChange) -> JSONResponse:
+        """0.12.53: change the owner password (Settings). Needs the current one; every other session ends.
+        Wrong current passwords count toward the same lockout as the sign-in page (per session)."""
+        from . import owner_password
+        pk = _passkeys()
+        who = remote_access.current_remote_identity.get()
+        keep = who.binding[0] if who is not None and who.via == "passkey" and who.binding else None
+        key = "settings:" + (keep or "local")
+        if passkey_gate.limiter.locked_for(key):
+            raise HTTPException(status_code=429, detail="Too many wrong passwords. Wait 15 minutes and try again.")
+
+        def work() -> tuple[int, str | None]:
+            stored = pk.password_hash()
+            if stored is None:
+                raise HTTPException(status_code=409, detail="No password is set yet. Make a set-password link on the host.")
+            ok, _ = owner_password.verify(stored, body.current)
+            if not ok:
+                passkey_gate.limiter.fail(key)
+                passkey_gate.security.record("auth_failed", key, "settings: wrong current password", failure=True)
+                raise HTTPException(status_code=403, detail="The current password is wrong.")
+            try:
+                new = owner_password.check_policy(body.new)
+            except owner_password.PasswordRejected as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if owner_password.normalize(body.confirm) != new:
+                raise HTTPException(status_code=400, detail="The two new passwords are not the same.")
+            try:
+                ended, epoch = pk.change_password(stored, owner_password.hash_password(new), keep)
+            except passkey.PasskeyError as exc:
+                raise HTTPException(status_code=409, detail="The password changed meanwhile. Try again.") from exc
+            passkey_gate.security.record("password_changed", key, f"settings, {ended} other session(s) ended")
+            # the change replaced the remembered-device key: this browser gets a fresh device cookie
+            return ended, (passkey_gate.devices.new(epoch) if keep else None)
+
+        try:
+            ended, device = await passkey_gate.off_loop(work)
+        except passkey.PasskeyBusy as exc:
+            raise HTTPException(status_code=503, detail="Busy. Try again in a minute.") from exc
+        response = JSONResponse({"changed": True, "sessions_ended": ended})
+        if device:
+            from . import passkey_web
+            response.headers.append("set-cookie", passkey_web.device_cookie(device).decode("ascii"))
+        return response
 
     @app.delete("/v1/passkeys/{passkey_id}", dependencies=[Depends(auth)])
     async def revoke_passkey(passkey_id: str) -> dict:

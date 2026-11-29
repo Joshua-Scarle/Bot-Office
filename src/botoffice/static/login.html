@@ -12,8 +12,34 @@
 <main class="card">
   <h1>Bot Office</h1>
   <section id="login-view" hidden>
-    <p>Sign in with the passkey you set up for this Bot Office (your phone, laptop or security key).</p>
-    <button id="login-btn" type="button">Sign in with a passkey</button>
+    <form id="login-form" novalidate>
+      <!-- for password managers only: there is one user, the owner -->
+      <input class="sr-only" type="text" name="username" autocomplete="username" value="owner" tabindex="-1" aria-hidden="true" readonly>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required autofocus maxlength="256">
+      <label class="check"><input id="show-login" type="checkbox"> Show password</label>
+      <button id="login-btn" type="submit">Sign in</button>
+    </form>
+    <p class="muted">Forgot it? Ask for a new set-password link.</p>
+    <details id="passkey-other" class="other">
+      <summary>Other ways to sign in</summary>
+      <p class="muted">If you set up a passkey before, you can use it instead.</p>
+      <button id="passkey-btn" type="button" class="secondary">Sign in with a passkey</button>
+      <p class="muted" id="no-webauthn" hidden>This browser cannot use passkeys.</p>
+    </details>
+  </section>
+  <section id="set-view" hidden>
+    <p id="set-intro">Choose the password you will use to sign in to Bot Office. This link works once and only for a short time.</p>
+    <form id="set-form" novalidate>
+      <input class="sr-only" type="text" name="username" autocomplete="username" value="owner" tabindex="-1" aria-hidden="true" readonly>
+      <label for="new-password">New password</label>
+      <input id="new-password" name="new-password" type="password" autocomplete="new-password" required minlength="12" maxlength="256" aria-describedby="rules">
+      <label for="confirm-password">Type it again</label>
+      <input id="confirm-password" name="confirm-password" type="password" autocomplete="new-password" required minlength="12" maxlength="256">
+      <label class="check"><input id="show-set" type="checkbox"> Show passwords</label>
+      <p class="muted" id="rules">At least 12 characters. A few unrelated words with spaces work well, for example a short sentence only you would think of. Common passwords are refused.</p>
+      <button id="set-btn" type="submit">Save password and sign in</button>
+    </form>
   </section>
   <section id="enroll-view" hidden>
     <p>Set up a passkey for this device. The link works once and only for a short time.</p>
@@ -22,7 +48,6 @@
     <button id="enroll-btn" type="button">Create a passkey</button>
   </section>
   <p id="status" role="status" aria-live="polite"></p>
-  <p class="muted" id="no-webauthn" hidden>This browser cannot use passkeys. Use a current Safari, Chrome, Edge or Firefox.</p>
 </main>
 </body>
 </html>

@@ -143,6 +143,15 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 0.12.53
+
+**Sign in from the internet with a password. Passkeys are now optional.**
+
+- **Password first.** The sign-in page at the public hostname shows one **Password** field and **Sign in**. No browser passkey or "scan this QR code" dialog appears unless you open "Other ways to sign in" and press the passkey button.
+- **You choose the password, through a one-time link.** On the host, `deploy/remote-access/passkey.py password-link --days 1` makes a link (single use, expires, a new one cancels older ones). It opens a page where you type your password twice: at least 12 characters, not a common password. Saving it signs out every other session and signs you in. The same command resets a forgotten password. No password is ever generated, logged or mailed.
+- **Change it in Settings > Password** (needs the current one); every other device is signed out.
+- **Stored as an argon2id hash only.** Guessing is limited per IP (5 wrong tries, then 15 minutes) and globally (after 10 wrong tries from anywhere, each attempt waits up to 60 seconds); the browser you signed in with before skips the global wait, so an attack elsewhere cannot lock you out. Bursts still send one urgent mail. Sessions, CSRF, the shared key and local use are unchanged.
+
 ## What changed in 0.12.52
 
 **Open Bot-Office from anywhere over HTTPS and sign in with a passkey, no Cloudflare and no domain needed.**
