@@ -324,12 +324,12 @@ def test_a_turn_queued_while_the_compaction_is_queued_cancels_it(settings, monke
     real = store.compaction_blockers
     calls = []
 
-    def racing(bot_id, job_id=None, db=None):
+    def racing(bot_id, job_id=None, db=None, **kw):
         if db is not None and not calls:  # the owner's message lands between the check and the enqueue
             calls.append(1)
             db.execute("INSERT INTO jobs (id,prompt,status,provider,created_at,bot_id,source,priority) "
                        "VALUES ('late','x','queued','claude','2026-11-29',?,'chat',0)", (str(bot.id),))
-        return real(bot_id, job_id, db=db)
+        return real(bot_id, job_id, db=db, **kw)
     monkeypatch.setattr(store, "compaction_blockers", racing)
     _run_one(store, scheduler)
     assert [q["slash"] for q in _queued(store, bot)] == []  # rolled back with the whole enqueue

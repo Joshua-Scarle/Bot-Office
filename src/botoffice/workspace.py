@@ -902,6 +902,21 @@ def time_note(store: JobStore, bot: Bot, job: Job, moment: datetime) -> str:
     return line + "\n"
 
 
+def compact_nudge_note(store: JobStore, memory: Memory, bot: Bot, job: Job) -> str:
+    """0.12.56 (smart_compact.nudge): the compaction decision this turn must make, or "" (below the
+    threshold, an engine Bot Office cannot compact, or the CLI's own command line such as /compact)."""
+    from . import slash as slash_mod
+    from . import smart_compact
+
+    if (slash_mod.decode_slash(job.slash) or {}).get("mode") in ("raw", "command"):
+        return ""
+    try:
+        asked = smart_compact.nudge(store, bot, memory.bot_dir(bot.id), job)
+    except Exception:  # noqa: BLE001 - never let the reminder break a turn
+        return ""
+    return smart_compact.nudge_note(asked) if asked else ""
+
+
 def prepare_bot_workspace(
     store: JobStore, memory: Memory, bot: Bot, job: Job, workspace: Path, timeout: int | None = None,
     handoff: tuple[str, str] | None = None, steers: list | None = None, moment: datetime | None = None,
@@ -981,6 +996,10 @@ def prepare_bot_workspace(
     resume_prompt = (build_resume_prompt(job) + clock + retry + steered + status_block + settings_note(bot, memory.bot_dir(bot.id), stable_extra)
                      + rules_note(shared, memory.bot_dir(bot.id)) + office_rules_note(memory.bot_dir(bot.id)) + layer_notes
                      + brief)
+    # 0.12.56: past the early-compaction threshold, every turn asks the bot to compact or say why not
+    nudge = compact_nudge_note(store, memory, bot, job)
+    prompt += nudge
+    resume_prompt += nudge
     note = "\n" + images_note(store, bot) + "\n" if indexed or all_paths else ""
     prompt += note
     resume_prompt += note

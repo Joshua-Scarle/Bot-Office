@@ -15,6 +15,15 @@ compaction runs with ``compact_prompt`` (verified on Codex 0.167.0; ``codex exec
 Such a turn takes no steer (it is a slash turn), so a message sent meanwhile becomes the next turn.
 Cursor, Antigravity and OpenCode keep their native behaviour: nothing here applies to them.
 
+0.12.56 compaction decision: once a bot's context is past the soft threshold, every turn's prompt asks it to
+decide (``nudge_note``): compacting at the next break is the default (``desk compact``); only if compacting
+would meaningfully hurt its current work does it say why in one line (``desk compact --defer "<reason>"``).
+Saying nothing counts as compact. The decision and its outcome go to ``<data>/compaction-decisions.jsonl``
+and the latest is shown with the meter. Because the bot itself judged that compacting does not hurt its work,
+a task in progress does not hold such a compaction back; another queued turn, a steer, an open question or
+an approval still do. A deferral also holds back the smart compaction after that turn. The bot is asked again
+every turn until it compacts (the context drops below the threshold) or the CLI compacts at the hard limit.
+
 State: ``<state dir>/context.json`` per bot (last reported usage, window, the last compaction and a
 pending bot request); every compaction is appended to ``<data>/compactions.jsonl`` (0600). Settings
 live in the ``compaction`` meta row (``GET/PUT /v1/settings``).
@@ -41,13 +50,17 @@ DEFAULTS: dict[str, Any] = {
     "soft_pct": 60,  # ... once context use reaches this share of the hard limit
     "bot_requests": True,  # `desk compact` is honoured
     "cooldown_min": 10,  # no smart compaction this soon after the last compaction of the bot
+    "nudge": True,  # 0.12.56: above the threshold, each turn asks the bot to compact or say why not
 }
+BOOLS = ("smart", "bot_requests", "nudge")
 BOUNDS = {"soft_pct": (1, 95), "cooldown_min": (0, 1440)}
 ENV = {"smart": "BOT_OFFICE_SMART_COMPACT", "soft_pct": "BOT_OFFICE_SMART_COMPACT_PCT",
-       "bot_requests": "BOT_OFFICE_BOT_COMPACT", "cooldown_min": "BOT_OFFICE_SMART_COMPACT_COOLDOWN_MIN"}
+       "bot_requests": "BOT_OFFICE_BOT_COMPACT", "cooldown_min": "BOT_OFFICE_SMART_COMPACT_COOLDOWN_MIN",
+       "nudge": "BOT_OFFICE_COMPACT_NUDGE"}
 BOT_COOLDOWN_SECONDS = 120  # a bot cannot have its session compacted more often than this
 STATE_FILE = "context.json"
 LOG_FILE = "compactions.jsonl"
+DECISIONS_FILE = "compaction-decisions.jsonl"  # 0.12.56: one line per asked turn
 CODEX_PROMPT = ("Bot-Office context checkpoint: your conversation is being compacted between turns. "
                 "Do no work and use no tools. Reply with only: OK")
 CODEX_LIMIT_FLOOR = 1_000
@@ -56,7 +69,7 @@ _lock = threading.Lock()
 
 
 def _check(key: str, value: object) -> object:
-    if key in ("smart", "bot_requests"):
+    if key in BOOLS:
         if not isinstance(value, bool):
             raise ValueError(f"{key} must be true or false")
         return value
@@ -73,8 +86,8 @@ def defaults() -> dict[str, Any]:
         if not raw:
             continue
         value: object = {"on": True, "1": True, "true": True, "off": False, "0": False, "false": False}.get(raw, raw) \
-            if key in ("smart", "bot_requests") else raw
-        if key not in ("smart", "bot_requests"):
+            if key in BOOLS else raw
+        if key not in BOOLS:
             try:
                 value = int(raw)
             except ValueError:
@@ -168,9 +181,12 @@ def forget_session(bot_dir: Path) -> None:
     _change_state(bot_dir, lambda data: data.clear())
 
 
-def request(bot_dir: Path, job_id: str, reason: str) -> dict[str, Any]:
+def request(bot_dir: Path, job_id: str, reason: str, *, defer: bool = False) -> dict[str, Any]:
+    """``desk compact`` (or, 0.12.56, ``desk compact --defer``): the bot's answer for turn *job_id*."""
     def change(data: dict) -> None:
         data["request"] = {"job_id": job_id, "reason": " ".join(reason.split())[:300], "at": _now()}
+        if defer:
+            data["request"]["defer"] = True
     return _change_state(bot_dir, change)
 
 
@@ -186,6 +202,86 @@ def take_request(bot_dir: Path, job_id: str) -> dict[str, Any] | None:
         return None
     _change_state(bot_dir, change)
     return taken[0] if taken else None
+
+
+# ---- 0.12.56: the per-turn compaction decision ----
+def _append(path: Path, entry: dict[str, Any]) -> None:
+    with contextlib.suppress(OSError):
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry) + "\n")
+
+
+def _thrashing(tokens: int, soft: int, hard: int, last: dict[str, Any] | None) -> bool:
+    """The last compaction could not bring the context under the threshold: another one would not either."""
+    after = last.get("after") if isinstance(last, dict) else None
+    return isinstance(after, int) and after >= soft * 0.9 and tokens < after + hard // 4
+
+
+def limits(store, bot, data: dict[str, Any] | None = None) -> tuple[int, int]:
+    """(hard limit, soft threshold) for *bot*, from its last reported window (*data*: its context state)."""
+    data = data or {}
+    engine = bot.default_provider
+    same = data.get("engine") == engine
+    hard = hard_limit(window_for(engine, data.get("window") if same and data.get("model") == bot.model else None,
+                                 bot.model))
+    return hard, int(hard * get(store)["soft_pct"] / 100)
+
+
+def nudge(store, bot, bot_dir: Path, job) -> dict[str, Any] | None:
+    """Whether turn *job* must ask the bot to decide about compacting: its context, as the last turn reported
+    it, is at or past the soft threshold and under the hard limit, and Bot Office could compact it (the
+    bot's own engine with full CLI access). Recorded in the state, so the turn's end knows it was asked."""
+    settings = get(store)
+    if not (settings["smart"] and settings["nudge"] and settings["bot_requests"]):
+        return None
+    if bot.default_provider not in ENGINES or job.provider != bot.default_provider or bot.cli_access != "full":
+        return None
+    data = read_state(bot_dir)
+    tokens = data.get("tokens") if data.get("engine") == bot.default_provider else None
+    if not isinstance(tokens, int):
+        return None
+    hard, soft = limits(store, bot, data)
+    if not soft <= tokens < hard or _thrashing(tokens, soft, hard, data.get("last")):
+        return None
+    asked = {"job_id": str(job.id), "tokens": tokens, "soft": soft, "hard": hard, "at": _now()}
+    _change_state(bot_dir, lambda state: state.update(nudge=asked))
+    return asked
+
+
+def nudge_note(asked: dict[str, Any]) -> str:
+    """The reminder (kept short: it is in every resumed turn's prompt while the context stays high)."""
+    return (f"\nContext: {tokens_label(asked['tokens'])} of {tokens_label(asked['hard'])} tokens, past the "
+            f"{tokens_label(asked['soft'])} early-compaction threshold. Decide this turn: by default compact at the "
+            "next break (run `desk compact` before you finish; WORKING.md and memory.md survive). Only if that would "
+            "meaningfully hurt your current work, run `desk compact --defer \"<one-line reason>\"` instead. "
+            "Saying nothing counts as compact.\n")
+
+
+def take_nudge(bot_dir: Path, job_id: str) -> dict[str, Any] | None:
+    """Whether turn *job_id* was asked (removed; an older turn's leftover is dropped too)."""
+    taken: list[dict] = []
+
+    def change(data: dict) -> None:
+        asked = data.pop("nudge", None)
+        if isinstance(asked, dict) and asked.get("job_id") == job_id:
+            taken.append(asked)
+    if "nudge" not in read_state(bot_dir):
+        return None
+    _change_state(bot_dir, change)
+    return taken[0] if taken else None
+
+
+def log_decision(data_dir: Path, bot_dir: Path, *, bot_id: str, job_id: str, asked: dict[str, Any],
+                 decision: str, by: str, reason: str, outcome: str) -> dict[str, Any]:
+    """One asked turn: *decision* compact|defer, *by* bot|default, the one-line *reason* and what happened."""
+    entry = {"at": _now(), "bot_id": bot_id, "job_id": job_id, "tokens": asked.get("tokens"),
+             "soft": asked.get("soft"), "hard": asked.get("hard"), "decision": decision, "by": by,
+             "reason": " ".join(str(reason).split())[:300], "outcome": " ".join(str(outcome).split())[:300]}
+    with _lock:
+        _append(data_dir / DECISIONS_FILE, entry)
+    _change_state(bot_dir, lambda data: data.update(decision={k: v for k, v in entry.items() if k != "bot_id"}))
+    return entry
 
 
 def tokens_label(value: int | None) -> str:
@@ -219,12 +315,8 @@ def log_compaction(data_dir: Path, bot_dir: Path, *, bot_id: str, engine: str, m
              "before": before, "after": after, "job_id": job_id, "ran": None if unknown else ran}
     if isinstance(duration_ms, int | float) and not isinstance(duration_ms, bool):
         entry["duration_ms"] = int(duration_ms)
-    path = data_dir / LOG_FILE
     with _lock:
-        with contextlib.suppress(OSError):
-            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            with os.fdopen(fd, "a", encoding="utf-8") as handle:
-                handle.write(json.dumps(entry) + "\n")
+        _append(data_dir / LOG_FILE, entry)
 
     def change(data: dict) -> None:
         if ran:
@@ -235,8 +327,8 @@ def log_compaction(data_dir: Path, bot_dir: Path, *, bot_id: str, engine: str, m
     return entry
 
 
-def recent(data_dir: Path, bot_id: str, limit: int = 5) -> list[dict[str, Any]]:
-    path = data_dir / LOG_FILE
+def recent(data_dir: Path, bot_id: str, limit: int = 5, name: str = LOG_FILE) -> list[dict[str, Any]]:
+    path = data_dir / name
     try:
         with open(path, "rb") as handle:
             handle.seek(0, os.SEEK_END)
@@ -264,6 +356,7 @@ def meter(store, bot, bot_dir: Path) -> dict[str, Any]:
     window = window_for(engine, data.get("window") if same and data.get("model") == bot.model else None, bot.model)
     hard = hard_limit(window)
     settings = get(store)
+    decision = data.get("decision") if isinstance(data.get("decision"), dict) else None
     tokens = data.get("tokens") if same else None
     supported = engine in ENGINES
     return {
@@ -272,7 +365,9 @@ def meter(store, bot, bot_dir: Path) -> dict[str, Any]:
         "soft_limit": int(hard * settings["soft_pct"] / 100) if supported and settings["smart"] else None,
         "percent": round(100 * tokens / hard, 1) if supported and isinstance(tokens, int) and hard else None,
         "updated_at": data.get("at") if same else None, "last_compaction": data.get("last"),
-        "requested": bool(data.get("request")), "smart": settings["smart"], "soft_pct": settings["soft_pct"],
+        "requested": bool(data.get("request")) and not (data.get("request") or {}).get("defer"),
+        "smart": settings["smart"], "soft_pct": settings["soft_pct"], "nudge": settings["nudge"],
+        "decision": decision,
         "note": None if supported else "This engine compacts on its own; Bot Office does not track its context.",
     }
 
@@ -303,9 +398,7 @@ def decide(trigger: str, *, tokens: int | None, hard: int, settings: dict[str, A
         return False, f"{tokens_label(tokens)} is below the soft threshold {tokens_label(soft)}"
     if since is not None and since < settings["cooldown_min"] * 60:
         return False, "compacted recently"
-    after = last.get("after") if isinstance(last, dict) else None
-    if isinstance(after, int) and after >= soft * 0.9 and tokens < after + hard // 4:
-        # the last compaction could not bring it under the threshold: another one would not either
+    if _thrashing(tokens, soft, hard, last):
         return False, "the last compaction left the context near the threshold"
     return True, f"{tokens_label(tokens)} ≥ soft threshold {tokens_label(soft)}"
 

@@ -1572,11 +1572,12 @@ class JobStore:
                               (str(job_id),)).fetchone() is not None
 
     def compaction_blockers(self, bot_id: UUID | str, job_id: UUID | str | None = None,
-                            db: sqlite3.Connection | None = None) -> list[str]:
+                            db: sqlite3.Connection | None = None, *, task_ok: bool = False) -> list[str]:
         """0.12.54: why *bot_id* is not at a natural break for an early compaction (empty: it is).
         Another queued or running turn (any but *job_id*), a pending steer, an open ``desk ask`` question,
         a pending approval card, or a task it is working on (active, or waiting on another bot). With *db*,
-        checked on that connection (inside the caller's transaction)."""
+        checked on that connection (inside the caller's transaction). With *task_ok* (0.12.56: the bot itself
+        decided compacting would not hurt its current work) a task in progress does not count."""
         bot, skip = str(bot_id), str(job_id or "")
         checks = (
             ("another turn is queued or running",
@@ -1588,6 +1589,9 @@ class JobStore:
             ("a task is in progress",
              "SELECT 1 FROM assignments WHERE bot_id=? AND status IN ('active','waiting_on_bot') LIMIT 1", (bot,)),
         )
+
+        if task_ok:
+            checks = checks[:-1]
 
         def run(conn: sqlite3.Connection) -> list[str]:
             return [why for why, sql, args in checks if conn.execute(sql, args).fetchone() is not None]

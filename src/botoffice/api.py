@@ -238,10 +238,12 @@ class CompactionBody(BaseModel):
     soft_pct: int | None = None
     bot_requests: bool | None = None
     cooldown_min: int | None = None
+    nudge: bool | None = None  # 0.12.56
 
 
 class AgentCompactRequest(BaseModel):
     reason: str = Field(default="the bot is at a good break", min_length=1, max_length=300)
+    defer: bool = False  # 0.12.56: not now; *reason* says why compacting would hurt the current work
 
 
 class SettingsBody(BaseModel):
@@ -1335,6 +1337,8 @@ def create_app(
         bot_dir = memory.bot_dir(bot.id)
         data = await asyncio.to_thread(smart_compact.meter, store, bot, bot_dir)
         data["recent"] = await asyncio.to_thread(smart_compact.recent, settings.data_dir, str(bot.id), 5)
+        data["decisions"] = await asyncio.to_thread(smart_compact.recent, settings.data_dir, str(bot.id), 5,
+                                                    smart_compact.DECISIONS_FILE)
         return data
 
     @app.get("/v1/bots/{bot_id}/slash-commands", dependencies=[Depends(auth)])
@@ -2086,8 +2090,21 @@ def create_app(
             raise HTTPException(status_code=409, detail="compaction requests are turned off in Settings")
         bot_dir = memory.bot_dir(bot.id)
         reason = (body.reason if body else AgentCompactRequest().reason)
-        await asyncio.to_thread(smart_compact.request, bot_dir, str(job.id), reason)
+        defer = bool(body and body.defer)
+        if defer:
+            asked = (await asyncio.to_thread(smart_compact.read_state, bot_dir)).get("nudge")
+            if not (isinstance(asked, dict) and asked.get("job_id") == str(job.id)):
+                raise HTTPException(status_code=409, detail="Bot Office did not ask you about compacting this turn; "
+                                                            "there is nothing to defer")
+            if not (body and "reason" in body.model_fields_set and body.reason.strip()):
+                raise HTTPException(status_code=422, detail="a deferral needs a one-line reason")
+        await asyncio.to_thread(smart_compact.request, bot_dir, str(job.id), reason, defer=defer)
         data = await asyncio.to_thread(smart_compact.meter, store, bot, bot_dir)
+        if defer:
+            return {"requested": False, "deferred": True, "tokens": data["tokens"], "hard_limit": data["hard_limit"],
+                    "soft_limit": data["soft_limit"],
+                    "detail": "Deferred: no early compaction after this turn (logged with your reason). You will be "
+                              "asked again next turn. Finish your reply as usual."}
         return {"requested": True, "tokens": data["tokens"], "hard_limit": data["hard_limit"],
                 "soft_limit": data["soft_limit"],
                 "detail": "Compaction requested: it runs after this turn ends, if nothing else is queued, "

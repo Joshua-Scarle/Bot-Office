@@ -18,7 +18,7 @@ TIMEOUT = 30
 USAGE = (
     "usage: desk [--slot SLOT] screenshot [outfile] | click X Y [--sends WHAT] | type TEXT | key KEY [--sends WHAT]"
     "   (in a turn: your own desktop)"
-    " | open URL | message BOT TEXT | attach FILE | extend --reason TEXT | compact [--reason TEXT]\n"
+    " | open URL | message BOT TEXT | attach FILE | extend --reason TEXT | compact [--reason TEXT | --defer TEXT]\n"
     "       desk grok send --to NAME --kind question|result|blocker|fyi --text TEXT"
     " [--thread ID] [--from NAME]\n"
     "       desk team list | status BOT | read BOT [--limit N] [--since X] | message [--queue] BOT TEXT | ask BOT TEXT [--timeout S]\n"
@@ -275,19 +275,26 @@ def _extend(rest: list[str]) -> int:
     return 0
 
 
+COMPACT_USAGE = ('usage: desk compact [--reason "<why now is a good break>"] | '
+                 'desk compact --defer "<one-line reason compacting now would hurt your current work>"')
+
+
 def _compact(rest: list[str]) -> int:
-    """desk compact [--reason TEXT]: compact this bot's conversation after the turn ends (0.12.54)."""
-    reason = "the bot is at a good break"
+    """desk compact [--reason TEXT]: compact this bot's conversation after the turn ends (0.12.54).
+    desk compact --defer TEXT (0.12.56): answer Bot Office's compaction question with "not now", and why."""
+    body: dict = {"reason": "the bot is at a good break"}
     if rest:
-        if rest[0] != "--reason" or len(rest) < 2:
-            raise DeskError('usage: desk compact [--reason "<why now is a good break>"]')
-        reason = " ".join(rest[1:])[:300]
+        if rest[0] not in ("--reason", "--defer") or len(rest) < 2 or not " ".join(rest[1:]).strip():
+            raise DeskError(COMPACT_USAGE)
+        body["reason"] = " ".join(rest[1:])[:300]
+        if rest[0] == "--defer":
+            body["defer"] = True
     if not _in_turn():
         raise DeskError("desk compact works only inside a bot's turn")
     from . import grok_bridge
 
     status, data = grok_bridge._transport(grok_bridge._api_url(dict(os.environ)) + "/v1/agent/compact",
-                                          {"reason": reason}, os.environ["BOT_OFFICE_AGENT_TOKEN"])
+                                          body, os.environ["BOT_OFFICE_AGENT_TOKEN"])
     detail = data.get("detail") if isinstance(data, dict) else None
     if status != 200:
         raise DeskError(detail if isinstance(detail, str) else f"compact failed (Bot-Office API HTTP {status})")
