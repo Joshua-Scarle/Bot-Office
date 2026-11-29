@@ -48,6 +48,13 @@ from typing import Any
 
 log = logging.getLogger("botoffice.remote")
 
+
+def _bound_log() -> None:
+    """0.12.52: the public hostname puts every refusal line within reach of anyone on the internet: cap them."""
+    from .passkey import RateLimitedLog
+    if not any(isinstance(f, RateLimitedLog) for f in log.filters):
+        log.addFilter(RateLimitedLog())
+
 # 0.12.35 review: JWT checks (which may wait on one JWKS refresh) run on their own small pool, so a burst of
 # remote requests can never take the default executor's threads away from the rest of the app.
 _VERIFY_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="botoffice-remote-verify")
@@ -679,6 +686,7 @@ def route_allowed(method: str, path: str) -> bool:
 class RemoteAccessMiddleware:
     def __init__(self, app, settings_or_loader, fetcher: Callable[[str], dict] | None = None,
                  clock: Callable[[], float] = time.time, gate: Any = None):
+        _bound_log()
         self.app = app
         self.gate = gate   # passkey_web.PasskeyGate: the owner's passkey sessions on BOT_OFFICE_PUBLIC_HOST
         if isinstance(settings_or_loader, ConfigLoader):

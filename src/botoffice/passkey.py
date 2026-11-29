@@ -52,15 +52,15 @@ SESSION_TOUCH_SECONDS = 600            # last_seen / idle expiry written at most
 CACHE_SECONDS = 5.0                    # a revocation from another process (the CLI) is seen within this
 ENROLL_MAX_DAYS = 7.0
 CEREMONY_SECONDS = 300.0               # a WebAuthn challenge is good for this long, once
-MAX_CEREMONIES = 256
+MAX_CEREMONIES = 4096                  # ~200 bytes each; a flood from fewer than ~130 IPs cannot evict the owner's
 MAX_PASSKEYS = 20
 NAME_MAX = 60
 USER_AGENT_MAX = 160
 
 # rate limits (per client IP unless noted)
 AUTH_WINDOW = 300.0
-AUTH_PER_IP = 30                       # /auth/* POSTs per IP per window
-AUTH_GLOBAL = 600                      # all IPs together per window
+AUTH_PER_IP = 30                       # /auth/* POSTs per IP per window (no global cap: a small pool of IPs
+                                       # could otherwise use it up and lock the owner out; codex review r2)
 FAIL_WINDOW = 900.0
 FAILS_BEFORE_LOCKOUT = 5
 LOCKOUT_SECONDS = 900.0
@@ -73,6 +73,33 @@ MAX_TRACKED_IPS = 10000                # per-IP tables are cleared past this (a 
 _DNS_NAME = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 _B64URL = re.compile(r"^[A-Za-z0-9_-]{16,1400}$")
 _PUBLIC_ID = re.compile(r"^(?:pk|s)_[0-9a-f]{12}$")
+
+
+class RateLimitedLog(logging.Filter):
+    """At most *per_minute* records a minute pass (then one note of how many were dropped): unauthenticated
+    traffic from the internet can never turn into unbounded journal or disk I/O (codex review r2)."""
+
+    def __init__(self, per_minute: int = 300, clock: Callable[[], float] = time.monotonic):
+        super().__init__()
+        self.per_minute, self.clock = per_minute, clock
+        self._minute, self._count, self._dropped = -1, 0, 0
+        self._lock = threading.Lock()
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        minute = int(self.clock() // 60)
+        with self._lock:
+            if minute != self._minute:
+                dropped, self._minute, self._count, self._dropped = self._dropped, minute, 0, 0
+                if dropped:
+                    record.msg = f"[{dropped} similar log lines dropped in the last busy minute] " + str(record.msg)
+            if self._count >= self.per_minute:
+                self._dropped += 1
+                return False
+            self._count += 1
+            return True
+
+
+log.addFilter(RateLimitedLog())
 
 
 class PasskeyError(Exception):
@@ -407,7 +434,6 @@ class RateLimiter:
         self._hits: dict[str, deque] = {}
         self._fails: dict[str, deque] = {}
         self._locked: dict[str, float] = {}
-        self._all: deque = deque()
 
     def _prune(self, q: deque, window: float, now: float) -> None:
         while q and now - q[0] >= window:
@@ -438,13 +464,9 @@ class RateLimiter:
         self._prune_locks(now)
         q = self._hits.setdefault(ip, deque())
         self._prune(q, AUTH_WINDOW, now)
-        self._prune(self._all, AUTH_WINDOW, now)
         if len(q) >= AUTH_PER_IP:
             return AUTH_WINDOW - (now - q[0])
-        if len(self._all) >= AUTH_GLOBAL:
-            return AUTH_WINDOW - (now - self._all[0])
         q.append(now)
-        self._all.append(now)
         return 0.0
 
     def fail(self, ip: str) -> bool:
@@ -591,7 +613,7 @@ def verify_registration(credential: Any, challenge: bytes, rp_id: str, origin: s
     try:
         return verify_registration_response(credential=credential, expected_challenge=challenge, expected_rp_id=rp_id,
                                             expected_origin=origin, require_user_verification=True)
-    except Exception as exc:   # noqa: BLE001  every library error is a refused ceremony
+    except Exception as exc:
         raise PasskeyError(f"registration refused: {type(exc).__name__}") from exc
 
 
@@ -622,7 +644,7 @@ def verify_authentication(store: PasskeyStore, credential: Any, challenge: bytes
             credential=credential, expected_challenge=challenge, expected_rp_id=rp_id, expected_origin=origin,
             credential_public_key=row["public_key"], credential_current_sign_count=row["sign_count"],
             require_user_verification=True)
-    except Exception as exc:   # noqa: BLE001
+    except Exception as exc:
         raise PasskeyError(f"login refused: {type(exc).__name__}") from exc
     if not store.update_sign_count(row["id"], row["sign_count"], verified.new_sign_count):
         raise PasskeyError("sign counter changed meanwhile (replayed or cloned passkey)")

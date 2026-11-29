@@ -24,7 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
-from botoffice import passkey  # noqa: E402
+from botoffice import passkey
 
 
 def service_env() -> dict:
