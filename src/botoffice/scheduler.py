@@ -932,8 +932,10 @@ class Scheduler:
         hard, _soft = smart_compact.limits(self.store, bot, state)
         # the chains this turn's automatic continuation belongs to (its root: this job or the chain's)
         chain = (str(job.id), str(job.continued_from or job.id)) if nudged else ()
+        # an asked turn's compact (the bot's or the default) follows the bot-request rules: no smart cooldown or
+        # thrash guard, only the two-minute guard and a minimum size
         go, why = smart_compact.decide(
-            trigger, tokens=state.get("tokens") if same else None, hard=hard, settings=smart_compact.get(self.store),
+            "bot" if nudged else trigger, tokens=state.get("tokens") if same else None, hard=hard, settings=smart_compact.get(self.store),
             blockers=self.store.compaction_blockers(bot.id, job.id, task_ok=nudged, chain=chain), last=state.get("last"),
             now=datetime.now(UTC))
         if not go:

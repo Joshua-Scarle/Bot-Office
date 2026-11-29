@@ -223,3 +223,19 @@ def test_owner_turn_queued_still_blocks_a_compact_decision(settings):
     [entry] = _decisions(settings, bot)
     assert entry["outcome"] == "not at a natural break: another turn is queued or running"
     assert [q["slash"] for q in _queued(store, bot)] == [None]
+
+
+def test_a_silent_answer_compacts_even_when_the_last_compaction_left_it_high(settings, monkeypatch):
+    monkeypatch.delenv("BOT_OFFICE_COMPACT_TOKENS", raising=False)
+    adapter = ContextAdapter(reports=[{"tokens": 300_000}])
+    store, scheduler, bot = _setup(settings, adapter)
+    bot_dir = scheduler.memory.bot_dir(bot.id)
+    smart_compact.record_usage(bot_dir, engine="claude", model=None, session=SID, tokens=260_000, window=1_000_000)
+    smart_compact._change_state(bot_dir, lambda d: d.update(last={"at": "2026-11-29T00:00:00+00:00",
+                                                                  "trigger": "smart", "after": 250_000}))
+    scheduler.turns.post_message(bot, "one")
+    _run_one(store, scheduler)
+    [entry] = _decisions(settings, bot)
+    assert (entry["by"], entry["outcome"]) == ("default", "queued")
+    [queued] = _queued(store, bot)
+    assert json.loads(queued["slash"])["trigger"] == "smart"
