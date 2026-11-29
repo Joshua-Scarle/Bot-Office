@@ -56,6 +56,14 @@ WRONG_PASSWORD = "Wrong password."
 LINK_FAIL = "This link does not work any more (it was used, it expired, or it is incomplete). Ask for a new one."
 
 
+class Backoff(Exception):
+    """The global failed-password backoff says wait (0.12.53)."""
+
+    def __init__(self, wait: float):
+        super().__init__(f"wait {wait:.0f}s")
+        self.wait = wait
+
+
 def session_token(headers: dict[bytes, list[bytes]], name: str = passkey.SESSION_COOKIE) -> str | None:
     """The session cookie's value (or another named cookie's), or None. Two cookies of that name are
     refused (cookie tossing)."""
@@ -193,21 +201,15 @@ class PasskeyGate:
         if not isinstance(data, dict):
             await self._json(send, 400, {"detail": "bad request"})
             return
-        device = None
-        if path == "/auth/password/login":
-            # 0.12.53: the global backoff (many failures from many addresses); a remembered device skips it
-            device = self.devices.valid(session_token(headers, owner_password.DEVICE_COOKIE))
-            if not self.devices.trusted(device):
-                wait = self.backoff.admit()
-                if wait:
-                    self.security.record("password_backoff", ip, f"{wait:.0f}s")
-                    await self._json(send, 429, {"detail": "Too many wrong passwords recently. Wait "
-                                                 f"{int(wait) + 1} seconds and try again.", "retry_after": int(wait) + 1},
-                                     extra=[(b"retry-after", str(int(wait) + 1).encode())])
-                    return
+        attempt: dict = {}   # the password login's remembered device, filled in by _work
         try:
-            status, payload, extra = await self.off_loop(self._work, path, data, host, ip, headers)
+            status, payload, extra = await self.off_loop(self._work, path, data, host, ip, headers, attempt)
             await self._json(send, status, payload, extra=extra)
+        except Backoff as exc:
+            wait = int(exc.wait) + 1
+            self.security.record("password_backoff", ip, f"{wait}s")
+            await self._json(send, 429, {"detail": f"Too many wrong passwords recently. Wait {wait} seconds and "
+                                         "try again.", "retry_after": wait}, extra=[(b"retry-after", str(wait).encode())])
         except PasskeyBusy:
             await self._json(send, 503, {"detail": "Busy. Try again in a minute."}, extra=[(b"retry-after", b"30")])
         except PasswordRejected as exc:   # a usable link, a password that is too weak: not a failed attempt
@@ -218,7 +220,7 @@ class PasskeyGate:
             if locked:
                 self.security.record("lockout", ip, f"{passkey.FAILS_BEFORE_LOCKOUT} failures")
             if path == "/auth/password/login":
-                self.devices.fail(device)
+                self.devices.fail(attempt.get("device"))
                 if self.backoff.fail():
                     self.security.record("password_backoff", ip, f"global wait {self.backoff.delay():.0f}s",
                                          failure=False)
@@ -226,19 +228,25 @@ class PasskeyGate:
                 return
             await self._json(send, 400, {"detail": LINK_FAIL if path.startswith("/auth/password/") else GENERIC_FAIL})
 
-    def _work(self, path: str, data: dict, host: str, ip: str, headers) -> tuple[int, Any, list]:
+    def _work(self, path: str, data: dict, host: str, ip: str, headers, attempt: dict) -> tuple[int, Any, list]:
         """The blocking part of one auth POST (runs in a worker thread): (status, payload, extra headers)."""
         if path == "/auth/password/login":
-            stored = self.store.password_hash()
+            # the global backoff (many failures from many addresses); a remembered device skips it. Checked
+            # here, off the event loop: a device cookie's check reads its key from the database (codex r1)
+            device = attempt["device"] = self.devices.valid(session_token(headers, owner_password.DEVICE_COOKIE))
+            if not self.devices.trusted(device):
+                wait = self.backoff.admit()
+                if wait:
+                    raise Backoff(wait)
+            stored, epoch = self.store.password_state()
             ok, rehashed = owner_password.verify(stored, data.get("password"))
             if not ok:
                 raise PasskeyError("wrong password" if stored else "wrong password (none is set)")
             if rehashed:
                 self.store.rehash_password(stored, rehashed)
+            status, payload, extra = self._signed_in(passkey.PASSWORD_CREDENTIAL, host, ip, headers, "password", epoch)
             self.backoff.success()
-            device = self.devices.valid(session_token(headers, owner_password.DEVICE_COOKIE))
             self.devices.success(device)
-            status, payload, extra = self._signed_in(passkey.PASSWORD_CREDENTIAL, host, ip, headers, "password")
             return status, payload, extra + ([] if device else [(b"set-cookie", device_cookie(self.devices.new()))])
         if path == "/auth/password/link":
             self.store.check_enroll_code(data.get("code"), host, kind="password")
@@ -249,10 +257,11 @@ class PasskeyGate:
             password = owner_password.check_policy(data.get("password"))   # PasswordRejected: try again
             if not isinstance(data.get("confirm"), str) or owner_password.normalize(data["confirm"]) != password:
                 raise PasswordRejected("The two passwords are not the same.")
-            ended = self.store.set_password_with_code(code, host, owner_password.hash_password(password))
+            ended, epoch = self.store.set_password_with_code(code, host, owner_password.hash_password(password))
             self.security.record("password_set", ip, f"by link, {ended} session(s) ended")
             self.backoff.success()
-            status, payload, extra = self._signed_in(passkey.PASSWORD_CREDENTIAL, host, ip, headers, "password-link")
+            status, payload, extra = self._signed_in(passkey.PASSWORD_CREDENTIAL, host, ip, headers, "password-link",
+                                                     epoch)
             return status, payload, extra + [(b"set-cookie", device_cookie(self.devices.new()))]
         if path == "/auth/login/options":
             options, challenge = passkey.authentication_options(host)
@@ -260,9 +269,10 @@ class PasskeyGate:
             return 200, {"ceremony": ceremony, "options": json.loads(options)}, []
         if path == "/auth/login/verify":
             cer = self.ceremonies.take(data.get("ceremony"), "login")
+            epoch = self.store.auth_epoch()
             cid = passkey.verify_authentication(self.store, data.get("credential"), cer["challenge"], host,
                                                 f"https://{host}")
-            return self._signed_in(cid, host, ip, headers, "login")
+            return self._signed_in(cid, host, ip, headers, "login", epoch)
         if path == "/auth/enroll/options":
             code = data.get("code")
             suggested = self.store.check_enroll_code(code, host)
@@ -271,6 +281,7 @@ class PasskeyGate:
             ceremony = self.ceremonies.put({"kind": "enroll", "challenge": challenge, "code": code, "name": name}, ip)
             return 200, {"ceremony": ceremony, "options": json.loads(options), "name": name}, []
         cer = self.ceremonies.take(data.get("ceremony"), "enroll")
+        epoch = self.store.auth_epoch()
         verified = passkey.verify_registration(data.get("credential"), cer["challenge"], host, f"https://{host}")
         response = (data.get("credential") or {}).get("response") if isinstance(data.get("credential"), dict) else None
         transports = response.get("transports") if isinstance(response, dict) else None
@@ -278,11 +289,11 @@ class PasskeyGate:
         cid = self.store.add_credential(cer["code"], host, verified.credential_id, verified.credential_public_key,
                                         verified.sign_count, cer["name"], transports, str(verified.aaguid or ""))
         self.security.record("enrolled", ip, f"{cid} {cer['name']}")
-        return self._signed_in(cid, host, ip, headers, "enroll")
+        return self._signed_in(cid, host, ip, headers, "enroll", epoch)
 
-    def _signed_in(self, cid: str, host: str, ip: str, headers, how: str) -> tuple[int, Any, list]:
+    def _signed_in(self, cid: str, host: str, ip: str, headers, how: str, epoch: int | None) -> tuple[int, Any, list]:
         agent = (headers.get(b"user-agent") or [b""])[0].decode("latin-1")
-        token, found = self.store.new_session(cid, host, ip, agent)
+        token, found = self.store.new_session(cid, host, ip, agent, epoch=epoch)
         self.security.record("signed_in", ip, f"{how} {cid} {found.id}")
         return 200, {"ok": True, "redirect": "/"}, [(b"set-cookie", set_cookie(token))]
 

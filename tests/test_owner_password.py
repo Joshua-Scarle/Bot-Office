@@ -142,19 +142,25 @@ def test_global_backoff_is_exponential_capped_and_fades():
 
 
 def test_device_cookie():
-    clock = Clock(5.0)
-    d = owner_password.Devices(lambda: b"k" * 32, clock)
+    clock, wall = Clock(5.0), Clock(1_800_000_000.0)
+    key = [b"k" * 32]
+    d = owner_password.Devices(lambda: key[0], clock, wall)
     value = d.new()
     dev = d.valid(value)
     assert dev and d.trusted(dev)
     assert d.valid(value[:-1] + ("0" if value[-1] != "0" else "1")) is None
-    assert owner_password.Devices(lambda: b"j" * 32).valid(value) is None   # another key
+    assert owner_password.Devices(lambda: b"j" * 32, clock, wall).valid(value) is None   # another key
     assert d.valid("garbage") is None and d.valid(None) is None
     for _ in range(owner_password.DEVICE_FAILS):
         d.fail(dev)
     assert not d.trusted(dev)                                  # a guessing "device" loses its pass
     clock.t += owner_password.FAIL_WINDOW + 1
     assert d.trusted(dev)
+    wall.t += owner_password.DEVICE_SECONDS + 1                # expiry is checked on the server too
+    assert d.valid(value) is None
+    wall.t -= owner_password.DEVICE_SECONDS + 1
+    key[0] = b"n" * 32                                         # a new key (reset / change) ends every cookie
+    assert d.valid(value) is None
 
 
 def test_password_link_kinds_and_single_live_link(tmp_path):
@@ -444,3 +450,56 @@ def test_shared_key_unchanged(settings, tmp_path, monkeypatch):
         assert c.get("/v1/bots", headers=remote(**{"x-bot-office-key": key})).status_code == 200
         assert c.post("/v1/owner-password", headers=post_headers(**{"x-bot-office-key": key}),
                       json={"current": GOOD, "new": OTHER, "confirm": OTHER}).status_code == 403
+
+
+def test_a_sign_in_racing_a_reset_or_revocation_opens_no_session(tmp_path):
+    """codex r1: the auth epoch read before the password / passkey check must still hold when the session
+    is made; a reset, a change, a clear, a passkey revocation or logout --all in between refuses it."""
+    store = passkey.PasskeyStore(tmp_path / "pk.sqlite3")
+    code, _ = store.new_enroll_code(HOST, 1, kind="password")
+    store.set_password_with_code(code, HOST, owner_password.hash_password(GOOD))
+    for revoke in (
+        lambda: store.change_password(store.password_hash(), owner_password.hash_password(OTHER), None),
+        lambda: store.set_password_with_code(store.new_enroll_code(HOST, 1, kind="password")[0], HOST, "h2"),
+        store.revoke_all_sessions,
+        lambda: store.revoke_credential("pk_000000000000"),
+    ):
+        _, epoch = store.password_state()
+        revoke()
+        with pytest.raises(passkey.PasskeyError):
+            store.new_session(passkey.PASSWORD_CREDENTIAL, HOST, epoch=epoch)
+    _, epoch = store.password_state()
+    store.new_session(passkey.PASSWORD_CREDENTIAL, HOST, epoch=epoch)      # nothing in between: fine
+    assert len(store.list_sessions()) == 1
+
+
+def test_device_cookies_end_on_reset_change_and_clear(app_client):
+    c = app_client
+    first = cookies_of(set_password(c, password_link(c)))
+    devices = c.app_state.passkey_gate.devices
+    old_device = first[owner_password.DEVICE_COOKIE]
+    assert devices.valid(old_device)
+    # change in Settings: old device cookies end; this browser gets a new one
+    csrf = whoami(c, first[passkey.SESSION_COOKIE])["csrf"]
+    h = post_headers(**jar(**{passkey.SESSION_COOKIE: first[passkey.SESSION_COOKIE]}), **{"x-bot-office-csrf": csrf})
+    r = c.post("/v1/owner-password", headers=h, json={"current": GOOD, "new": OTHER, "confirm": OTHER})
+    assert r.status_code == 200
+    fresh = cookies_of(r)[owner_password.DEVICE_COOKIE]
+    assert devices.valid(old_device) is None and devices.valid(fresh)
+    # reset by link: that one ends too
+    newer = cookies_of(set_password(c, password_link(c), GOOD))[owner_password.DEVICE_COOKIE]
+    assert devices.valid(fresh) is None and devices.valid(newer)
+    store_of(c).clear_password()
+    assert devices.valid(newer) is None
+
+
+def test_set_password_link_is_the_recovery_path_under_backoff(app_client):
+    """A distributed attack can keep a new browser waiting (capped); the host-made link still works then:
+    it is not subject to the global backoff, only to the per-IP limit."""
+    c = app_client
+    set_password(c, password_link(c))
+    for i in range(owner_password.FREE_FAILURES + 6):
+        sign_in(c, f"guess number {i} here", ip=f"192.0.2.{i + 1}")
+    assert sign_in(c, GOOD, ip="198.51.100.70").status_code == 429
+    r = set_password(c, password_link(c), OTHER, ip="198.51.100.70")
+    assert r.status_code == 200 and passkey.SESSION_COOKIE in cookies_of(r)

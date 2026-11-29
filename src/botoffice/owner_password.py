@@ -176,33 +176,40 @@ class GlobalBackoff:
 
 
 class Devices:
-    """Browsers that signed in with the password before: a random id with an HMAC (the key is in the
-    passkey database). It is not a credential (the password is still needed); it only skips the global
-    backoff, so an attack from elsewhere never slows the owner's own browser. A device that fails
-    DEVICE_FAILS times within FAIL_WINDOW loses that until the window passes."""
+    """Browsers that signed in with the password before: a random id and the time it was issued, with an
+    HMAC (the key is in the passkey database and is replaced on every reset, change or clear, which ends
+    all such cookies). It is not a credential (the password is still needed); it only skips the global
+    backoff, so an attack from elsewhere never slows the owner's own browser. It ends after DEVICE_SECONDS
+    (checked here, not only by the browser), and a device that fails DEVICE_FAILS times within FAIL_WINDOW
+    loses its pass until the window passes. Call valid() off the event loop: it reads the key."""
 
-    def __init__(self, key: Callable[[], bytes], clock: Callable[[], float] = time.monotonic):
+    def __init__(self, key: Callable[[], bytes], clock: Callable[[], float] = time.monotonic,
+                 wall: Callable[[], float] = time.time):
         self._key = key
         self.clock = clock
+        self.wall = wall
         self._fails: dict[str, deque] = {}
         self._lock = threading.Lock()
 
-    def _sign(self, device_id: str) -> str:
-        return hmac.new(self._key(), device_id.encode("ascii"), hashlib.sha256).hexdigest()[:32]
+    def _sign(self, body: str) -> str:
+        return hmac.new(self._key(), body.encode("ascii"), hashlib.sha256).hexdigest()[:32]
 
     def new(self) -> str:
-        device_id = secrets.token_hex(12)
-        return f"{device_id}.{self._sign(device_id)}"
+        body = f"{secrets.token_hex(12)}.{int(self.wall()):x}"
+        return f"{body}.{self._sign(body)}"
 
     def valid(self, value: str | None) -> str | None:
-        """The device id of a genuine cookie value, else None."""
-        if not isinstance(value, str) or len(value) != 57 or value[24] != ".":
+        """The device id of a genuine, unexpired cookie value, else None."""
+        if not isinstance(value, str) or not 60 <= len(value) <= 80 or value.count(".") != 2:
             return None
-        device_id, mac = value[:24], value[25:]
-        if not all(c in "0123456789abcdef" for c in device_id):
+        device_id, issued, mac = value.split(".")
+        if len(device_id) != 24 or len(mac) != 32 or not 1 <= len(issued) <= 12 or \
+                not all(c in "0123456789abcdef" for c in device_id + issued + mac):
             return None
-        return device_id if hmac.compare_digest(mac, self._sign(device_id)) else None
-
+        age = self.wall() - int(issued, 16)
+        if not -300 <= age <= DEVICE_SECONDS:
+            return None
+        return device_id if hmac.compare_digest(mac, self._sign(f"{device_id}.{issued}")) else None
     def trusted(self, device_id: str | None) -> bool:
         if not device_id:
             return False

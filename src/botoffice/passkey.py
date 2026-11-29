@@ -354,11 +354,40 @@ class PasskeyStore:
             db.execute("BEGIN IMMEDIATE")
             changed = db.execute("UPDATE credentials SET revoked_at=? WHERE id=? AND revoked_at IS NULL", (now, cid)).rowcount
             db.execute("UPDATE sessions SET revoked_at=? WHERE credential=? AND revoked_at IS NULL", (now, cid))
+            self._bump(db)
             db.execute("COMMIT")
         self._forget()
         return changed == 1
 
     # -- the owner password (0.12.53)
+    @staticmethod
+    def _epoch(db: sqlite3.Connection) -> int:
+        row = db.execute("SELECT value FROM meta WHERE key='auth_epoch'").fetchone()
+        return int(row[0]) if row else 0
+
+    @staticmethod
+    def _bump(db: sqlite3.Connection, devices: bool = False) -> None:
+        """Inside a revoking transaction: a sign-in that started before it can no longer open a session
+        (new_session checks the epoch it read), and with *devices* every remembered-device cookie ends."""
+        db.execute("INSERT INTO meta (key, value) VALUES ('auth_epoch', '1') ON CONFLICT(key) DO UPDATE SET "
+                   "value=CAST(CAST(value AS INTEGER) + 1 AS TEXT)")
+        if devices:
+            db.execute("DELETE FROM meta WHERE key='device_key'")
+
+    def auth_epoch(self) -> int:
+        with closing(self._connect()) as db:
+            return self._epoch(db)
+
+    def password_state(self) -> tuple[str | None, int]:
+        """(the hash or None, the auth epoch), read together: a sign-in passes the epoch to new_session."""
+        with closing(self._connect()) as db:
+            db.execute("BEGIN")
+            try:
+                row = db.execute("SELECT hash FROM owner_password WHERE id=1").fetchone()
+                return (row[0] if row else None), self._epoch(db)
+            finally:
+                db.execute("COMMIT")
+
     def password_hash(self) -> str | None:
         with closing(self._connect()) as db:
             row = db.execute("SELECT hash FROM owner_password WHERE id=1").fetchone()
@@ -369,9 +398,10 @@ class PasskeyStore:
             row = db.execute("SELECT set_at, set_by FROM owner_password WHERE id=1").fetchone()
         return dict(row) if row else None
 
-    def set_password_with_code(self, code: str, rp_id: str, new_hash: str) -> int:
+    def set_password_with_code(self, code: str, rp_id: str, new_hash: str) -> tuple[int, int]:
         """Consume a password link and store the new hash in ONE transaction (a link sets one password), and
-        end every session (a reset means the old password may be known). Returns the sessions ended."""
+        end every session and remembered device (a reset means the old password may be known). Returns
+        (sessions ended, the new auth epoch for this browser's own session)."""
         now = self.clock()
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -383,12 +413,14 @@ class PasskeyStore:
                     raise PasskeyError("password link already used or expired")
                 self._store_password(db, new_hash, now, "link")
                 ended = db.execute("UPDATE sessions SET revoked_at=? WHERE revoked_at IS NULL", (now,)).rowcount
+                self._bump(db, devices=True)
+                epoch = self._epoch(db)
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
         self._forget()
-        return ended
+        return ended, epoch
 
     def change_password(self, old_hash: str, new_hash: str, keep_session: str | None) -> int:
         """Replace the password whose hash is still *old_hash* (compare-and-set: two changes racing cannot
@@ -402,6 +434,7 @@ class PasskeyStore:
                     raise PasskeyError("the password changed meanwhile")
                 ended = db.execute("UPDATE sessions SET revoked_at=? WHERE revoked_at IS NULL AND id IS NOT ?",
                                    (now, keep_session)).rowcount
+                self._bump(db, devices=True)
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
@@ -422,6 +455,7 @@ class PasskeyStore:
             gone = db.execute("DELETE FROM owner_password WHERE id=1").rowcount
             db.execute("UPDATE sessions SET revoked_at=? WHERE credential=? AND revoked_at IS NULL",
                        (now, PASSWORD_CREDENTIAL))
+            self._bump(db, devices=True)
             db.execute("COMMIT")
         self._forget()
         return gone == 1
@@ -433,7 +467,8 @@ class PasskeyStore:
                    (new_hash, now, how))
 
     def device_key(self) -> bytes:
-        """The HMAC key for remembered-device cookies (made once, never leaves the database)."""
+        """The HMAC key for remembered-device cookies (never leaves the database). Deleted, so every
+        such cookie ends, when the password is reset, changed or cleared; a new one is made on next use."""
         with closing(self._connect()) as db:
             row = db.execute("SELECT value FROM meta WHERE key='device_key'").fetchone()
             if row is None:
@@ -443,19 +478,30 @@ class PasskeyStore:
         return unb64url(row[0])
 
     # -- sessions
-    def new_session(self, cid: str, rp_id: str, ip: str = "", user_agent: str = "") -> tuple[str, Session]:
+    def new_session(self, cid: str, rp_id: str, ip: str = "", user_agent: str = "",
+                    epoch: int | None = None) -> tuple[str, Session]:
+        """A session for *cid*. With *epoch* (the auth epoch read before the credential was checked) it is
+        refused when a reset, password change or revocation committed meanwhile (codex review r1)."""
         token = secrets.token_urlsafe(32)
         csrf = secrets.token_urlsafe(32)
         now = self.clock()
         sid = "s_" + secrets.token_hex(6)
         idle, absolute = now + SESSION_IDLE_SECONDS, now + SESSION_MAX_SECONDS
         with closing(self._connect()) as db:
-            db.execute("INSERT INTO sessions (id, digest, csrf, credential, rp_id, created_at, last_seen, idle_expires, "
-                       "absolute_expires, ip, user_agent) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                       (sid, digest(token), csrf, cid, rp_id, now, now, idle, absolute, ip[:64],
-                        clean_name(user_agent, "")[:USER_AGENT_MAX]))
-            name = (PASSWORD_CREDENTIAL,) if cid == PASSWORD_CREDENTIAL else \
-                db.execute("SELECT name FROM credentials WHERE id=?", (cid,)).fetchone()
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                if epoch is not None and self._epoch(db) != epoch:
+                    raise PasskeyError("sign-in raced a reset, password change or revocation")
+                db.execute("INSERT INTO sessions (id, digest, csrf, credential, rp_id, created_at, last_seen, "
+                           "idle_expires, absolute_expires, ip, user_agent) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                           (sid, digest(token), csrf, cid, rp_id, now, now, idle, absolute, ip[:64],
+                            clean_name(user_agent, "")[:USER_AGENT_MAX]))
+                name = (PASSWORD_CREDENTIAL,) if cid == PASSWORD_CREDENTIAL else \
+                    db.execute("SELECT name FROM credentials WHERE id=?", (cid,)).fetchone()
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
         return token, Session(sid, cid, name[0] if name else "passkey", csrf, idle, absolute, rp_id)
 
     def session(self, token: str, rp_id: str) -> Session | None:
@@ -542,7 +588,10 @@ class PasskeyStore:
 
     def revoke_all_sessions(self) -> int:
         with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
             changed = db.execute("UPDATE sessions SET revoked_at=? WHERE revoked_at IS NULL", (self.clock(),)).rowcount
+            self._bump(db)   # a sign-in already under way cannot slip in after this
+            db.execute("COMMIT")
         self._forget()
         return changed
 

@@ -826,7 +826,7 @@ def create_app(
                 "password": {"set": info is not None, "set_at": info["set_at"] if info else None}}
 
     @app.post("/v1/owner-password", dependencies=[Depends(auth)])
-    async def change_owner_password(body: PasswordChange) -> dict:
+    async def change_owner_password(body: PasswordChange) -> JSONResponse:
         """0.12.53: change the owner password (Settings). Needs the current one; every other session ends.
         Wrong current passwords count toward the same lockout as the sign-in page (per session)."""
         from . import owner_password
@@ -837,7 +837,7 @@ def create_app(
         if passkey_gate.limiter.locked_for(key):
             raise HTTPException(status_code=429, detail="Too many wrong passwords. Wait 15 minutes and try again.")
 
-        def work() -> int:
+        def work() -> tuple[int, str | None]:
             stored = pk.password_hash()
             if stored is None:
                 raise HTTPException(status_code=409, detail="No password is set yet. Make a set-password link on the host.")
@@ -857,13 +857,18 @@ def create_app(
             except passkey.PasskeyError as exc:
                 raise HTTPException(status_code=409, detail="The password changed meanwhile. Try again.") from exc
             passkey_gate.security.record("password_changed", key, f"settings, {ended} other session(s) ended")
-            return ended
+            # the change replaced the remembered-device key: this browser gets a fresh device cookie
+            return ended, (passkey_gate.devices.new() if keep else None)
 
         try:
-            ended = await passkey_gate.off_loop(work)
+            ended, device = await passkey_gate.off_loop(work)
         except passkey.PasskeyBusy as exc:
             raise HTTPException(status_code=503, detail="Busy. Try again in a minute.") from exc
-        return {"changed": True, "sessions_ended": ended}
+        response = JSONResponse({"changed": True, "sessions_ended": ended})
+        if device:
+            from . import passkey_web
+            response.headers.append("set-cookie", passkey_web.device_cookie(device).decode("ascii"))
+        return response
 
     @app.delete("/v1/passkeys/{passkey_id}", dependencies=[Depends(auth)])
     async def revoke_passkey(passkey_id: str) -> dict:
