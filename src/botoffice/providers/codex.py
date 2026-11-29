@@ -236,7 +236,7 @@ class CodexAdapter(CliAdapter):
         prior = known.get("tokens") if known.get("engine") == self.name and known.get("session") == thread else None
         # first read of this thread (no saved offset): what is already in the file is history, not this job's.
         # Later reads take everything after the offset, so a line left half-written last time still counts.
-        started = job.started_at if not saved.get("path") else None
+        started = job.started_at if not offset else None  # no usable saved offset for this path
         if started is not None and started.tzinfo is None:
             started = started.replace(tzinfo=UTC)
         report = read_rollout(path, offset, self.ROLLOUT_READ_LIMIT, prior if isinstance(prior, int) else None,
