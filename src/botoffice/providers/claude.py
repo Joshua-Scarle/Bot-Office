@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from .. import house_style, team
-from ..compaction import COMPACT_POLICY, compact_token_limit
+from ..compaction import COMPACT_POLICY, cli_limit
 from .cli import CliAdapter
 
 # Session-only settings (never saved): PreCompact stdout is appended to the compaction
@@ -91,7 +91,8 @@ class ClaudeAdapter(CliAdapter):
             "none",
         ]
         if full:
-            args += ["--autocompact", str(compact_token_limit())]
+            # 0.12.54: the hard limit (400k), or a safe share of a smaller model window
+            args += ["--autocompact", str(cli_limit("claude", self._observed_window(workspace, job)))]
         if settings:
             args += ["--settings", json.dumps(settings)]
         if job is not None and job.bot_id is not None:

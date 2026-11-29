@@ -117,6 +117,8 @@ class Job(BaseModel):
     allow_sudo: bool = Field(default=False, exclude=True)
     # 0.12.4 fix2: the controller holds a GitHub token, so the run's git asks for it (bin/bot-office-credential)
     github_credential: bool = Field(default=False, exclude=True)
+    # 0.12.54: a Codex compaction checkpoint turn sets model_auto_compact_token_limit to this for one run
+    compact_limit: int | None = Field(default=None, exclude=True)
 
     @property
     def execution(self) -> int:

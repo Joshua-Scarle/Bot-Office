@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import shutil
 import signal
@@ -29,6 +30,7 @@ from ..streaming import current_sink, emit_event
 from .base import RunResult
 from .streams import SESSION_ID_RE, StreamParser, parser_for, session_id_from
 
+log = logging.getLogger(__name__)
 REPO_BIN = Path(__file__).resolve().parents[3] / "bin"
 
 
@@ -102,6 +104,7 @@ class SteeringRun:
     history: list = field(default_factory=list)  # what earlier interrupted invocations did (restart)
     sent: dict = field(default_factory=dict)  # Claude: message id -> steer text written, not yet echoed
     reply_before_resume: tuple[int, int] | None = None
+    parsers: list = field(default_factory=list)  # 0.12.54: every invocation's parser, for the context meter
 
 
 _steering: ContextVar[SteeringRun | None] = ContextVar("steering_run", default=None)
@@ -376,6 +379,16 @@ class CliAdapter:
     @staticmethod
     def _bot_dir(workspace: Path, job: Job) -> Path:
         return workspace.parent.parent / "bots" / str(job.bot_id)
+
+    def _observed_window(self, workspace: Path, job: Job | None) -> int | None:
+        """0.12.54: the context window this bot's last turn on this engine reported (smart_compact state)."""
+        if job is None or job.bot_id is None:
+            return None
+        from .. import smart_compact
+
+        data = smart_compact.read_state(self._bot_dir(workspace, job))
+        window = data.get("window") if data.get("engine") == self.name else None
+        return window if isinstance(window, int) and window > 0 else None
 
     def _session_file(self, workspace: Path, job: Job) -> Path:
         """Controller-only: in the private dir when isolated (isolation.state_dir)."""
@@ -874,9 +887,25 @@ class CliAdapter:
         state = SteeringRun()
         token = _steering.set(state)
         try:
-            return await self._run(job, workspace, log_path, timeout, state)
+            result = await self._run(job, workspace, log_path, timeout, state)
+            try:
+                result.context = self._job_context(workspace, job, state)
+            except Exception:  # noqa: BLE001 - the meter never fails a turn
+                log.debug("context report failed for job %s", job.id, exc_info=True)
+            return result
         finally:
             _steering.reset(token)
+
+    def _job_context(self, workspace: Path, job: Job, state: SteeringRun) -> dict | None:
+        """0.12.54: context use as this job's stream reported it (Claude); engines that say nothing: None."""
+        parsers = [p for p in state.parsers if getattr(p, "context_tokens", None) is not None or getattr(p, "compactions", None)]
+        if not parsers:
+            return None
+        tokens = next((p.context_tokens for p in reversed(parsers) if p.context_tokens is not None), None)
+        window = next((p.context_window for p in reversed(state.parsers) if getattr(p, "context_window", None)), None)
+        session = next((p.session_id for p in reversed(state.parsers) if p.session_id), None)
+        return {"tokens": tokens, "window": window, "session": session,
+                "compactions": [c for p in state.parsers for c in getattr(p, "compactions", [])]}
 
     async def _run(self, job: Job, workspace: Path, log_path: Path, timeout: int, state: SteeringRun) -> RunResult:
         deadline = time.monotonic() + timeout
@@ -901,6 +930,7 @@ class CliAdapter:
         segments: list[Segment] = []
         while True:
             parser = self._new_parser()
+            state.parsers.append(parser)
             state.session, state.interrupted, state.result_at, state.sent = session, False, None, {}
             state.restart = False
             started_with = session
