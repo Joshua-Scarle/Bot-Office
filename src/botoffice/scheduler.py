@@ -849,7 +849,7 @@ class Scheduler:
             text = smart_compact.status_line(kind, before, item.get("after"), item.get("duration_ms"))
             if trigger:
                 line = text
-            elif result.status == "succeeded":
+            else:  # the CLI compacted inside the turn (also when the turn then failed)
                 with contextlib.suppress(Exception):
                     self.store.add_message(bot.id, "system", text, source=job.source, job_id=job.id)
         if trigger and not compactions:

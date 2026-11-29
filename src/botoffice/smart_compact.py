@@ -151,6 +151,8 @@ def record_usage(bot_dir: Path, *, engine: str, model: str | None, session: str 
         if data.get("engine") != engine or (session and data.get("session") and data.get("session") != session):
             for key in ("tokens", "window", "at"):
                 data.pop(key, None)
+        elif data.get("model") != model:
+            data.pop("window", None)  # another model's window
         data.update(engine=engine, model=model)
         if session:
             data["session"] = session
