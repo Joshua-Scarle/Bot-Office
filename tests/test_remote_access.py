@@ -877,8 +877,6 @@ def test_local_request_ignores_key_header(tmp_path):
 
 
 @pytest.mark.parametrize("bad", [
-    {"enabled": True, "hostnames": [HOST]},                                         # nothing to check
-    {"enabled": True, "hostnames": [HOST], "shared_keys": {}},
     {"enabled": True, "hostnames": [HOST], "shared_keys": {"ABC": {"name": "x", "expires_at": "2099-01-01T00:00:00Z"}}},
     {"enabled": True, "hostnames": [HOST], "shared_keys": {KEY_DIGEST: {"name": "x"}}},
     {"enabled": True, "hostnames": [HOST], "shared_keys": {KEY_DIGEST: {"name": "x", "expires_at": "2099-01-01T00:00:00"}}},
@@ -892,6 +890,18 @@ def test_local_request_ignores_key_header(tmp_path):
 def test_bad_shared_key_config_is_broken(tmp_path, bad):
     mw, probe, *_ = build(tmp_path, bad)
     assert status(run(mw, headers=keyed())) == 503
+
+
+@pytest.mark.parametrize("empty", [
+    {"enabled": True, "hostnames": [HOST]},
+    {"enabled": True, "hostnames": [HOST], "shared_keys": {}},
+])
+def test_config_with_nothing_to_check_refuses_everything(tmp_path, empty):
+    # 0.12.52: valid (passkeys only, or every key revoked), but it authenticates nothing by itself
+    mw, probe, *_ = build(tmp_path, empty)
+    assert status(run(mw, headers=keyed())) == 403
+    assert status(run(mw, headers={"host": HOST})) == 403
+    assert not probe.seen
 
 
 # ---------------------------------------------------------------- 0.12.35 review round 2

@@ -34,7 +34,7 @@ from . import sections as sections_mod
 from . import slash as slash_mod
 from . import rules as action_rules
 from . import usage as budgets
-from . import remote_access
+from . import passkey, remote_access
 from . import rules_sync, stall_sweep
 from .auth import auth_dependency, bearer
 from .catalog import (
@@ -665,7 +665,20 @@ def create_app(
     app.add_middleware(TextGZipMiddleware, minimum_size=1024, compresslevel=5)
     # 0.12.23: added last, so it is the OUTERMOST middleware (it runs before gzip). It checks the Cloudflare
     # Access JWT on requests that came through the tunnel and leaves loopback requests untouched.
-    app.add_middleware(remote_access.RemoteAccessMiddleware, settings_or_loader=settings)
+    # 0.12.52: it also holds the owner's passkey sessions for BOT_OFFICE_PUBLIC_HOST (passkey_web.PasskeyGate)
+    passkey_gate = remote_access._default_gate(settings)
+    app.add_middleware(remote_access.RemoteAccessMiddleware, settings_or_loader=settings, gate=passkey_gate)
+    app.state.passkey_gate = passkey_gate
+
+    def _security_alert(code: str) -> None:
+        """A burst of failed remote sign-ins or a lockout (passkey.SecurityLog, rate limited there): one urgent
+        mail through the 0.12.50 path (a sys: event is routed push/urgent)."""
+        stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with contextlib.closing(store._connect()) as db:
+            db.execute("INSERT OR IGNORE INTO notify_events (key, cls, bot_id, ref, kind, created_at) VALUES (?,?,?,?,?,?)",
+                       (f"sys:security:{code}:{stamp}", "needs_you", None, None, code, stamp))
+
+    remote_access.SECURITY_ALERT = _security_alert
     app.state.settings = settings
     app.state.store = store
     app.state.providers = providers
@@ -777,7 +790,42 @@ def create_app(
         who = remote_access.current_remote_identity.get()
         if who is None:
             return {"remote": False}
-        return {"remote": True, "kind": who.kind, "role": who.role, "name": who.display_name}
+        out = {"remote": True, "kind": who.kind, "role": who.role, "name": who.display_name}
+        if who.via == "passkey":
+            # 0.12.52: the page sends this back as X-Bot-Office-CSRF on every state-changing request; only a
+            # same-origin script can read it (no CORS), so a cross-site form or fetch cannot
+            out.update(via="passkey", csrf=who.binding[1], session=who.binding[0])
+        return out
+
+    def _passkeys() -> passkey.PasskeyStore:
+        return passkey_gate.store   # the middleware's own store: a revocation here drops its cache at once
+
+    @app.get("/v1/passkeys", dependencies=[Depends(auth)])
+    async def list_passkeys() -> dict:
+        """0.12.52: the owner's passkeys and live sign-in sessions (Settings). New passkeys are only ever
+        added with a one-time code made on the host (deploy/remote-access/passkey.py enroll)."""
+        pk = _passkeys()
+        host = None
+        with contextlib.suppress(ValueError):
+            host = passkey.public_host()
+        who = remote_access.current_remote_identity.get()
+        current = who.binding[0] if who is not None and who.via == "passkey" else None
+        passkeys, sessions = await asyncio.to_thread(lambda: (pk.list_credentials(), pk.list_sessions()))
+        for item in sessions:
+            item["current"] = item["id"] == current
+        return {"public_host": host, "passkeys": passkeys, "sessions": sessions}
+
+    @app.delete("/v1/passkeys/{passkey_id}", dependencies=[Depends(auth)])
+    async def revoke_passkey(passkey_id: str) -> dict:
+        if not await asyncio.to_thread(_passkeys().revoke_credential, passkey_id):
+            raise HTTPException(status_code=404, detail="no such passkey")
+        return {"revoked": passkey_id}
+
+    @app.delete("/v1/passkeys/sessions/{session_id}", dependencies=[Depends(auth)])
+    async def revoke_passkey_session(session_id: str) -> dict:
+        if not await asyncio.to_thread(_passkeys().revoke_session, session_id):
+            raise HTTPException(status_code=404, detail="no such session")
+        return {"revoked": session_id}
 
     @app.get("/", response_class=HTMLResponse)
     async def chat_page() -> HTMLResponse:

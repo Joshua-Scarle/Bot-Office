@@ -143,6 +143,14 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 0.12.52
+
+**Open Bot-Office from anywhere over HTTPS and sign in with a passkey, no Cloudflare and no domain needed.**
+
+- **A public hostname with real HTTPS.** Caddy (official apt package) in front of the controller gets a Let's Encrypt certificate for a hostname you set with `BOT_OFFICE_PUBLIC_HOST` (a free `sslip.io` name works); Bot-Office itself stays on 127.0.0.1:8787. See `docs/REMOTE-ACCESS.md` and `deploy/remote-access/Caddyfile.example`.
+- **Passkey sign-in for the full GUI.** Face ID, fingerprint or device PIN, no password. A passkey can only be added with a one-time link made on the host (`deploy/remote-access/passkey.py enroll --days 1`): single use, expires, no self-registration. Several passkeys (phone, laptop) can be added; Settings > Passkeys lists them and the signed-in sessions with Revoke / End, and so does `passkey.py list` on the host. **Sign out** in the sidebar ends the session on the server. Sessions last 30 days from the last use (90 at most).
+- **Everything else stays closed.** Without a session a page load goes to the sign-in page and every API, file, upload or websocket request gets 401; `/healthz` shows only ok / not ok from outside. State-changing requests need the same origin and a CSRF token. Sign-in attempts are rate limited per IP with a 15-minute lockout; bursts of failures send one urgent mail. The `X-Bot-Office-Key` shared key keeps working with its route allowlist, and local use is unchanged.
+
 ## What changed in 0.12.51
 
 **Your messages are shown in the bot's color.**

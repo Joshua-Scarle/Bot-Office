@@ -669,6 +669,14 @@ dialog textarea { min-height: 90px; resize: vertical; }
       <div id="engines-list"></div>
       <div class="tools-bar"><button id="engines-recheck" type="button" class="ghost">Check sign-in again</button><span id="engines-state" class="muted" role="status"></span></div>
     </section>
+    <section class="settings-section" id="set-passkeys" aria-labelledby="set-passkeys-title">
+      <h3 id="set-passkeys-title">Passkeys</h3>
+      <p class="muted" id="passkeys-note">Sign-in from the internet with a passkey. A new passkey needs a one-time link made on the host: <code>deploy/remote-access/passkey.py enroll --days 1</code>.</p>
+      <ul id="passkeys-list" class="plain-list"></ul>
+      <p class="muted">Signed-in sessions:</p>
+      <ul id="passkey-sessions" class="plain-list"></ul>
+      <div class="tools-bar"><span id="passkeys-state" class="muted" role="status"></span></div>
+    </section>
     <section class="settings-section" id="set-voice" aria-labelledby="set-voice-title">
       <h3 id="set-voice-title">Voice</h3>
       <div class="tools-bar"><button id="settings-voice" type="button">Voice and dictation…</button></div>
@@ -836,6 +844,9 @@ const FALLBACK_DEFAULT_EFFORT = { codex: "high", claude: "medium", antigravity: 
 // 0.12.23: set once at startup when /v1/remote/whoami says this page came through Cloudflare Access as the
 // owner. The tunnel's edge adds the Access JWT from the cookie; Bot-Office checks it, so no bearer token is sent.
 let REMOTE_OWNER = false;
+// 0.12.52: signed in with a passkey on the public hostname: the session cookie is the credential, and every
+// state-changing request also carries the session's CSRF token (X-Bot-Office-CSRF)
+let REMOTE_PASSKEY = false, REMOTE_CSRF = "";
 function haveAuth() { return REMOTE_OWNER || !!getToken(); }
 function getToken() {
   if (REMOTE_OWNER) return "";
@@ -866,6 +877,7 @@ async function api(path, options = {}) {
   const { timeoutMs, ...fetchOptions } = options;
   const headers = {};
   if (getToken()) headers["Authorization"] = "Bearer " + getToken();
+  if (REMOTE_CSRF && !["GET", "HEAD"].includes((fetchOptions.method || "GET").toUpperCase())) headers["X-Bot-Office-CSRF"] = REMOTE_CSRF;
   if (fetchOptions.body !== undefined && !(fetchOptions.body instanceof Blob)) headers["Content-Type"] = "application/json";
   if (fetchOptions.body instanceof Blob) headers["Content-Type"] = fetchOptions.body.type || "application/octet-stream";
   const limit = timeoutMs !== undefined ? timeoutMs : (path.startsWith("/v1/voice/") ? API_VOICE_TIMEOUT_MS : API_TIMEOUT_MS);
@@ -897,6 +909,7 @@ async function api(path, options = {}) {
 }
 
 function handleError(err, where) {
+  if (err instanceof AuthError && REMOTE_PASSKEY) { location.assign("/auth/login"); return; }  // session ended
   if (err instanceof AuthError) { lock("Token rejected. Enter it again."); return; }
   const target = where || $("status");
   target.textContent = friendlyError(err);
@@ -4962,11 +4975,48 @@ $("engines-recheck").onclick = async () => {
   finally { button.disabled = false; }
 };
 $("office-settings").onclick = async () => {
-  for (const id of ["rules-state", "system-state", "behavior-state", "approvals-state"]) $(id).textContent = "";
+  for (const id of ["rules-state", "system-state", "behavior-state", "approvals-state", "passkeys-state"]) $(id).textContent = "";
   $("set-advanced").open = false;
   $("settings-dialog").showModal();
+  loadPasskeys();
   try { await loadSettings(); } catch (e) { if (e instanceof AuthError) return handleError(e); $("rules-state").textContent = e.message; }
 };
+// 0.12.52: the owner's passkeys and sign-in sessions; revoking one ends it at once
+function passkeyTime(ts) { return ts ? new Date(ts * 1000).toLocaleString() : "never"; }
+async function loadPasskeys() {
+  let data;
+  try { data = await api("/v1/passkeys"); } catch (e) { $("passkeys-state").textContent = e.message; return; }
+  const list = $("passkeys-list"), sessions = $("passkey-sessions");
+  list.replaceChildren(); sessions.replaceChildren();
+  if (!data.public_host) $("passkeys-note").textContent = "Passkey sign-in is off (no public hostname is set for this Bot Office).";
+  if (!data.passkeys.length) list.append(el("li", "muted", "No passkeys yet."));
+  for (const item of data.passkeys) {
+    const li = el("li", "", item.name + " · added " + passkeyTime(item.created_at) + " · last used " + passkeyTime(item.last_used_at) + " · " + item.sessions + " session(s) ");
+    const btn = el("button", "ghost", "Revoke");
+    btn.type = "button";
+    btn.onclick = async () => {
+      if (!confirm("Revoke the passkey \u201c" + item.name + "\u201d? It can no longer sign in, and its sessions end now.")) return;
+      try { await api("/v1/passkeys/" + encodeURIComponent(item.id), {method: "DELETE"}); $("passkeys-state").textContent = "Passkey revoked."; }
+      catch (e) { if (e instanceof AuthError) return handleError(e); $("passkeys-state").textContent = e.message; }
+      loadPasskeys();
+    };
+    li.append(btn); list.append(li);
+  }
+  if (!data.sessions.length) sessions.append(el("li", "muted", "None."));
+  for (const item of data.sessions) {
+    const li = el("li", "", (item.current ? "This browser · " : "") + "with " + item.passkey + " · last seen " + passkeyTime(item.last_seen) + " · ends " + passkeyTime(item.expires_at) + (item.ip ? " · " + item.ip : "") + " ");
+    const btn = el("button", "ghost", item.current ? "Sign out" : "End");
+    btn.type = "button";
+    btn.onclick = async () => {
+      if (item.current && REMOTE_PASSKEY) { signOut(); return; }
+      try { await api("/v1/passkeys/sessions/" + encodeURIComponent(item.id), {method: "DELETE"}); }
+      catch (e) { if (e instanceof AuthError) return handleError(e); $("passkeys-state").textContent = e.message; return; }
+      if (item.current) { location.assign("/auth/login"); return; }
+      $("passkeys-state").textContent = "Session ended."; loadPasskeys();
+    };
+    li.append(btn); sessions.append(li);
+  }
+}
 $("settings-close").onclick = () => $("settings-dialog").close();
 function layerButtons(prefix, path, label) {
   $(prefix + "-save").onclick = async () => {
@@ -5459,6 +5509,10 @@ $("lock-form").onsubmit = (event) => {
   start();
 };
 $("lock-btn").onclick = () => lock("");
+async function signOut() {
+  try { await fetch("/auth/logout", {method: "POST", credentials: "same-origin", cache: "no-store"}); } catch (_) { /* the cookie is cleared or the session ends anyway */ }
+  location.assign("/auth/login");
+}
 
 (async function boot() {
   // 0.12.23: through Cloudflare Access as the owner there is no token to ask for
@@ -5470,6 +5524,12 @@ $("lock-btn").onclick = () => lock("");
       $("desktop-extend").hidden = false;
       $("remote-note").hidden = false;
       $("lock-btn").hidden = true;
+      if (who.via === "passkey") {
+        REMOTE_PASSKEY = true; REMOTE_CSRF = who.csrf || "";
+        $("remote-note").textContent = "Signed in with a passkey";
+        $("lock-btn").hidden = false; $("lock-btn").textContent = "Sign out"; $("lock-btn").title = "End this sign-in session";
+        $("lock-btn").onclick = signOut;
+      }
     }
   } catch (_) { /* local use, or no network: the token prompt below still works */ }
   if (haveAuth()) start(); else lock("");

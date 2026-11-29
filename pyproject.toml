@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "botoffice"
-version = "0.12.51"
+version = "0.12.52"
 description = "Self-hosted workspace for persistent, provider-agnostic agent employees"
 requires-python = ">=3.12"
 dependencies = [
@@ -14,6 +14,7 @@ dependencies = [
   "websockets>=12",
   "pydantic>=2.6",
   "httpx>=0.27",
+  "webauthn>=3.0,<4",  # 0.12.52: passkey sign-in on the public hostname (py_webauthn)
 ]
 
 [project.optional-dependencies]
@@ -30,4 +31,4 @@ line-length = 100
 target-version = "py312"
 
 [tool.setuptools.package-data]
-botoffice = ["prompts/*.md", "static/*.html", "static/vendor/novnc/**/*", "static/vendor/novnc/*"]
+botoffice = ["prompts/*.md", "static/*.html", "static/*.js", "static/*.css", "static/vendor/novnc/**/*", "static/vendor/novnc/*"]

@@ -34,6 +34,20 @@ else
   echo "FAIL: ${CONFIG} does not exist (remote access stays disabled)"; fail=1
 fi
 
+echo "== public hostname (passkeys) =="
+pub="$(systemctl --user show bot-office -p Environment --value 2>/dev/null | tr ' ' '\n' | sed -n 's/^BOT_OFFICE_PUBLIC_HOST=//p')"
+if [ -n "$pub" ]; then
+  echo "BOT_OFFICE_PUBLIC_HOST=${pub}"
+  if command -v systemctl >/dev/null 2>&1; then echo "caddy: $(systemctl is-active caddy 2>/dev/null || true)"; fi
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://${pub}/v1/bots" || true)"
+  case "$code" in
+    401) echo "ok: https://${pub}/v1/bots without a session answers 401" ;;
+    *) echo "FAIL: https://${pub}/v1/bots without a session answered ${code:-nothing} (expected 401)"; fail=1 ;;
+  esac
+else
+  echo "not set (passkey sign-in on a public hostname is off)"
+fi
+
 echo "== cloudflared =="
 if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files 'cloudflared*' 2>/dev/null | grep -q cloudflared; then
   systemctl is-active cloudflared 2>/dev/null || true
