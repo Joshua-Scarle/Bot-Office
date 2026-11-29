@@ -503,3 +503,30 @@ def test_set_password_link_is_the_recovery_path_under_backoff(app_client):
     assert sign_in(c, GOOD, ip="198.51.100.70").status_code == 429
     r = set_password(c, password_link(c), OTHER, ip="198.51.100.70")
     assert r.status_code == 200 and passkey.SESSION_COOKIE in cookies_of(r)
+
+
+def test_no_device_cookie_is_signed_after_a_raced_reset(tmp_path):
+    """codex r2: a login that read epoch e must not get a cookie signed with the key a later reset made."""
+    store = passkey.PasskeyStore(tmp_path / "pk.sqlite3")
+    devices = owner_password.Devices(store.device_key)
+    code, _ = store.new_enroll_code(HOST, 1, kind="password")
+    _, epoch = store.set_password_with_code(code, HOST, owner_password.hash_password(GOOD))
+    assert devices.valid(devices.new(epoch))
+    store.set_password_with_code(store.new_enroll_code(HOST, 1, kind="password")[0], HOST, "h2")   # the race
+    assert devices.new(epoch) is None
+    _, now = store.password_state()
+    assert devices.valid(devices.new(now))
+
+
+def test_failures_are_counted_in_the_worker_even_without_a_client(app_client):
+    """codex r2: the accounting happens in the worker thread (_attempt), so a client that disconnects while
+    its password is checked is still counted toward the per-IP lockout and the global backoff."""
+    c = app_client
+    set_password(c, password_link(c))
+    gate = c.app_state.passkey_gate
+    ip = "198.51.100.80"
+    for _ in range(passkey.FAILS_BEFORE_LOCKOUT):
+        status, _payload, _ = gate._attempt("/auth/password/login", {"password": "nope nope nope"}, HOST, ip, {})
+        assert status == 401
+    assert gate.limiter.locked_for(ip) > 0
+    assert len(gate.backoff._fails) >= passkey.FAILS_BEFORE_LOCKOUT

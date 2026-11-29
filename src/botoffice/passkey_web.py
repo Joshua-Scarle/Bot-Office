@@ -201,19 +201,25 @@ class PasskeyGate:
         if not isinstance(data, dict):
             await self._json(send, 400, {"detail": "bad request"})
             return
+        try:
+            status, payload, extra = await self.off_loop(self._attempt, path, data, host, ip, headers)
+        except PasskeyBusy:
+            status, payload, extra = 503, {"detail": "Busy. Try again in a minute."}, [(b"retry-after", b"30")]
+        await self._json(send, status, payload, extra=extra)
+
+    def _attempt(self, path: str, data: dict, host: str, ip: str, headers) -> tuple[int, Any, list]:
+        """One auth POST in the worker thread, failure accounting included: a client that disconnects
+        while its password is checked is still counted toward the lockout and the backoff (codex r2)."""
         attempt: dict = {}   # the password login's remembered device, filled in by _work
         try:
-            status, payload, extra = await self.off_loop(self._work, path, data, host, ip, headers, attempt)
-            await self._json(send, status, payload, extra=extra)
+            return self._work(path, data, host, ip, headers, attempt)
         except Backoff as exc:
             wait = int(exc.wait) + 1
             self.security.record("password_backoff", ip, f"{wait}s")
-            await self._json(send, 429, {"detail": f"Too many wrong passwords recently. Wait {wait} seconds and "
-                                         "try again.", "retry_after": wait}, extra=[(b"retry-after", str(wait).encode())])
-        except PasskeyBusy:
-            await self._json(send, 503, {"detail": "Busy. Try again in a minute."}, extra=[(b"retry-after", b"30")])
+            return 429, {"detail": f"Too many wrong passwords recently. Wait {wait} seconds and try again.",
+                         "retry_after": wait}, [(b"retry-after", str(wait).encode())]
         except PasswordRejected as exc:   # a usable link, a password that is too weak: not a failed attempt
-            await self._json(send, 400, {"detail": str(exc), "weak": True})
+            return 400, {"detail": str(exc), "weak": True}, []
         except PasskeyError as exc:
             locked = self.limiter.fail(ip)
             self.security.record("auth_failed", ip, f"{path} {exc}", failure=True)
@@ -222,11 +228,9 @@ class PasskeyGate:
             if path == "/auth/password/login":
                 self.devices.fail(attempt.get("device"))
                 if self.backoff.fail():
-                    self.security.record("password_backoff", ip, f"global wait {self.backoff.delay():.0f}s",
-                                         failure=False)
-                await self._json(send, 401, {"detail": WRONG_PASSWORD})
-                return
-            await self._json(send, 400, {"detail": LINK_FAIL if path.startswith("/auth/password/") else GENERIC_FAIL})
+                    self.security.record("password_backoff", ip, f"global wait {self.backoff.delay():.0f}s")
+                return 401, {"detail": WRONG_PASSWORD}, []
+            return 400, {"detail": LINK_FAIL if path.startswith("/auth/password/") else GENERIC_FAIL}, []
 
     def _work(self, path: str, data: dict, host: str, ip: str, headers, attempt: dict) -> tuple[int, Any, list]:
         """The blocking part of one auth POST (runs in a worker thread): (status, payload, extra headers)."""
@@ -247,7 +251,7 @@ class PasskeyGate:
             status, payload, extra = self._signed_in(passkey.PASSWORD_CREDENTIAL, host, ip, headers, "password", epoch)
             self.backoff.success()
             self.devices.success(device)
-            return status, payload, extra + ([] if device else [(b"set-cookie", device_cookie(self.devices.new()))])
+            return status, payload, extra + ([] if device else self._device_cookie(epoch))
         if path == "/auth/password/link":
             self.store.check_enroll_code(data.get("code"), host, kind="password")
             return 200, {"ok": True, "replaces": self.store.password_hash() is not None}, []
@@ -262,7 +266,7 @@ class PasskeyGate:
             self.backoff.success()
             status, payload, extra = self._signed_in(passkey.PASSWORD_CREDENTIAL, host, ip, headers, "password-link",
                                                      epoch)
-            return status, payload, extra + [(b"set-cookie", device_cookie(self.devices.new()))]
+            return status, payload, extra + self._device_cookie(epoch)
         if path == "/auth/login/options":
             options, challenge = passkey.authentication_options(host)
             ceremony = self.ceremonies.put({"kind": "login", "challenge": challenge}, ip)
@@ -290,6 +294,12 @@ class PasskeyGate:
                                         verified.sign_count, cer["name"], transports, str(verified.aaguid or ""))
         self.security.record("enrolled", ip, f"{cid} {cer['name']}")
         return self._signed_in(cid, host, ip, headers, "enroll", epoch)
+
+    def _device_cookie(self, epoch: int) -> list:
+        """A remembered-device cookie, signed only while the auth epoch is still *epoch*: a reset or change
+        that committed meanwhile (and replaced the key) gets none (codex r2)."""
+        value = self.devices.new(epoch)
+        return [(b"set-cookie", device_cookie(value))] if value else []
 
     def _signed_in(self, cid: str, host: str, ip: str, headers, how: str, epoch: int | None) -> tuple[int, Any, list]:
         agent = (headers.get(b"user-agent") or [b""])[0].decode("latin-1")

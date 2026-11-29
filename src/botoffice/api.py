@@ -853,12 +853,12 @@ def create_app(
             if owner_password.normalize(body.confirm) != new:
                 raise HTTPException(status_code=400, detail="The two new passwords are not the same.")
             try:
-                ended = pk.change_password(stored, owner_password.hash_password(new), keep)
+                ended, epoch = pk.change_password(stored, owner_password.hash_password(new), keep)
             except passkey.PasskeyError as exc:
                 raise HTTPException(status_code=409, detail="The password changed meanwhile. Try again.") from exc
             passkey_gate.security.record("password_changed", key, f"settings, {ended} other session(s) ended")
             # the change replaced the remembered-device key: this browser gets a fresh device cookie
-            return ended, (passkey_gate.devices.new() if keep else None)
+            return ended, (passkey_gate.devices.new(epoch) if keep else None)
 
         try:
             ended, device = await passkey_gate.off_loop(work)

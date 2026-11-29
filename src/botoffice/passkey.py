@@ -422,9 +422,9 @@ class PasskeyStore:
         self._forget()
         return ended, epoch
 
-    def change_password(self, old_hash: str, new_hash: str, keep_session: str | None) -> int:
+    def change_password(self, old_hash: str, new_hash: str, keep_session: str | None) -> tuple[int, int]:
         """Replace the password whose hash is still *old_hash* (compare-and-set: two changes racing cannot
-        both pass) and end every session except *keep_session*. Returns the sessions ended."""
+        both pass) and end every session except *keep_session*. Returns (sessions ended, new auth epoch)."""
         now = self.clock()
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -435,12 +435,13 @@ class PasskeyStore:
                 ended = db.execute("UPDATE sessions SET revoked_at=? WHERE revoked_at IS NULL AND id IS NOT ?",
                                    (now, keep_session)).rowcount
                 self._bump(db, devices=True)
+                epoch = self._epoch(db)
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
         self._forget()
-        return ended
+        return ended, epoch
 
     def rehash_password(self, old_hash: str, new_hash: str) -> None:
         """Same password, stronger parameters (argon2 check_needs_rehash): compare-and-set, sessions kept."""
@@ -466,16 +467,22 @@ class PasskeyStore:
                    "UPDATE SET hash=excluded.hash, set_at=excluded.set_at, set_by=excluded.set_by",
                    (new_hash, now, how))
 
-    def device_key(self) -> bytes:
+    def device_key(self, epoch: int | None = None) -> bytes | None:
         """The HMAC key for remembered-device cookies (never leaves the database). Deleted, so every
-        such cookie ends, when the password is reset, changed or cleared; a new one is made on next use."""
+        such cookie ends, when the password is reset, changed or cleared; a new one is made on next use.
+        With *epoch*: None unless the auth epoch is still that one (read in the same transaction)."""
         with closing(self._connect()) as db:
-            row = db.execute("SELECT value FROM meta WHERE key='device_key'").fetchone()
-            if row is None:
-                db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('device_key', ?)",
-                           (b64url(secrets.token_bytes(32)),))
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                if epoch is not None and self._epoch(db) != epoch:
+                    return None
                 row = db.execute("SELECT value FROM meta WHERE key='device_key'").fetchone()
-        return unb64url(row[0])
+                if row is None:
+                    db.execute("INSERT INTO meta (key, value) VALUES ('device_key', ?)", (b64url(secrets.token_bytes(32)),))
+                    row = db.execute("SELECT value FROM meta WHERE key='device_key'").fetchone()
+                return unb64url(row[0])
+            finally:
+                db.execute("COMMIT")
 
     # -- sessions
     def new_session(self, cid: str, rp_id: str, ip: str = "", user_agent: str = "",
@@ -613,8 +620,11 @@ class PasskeyStore:
 # rate limits, lockouts and the security log
 # ---------------------------------------------------------------------------------------------
 class RateLimiter:
+    """Thread-safe: failures are counted in worker threads (0.12.53)."""
+
     def __init__(self, clock: Callable[[], float] = time.monotonic):
         self.clock = clock
+        self._mutex = threading.RLock()
         self._hits: dict[str, deque] = {}
         self._fails: dict[str, deque] = {}
         self._locked: dict[str, float] = {}
@@ -629,7 +639,7 @@ class RateLimiter:
             if len(self._locked) > MAX_TRACKED_IPS:
                 self._locked.clear()
 
-    def locked_for(self, ip: str) -> float:
+    def _locked_for(self, ip: str) -> float:
         until = self._locked.get(ip, 0.0)
         left = until - self.clock()
         if left <= 0:
@@ -637,7 +647,7 @@ class RateLimiter:
             return 0.0
         return left
 
-    def hit(self, ip: str) -> float:
+    def _hit(self, ip: str) -> float:
         """Count one auth request; seconds to wait when over a limit (or locked out), else 0."""
         now = self.clock()
         locked = self.locked_for(ip)
@@ -653,7 +663,7 @@ class RateLimiter:
         q.append(now)
         return 0.0
 
-    def fail(self, ip: str) -> bool:
+    def _fail(self, ip: str) -> bool:
         """Count one failed attempt; True when this one locked the IP out."""
         now = self.clock()
         if len(self._fails) > MAX_TRACKED_IPS:
@@ -666,6 +676,20 @@ class RateLimiter:
             q.clear()
             return True
         return False
+
+    def locked_for(self, ip: str) -> float:
+        with self._mutex:
+            return self._locked_for(ip)
+
+    def hit(self, ip: str) -> float:
+        """Count one auth request; seconds to wait when over a limit (or locked out), else 0."""
+        with self._mutex:
+            return self._hit(ip)
+
+    def fail(self, ip: str) -> bool:
+        """Count one failed attempt; True when this one locked the IP out."""
+        with self._mutex:
+            return self._fail(ip)
 
 
 class SecurityLog:

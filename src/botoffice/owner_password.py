@@ -183,7 +183,7 @@ class Devices:
     (checked here, not only by the browser), and a device that fails DEVICE_FAILS times within FAIL_WINDOW
     loses its pass until the window passes. Call valid() off the event loop: it reads the key."""
 
-    def __init__(self, key: Callable[[], bytes], clock: Callable[[], float] = time.monotonic,
+    def __init__(self, key: Callable[..., bytes | None], clock: Callable[[], float] = time.monotonic,
                  wall: Callable[[], float] = time.time):
         self._key = key
         self.clock = clock
@@ -191,12 +191,17 @@ class Devices:
         self._fails: dict[str, deque] = {}
         self._lock = threading.Lock()
 
-    def _sign(self, body: str) -> str:
-        return hmac.new(self._key(), body.encode("ascii"), hashlib.sha256).hexdigest()[:32]
+    def _sign(self, body: str, key: bytes) -> str:
+        return hmac.new(key, body.encode("ascii"), hashlib.sha256).hexdigest()[:32]
 
-    def new(self) -> str:
+    def new(self, epoch: int | None = None) -> str | None:
+        """A new cookie value; None when *epoch* is given and the auth epoch moved on (the key loader
+        checks both in one transaction, so a cookie is never signed with a key made after a reset)."""
+        key = self._key(epoch) if epoch is not None else self._key()
+        if key is None:
+            return None
         body = f"{secrets.token_hex(12)}.{int(self.wall()):x}"
-        return f"{body}.{self._sign(body)}"
+        return f"{body}.{self._sign(body, key)}"
 
     def valid(self, value: str | None) -> str | None:
         """The device id of a genuine, unexpired cookie value, else None."""
@@ -209,7 +214,7 @@ class Devices:
         age = self.wall() - int(issued, 16)
         if not -300 <= age <= DEVICE_SECONDS:
             return None
-        return device_id if hmac.compare_digest(mac, self._sign(f"{device_id}.{issued}")) else None
+        return device_id if hmac.compare_digest(mac, self._sign(f"{device_id}.{issued}", self._key())) else None
     def trusted(self, device_id: str | None) -> bool:
         if not device_id:
             return False
