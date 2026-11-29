@@ -221,3 +221,45 @@ def test_remote_log_is_bounded():
     assert f.filter(first) and "95 similar" in first.getMessage()
     ra.RemoteAccessMiddleware(None, ra.ConfigLoader(lambda: Path("/nonexistent"), Clock()))
     assert any(isinstance(x, passkey.RateLimitedLog) for x in ra.log.filters)
+
+
+def test_ceremonies_never_evict_another_clients_challenge():
+    clock = Clock(0.0)
+    cer = passkey.Ceremonies(clock)
+    owner = cer.put({"kind": "login"}, "192.0.2.1")
+    mine = []
+    for _ in range(passkey.CEREMONIES_PER_IP + 5):
+        clock.t += 1
+        mine.append(cer.put({"kind": "login"}, "198.51.100.1"))
+    assert len(cer._items) == passkey.CEREMONIES_PER_IP + 1        # the flooder only replaced its own
+    with pytest.raises(passkey.PasskeyError):
+        cer.take(mine[0], "login")
+    old_max = passkey.MAX_CEREMONIES
+    try:
+        passkey.MAX_CEREMONIES = len(cer._items)
+        with pytest.raises(passkey.PasskeyBusy):
+            cer.put({"kind": "login"}, "203.0.113.50")              # full: refused, nobody evicted
+    finally:
+        passkey.MAX_CEREMONIES = old_max
+    assert cer.take(owner, "login")["kind"] == "login"
+
+
+def test_session_lookups_run_off_the_event_loop(tmp_path):
+    import asyncio
+    import threading
+    store = make_store(tmp_path)
+    gate = passkey_web.PasskeyGate(store, passkey.SecurityLog(None))
+    token, _ = store.new_session(add_passkey(store), HOST)
+    seen = []
+    real = store.session
+    store.session = lambda t, h: (seen.append(threading.current_thread() is threading.main_thread()), real(t, h))[1]
+
+    async def go():
+        first = await gate.identify_async(token, HOST)                  # not cached: a worker thread
+        second = await gate.identify_async(token, HOST)                 # cached: answered inline
+        gate._pending = passkey_web.MAX_PENDING
+        with pytest.raises(passkey.PasskeyBusy):
+            await gate.identify_async("f" * 43, HOST)
+        return first, second
+    first, second = asyncio.run(go())
+    assert first and second and seen == [False, True]

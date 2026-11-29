@@ -34,7 +34,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +52,8 @@ SESSION_TOUCH_SECONDS = 600            # last_seen / idle expiry written at most
 CACHE_SECONDS = 5.0                    # a revocation from another process (the CLI) is seen within this
 ENROLL_MAX_DAYS = 7.0
 CEREMONY_SECONDS = 300.0               # a WebAuthn challenge is good for this long, once
-MAX_CEREMONIES = 4096                  # ~200 bytes each; a flood from fewer than ~130 IPs cannot evict the owner's
+MAX_CEREMONIES = 4096                  # ~200 bytes each; when full, new ones are refused (never others' evicted)
+CEREMONIES_PER_IP = 8                  # one IP holds at most this many; its own oldest goes first
 MAX_PASSKEYS = 20
 NAME_MAX = 60
 USER_AGENT_MAX = 160
@@ -104,6 +105,10 @@ log.addFilter(RateLimitedLog())
 
 class PasskeyError(Exception):
     """A ceremony or code failed. The message is for the log only; clients get a generic answer."""
+
+
+class PasskeyBusy(Exception):
+    """Too much going on at once (a flood): refused with 503, never at someone else's expense."""
 
 
 def public_host() -> str | None:
@@ -352,8 +357,15 @@ class PasskeyStore:
             self._cache[key] = (now, found)
         if found is None or found.rp_id != rp_id or now >= found.expires_at:
             return None
-        self._touch(found, now)
+        if self._touch(found, now):
+            found = replace(found, idle_expires=min(now + SESSION_IDLE_SECONDS, found.absolute_expires))
+            self._cache[key] = (now, found)
         return found
+
+    def is_cached(self, token: str) -> bool:
+        """True when session(token) answers from memory (no database read)."""
+        cached = self._cache.get(digest(token)) if isinstance(token, str) and 20 <= len(token) <= 100 else None
+        return cached is not None and self.clock() - cached[0] < CACHE_SECONDS
 
     def session_by_id(self, sid: str) -> Session | None:
         """Re-check of a session already in use (streams, websockets): cached like session()."""
@@ -380,9 +392,10 @@ class PasskeyStore:
         return Session(row["id"], row["credential"], row["cname"], row["csrf"], row["idle_expires"],
                        row["absolute_expires"], row["rp_id"])
 
-    def _touch(self, found: Session, now: float) -> None:
+    def _touch(self, found: Session, now: float) -> bool:
+        """Slide the idle expiry (written at most every SESSION_TOUCH_SECONDS). True when it was written."""
         if now - self._touched.get(found.id, 0.0) < SESSION_TOUCH_SECONDS:
-            return
+            return False
         self._touched[found.id] = now
         if len(self._touched) > 4096:
             self._touched.clear()
@@ -393,8 +406,9 @@ class PasskeyStore:
         except sqlite3.Error as exc:   # a busy database never breaks a request; the next touch retries
             log.warning("could not extend a passkey session (%s)", type(exc).__name__)
             self._touched.pop(found.id, None)
-            return
-        self._forget()
+            return False
+        self._cache.pop("id:" + found.id, None)
+        return True
 
     def revoke_session(self, sid: str) -> bool:
         if not _PUBLIC_ID.match(sid or ""):
@@ -567,16 +581,20 @@ class Ceremonies:
         self._items: dict[str, tuple[float, dict]] = {}
         self._lock = threading.Lock()
 
-    def put(self, data: dict) -> str:
+    def put(self, data: dict, ip: str = "") -> str:
+        """A new challenge for *ip*. Over CEREMONIES_PER_IP its own oldest is dropped; when the table is full
+        the new one is refused (PasskeyBusy), so a flood can never evict another client's live challenge."""
         now = self.clock()
         with self._lock:
             for key in [k for k, (t, _) in self._items.items() if now - t >= CEREMONY_SECONDS]:
                 del self._items[key]
+            mine = sorted((t, k) for k, (t, d) in self._items.items() if d.get("_ip") == ip)
+            while len(mine) >= CEREMONIES_PER_IP:
+                del self._items[mine.pop(0)[1]]
             if len(self._items) >= MAX_CEREMONIES:
-                oldest = min(self._items, key=lambda k: self._items[k][0])
-                del self._items[oldest]
+                raise PasskeyBusy("too many sign-ins in progress")
             key = secrets.token_urlsafe(24)
-            self._items[key] = (now, data)
+            self._items[key] = (now, {**data, "_ip": ip})
             return key
 
     def take(self, key: Any, kind: str) -> dict:

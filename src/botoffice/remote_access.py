@@ -759,7 +759,13 @@ class RemoteAccessMiddleware:
             return
         try:
             if cookie is not None:
-                identity = self.gate.identify(cookie, host)
+                try:
+                    identity = await self.gate.identify_async(cookie, host)   # off the event loop unless cached
+                except Exception as exc:   # noqa: BLE001  busy (a flood) or a database error: refused, never open
+                    log.warning("remote request refused: session check failed (%s) (%s %s)", type(exc).__name__,
+                                method, path)
+                    await self._deny(kind, send, 503, "remote access busy")
+                    return
                 if identity is None:
                     await self._sign_in_needed(kind, scope, receive, send, headers, ip, presented=True)
                     return

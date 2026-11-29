@@ -12,6 +12,7 @@ POST /auth/logout                      ends this browser's session (server-side)
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from http.cookies import SimpleCookie
@@ -19,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from . import passkey
-from .passkey import PasskeyError, PasskeyStore
+from .passkey import PasskeyBusy, PasskeyError, PasskeyStore
 
 log = logging.getLogger("botoffice.passkey")
 
@@ -37,6 +38,7 @@ COMMON_HEADERS = [
     (b"x-frame-options", b"DENY"),
     (b"cross-origin-opener-policy", b"same-origin"),
 ]
+MAX_PENDING = 16   # database / WebAuthn work waiting off the event loop at once; more get 503 at once
 GENERIC_FAIL = "That did not work. Try again, or ask for a new enrollment link."
 
 
@@ -73,6 +75,24 @@ class PasskeyGate:
         self.security = security
         self.limiter = limiter or passkey.RateLimiter()
         self.ceremonies = ceremonies or passkey.Ceremonies()
+        self._pending = 0   # touched only on the event loop
+
+    async def off_loop(self, fn, *args):
+        """Run blocking work (SQLite, signature checks) in a worker thread, at most MAX_PENDING at once, so
+        no flood of unauthenticated requests can stall the event loop (codex review r3)."""
+        if self._pending >= MAX_PENDING:
+            raise PasskeyBusy("auth work queue full")
+        self._pending += 1
+        try:
+            return await asyncio.to_thread(fn, *args)
+        finally:
+            self._pending -= 1
+
+    async def identify_async(self, token: str | None, host: str):
+        """identify(), answered from memory when the session is cached, else off the event loop."""
+        if token and self.store.is_cached(token):
+            return self.identify(token, host)
+        return await self.off_loop(self.identify, token, host)
 
     # -- used by the middleware
     def identify(self, token: str | None, host: str):
@@ -141,32 +161,10 @@ class PasskeyGate:
             await self._json(send, 400, {"detail": "bad request"})
             return
         try:
-            if path == "/auth/login/options":
-                options, challenge = passkey.authentication_options(host)
-                ceremony = self.ceremonies.put({"kind": "login", "challenge": challenge})
-                await self._json(send, 200, {"ceremony": ceremony, "options": json.loads(options)})
-            elif path == "/auth/login/verify":
-                cer = self.ceremonies.take(data.get("ceremony"), "login")
-                cid = passkey.verify_authentication(self.store, data.get("credential"), cer["challenge"], host,
-                                                    f"https://{host}")
-                await self._signed_in(send, cid, host, ip, headers, "login")
-            elif path == "/auth/enroll/options":
-                code = data.get("code")
-                suggested = self.store.check_enroll_code(code, host)
-                name = passkey.clean_name(data.get("name"), suggested)
-                options, challenge = passkey.registration_options(self.store, host, name)
-                ceremony = self.ceremonies.put({"kind": "enroll", "challenge": challenge, "code": code, "name": name})
-                await self._json(send, 200, {"ceremony": ceremony, "options": json.loads(options), "name": name})
-            else:
-                cer = self.ceremonies.take(data.get("ceremony"), "enroll")
-                verified = passkey.verify_registration(data.get("credential"), cer["challenge"], host, f"https://{host}")
-                transports = (data.get("credential") or {}).get("response", {}).get("transports") \
-                    if isinstance((data.get("credential") or {}).get("response"), dict) else None
-                transports = [t for t in transports if isinstance(t, str)][:8] if isinstance(transports, list) else []
-                cid = self.store.add_credential(cer["code"], host, verified.credential_id, verified.credential_public_key,
-                                                verified.sign_count, cer["name"], transports, str(verified.aaguid or ""))
-                self.security.record("enrolled", ip, f"{cid} {cer['name']}")
-                await self._signed_in(send, cid, host, ip, headers, "enroll")
+            status, payload, extra = await self.off_loop(self._work, path, data, host, ip, headers)
+            await self._json(send, status, payload, extra=extra)
+        except PasskeyBusy:
+            await self._json(send, 503, {"detail": "Busy. Try again in a minute."}, extra=[(b"retry-after", b"30")])
         except PasskeyError as exc:
             locked = self.limiter.fail(ip)
             self.security.record("auth_failed", ip, f"{path} {exc}", failure=True)
@@ -174,17 +172,49 @@ class PasskeyGate:
                 self.security.record("lockout", ip, f"{passkey.FAILS_BEFORE_LOCKOUT} failures")
             await self._json(send, 400, {"detail": GENERIC_FAIL})
 
-    async def _signed_in(self, send, cid: str, host: str, ip: str, headers, how: str) -> None:
+    def _work(self, path: str, data: dict, host: str, ip: str, headers) -> tuple[int, Any, list]:
+        """The blocking part of one auth POST (runs in a worker thread): (status, payload, extra headers)."""
+        if path == "/auth/login/options":
+            options, challenge = passkey.authentication_options(host)
+            ceremony = self.ceremonies.put({"kind": "login", "challenge": challenge}, ip)
+            return 200, {"ceremony": ceremony, "options": json.loads(options)}, []
+        if path == "/auth/login/verify":
+            cer = self.ceremonies.take(data.get("ceremony"), "login")
+            cid = passkey.verify_authentication(self.store, data.get("credential"), cer["challenge"], host,
+                                                f"https://{host}")
+            return self._signed_in(cid, host, ip, headers, "login")
+        if path == "/auth/enroll/options":
+            code = data.get("code")
+            suggested = self.store.check_enroll_code(code, host)
+            name = passkey.clean_name(data.get("name"), suggested)
+            options, challenge = passkey.registration_options(self.store, host, name)
+            ceremony = self.ceremonies.put({"kind": "enroll", "challenge": challenge, "code": code, "name": name}, ip)
+            return 200, {"ceremony": ceremony, "options": json.loads(options), "name": name}, []
+        cer = self.ceremonies.take(data.get("ceremony"), "enroll")
+        verified = passkey.verify_registration(data.get("credential"), cer["challenge"], host, f"https://{host}")
+        response = (data.get("credential") or {}).get("response") if isinstance(data.get("credential"), dict) else None
+        transports = response.get("transports") if isinstance(response, dict) else None
+        transports = [t for t in transports if isinstance(t, str)][:8] if isinstance(transports, list) else []
+        cid = self.store.add_credential(cer["code"], host, verified.credential_id, verified.credential_public_key,
+                                        verified.sign_count, cer["name"], transports, str(verified.aaguid or ""))
+        self.security.record("enrolled", ip, f"{cid} {cer['name']}")
+        return self._signed_in(cid, host, ip, headers, "enroll")
+
+    def _signed_in(self, cid: str, host: str, ip: str, headers, how: str) -> tuple[int, Any, list]:
         agent = (headers.get(b"user-agent") or [b""])[0].decode("latin-1")
         token, found = self.store.new_session(cid, host, ip, agent)
         self.security.record("signed_in", ip, f"{how} {cid} {found.id}")
-        await self._json(send, 200, {"ok": True, "redirect": "/"}, extra=[(b"set-cookie", set_cookie(token))])
+        return 200, {"ok": True, "redirect": "/"}, [(b"set-cookie", set_cookie(token))]
 
-    async def _logout(self, send, host: str, ip: str, headers) -> None:
-        found = self.store.session(session_token(headers) or "", host)
+    def _end_session(self, token: str, host: str, ip: str) -> None:
+        found = self.store.session(token, host)
         if found is not None:
             self.store.revoke_session(found.id)
             self.security.record("signed_out", ip, found.id)
+
+    async def _logout(self, send, host: str, ip: str, headers) -> None:
+        # not through off_loop's cap: a flood must never stop the owner from ending a session
+        await asyncio.to_thread(self._end_session, session_token(headers) or "", host, ip)
         await self._json(send, 200, {"ok": True}, extra=[(b"set-cookie", clear_cookie())])
 
     # -- plumbing
