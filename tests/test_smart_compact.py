@@ -427,3 +427,20 @@ def test_desk_compact_needs_a_turn(monkeypatch, capsys):
     assert desk.main(["compact"]) == 1
     assert "only inside a bot's turn" in capsys.readouterr().err
     assert desk.main(["compact", "--bogus"]) == 1
+
+
+def test_a_compaction_turn_with_no_report_is_logged_as_unknown(settings):
+    adapter = ContextAdapter(name="codex", reports=[{"tokens": 300_000}])
+    store, scheduler, bot = _setup(settings, adapter, provider="codex")
+    scheduler.turns.post_message(bot, "build it")
+    _run_one(store, scheduler, "codex")
+    real = adapter.run
+
+    async def silent(job, workspace, log_path, timeout):
+        result = await real(job, workspace, log_path, timeout)
+        result.context = None
+        return result
+    adapter.run = silent
+    _run_one(store, scheduler, "codex")
+    assert _system(store, bot)[-1].startswith("Compaction turn finished (smart); the CLI did not report")
+    assert smart_compact.recent(settings.data_dir, str(bot.id))[0]["ran"] is None

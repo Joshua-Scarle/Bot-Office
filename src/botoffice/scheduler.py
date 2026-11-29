@@ -831,8 +831,13 @@ class Scheduler:
         its chat line back; a compaction the CLI did by itself inside a turn (the hard limit) gets one too."""
         context = result.context
         if job.provider not in smart_compact.ENGINES or not isinstance(context, dict):
-            if trigger:  # a compaction turn whose CLI said nothing about it
-                return smart_compact.status_line(trigger, None, None, ran=False) if result.status == "succeeded" else None
+            if trigger and result.status == "succeeded" and job.provider in smart_compact.ENGINES:
+                # a compaction turn whose CLI reported nothing (e.g. an unreadable Codex rollout): logged as unknown
+                bot_dir = self.memory.bot_dir(bot.id)
+                smart_compact.log_compaction(self.settings.data_dir, bot_dir, bot_id=str(bot.id), engine=job.provider,
+                                             model=job.model, trigger=trigger, before=None, after=None,
+                                             job_id=str(job.id), ran=False, unknown=True)
+                return smart_compact.status_line(trigger, None, None, ran=False, unknown=True)
             return None
         bot_dir = self.memory.bot_dir(bot.id)
         before_state = smart_compact.read_state(bot_dir)

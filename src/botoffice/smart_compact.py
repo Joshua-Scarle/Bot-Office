@@ -197,9 +197,11 @@ def tokens_label(value: int | None) -> str:
 
 
 def status_line(trigger: str, before: int | None, after: int | None, duration_ms: float | None = None,
-                *, ran: bool = True) -> str:
+                *, ran: bool = True, unknown: bool = False) -> str:
     """The one chat line: ``Conversation compacted (smart: 250k → 20k tokens, 41.2s)``."""
     label = TRIGGER_LABELS.get(trigger, trigger)
+    if unknown:
+        return f"Compaction turn finished ({label}); the CLI did not report whether it compacted."
     if not ran:
         return f"Compaction did not run ({label}): the CLI kept the conversation as it was."
     details = [label]
@@ -212,9 +214,9 @@ def status_line(trigger: str, before: int | None, after: int | None, duration_ms
 
 def log_compaction(data_dir: Path, bot_dir: Path, *, bot_id: str, engine: str, model: str | None, trigger: str,
                    before: int | None, after: int | None, job_id: str, ran: bool = True,
-                   duration_ms: float | None = None) -> dict[str, Any]:
+                   duration_ms: float | None = None, unknown: bool = False) -> dict[str, Any]:
     entry = {"at": _now(), "bot_id": bot_id, "engine": engine, "model": model, "trigger": trigger,
-             "before": before, "after": after, "job_id": job_id, "ran": ran}
+             "before": before, "after": after, "job_id": job_id, "ran": None if unknown else ran}
     if isinstance(duration_ms, int | float) and not isinstance(duration_ms, bool):
         entry["duration_ms"] = int(duration_ms)
     path = data_dir / LOG_FILE
