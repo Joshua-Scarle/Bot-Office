@@ -11,6 +11,9 @@ bearer token or Cloudflare Access. This module is the state behind that:
 * **Sessions.** A random cookie value (only its SHA-256 is stored), a CSRF token, an idle expiry that
   slides (``SESSION_IDLE_SECONDS``) and an absolute one (``SESSION_MAX_SECONDS``). Revocable server-side
   (logout, Settings, CLI); a revocation made by another process is seen within ``CACHE_SECONDS``.
+* **The owner password (0.12.53, the main way in).** One argon2id hash (owner_password.py), set or reset
+  only through a one-time host-made link of kind ``password``; sessions it opens have credential
+  ``"password"``. Setting it with a link ends every session; changing it in Settings ends the others.
 * **Rate limits and the security log.** Per client IP, in memory; failures and lockouts go to a JSON lines
   file and, in bursts only, to the urgent e-mail path (an ``alert`` callback set by the app).
 
@@ -75,6 +78,11 @@ MAX_TRACKED_IPS = 10000                # per-IP tables are cleared past this (a 
 _DNS_NAME = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 _B64URL = re.compile(r"^[A-Za-z0-9_-]{16,1400}$")
 _PUBLIC_ID = re.compile(r"^(?:pk|s)_[0-9a-f]{12}$")
+CODE_KINDS = ("passkey", "password")
+PASSWORD_CREDENTIAL = "password"       # sessions.credential of a session opened with the owner password
+# a session is live only while what opened it is: an unrevoked passkey on the same host, or a set password
+_LIVE_CREDENTIAL = ("((c.id IS NOT NULL AND c.revoked_at IS NULL AND c.rp_id=s.rp_id) OR "
+                    "(s.credential='password' AND EXISTS (SELECT 1 FROM owner_password WHERE id=1)))")
 
 
 class RateLimitedLog(logging.Filter):
@@ -207,7 +215,13 @@ class PasskeyStore:
                     credential TEXT NOT NULL, rp_id TEXT NOT NULL, created_at REAL NOT NULL,
                     last_seen REAL NOT NULL, idle_expires REAL NOT NULL, absolute_expires REAL NOT NULL,
                     revoked_at REAL, ip TEXT, user_agent TEXT);
+                CREATE TABLE IF NOT EXISTS owner_password (
+                    id INTEGER PRIMARY KEY CHECK (id = 1), hash TEXT NOT NULL, set_at REAL NOT NULL,
+                    set_by TEXT NOT NULL);
                 """)
+                columns = {r[1] for r in db.execute("PRAGMA table_info(enroll_codes)")}
+                if "kind" not in columns:   # 0.12.53: a link either adds a passkey or sets the password
+                    db.execute("ALTER TABLE enroll_codes ADD COLUMN kind TEXT NOT NULL DEFAULT 'passkey'")
             with contextlib.suppress(OSError):   # a file another account owns is not fatal
                 os.chmod(self.path, 0o600)
             self._ready = True
@@ -224,19 +238,33 @@ class PasskeyStore:
             return unb64url(row["value"])
 
     # -- enrollment codes
-    def new_enroll_code(self, rp_id: str, days: float, name: str = "passkey") -> tuple[str, float]:
+    def new_enroll_code(self, rp_id: str, days: float, name: str = "passkey", kind: str = "passkey") -> tuple[str, float]:
+        """A one-time link code. kind "passkey" adds a passkey; kind "password" sets (or resets) the owner
+        password, and a new one expires every older unused password link."""
         if not 0 < days <= ENROLL_MAX_DAYS:
             raise ValueError(f"--days must be more than 0 and at most {ENROLL_MAX_DAYS:g}")
+        if kind not in CODE_KINDS:
+            raise ValueError("unknown link kind")
         code = secrets.token_urlsafe(32)   # 256 bits
         now = self.clock()
         expires = now + days * 86400
         with closing(self._connect()) as db:
-            db.execute("INSERT INTO enroll_codes (digest, name, rp_id, created_at, expires_at) VALUES (?,?,?,?,?)",
-                       (digest(code), clean_name(name, "passkey"), rp_id, now, expires))
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                if kind == "password":
+                    db.execute("UPDATE enroll_codes SET expires_at=? WHERE kind='password' AND used_at IS NULL "
+                               "AND expires_at>?", (now, now))
+                db.execute("INSERT INTO enroll_codes (digest, name, rp_id, created_at, expires_at, kind) "
+                           "VALUES (?,?,?,?,?,?)", (digest(code), clean_name(name, kind), rp_id, now, expires, kind))
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
         return code, expires
 
-    def check_enroll_code(self, code: str, rp_id: str) -> str:
-        """The code's suggested passkey name when it is usable (unused, unexpired, this host). Not consumed."""
+    def check_enroll_code(self, code: str, rp_id: str, kind: str = "passkey") -> str:
+        """The code's suggested passkey name when it is usable (unused, unexpired, this host, this kind).
+        Not consumed."""
         if not isinstance(code, str) or not 20 <= len(code) <= 100:
             raise PasskeyError("malformed enrollment code")
         with closing(self._connect()) as db:
@@ -249,11 +277,13 @@ class PasskeyStore:
             raise PasskeyError("enrollment code expired")
         if row["rp_id"] != rp_id:
             raise PasskeyError("enrollment code is for another host")
+        if row["kind"] != kind:
+            raise PasskeyError(f"link is for a {row['kind']}, not a {kind}")
         return row["name"]
 
     def list_enroll_codes(self) -> list[dict]:
         with closing(self._connect()) as db:
-            rows = db.execute("SELECT substr(digest,1,12) AS ref, name, rp_id, created_at, expires_at, used_at "
+            rows = db.execute("SELECT substr(digest,1,12) AS ref, kind, name, rp_id, created_at, expires_at, used_at "
                               "FROM enroll_codes ORDER BY created_at DESC LIMIT 50").fetchall()
         return [dict(r) for r in rows]
 
@@ -274,7 +304,8 @@ class PasskeyStore:
             db.execute("BEGIN IMMEDIATE")
             try:
                 used = db.execute("UPDATE enroll_codes SET used_at=?, used_by=? WHERE digest=? AND used_at IS NULL "
-                                  "AND expires_at>? AND rp_id=?", (now, cid, digest(code), now, rp_id)).rowcount
+                                  "AND expires_at>? AND rp_id=? AND kind='passkey'",
+                                  (now, cid, digest(code), now, rp_id)).rowcount
                 if used != 1:
                     raise PasskeyError("enrollment code already used or expired")
                 active = db.execute("SELECT COUNT(*) FROM credentials WHERE revoked_at IS NULL").fetchone()[0]
@@ -327,6 +358,90 @@ class PasskeyStore:
         self._forget()
         return changed == 1
 
+    # -- the owner password (0.12.53)
+    def password_hash(self) -> str | None:
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT hash FROM owner_password WHERE id=1").fetchone()
+        return row[0] if row else None
+
+    def password_info(self) -> dict | None:
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT set_at, set_by FROM owner_password WHERE id=1").fetchone()
+        return dict(row) if row else None
+
+    def set_password_with_code(self, code: str, rp_id: str, new_hash: str) -> int:
+        """Consume a password link and store the new hash in ONE transaction (a link sets one password), and
+        end every session (a reset means the old password may be known). Returns the sessions ended."""
+        now = self.clock()
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                used = db.execute("UPDATE enroll_codes SET used_at=?, used_by='password' WHERE digest=? AND "
+                                  "used_at IS NULL AND expires_at>? AND rp_id=? AND kind='password'",
+                                  (now, digest(code), now, rp_id)).rowcount
+                if used != 1:
+                    raise PasskeyError("password link already used or expired")
+                self._store_password(db, new_hash, now, "link")
+                ended = db.execute("UPDATE sessions SET revoked_at=? WHERE revoked_at IS NULL", (now,)).rowcount
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+        self._forget()
+        return ended
+
+    def change_password(self, old_hash: str, new_hash: str, keep_session: str | None) -> int:
+        """Replace the password whose hash is still *old_hash* (compare-and-set: two changes racing cannot
+        both pass) and end every session except *keep_session*. Returns the sessions ended."""
+        now = self.clock()
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                if db.execute("UPDATE owner_password SET hash=?, set_at=?, set_by='settings' WHERE id=1 AND hash=?",
+                              (new_hash, now, old_hash)).rowcount != 1:
+                    raise PasskeyError("the password changed meanwhile")
+                ended = db.execute("UPDATE sessions SET revoked_at=? WHERE revoked_at IS NULL AND id IS NOT ?",
+                                   (now, keep_session)).rowcount
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+        self._forget()
+        return ended
+
+    def rehash_password(self, old_hash: str, new_hash: str) -> None:
+        """Same password, stronger parameters (argon2 check_needs_rehash): compare-and-set, sessions kept."""
+        with closing(self._connect()) as db:
+            db.execute("UPDATE owner_password SET hash=? WHERE id=1 AND hash=?", (new_hash, old_hash))
+
+    def clear_password(self) -> bool:
+        """Remove the password (CLI): password sign-in is off and its sessions end."""
+        now = self.clock()
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            gone = db.execute("DELETE FROM owner_password WHERE id=1").rowcount
+            db.execute("UPDATE sessions SET revoked_at=? WHERE credential=? AND revoked_at IS NULL",
+                       (now, PASSWORD_CREDENTIAL))
+            db.execute("COMMIT")
+        self._forget()
+        return gone == 1
+
+    @staticmethod
+    def _store_password(db: sqlite3.Connection, new_hash: str, now: float, how: str) -> None:
+        db.execute("INSERT INTO owner_password (id, hash, set_at, set_by) VALUES (1,?,?,?) ON CONFLICT(id) DO "
+                   "UPDATE SET hash=excluded.hash, set_at=excluded.set_at, set_by=excluded.set_by",
+                   (new_hash, now, how))
+
+    def device_key(self) -> bytes:
+        """The HMAC key for remembered-device cookies (made once, never leaves the database)."""
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT value FROM meta WHERE key='device_key'").fetchone()
+            if row is None:
+                db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('device_key', ?)",
+                           (b64url(secrets.token_bytes(32)),))
+                row = db.execute("SELECT value FROM meta WHERE key='device_key'").fetchone()
+        return unb64url(row[0])
+
     # -- sessions
     def new_session(self, cid: str, rp_id: str, ip: str = "", user_agent: str = "") -> tuple[str, Session]:
         token = secrets.token_urlsafe(32)
@@ -339,7 +454,8 @@ class PasskeyStore:
                        "absolute_expires, ip, user_agent) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                        (sid, digest(token), csrf, cid, rp_id, now, now, idle, absolute, ip[:64],
                         clean_name(user_agent, "")[:USER_AGENT_MAX]))
-            name = db.execute("SELECT name FROM credentials WHERE id=?", (cid,)).fetchone()
+            name = (PASSWORD_CREDENTIAL,) if cid == PASSWORD_CREDENTIAL else \
+                db.execute("SELECT name FROM credentials WHERE id=?", (cid,)).fetchone()
         return token, Session(sid, cid, name[0] if name else "passkey", csrf, idle, absolute, rp_id)
 
     def session(self, token: str, rp_id: str) -> Session | None:
@@ -389,9 +505,9 @@ class PasskeyStore:
 
     def _load_session(self, key: str) -> Session | None:
         with closing(self._connect()) as db:
-            row = db.execute("SELECT s.*, c.name AS cname FROM sessions s JOIN credentials c ON c.id=s.credential "
-                             "WHERE s.digest=? AND s.revoked_at IS NULL AND c.revoked_at IS NULL AND c.rp_id=s.rp_id",
-                             (key,)).fetchone()
+            row = db.execute("SELECT s.*, COALESCE(c.name, s.credential) AS cname FROM sessions s "
+                             "LEFT JOIN credentials c ON c.id=s.credential WHERE s.digest=? AND s.revoked_at IS NULL "
+                             "AND " + _LIVE_CREDENTIAL, (key,)).fetchone()
         if row is None:
             return None
         return Session(row["id"], row["credential"], row["cname"], row["csrf"], row["idle_expires"],
@@ -433,10 +549,10 @@ class PasskeyStore:
     def list_sessions(self) -> list[dict]:
         now = self.clock()
         with closing(self._connect()) as db:
-            rows = db.execute("SELECT s.id, s.credential, c.name AS passkey, s.created_at, s.last_seen, "
-                              "MIN(s.idle_expires, s.absolute_expires) AS expires_at, s.ip, s.user_agent "
-                              "FROM sessions s JOIN credentials c ON c.id=s.credential WHERE s.revoked_at IS NULL "
-                              "AND c.revoked_at IS NULL AND s.idle_expires>:now AND s.absolute_expires>:now "
+            rows = db.execute("SELECT s.id, s.credential, COALESCE(c.name, s.credential) AS passkey, s.created_at, "
+                              "s.last_seen, MIN(s.idle_expires, s.absolute_expires) AS expires_at, s.ip, s.user_agent "
+                              "FROM sessions s LEFT JOIN credentials c ON c.id=s.credential WHERE s.revoked_at IS NULL "
+                              "AND " + _LIVE_CREDENTIAL + " AND s.idle_expires>:now AND s.absolute_expires>:now "
                               "ORDER BY s.last_seen DESC", {"now": now}).fetchall()
         return [dict(r) for r in rows]
 

@@ -4,6 +4,13 @@ GUI layout ideas (bot sidebar with status, chat-centered layout, live desktop ta
 
 noVNC 1.7.0 is bundled under the Mozilla Public License 2.0; see src/botoffice/static/vendor/novnc/LICENSE.txt and the included third-party notices.
 
+src/botoffice/common-passwords.txt.gz (0.12.53, the owner-password check) is derived from SecLists
+(https://github.com/danielmiessler/SecLists, Passwords/Common-Credentials: Pwdb_top-1000000.txt and
+100k-most-used-passwords-NCSC.txt): only entries of 12 or more characters, lowercased and sorted.
+SecLists is MIT licensed, Copyright (c) 2018 Daniel Miessler.
+
+argon2-cffi (MIT) hashes the owner password.
+
 Optional voice components (not bundled; downloaded by scripts/install_voice.sh into a
 separate virtual environment and data directory, and run as separate processes)
 

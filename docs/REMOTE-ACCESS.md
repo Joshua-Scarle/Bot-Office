@@ -2,12 +2,12 @@
 
 Two ways to reach Bot-Office from outside the host. Both keep the controller itself on `127.0.0.1:8787`.
 
-1. **Public hostname with passkeys (0.12.52, no Cloudflare).** A reverse proxy (Caddy) on the host serves HTTPS on 443 with a free Let's Encrypt certificate; the owner signs in to the full GUI with a passkey. Works with a free hostname such as `<your-ip-with-dashes>.sslip.io`, no domain to buy. See the next section.
+1. **Public hostname with a password (0.12.53; passkeys optional, 0.12.52), no Cloudflare.** A reverse proxy (Caddy) on the host serves HTTPS on 443 with a free Let's Encrypt certificate; the owner signs in to the full GUI with a password (or, optionally, a passkey). Works with a free hostname such as `<your-ip-with-dashes>.sslip.io`, no domain to buy. See the next section.
 2. **Cloudflare Tunnel + Cloudflare Access** (0.12.23), further below: no inbound port at all, Access in front.
 
 All names below (`office.example.test`, `you@example.test`, `yourteam.cloudflareaccess.com`, `203-0-113-10.sslip.io`) are placeholders. Use your own.
 
-## Public hostname with passkeys (no Cloudflare)
+## Public hostname with a password or passkeys (no Cloudflare)
 
 ### What is reachable without signing in
 
@@ -15,8 +15,11 @@ Everything on the public hostname needs a credential except:
 
 | Path | What it is |
 | --- | --- |
-| `/auth/login`, `/auth/enroll`, `/auth/static/login.js`, `/auth/static/login.css` | The sign-in / enrollment page (one static page, strict CSP, no inline script). |
-| `POST /auth/login/*`, `POST /auth/enroll/*` | The WebAuthn ceremonies. Same-origin only (`Origin` must be `https://<host>`), JSON only, rate limited per IP. |
+| `/auth/login`, `/auth/set-password`, `/auth/enroll`, `/auth/static/login.js`, `/auth/static/login.css` | The sign-in / set-password / passkey enrollment page (one static page, strict CSP, no inline script). |
+| `POST /auth/password/login`, `POST /auth/password/link`, `POST /auth/password/set` | Password sign-in, checking a set-password link, and choosing the password with it. |
+| `POST /auth/login/*`, `POST /auth/enroll/*` | The WebAuthn ceremonies (optional passkeys). |
+
+Every `POST /auth/*` is same-origin only (`Origin` must be `https://<host>`), JSON only and rate limited per IP.
 | `GET /healthz` | Only `{"ok": true|false}`. The full body (version, jobs, disk) stays on loopback. |
 
 Anything else without a valid session: a browser page load is sent to `/auth/login` (303); every other request gets `401 {"detail": "sign in required"}`; websockets are closed. That covers the GUI page, static files, uploads, attachments, MCP, `/v1/agent/*`, settings and admin routes alike.
@@ -25,12 +28,17 @@ The existing `X-Bot-Office-Key` shared key keeps working on the same hostname, w
 
 ### How sign-in works
 
-- **Passkeys only, no passwords.** WebAuthn through py_webauthn: relying party id = the public hostname, origin = `https://<hostname>`, user verification (Face ID, fingerprint, device PIN) required, discoverable credentials (no user name to type). Several passkeys can be enrolled (phone, laptop, a security key).
+- **The password is the main way in (0.12.53).** The sign-in page shows one **Password** field and **Sign in** (there is only one GUI user, the owner, so there is no user name). Passkeys are still there as an option under "Other ways to sign in"; nothing asks for a passkey (no browser passkey or QR dialog) unless that button is pressed.
+- **Choosing the password is host-initiated.** There is no default and no generated password: on the host, `deploy/remote-access/passkey.py password-link --days 1` makes a one-time link `https://<host>/auth/set-password#code=...` (256-bit code, only its SHA-256 stored, single use, default 1 day and at most 7; a new link expires every older unused one). The page asks for the password twice; it must have at least 12 characters (at most 256), not be on the bundled common-password list (about 30,000 entries of 12+ characters from the SecLists top-1M lists, MIT) and not be one or two characters repeated. A weak password or a typo in the second field keeps the link usable. Saving consumes the link in the same transaction that stores the hash, **ends every session** (a reset means the old password may be known) and signs this browser in. The same command resets a forgotten password.
+- **Storage.** Only an argon2id hash (argon2-cffi, RFC 9106 low-memory profile: 3 passes, 64 MiB, 4 lanes) in `passkeys.sqlite3` (0600). The library compares in constant time; when no password is set a dummy hash is still checked, so the answer takes as long. Unicode is NFC-normalized first. The password itself is never written to a file, log or mail.
+- **Changing it.** Settings > **Password**: current password, new password twice. Every other session (password or passkey) ends; this browser stays signed in. Wrong current passwords count toward a lockout too (5 within 15 minutes, then 15 minutes). Locally (bearer token) the change ends every session.
+- **Passkeys (optional, 0.12.52).** WebAuthn through py_webauthn: relying party id = the public hostname, origin = `https://<hostname>`, user verification (Face ID, fingerprint, device PIN) required, discoverable credentials (no user name to type). Several passkeys can be enrolled (phone, laptop, a security key).
 - **Enrollment is host-only.** There is no self-registration. A one-time link is made on the host with `deploy/remote-access/passkey.py enroll --days 1`. It is random (256 bits; only its SHA-256 is stored), single use (the code is consumed in the same transaction that stores the passkey), and expires (default 1 day, at most 7). The code is in the URL fragment (`#code=...`), so it is never sent in a request line or written to a proxy log; the page removes it from the address bar.
 - **Sessions.** A random cookie `__Host-bo_session` (`Secure; HttpOnly; SameSite=Strict; Path=/`, no Domain). Only its SHA-256 is stored. It ends after 30 days without use (sliding) and 90 days after sign-in at the latest. Logout (**Sign out** in the sidebar) ends it on the server. Revoking a passkey ends all of its sessions. A revocation made by the CLI is seen within 5 seconds; open streams and the desktop viewer are cut then too. The cookie is removed before a request reaches the app.
 - **CSRF.** Every state-changing request needs `Origin: https://<hostname>` **and** the session's CSRF token in `X-Bot-Office-CSRF` (the page reads it from `/v1/remote/whoami`, which only a same-origin script can read). Together with `SameSite=Strict` a cross-site form or fetch cannot change anything.
-- **Brute force.** Per client IP: 30 auth requests per 5 minutes (600 from all IPs), and 5 failed attempts within 15 minutes lock that IP out of the auth endpoints for 15 minutes (429 with `Retry-After`). A valid session is never locked out. The client IP is the last `X-Forwarded-For` hop, which Caddy sets.
-- **Security log.** Sign-ins, sign-outs, enrollments, failures, lockouts and bad shared keys go to `<data dir>/remote-security.jsonl` (0600; kinds, IPs and short reasons, never a secret) and to the service log. Only bursts (a lockout, or 20 failures from anywhere within 10 minutes) send an urgent mail through the 0.12.50 path, at most one per kind every 6 hours.
+- **Brute force.** Per client IP: 30 auth requests per 5 minutes, and 5 failed attempts within 15 minutes lock that IP out of the auth endpoints for 15 minutes (429 with `Retry-After`). A valid session is never locked out. The client IP is the last `X-Forwarded-For` hop, which Caddy sets.
+- **Global password backoff (0.12.53).** Many addresses guessing a few times each get past a per-IP limit, so wrong passwords from anywhere are counted too: after 10 within an hour, each further attempt must wait 1, 2, 4, ... seconds after the previous one, **at most 60 seconds** (429 with `Retry-After` and "wait N seconds"). That slows a botnet to about one guess a minute, but it can never lock the owner out for good: the wait is capped, the count fades after an hour, a successful sign-in resets it, and a browser that signed in with the password before skips the global wait entirely. That browser carries a "remembered device" cookie `__Host-bo_device` (random id + HMAC with a key kept in the database, 400 days, `Secure; HttpOnly; SameSite=Strict`). It is not a credential (the password is still needed), it is removed before requests reach the app, and a device that fails 5 times within an hour loses the exemption.
+- **Security log.** Sign-ins, sign-outs, enrollments, password set / changed, failures, lockouts, backoff waits and bad shared keys go to `<data dir>/remote-security.jsonl` (0600; kinds, IPs and short reasons, never a secret) and to the service log. Only bursts (a lockout, or 20 failures from anywhere within 10 minutes) send an urgent mail through the 0.12.50 path, at most one per kind every 6 hours.
 - **Headers.** The GUI keeps its hash-based CSP; the sign-in page has `script-src 'self'` and `frame-ancestors 'none'`. Caddy adds HSTS.
 
 ### Setup on the host
@@ -44,20 +52,21 @@ The existing `X-Bot-Office-Key` shared key keeps working on the same hostname, w
    systemctl --user daemon-reload && systemctl --user restart bot-office
    ```
    The hostname is added to the remote hostnames; `remote_access.json` is optional for this mode (keep it for a shared key). `"enabled": false` in that file still switches all remote access off, passkeys included.
-4. **Enroll the first passkey.** On the host: `python3 deploy/remote-access/passkey.py enroll --days 1 --name phone`. Open the printed link on the phone (or laptop), give the passkey a name, tap **Create a passkey** and confirm with Face ID / fingerprint / PIN. You are signed in. Use `--out FILE` to write the link to a 0600 file instead of the terminal.
+4. **Set the password.** On the host: `python3 deploy/remote-access/passkey.py password-link --days 1 --out ~/set-password-link.txt` (0600, not printed). Send the link to the owner over a private channel. They open it, choose a password, type it again and tap **Save password and sign in**; they are signed in. Later they sign in at `https://<host>/` with the password. (Optional passkey: `passkey.py enroll --days 1 --name phone`, open that link on the device, **Create a passkey**.)
 5. **Check.** `deploy/remote-access/check.sh` reports the loopback listener, the hostname, Caddy, and that an unauthenticated API call answers 401.
 
-### Managing passkeys and sessions
+### Managing the password, passkeys and sessions
 
-- **Settings, Passkeys** lists the passkeys and signed-in sessions; **Revoke** removes a passkey (its sessions end), **End** ends one session.
-- On the host: `passkey.py list`, `passkey.py revoke pk_... | --all`, `passkey.py logout s_... | --all`, `passkey.py cancel-codes` (expires every unused link).
+- **Settings, Password** changes the password (see above). **Settings, Passkeys and sessions** lists the passkeys and signed-in sessions; **Revoke** removes a passkey (its sessions end), **End** ends one session.
+- On the host: `passkey.py password-link --days 1 [--out FILE]` (set or reset the password), `passkey.py password-clear` (password sign-in off, its sessions end), `passkey.py list` (password set or not, passkeys, sessions, recent links), `passkey.py logout s_... | --all` (end sessions), `passkey.py revoke pk_... | --all`, `passkey.py cancel-codes` (expires every unused link of both kinds).
 - Another device: make a new link with `passkey.py enroll` and open it there.
 - **Kill switch:** `sudo systemctl stop caddy` (nothing is reachable from outside), or unset `BOT_OFFICE_PUBLIC_HOST` and restart, or `"enabled": false` in `remote_access.json`.
 
-### Threat notes (passkey mode)
+### Threat notes (password and passkey mode)
 
-- The owner session is full Bot-Office control, the same as the local GUI. Anyone who can unlock an enrolled device can sign in; revoke a lost device's passkey at once (`passkey.py revoke`).
-- An enrollment link is a one-time credential until it is used or expires: send it only over a private channel, keep `--days` short, and run `passkey.py cancel-codes` if one leaks. `passkey.py list` shows whether it was used.
+- The owner session is full Bot-Office control, the same as the local GUI. Anyone who knows the password, or can unlock an enrolled device, can sign in. If the password may be known, reset it (`passkey.py password-link`, which signs everything out) or end all sessions (`passkey.py logout --all`); revoke a lost device's passkey at once (`passkey.py revoke`).
+- A password can be phished or reused elsewhere, which a passkey cannot; use one only for Bot-Office (a password manager helps). Online guessing is slowed per IP and globally (above); a 12+ character password that is not on a common list is out of reach of that rate.
+- A set-password or enrollment link is a one-time credential until it is used or expires: send it only over a private channel, keep `--days` short, and run `passkey.py cancel-codes` if one leaks. `passkey.py list` shows whether it was used.
 - The hostname is public, and so is the sign-in page; everything behind it needs a session. The shared key's threat notes below still apply.
 
 # Cloudflare Tunnel + Cloudflare Access

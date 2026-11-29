@@ -342,6 +342,8 @@ dialog { background: var(--panel); color: var(--text); border: 1px solid var(--l
 .settings-section .inline { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; color: var(--text); font-size: 15px; }
 .settings-section input[type=checkbox] { width: auto; margin-top: 4px; }
 .settings-section input[type=number] { width: 6em; }
+.settings-section .password-form { display: grid; gap: 6px; max-width: 26rem; }
+.password-form[hidden] { display: none; }
 .settings-section summary { cursor: pointer; font-weight: 600; }
 details.settings-section[open] > summary { margin-bottom: 4px; }
 .engine-row { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--line); }
@@ -669,9 +671,24 @@ dialog textarea { min-height: 90px; resize: vertical; }
       <div id="engines-list"></div>
       <div class="tools-bar"><button id="engines-recheck" type="button" class="ghost">Check sign-in again</button><span id="engines-state" class="muted" role="status"></span></div>
     </section>
+    <section class="settings-section" id="set-password" aria-labelledby="set-password-title">
+      <h3 id="set-password-title">Password</h3>
+      <p class="muted" id="password-note">Sign-in from the internet with your password. Forgot it? A new one-time set-password link is made on the host: <code>deploy/remote-access/passkey.py password-link --days 1</code>.</p>
+      <form id="password-form" class="password-form" novalidate>
+        <input type="text" name="username" autocomplete="username" value="owner" hidden readonly>
+        <label for="pw-current">Current password</label>
+        <input id="pw-current" type="password" autocomplete="current-password" maxlength="256">
+        <label for="pw-new">New password (at least 12 characters)</label>
+        <input id="pw-new" type="password" autocomplete="new-password" maxlength="256">
+        <label for="pw-confirm">New password again</label>
+        <input id="pw-confirm" type="password" autocomplete="new-password" maxlength="256">
+        <div class="tools-bar"><button id="pw-save" type="submit">Change password</button><span id="password-state" class="muted" role="status"></span></div>
+      </form>
+      <p class="muted">Changing it signs out every other device.</p>
+    </section>
     <section class="settings-section" id="set-passkeys" aria-labelledby="set-passkeys-title">
-      <h3 id="set-passkeys-title">Passkeys</h3>
-      <p class="muted" id="passkeys-note">Sign-in from the internet with a passkey. A new passkey needs a one-time link made on the host: <code>deploy/remote-access/passkey.py enroll --days 1</code>.</p>
+      <h3 id="set-passkeys-title">Passkeys and sessions</h3>
+      <p class="muted" id="passkeys-note">Optional: sign in with a passkey instead of the password. A new passkey needs a one-time link made on the host: <code>deploy/remote-access/passkey.py enroll --days 1</code>.</p>
       <ul id="passkeys-list" class="plain-list"></ul>
       <p class="muted">Signed-in sessions:</p>
       <ul id="passkey-sessions" class="plain-list"></ul>
@@ -4975,7 +4992,7 @@ $("engines-recheck").onclick = async () => {
   finally { button.disabled = false; }
 };
 $("office-settings").onclick = async () => {
-  for (const id of ["rules-state", "system-state", "behavior-state", "approvals-state", "passkeys-state"]) $(id).textContent = "";
+  for (const id of ["rules-state", "system-state", "behavior-state", "approvals-state", "passkeys-state", "password-state"]) $(id).textContent = "";
   $("set-advanced").open = false;
   $("settings-dialog").showModal();
   loadPasskeys();
@@ -4989,6 +5006,9 @@ async function loadPasskeys() {
   const list = $("passkeys-list"), sessions = $("passkey-sessions");
   list.replaceChildren(); sessions.replaceChildren();
   if (!data.public_host) $("passkeys-note").textContent = "Passkey sign-in is off (no public hostname is set for this Bot Office).";
+  $("password-form").hidden = !(data.password && data.password.set);
+  if (!data.public_host) $("password-note").textContent = "Password sign-in is off (no public hostname is set for this Bot Office).";
+  else if (!(data.password && data.password.set)) $("password-note").textContent = "No password is set yet. Make a one-time set-password link on the host: deploy/remote-access/passkey.py password-link --days 1";
   if (!data.passkeys.length) list.append(el("li", "muted", "No passkeys yet."));
   for (const item of data.passkeys) {
     const li = el("li", "", item.name + " · added " + passkeyTime(item.created_at) + " · last used " + passkeyTime(item.last_used_at) + " · " + item.sessions + " session(s) ");
@@ -5004,7 +5024,7 @@ async function loadPasskeys() {
   }
   if (!data.sessions.length) sessions.append(el("li", "muted", "None."));
   for (const item of data.sessions) {
-    const li = el("li", "", (item.current ? "This browser · " : "") + "with " + item.passkey + " · last seen " + passkeyTime(item.last_seen) + " · ends " + passkeyTime(item.expires_at) + (item.ip ? " · " + item.ip : "") + " ");
+    const li = el("li", "", (item.current ? "This browser · " : "") + (item.credential === "password" ? "with the password" : "with " + item.passkey) + " · last seen " + passkeyTime(item.last_seen) + " · ends " + passkeyTime(item.expires_at) + (item.ip ? " · " + item.ip : "") + " ");
     const btn = el("button", "ghost", item.current ? "Sign out" : "End");
     btn.type = "button";
     btn.onclick = async () => {
@@ -5017,6 +5037,21 @@ async function loadPasskeys() {
     li.append(btn); sessions.append(li);
   }
 }
+// 0.12.53: change the owner password; every other session ends
+$("password-form").onsubmit = async (event) => {
+  event.preventDefault();
+  const state = $("password-state"), current = $("pw-current"), fresh = $("pw-new"), again = $("pw-confirm");
+  if ([...fresh.value].length < 12) { state.textContent = "Use at least 12 characters."; return; }
+  if (fresh.value !== again.value) { state.textContent = "The two new passwords are not the same."; return; }
+  $("pw-save").disabled = true; state.textContent = "Saving…";
+  try {
+    const done = await api("/v1/owner-password", {method: "POST", body: JSON.stringify({current: current.value, new: fresh.value, confirm: again.value})});
+    current.value = fresh.value = again.value = "";
+    state.textContent = "Password changed. " + done.sessions_ended + " other session(s) signed out.";
+    loadPasskeys();
+  } catch (e) { if (e instanceof AuthError) return handleError(e); state.textContent = e.message; }
+  finally { $("pw-save").disabled = false; }
+};
 $("settings-close").onclick = () => $("settings-dialog").close();
 function layerButtons(prefix, path, label) {
   $(prefix + "-save").onclick = async () => {
@@ -5528,7 +5563,7 @@ async function signOut() {
       $("lock-btn").hidden = true;
       if (who.via === "passkey") {
         REMOTE_PASSKEY = true; REMOTE_CSRF = who.csrf || "";
-        $("remote-note").textContent = "Signed in with a passkey";
+        $("remote-note").textContent = who.method === "password" ? "Signed in" : "Signed in with a passkey";
         $("lock-btn").hidden = false; $("lock-btn").textContent = "Sign out"; $("lock-btn").title = "End this sign-in session";
         $("lock-btn").onclick = signOut;
       }

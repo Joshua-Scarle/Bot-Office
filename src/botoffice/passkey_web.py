@@ -1,11 +1,15 @@
-"""The public ``/auth/*`` endpoints for passkey login on the public hostname (0.12.52).
+"""The public ``/auth/*`` endpoints for owner sign-in on the public hostname (passkeys 0.12.52, password 0.12.53).
 
 Only RemoteAccessMiddleware calls this, and only for requests to the configured public host
 (``BOT_OFFICE_PUBLIC_HOST``). Everything here is reachable without a session, so every endpoint is small,
 rate limited per client IP, same-origin only for POSTs, and answers failures with one generic message.
 
-GET  /auth/login, /auth/enroll         the sign-in / enrollment page (one static page, strict CSP)
+GET  /auth/login, /auth/set-password,  the sign-in, set-password and passkey enrollment page (one static
+     /auth/enroll                      page, strict CSP)
 GET  /auth/static/login.js, login.css  its script and style
+POST /auth/password/login              the owner password -> session cookie (0.12.53, the main way in)
+POST /auth/password/link               is this one-time set-password link still usable? (nothing consumed)
+POST /auth/password/set                choose the password with a one-time link made on the host -> session
 POST /auth/login/options, /verify       a WebAuthn assertion against a stored passkey -> session cookie
 POST /auth/enroll/options, /verify      a new passkey with a one-time code made on the host -> session cookie
 POST /auth/logout                      ends this browser's session (server-side) and clears the cookie
@@ -20,13 +24,16 @@ from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any
 
-from . import passkey
+from . import owner_password, passkey
+from .owner_password import PasswordRejected
 from .passkey import PasskeyBusy, PasskeyError, PasskeyStore
 
 log = logging.getLogger("botoffice.passkey")
 
 STATIC = Path(__file__).parent / "static"
-PAGES = {"/auth/login": "login.html", "/auth/enroll": "login.html"}
+PAGES = {"/auth/login": "login.html", "/auth/enroll": "login.html", "/auth/set-password": "login.html"}
+POST_PATHS = ("/auth/login/options", "/auth/login/verify", "/auth/enroll/options", "/auth/enroll/verify",
+              "/auth/password/login", "/auth/password/link", "/auth/password/set", "/auth/logout")
 ASSETS = {"/auth/static/login.js": ("login.js", b"text/javascript; charset=utf-8"),
           "/auth/static/login.css": ("login.css", b"text/css; charset=utf-8")}
 MAX_BODY = 64 * 1024
@@ -45,10 +52,13 @@ MAX_LOGOUT_PENDING = 8
 _AUTH_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="botoffice-passkey")
 _LOGOUT_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="botoffice-logout")
 GENERIC_FAIL = "That did not work. Try again, or ask for a new enrollment link."
+WRONG_PASSWORD = "Wrong password."
+LINK_FAIL = "This link does not work any more (it was used, it expired, or it is incomplete). Ask for a new one."
 
 
-def session_token(headers: dict[bytes, list[bytes]]) -> str | None:
-    """The session cookie's value, or None. Two cookies of that name are refused (cookie tossing)."""
+def session_token(headers: dict[bytes, list[bytes]], name: str = passkey.SESSION_COOKIE) -> str | None:
+    """The session cookie's value (or another named cookie's), or None. Two cookies of that name are
+    refused (cookie tossing)."""
     found: list[str] = []
     for raw in headers.get(b"cookie", []):
         jar = SimpleCookie()
@@ -56,10 +66,10 @@ def session_token(headers: dict[bytes, list[bytes]]) -> str | None:
             jar.load(raw.decode("latin-1"))
         except Exception:   # noqa: BLE001  a malformed Cookie header is just no session
             continue
-        if passkey.SESSION_COOKIE in jar:
-            found.append(jar[passkey.SESSION_COOKIE].value)
+        if name in jar:
+            found.append(jar[name].value)
         # SimpleCookie keeps only the last of repeated names: count them in the raw header too
-        if raw.count(passkey.SESSION_COOKIE.encode() + b"=") > 1:
+        if raw.count(name.encode() + b"=") > 1:
             return None
     return found[0] if len(found) == 1 else None
 
@@ -67,6 +77,11 @@ def session_token(headers: dict[bytes, list[bytes]]) -> str | None:
 def set_cookie(token: str) -> bytes:
     return (f"{passkey.SESSION_COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Strict; "
             f"Max-Age={passkey.SESSION_MAX_SECONDS}").encode("ascii")
+
+
+def device_cookie(value: str) -> bytes:
+    return (f"{owner_password.DEVICE_COOKIE}={value}; Path=/; Secure; HttpOnly; SameSite=Strict; "
+            f"Max-Age={owner_password.DEVICE_SECONDS}").encode("ascii")
 
 
 def clear_cookie() -> bytes:
@@ -80,6 +95,8 @@ class PasskeyGate:
         self.security = security
         self.limiter = limiter or passkey.RateLimiter()
         self.ceremonies = ceremonies or passkey.Ceremonies()
+        self.backoff = owner_password.GlobalBackoff()
+        self.devices = owner_password.Devices(store.device_key)
         self._pending = 0          # touched only on the event loop
         self._logout_pending = 0
 
@@ -121,7 +138,7 @@ class PasskeyGate:
         if found is None:
             return None
         return RemoteIdentity("user", "owner", f"owner ({found.credential_name})", ROLE_OWNER, found.expires_at,
-                              via="passkey", binding=(found.id, found.csrf), host=host)
+                              via="passkey", binding=(found.id, found.csrf, found.credential), host=host)
 
     def still_valid(self, identity) -> bool:
         if not identity.binding:
@@ -143,8 +160,7 @@ class PasskeyGate:
                 return
             await self._json(send, 404, {"detail": "not found"})
             return
-        if method != "POST" or path not in ("/auth/login/options", "/auth/login/verify", "/auth/enroll/options",
-                                            "/auth/enroll/verify", "/auth/logout"):
+        if method != "POST" or path not in POST_PATHS:
             await self._json(send, 405 if path.startswith("/auth/") else 404, {"detail": "not allowed"})
             return
         origin = (headers.get(b"origin") or [b""])[0].decode("latin-1")
@@ -177,20 +193,67 @@ class PasskeyGate:
         if not isinstance(data, dict):
             await self._json(send, 400, {"detail": "bad request"})
             return
+        device = None
+        if path == "/auth/password/login":
+            # 0.12.53: the global backoff (many failures from many addresses); a remembered device skips it
+            device = self.devices.valid(session_token(headers, owner_password.DEVICE_COOKIE))
+            if not self.devices.trusted(device):
+                wait = self.backoff.admit()
+                if wait:
+                    self.security.record("password_backoff", ip, f"{wait:.0f}s")
+                    await self._json(send, 429, {"detail": "Too many wrong passwords recently. Wait "
+                                                 f"{int(wait) + 1} seconds and try again.", "retry_after": int(wait) + 1},
+                                     extra=[(b"retry-after", str(int(wait) + 1).encode())])
+                    return
         try:
             status, payload, extra = await self.off_loop(self._work, path, data, host, ip, headers)
             await self._json(send, status, payload, extra=extra)
         except PasskeyBusy:
             await self._json(send, 503, {"detail": "Busy. Try again in a minute."}, extra=[(b"retry-after", b"30")])
+        except PasswordRejected as exc:   # a usable link, a password that is too weak: not a failed attempt
+            await self._json(send, 400, {"detail": str(exc), "weak": True})
         except PasskeyError as exc:
             locked = self.limiter.fail(ip)
             self.security.record("auth_failed", ip, f"{path} {exc}", failure=True)
             if locked:
                 self.security.record("lockout", ip, f"{passkey.FAILS_BEFORE_LOCKOUT} failures")
-            await self._json(send, 400, {"detail": GENERIC_FAIL})
+            if path == "/auth/password/login":
+                self.devices.fail(device)
+                if self.backoff.fail():
+                    self.security.record("password_backoff", ip, f"global wait {self.backoff.delay():.0f}s",
+                                         failure=False)
+                await self._json(send, 401, {"detail": WRONG_PASSWORD})
+                return
+            await self._json(send, 400, {"detail": LINK_FAIL if path.startswith("/auth/password/") else GENERIC_FAIL})
 
     def _work(self, path: str, data: dict, host: str, ip: str, headers) -> tuple[int, Any, list]:
         """The blocking part of one auth POST (runs in a worker thread): (status, payload, extra headers)."""
+        if path == "/auth/password/login":
+            stored = self.store.password_hash()
+            ok, rehashed = owner_password.verify(stored, data.get("password"))
+            if not ok:
+                raise PasskeyError("wrong password" if stored else "wrong password (none is set)")
+            if rehashed:
+                self.store.rehash_password(stored, rehashed)
+            self.backoff.success()
+            device = self.devices.valid(session_token(headers, owner_password.DEVICE_COOKIE))
+            self.devices.success(device)
+            status, payload, extra = self._signed_in(passkey.PASSWORD_CREDENTIAL, host, ip, headers, "password")
+            return status, payload, extra + ([] if device else [(b"set-cookie", device_cookie(self.devices.new()))])
+        if path == "/auth/password/link":
+            self.store.check_enroll_code(data.get("code"), host, kind="password")
+            return 200, {"ok": True, "replaces": self.store.password_hash() is not None}, []
+        if path == "/auth/password/set":
+            code = data.get("code")
+            self.store.check_enroll_code(code, host, kind="password")
+            password = owner_password.check_policy(data.get("password"))   # PasswordRejected: try again
+            if not isinstance(data.get("confirm"), str) or owner_password.normalize(data["confirm"]) != password:
+                raise PasswordRejected("The two passwords are not the same.")
+            ended = self.store.set_password_with_code(code, host, owner_password.hash_password(password))
+            self.security.record("password_set", ip, f"by link, {ended} session(s) ended")
+            self.backoff.success()
+            status, payload, extra = self._signed_in(passkey.PASSWORD_CREDENTIAL, host, ip, headers, "password-link")
+            return status, payload, extra + [(b"set-cookie", device_cookie(self.devices.new()))]
         if path == "/auth/login/options":
             options, challenge = passkey.authentication_options(host)
             ceremony = self.ceremonies.put({"kind": "login", "challenge": challenge}, ip)

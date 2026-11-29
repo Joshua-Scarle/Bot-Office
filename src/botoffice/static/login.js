@@ -1,5 +1,5 @@
 "use strict";
-// 0.12.52: passkey sign-in and one-time enrollment for Bot Office on its public hostname.
+// Sign-in for Bot Office on its public hostname: the owner password (0.12.53), and passkeys (0.12.52) only on request.
 (function () {
   const $ = (id) => document.getElementById(id);
   const toBytes = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
@@ -35,8 +35,24 @@
     return out;
   }
 
-  async function login() {
-    $("login-btn").disabled = true; say("Waiting for your passkey...");
+  // 0.12.53: the password is the main way in
+  async function passwordLogin(event) {
+    event.preventDefault();
+    const field = $("password");
+    if (!field.value) { say("Enter your password.", true); field.focus(); return; }
+    $("login-btn").disabled = true; say("Signing in...");
+    try {
+      const done = await post("/auth/password/login", { password: field.value });
+      field.value = ""; say("Signed in."); location.replace(done.redirect || "/");
+    } catch (err) {
+      say(err.message || String(err), true); field.select();
+      $("login-btn").disabled = false;
+    }
+  }
+
+  // passkeys stay available, but only when asked for: nothing calls WebAuthn until this button is pressed
+  async function passkeyLogin() {
+    $("passkey-btn").disabled = true; say("Waiting for your passkey...");
     try {
       const start = await post("/auth/login/options", {});
       const cred = await navigator.credentials.get({ publicKey: requestOptions(start.options) });
@@ -44,8 +60,35 @@
       say("Signed in."); location.replace(done.redirect || "/");
     } catch (err) {
       say(err && err.name === "NotAllowedError" ? "Cancelled or timed out. Try again." : (err.message || String(err)), true);
-      $("login-btn").disabled = false;
+      $("passkey-btn").disabled = false;
     }
+  }
+
+  async function setPassword(event) {
+    event.preventDefault();
+    const pw = $("new-password").value, again = $("confirm-password").value;
+    if ([...pw].length < 12) { say("Use at least 12 characters.", true); $("new-password").focus(); return; }
+    if (pw !== again) { say("The two passwords are not the same.", true); $("confirm-password").focus(); return; }
+    $("set-btn").disabled = true; say("Saving...");
+    try {
+      const done = await post("/auth/password/set", { code, password: pw, confirm: again });
+      code = ""; $("new-password").value = ""; $("confirm-password").value = "";
+      say("Password saved. Signing you in..."); location.replace(done.redirect || "/");
+    } catch (err) {
+      say(err.message || String(err), true);
+      $("set-btn").disabled = false;
+    }
+  }
+
+  function showToggle(box, ids) {
+    $(box).addEventListener("change", () => { for (const id of ids) $(id).type = $(box).checked ? "text" : "password"; });
+  }
+
+  function codeFromFragment(path) {
+    // the code travels in the fragment (never sent to a server or written to a log); drop it from the address bar
+    const value = new URLSearchParams(location.hash.slice(1)).get("code") || "";
+    history.replaceState(null, "", path);
+    return value;
   }
 
   let code = "";
@@ -63,18 +106,30 @@
   }
 
   document.addEventListener("DOMContentLoaded", () => {
-    if (!window.PublicKeyCredential || !navigator.credentials) { $("no-webauthn").hidden = false; }
     if (location.pathname === "/auth/enroll") {
-      // the code travels in the fragment (never sent to a server or written to a log); drop it from the address bar
-      const params = new URLSearchParams(location.hash.slice(1));
-      code = params.get("code") || "";
-      history.replaceState(null, "", "/auth/enroll");
+      code = codeFromFragment("/auth/enroll");
       $("enroll-view").hidden = false;
+      if (!window.PublicKeyCredential || !navigator.credentials) say("This browser cannot use passkeys.", true);
       if (!code) { say("This enrollment link is incomplete. Ask for a new one.", true); $("enroll-btn").disabled = true; }
       $("enroll-btn").addEventListener("click", enroll);
+    } else if (location.pathname === "/auth/set-password") {
+      code = codeFromFragment("/auth/set-password");
+      $("set-view").hidden = false;
+      $("set-form").addEventListener("submit", setPassword);
+      showToggle("show-set", ["new-password", "confirm-password"]);
+      const off = (text) => { say(text, true); $("set-btn").disabled = true; $("new-password").disabled = true; $("confirm-password").disabled = true; };
+      if (!code) { off("This link is incomplete. Ask for a new one."); return; }
+      post("/auth/password/link", { code }).then((info) => {
+        if (info.replaces) $("set-intro").textContent = "Choose a new password for Bot Office. It replaces the old one, and every device that is signed in now is signed out. This link works once and only for a short time.";
+        $("new-password").focus();
+      }).catch((err) => off(err.message || String(err)));
     } else {
       $("login-view").hidden = false;
-      $("login-btn").addEventListener("click", login);
+      $("login-form").addEventListener("submit", passwordLogin);
+      showToggle("show-login", ["password"]);
+      $("passkey-btn").addEventListener("click", passkeyLogin);
+      if (!window.PublicKeyCredential || !navigator.credentials) { $("no-webauthn").hidden = false; $("passkey-btn").disabled = true; }
+      $("password").focus();
     }
   });
 })();

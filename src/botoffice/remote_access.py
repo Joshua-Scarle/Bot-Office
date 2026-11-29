@@ -95,7 +95,7 @@ KEY_HEADER = b"x-bot-office-key"
 # Remote credentials: never passed on to the app (0.12.35 review).
 CREDENTIAL_HEADERS = (JWT_HEADER, KEY_HEADER, b"cf-access-client-id", b"cf-access-client-secret")
 # the Access session cookie and the passkey session cookie: replayable owner credentials, never passed on
-ACCESS_COOKIES = (b"CF_Authorization", b"__Host-bo_session")
+ACCESS_COOKIES = (b"CF_Authorization", b"__Host-bo_session", b"__Host-bo_device")   # + 0.12.53 remembered device
 KEY_MIN_CHARS = 43          # 256 bits of base64url, the shortest key we accept
 KEY_MAX_CHARS = 256
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}

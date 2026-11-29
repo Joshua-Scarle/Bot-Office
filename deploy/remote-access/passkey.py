@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""Owner passkeys for Bot Office on its public hostname (0.12.52). Run this ON THE HOST only.
+"""Owner sign-in for Bot Office on its public hostname: the password (0.12.53) and passkeys (0.12.52).
+Run this ON THE HOST only.
 
-    passkey.py enroll --days 1 [--name phone] [--out FILE]   one-time enrollment link (single use)
-    passkey.py list                                          passkeys, live sessions, recent codes
+    passkey.py password-link --days 1 [--out FILE]           one-time link where the owner chooses (or
+                                                             resets) the password; older unused ones expire
+    passkey.py password-clear                                remove the password (its sessions end)
+    passkey.py enroll --days 1 [--name phone] [--out FILE]   one-time passkey enrollment link (single use)
+    passkey.py list                                          password state, passkeys, sessions, recent links
     passkey.py revoke pk_xxxxxxxxxxxx | --all                remove passkeys (their sessions end too)
     passkey.py logout s_xxxxxxxxxxxx | --all                 end sign-in sessions (server-side)
-    passkey.py cancel-codes                                  expire every unused enrollment link
+    passkey.py cancel-codes                                  expire every unused link (both kinds)
 
-The link is printed (or written to --out, mode 0600, and not printed). Open it on the device that should
-get the passkey; it works once, until --days runs out (at most 7). Only the code's SHA-256 is stored.
-Changes take effect within 5 seconds; no restart is needed.
+A link is printed (or written to --out, mode 0600, and not printed). It works once, until --days runs out
+(at most 7). Only the code's SHA-256 is stored; no password is ever made, printed or stored here (the owner
+types it on the page; only its argon2id hash is kept). Setting the password through a link signs out every
+session. Changes take effect within 5 seconds; no restart is needed.
 
 The data directory and hostname come from --data-dir / --host, else the environment (BOT_OFFICE_PRIVATE_DIR,
 BOT_OFFICE_DATA_DIR, BOT_OFFICE_PUBLIC_HOST), else the running bot-office user service's environment.
@@ -78,7 +83,8 @@ def write_private(path: Path, text: str) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("action", choices=["enroll", "list", "revoke", "logout", "cancel-codes"])
+    ap.add_argument("action", choices=["password-link", "password-clear", "enroll", "list", "revoke", "logout",
+                                       "cancel-codes"])
     ap.add_argument("target", nargs="?", help="pk_... for revoke, s_... for logout")
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--days", type=float, default=1.0, help="enrollment link lifetime in days (default 1, max 7)")
@@ -87,25 +93,34 @@ def main() -> int:
     ap.add_argument("--data-dir", type=Path)
     ap.add_argument("--host")
     args = ap.parse_args()
-    env = service_env() if not (args.data_dir and (args.host or args.action != "enroll")) else {}
+    needs_host = args.action in ("enroll", "password-link")
+    env = service_env() if not (args.data_dir and (args.host or not needs_host)) else {}
     store = passkey.PasskeyStore(passkey.store_path(control_dir(args, env)))
 
-    if args.action == "enroll":
+    if needs_host:
         host = public_host(args, env)
+        kind = "password" if args.action == "password-link" else "passkey"
         try:
-            code, expires = store.new_enroll_code(host, args.days, args.name)
+            code, expires = store.new_enroll_code(host, args.days, args.name if kind == "passkey" else "password",
+                                                  kind=kind)
         except ValueError as exc:
             print(exc, file=sys.stderr)
             return 2
-        link = f"https://{host}/auth/enroll#code={code}"
+        page = "set-password" if kind == "password" else "enroll"
+        link = f"https://{host}/auth/{page}#code={code}"
         if args.out:
             write_private(args.out, link)
-            print(f"enrollment link written to {args.out} (0600), single use, expires {when(expires)}")
+            print(f"{kind} link written to {args.out} (0600), single use, expires {when(expires)}")
         else:
             print(link)
             print(f"single use, expires {when(expires)}")
         return 0
+    if args.action == "password-clear":
+        print("password removed; its sessions ended" if store.clear_password() else "no password was set")
+        return 0
     if args.action == "list":
+        info = store.password_info()
+        print(f"password: {'set ' + when(info['set_at']) + ' (' + info['set_by'] + ')' if info else 'not set'}")
         print("passkeys:")
         for item in store.list_credentials():
             print(f"  {item['id']}  {item['name']!r}  host {item['rp_id']}  added {when(item['created_at'])}  "
@@ -114,11 +129,11 @@ def main() -> int:
         for item in store.list_sessions():
             print(f"  {item['id']}  via {item['passkey']!r}  last seen {when(item['last_seen'])}  "
                   f"ends {when(item['expires_at'])}  ip {item['ip']}")
-        print("enrollment links (newest 50):")
+        print("links (newest 50):")
         now = time.time()
         for item in store.list_enroll_codes():
             state = "used" if item["used_at"] else "expired" if item["expires_at"] <= now else "open"
-            print(f"  sha256:{item['ref']}...  {state}  made {when(item['created_at'])}  expires {when(item['expires_at'])}")
+            print(f"  sha256:{item['ref']}...  {item['kind']:8}  {state}  made {when(item['created_at'])}  expires {when(item['expires_at'])}")
         return 0
     if args.action == "cancel-codes":
         print(f"{store.cancel_enroll_codes()} unused enrollment link(s) expired")
