@@ -35,7 +35,7 @@ from . import slash as slash_mod
 from . import rules as action_rules
 from . import usage as budgets
 from . import passkey, remote_access
-from . import rules_sync, stall_sweep
+from . import rules_sync, smart_compact, stall_sweep
 from .auth import auth_dependency, bearer
 from .catalog import (
     ENGINE_LABELS,
@@ -231,8 +231,22 @@ class AgentNotificationCondition(BaseModel):
     pref_id: int
 
 
+class CompactionBody(BaseModel):
+    """0.12.54 smart early compaction (smart_compact.py); the hard limit is BOT_OFFICE_COMPACT_TOKENS."""
+    model_config = ConfigDict(extra="forbid")
+    smart: bool | None = None
+    soft_pct: int | None = None
+    bot_requests: bool | None = None
+    cooldown_min: int | None = None
+
+
+class AgentCompactRequest(BaseModel):
+    reason: str = Field(default="the bot is at a good break", min_length=1, max_length=300)
+
+
 class SettingsBody(BaseModel):
     auto_continue: AutoContinueBody | None = None
+    compaction: CompactionBody | None = None
     approvals: ApprovalsBody | None = None
     notifications: NotificationsBody | None = None
 
@@ -1300,6 +1314,8 @@ def create_app(
         bot_dir = memory.bot_dir(bot.id)
         reset = [name for name, adapter in providers.items()
                  if hasattr(adapter, "reset_session") and adapter.reset_session(bot_dir)]
+        with contextlib.suppress(OSError):
+            smart_compact.forget_session(bot_dir)  # 0.12.54: the context meter starts again
         return {"reset": reset}
 
     @app.post("/v1/bots/{bot_id}/session/reset", dependencies=[Depends(auth)])
@@ -1310,6 +1326,16 @@ def create_app(
         WORKING.md and the last few messages). Refused while the bot has a queued or running job.
         """
         return _reset_session(_bot(bot_id))
+
+    @app.get("/v1/bots/{bot_id}/context", dependencies=[Depends(auth)])
+    async def bot_context(bot_id: UUID) -> dict[str, Any]:
+        """0.12.54 context meter: the context use the bot's last turn reported, the hard limit (400k or a safe
+        share of a smaller window), the smart soft threshold, and its recent compactions."""
+        bot = _bot(bot_id)
+        bot_dir = memory.bot_dir(bot.id)
+        data = await asyncio.to_thread(smart_compact.meter, store, bot, bot_dir)
+        data["recent"] = await asyncio.to_thread(smart_compact.recent, settings.data_dir, str(bot.id), 5)
+        return data
 
     @app.get("/v1/bots/{bot_id}/slash-commands", dependencies=[Depends(auth)])
     async def list_slash_commands(bot_id: UUID, refresh: bool = False) -> dict[str, Any]:
@@ -1775,6 +1801,7 @@ def create_app(
                 "auto_continue_defaults": continuation.defaults(),
                 "approvals": {**approval_classes.settings(store), "gates": gates,
                               "unpausable_bots": approval_classes.unpausable_bots(store)},
+                "compaction": smart_compact.view(store),
                 "notifications": _notifications_view()}
 
     @app.put("/v1/settings", dependencies=[Depends(auth)])
@@ -1785,6 +1812,11 @@ def create_app(
             changes = {key: value for key, value in given.items() if value is not None or key in continuation.CAPS}
             try:
                 baseline.set_auto_continue(store, maximum=changes.pop("max", None), **changes)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if body.compaction is not None:
+            try:
+                smart_compact.update(store, body.compaction.model_dump(exclude_none=True))
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
         if body.notifications is not None:
@@ -2040,6 +2072,26 @@ def create_app(
                                  tool="desk session stop", summary=f"{name}: {why}", policy="loop / no-progress stop")
         with contextlib.suppress(Exception):
             await bot_desks.stop_now(name, why)
+
+    @app.post("/v1/agent/compact")
+    async def agent_compact(body: AgentCompactRequest | None = None, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        """0.12.54 `desk compact`: the calling bot asks for its session to be compacted after this turn ends
+        (smart_compact); Bot Office does it only at a natural break."""
+        bot = store.get_bot(job.bot_id)
+        if bot is None:
+            raise HTTPException(status_code=404, detail="bot not found")
+        if bot.default_provider not in smart_compact.ENGINES:
+            raise HTTPException(status_code=409, detail=f"{bot.default_provider} compacts on its own; nothing to ask for")
+        if not smart_compact.get(store)["bot_requests"]:
+            raise HTTPException(status_code=409, detail="compaction requests are turned off in Settings")
+        bot_dir = memory.bot_dir(bot.id)
+        reason = (body.reason if body else AgentCompactRequest().reason)
+        await asyncio.to_thread(smart_compact.request, bot_dir, str(job.id), reason)
+        data = await asyncio.to_thread(smart_compact.meter, store, bot, bot_dir)
+        return {"requested": True, "tokens": data["tokens"], "hard_limit": data["hard_limit"],
+                "soft_limit": data["soft_limit"],
+                "detail": "Compaction requested: it runs after this turn ends, if nothing else is queued, "
+                          "open or in progress for you then. Finish your reply as usual."}
 
     @app.post("/v1/agent/desktop/extend")
     async def agent_desktop_extend(body: AgentDesktopExtend, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008

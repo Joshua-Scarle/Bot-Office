@@ -21,6 +21,9 @@ class RunResult:
     usage: dict | None = None
     # A reply file left by an interrupted invocation is not the resumed invocation's reply.
     reply_file_stale: bool = False
+    # 0.12.54: what the CLI reported about its context: {"tokens", "window", "session", "compactions":
+    # [{"trigger", "before", "after", "duration_ms"}]} (smart_compact); None if the engine says nothing
+    context: dict | None = None
 
 
 class ProviderAdapter(Protocol):

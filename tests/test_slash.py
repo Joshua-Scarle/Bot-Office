@@ -133,7 +133,7 @@ def test_codex_and_cursor_use_documented_builtins_and_custom_files(tmp_path):
     items, _ = slash.custom_files("codex", home, None)
     codex = {e["name"]: e for e in slash.build_expand("codex", slash.CODEX_BUILTINS, items)}
     assert codex["ship"]["action"] == "expand" and codex["ship"]["source"] == "custom" and codex["ship"]["file"]
-    assert codex["compact"]["action"] == "grey" and "compaction" in codex["compact"]["reason"]
+    assert codex["compact"]["action"] == "run"  # 0.12.54: a Bot Office checkpoint turn compacts Codex
     assert codex["model"]["action"] == "map" and codex["new"]["confirm"] is True and codex["effort"]["target"] == "effort"
     assert codex["status"]["action"] == "grey" and codex["status"]["source"] == "documented"
     assert "logout" not in codex

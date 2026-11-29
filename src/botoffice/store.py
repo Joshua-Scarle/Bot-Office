@@ -1571,6 +1571,31 @@ class JobStore:
             return db.execute("SELECT 1 FROM approvals WHERE job_id=? AND status='pending' LIMIT 1",
                               (str(job_id),)).fetchone() is not None
 
+    def compaction_blockers(self, bot_id: UUID | str, job_id: UUID | str | None = None,
+                            db: sqlite3.Connection | None = None) -> list[str]:
+        """0.12.54: why *bot_id* is not at a natural break for an early compaction (empty: it is).
+        Another queued or running turn (any but *job_id*), a pending steer, an open ``desk ask`` question,
+        a pending approval card, or a task it is working on (active, or waiting on another bot). With *db*,
+        checked on that connection (inside the caller's transaction)."""
+        bot, skip = str(bot_id), str(job_id or "")
+        checks = (
+            ("another turn is queued or running",
+             "SELECT 1 FROM jobs WHERE bot_id=? AND status IN ('queued','running') AND id!=? LIMIT 1", (bot, skip)),
+            ("a message is waiting to steer a turn",
+             "SELECT 1 FROM messages WHERE bot_id=? AND steer_status='pending' AND archived_at IS NULL LIMIT 1", (bot,)),
+            ("a question is open", "SELECT 1 FROM questions WHERE bot_id=? AND status='open' LIMIT 1", (bot,)),
+            ("an approval is pending", "SELECT 1 FROM approvals WHERE bot_id=? AND status='pending' LIMIT 1", (bot,)),
+            ("a task is in progress",
+             "SELECT 1 FROM assignments WHERE bot_id=? AND status IN ('active','waiting_on_bot') LIMIT 1", (bot,)),
+        )
+
+        def run(conn: sqlite3.Connection) -> list[str]:
+            return [why for why, sql, args in checks if conn.execute(sql, args).fetchone() is not None]
+        if db is not None:
+            return run(db)
+        with closing(self._connect()) as conn:
+            return run(conn)
+
     def has_open_question(self, job_id: UUID | str) -> bool:
         """The job is waiting on an unanswered blocking ``desk ask`` question."""
         with closing(self._connect()) as db:

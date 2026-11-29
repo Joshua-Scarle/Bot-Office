@@ -77,6 +77,11 @@ class StreamParser:
         # steering restart can tell the new invocation where the interrupted one got to
         self.progress: list[str] = []
         self._said = ""
+        # 0.12.54 context meter: tokens in the context after the last model call, the model's window,
+        # and the compactions this invocation reported ({trigger, before, after, duration_ms})
+        self.context_tokens: int | None = None
+        self.context_window: int | None = None
+        self.compactions: list[dict[str, Any]] = []
 
     def record(self, kind: str, data: dict[str, Any]) -> None:
         """Remember a normalized event for :attr:`progress` (text is merged into one narration line)."""
@@ -116,6 +121,24 @@ class ClaudeParser(StreamParser):
         self._has_text = False
         self._new_message = False
         self._compact: dict[str, Any] | None = None
+        self._model: str | None = None
+
+    def _context_from(self, message: dict[str, Any]) -> None:
+        tokens = _context_from_usage(message.get("usage"))
+        if tokens:
+            self.context_tokens = tokens
+        if isinstance(message.get("model"), str):
+            self._model = message["model"]
+
+    def _window_from(self, model_usage: Any) -> None:
+        """result.modelUsage: {model: {..., contextWindow}}; the window of the model the turn talked to."""
+        if not isinstance(model_usage, dict):
+            return
+        entries = [(name, item) for name, item in model_usage.items() if isinstance(item, dict)]
+        mine = [item for name, item in entries if self._model and (name == self._model or name.startswith(self._model))]
+        windows = [w for w in (_int(item.get("contextWindow")) for item in (mine or [i for _, i in entries])) if w]
+        if windows:
+            self.context_window = min(windows) if mine else max(windows)
 
     def _text(self, text: str) -> list[Event]:
         if not text:
@@ -146,6 +169,7 @@ class ClaudeParser(StreamParser):
             return []
         if kind == "assistant":
             events: list[Event] = []
+            self._context_from(obj.get("message") or {})
             content = (obj.get("message") or {}).get("content")
             for block in content if isinstance(content, list) else []:
                 if not isinstance(block, dict):
@@ -171,10 +195,17 @@ class ClaudeParser(StreamParser):
         if kind == "system" and obj.get("subtype") == "compact_boundary":
             meta = obj.get("compact_metadata")
             self._compact = meta if isinstance(meta, dict) else {}
+            before, after = _int(self._compact.get("pre_tokens")), _int(self._compact.get("post_tokens"))
+            self.compactions.append({"trigger": "manual" if self._compact.get("trigger") == "manual" else "hard",
+                                     "before": before, "after": after,
+                                     "duration_ms": _int(self._compact.get("duration_ms"))})
+            if after is not None:
+                self.context_tokens = after
             return []
         if kind == "result":
             result = obj.get("result")
             _usage(self, obj.get("usage"), obj.get("total_cost_usd"))
+            self._window_from(obj.get("modelUsage"))
             if obj.get("local_command") == "compact" and not obj.get("is_error") and not str(result or "").strip():
                 # 0.11.15: a successful /compact has an empty result; say what happened in one line
                 result = compact_status(self._compact)
@@ -187,6 +218,20 @@ class ClaudeParser(StreamParser):
                 self.final_text = result
                 return [("final", {"text": result})]
         return []
+
+
+def _int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _context_from_usage(usage: Any) -> int | None:
+    """Tokens in the context after one Claude API call: its input (fresh, cache write and cache read) plus
+    its output, which the next call reads back."""
+    if not isinstance(usage, dict):
+        return None
+    parts = [_int(usage.get(key)) for key in ("input_tokens", "cache_creation_input_tokens",
+                                               "cache_read_input_tokens", "output_tokens")]
+    return sum(p for p in parts if p is not None) if any(p is not None for p in parts) else None
 
 
 def compact_status(meta: dict[str, Any] | None) -> str:

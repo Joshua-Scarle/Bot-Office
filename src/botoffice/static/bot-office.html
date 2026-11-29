@@ -385,6 +385,10 @@ dialog textarea { min-height: 90px; resize: vertical; }
 .picker li.active { background: var(--line); }
 .picker li.empty { color: var(--muted); cursor: default; }
 .hint { font-size: 12px; color: var(--muted); margin: -6px 0 0; }
+.context-meter { position: relative; height: 8px; border-radius: 4px; background: var(--line, #ddd); overflow: hidden; margin: 2px 0 8px; }
+.context-meter > span { display: block; height: 100%; width: 0; background: var(--accent, #3b82f6); transition: width .3s; }
+.context-meter > span.over { background: var(--warn, #d97706); }
+.context-meter > i { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--muted, #888); }
 .danger-zone { border-top: 1px solid var(--line); padding-top: 12px; display: grid; gap: 8px; }
 .danger-zone p { margin: 0; font-size: 13px; }
 .actions { display: flex; justify-content: flex-end; gap: 8px; }
@@ -628,6 +632,13 @@ dialog textarea { min-height: 90px; resize: vertical; }
       <label class="check"><input id="auto-evidence" type="checkbox"> An assignment counts as done only with evidence of how it was checked (tests, a check, a command's result, a file)</label>
       <label class="inline">Evidence counts only if given since the task last started, and at least <input id="auto-evidence-min" type="number" min="1" max="1000" aria-label="Shortest evidence in characters"> characters long</label>
       <p class="muted">A message from you or Stop ends the run, and a bot also stops when it says it is blocked or needs you. Continuations run quietly: the bot stays "Working" in the chat. Automatic turns are chat continuations, assignment steps and checks, and wake-ups; your own messages, Start and Reply, and routines are not counted. A bot over a cap waits instead of dropping work, and its chat and Needs you say which cap. Assignments also keep their own turn budget (20 turns by default). Chat-only bots (set in a bot's dialog) never continue.</p>
+      <h4>Context compaction</h4>
+      <p class="muted" id="compact-hard">Claude and Codex bots compact their conversation by themselves at the hard limit.</p>
+      <label class="check"><input id="compact-smart" type="checkbox"> Smart compaction: compact earlier, between turns, when it cannot hurt the bot's work</label>
+      <label class="inline">Once a bot's context reaches <input id="compact-soft-pct" type="number" min="1" max="95" aria-label="Soft threshold, percent of the hard limit"> % of the hard limit</label>
+      <label class="inline">Not again within <input id="compact-cooldown" type="number" min="0" max="1440" aria-label="Minutes between smart compactions of one bot"> minutes of a bot's last compaction</label>
+      <label class="check"><input id="compact-bot-requests" type="checkbox"> Bots may ask for it (<code>desk compact</code>) when they finish a task</label>
+      <p class="muted">Only at a natural break: the turn finished and the bot has nothing else queued or running, no message waiting, no open question or approval and no task in progress. It runs as a short turn of its own with the keep/drop policy; the chat shows one line with the tokens before and after. Cursor, Antigravity and OpenCode compact on their own.</p>
       <div class="tools-bar"><button id="behavior-save" type="button" class="primary">Save</button><span id="behavior-state" class="muted" role="status"></span></div>
     </section>
     <section class="settings-section" id="set-notify" aria-labelledby="set-notify-title">
@@ -754,6 +765,10 @@ dialog textarea { min-height: 90px; resize: vertical; }
     <p class="hint" id="f-tier"></p>
     <label id="f-effort-row">Thinking effort<select id="f-effort"></select></label>
     <p class="hint" id="f-effort-hint">Applies from the next turn. Past jobs keep the effort they ran with.</p>
+    <div id="context-zone" hidden><p class="char-label">Context</p>
+      <div id="context-meter" class="context-meter" role="meter" aria-label="Context use" aria-valuemin="0"><span id="context-fill"></span><i id="context-soft" hidden></i></div>
+      <p class="hint" id="context-text" role="status">Checking…</p>
+      <button type="button" id="context-compact" class="ghost" hidden>Compact now</button></div>
     <div id="session-zone" hidden><button type="button" id="session-reset">Reset session</button>
     <p class="hint">Starts a new provider session on the next turn (cheaper context; chat history, memory and WORKING.md are kept).</p></div>
     <label>Command-line access<select id="f-cli-access"><option value="full">Full (shell, files, network, no prompts)</option><option value="restricted">Restricted (edits only, sandboxed)</option></select></label>
@@ -4468,6 +4483,41 @@ function clearPendingImage() {
   if (state.pendingImage) URL.revokeObjectURL(state.pendingImage.url);
   state.pendingImage = null;
 }
+function compactTokens(n) { return n >= 1000 ? (n / 1000).toFixed(n >= 100000 ? 0 : 1).replace(/\.0$/, "") + "k" : String(n); }
+async function showContextMeter(bot) {   // 0.12.54: per-bot context use (GET /v1/bots/{id}/context)
+  $("context-zone").hidden = !bot;
+  $("context-compact").hidden = true;
+  if (!bot) return;
+  $("context-text").textContent = "Checking…";
+  $("context-fill").style.width = "0";
+  let data;
+  try { data = await api("/v1/bots/" + bot.id + "/context"); } catch (err) { $("context-text").textContent = "Context use unavailable."; return; }
+  if (state.editing !== bot) return;
+  if (!data.supported) { $("context-text").textContent = data.note || "This engine compacts on its own."; $("context-meter").hidden = true; return; }
+  $("context-meter").hidden = false;
+  const hard = data.hard_limit || 0, used = data.tokens;
+  const pct = used == null || !hard ? 0 : Math.min(100, 100 * used / hard);
+  $("context-fill").style.width = pct + "%";
+  $("context-fill").className = used != null && data.soft_limit && used >= data.soft_limit ? "over" : "";
+  $("context-meter").setAttribute("aria-valuemax", String(hard));
+  if (used != null) $("context-meter").setAttribute("aria-valuenow", String(used));
+  if (data.soft_limit && hard) { $("context-soft").hidden = false; $("context-soft").style.left = (100 * data.soft_limit / hard) + "%"; }
+  else $("context-soft").hidden = true;
+  const parts = [used == null ? "No turn reported its context yet in this session." : `${compactTokens(used)} of ${compactTokens(hard)} tokens (${Math.round(pct)}% of the hard limit)`];
+  if (data.soft_limit) parts.push(`smart compaction from ${compactTokens(data.soft_limit)} at a natural break`);
+  const last = data.last_compaction;
+  if (last) parts.push(`last compacted ${new Date(last.at).toLocaleString()} (${last.trigger}${last.before != null && last.after != null ? ", " + compactTokens(last.before) + " → " + compactTokens(last.after) : ""})`);
+  if (data.requested) parts.push("a compaction the bot asked for is pending");
+  $("context-text").textContent = parts.join(" · ");
+  const button = $("context-compact");
+  button.hidden = false; button.disabled = false; button.textContent = "Compact now";
+  button.onclick = async () => {
+    if (!confirm("Compact " + bot.name + "'s conversation now? It runs as a short turn (after its current work).")) return;
+    button.disabled = true;
+    try { await api("/v1/bots/" + bot.id + "/slash", {method: "POST", body: JSON.stringify({name: "compact", args: ""})}); button.textContent = "Compaction queued"; }
+    catch (err) { $("dialog-error").textContent = String(err && err.message || err); button.disabled = false; }
+  };
+}
 async function openDialog(bot) {
   state.editing = bot;
   clearPendingImage();
@@ -4491,6 +4541,7 @@ async function openDialog(bot) {
   $("f-image").value = "";
   $("f-effort").dataset.engine = "";
   $("session-zone").hidden = !bot;
+  showContextMeter(bot);
   $("session-reset").disabled = false;
   $("session-reset").textContent = "Reset session";
   $("session-reset").onclick = bot ? async () => {
@@ -4923,6 +4974,14 @@ function showBehavior(data) {
   $("auto-evidence").checked = !!auto.evidence;
   $("auto-evidence-min").value = auto.evidence_min;
   $("auto-hold-hours").value = auto.hold_hours;
+  const compact = data.compaction;
+  if (compact) {   // 0.12.54 smart compaction
+    $("compact-smart").checked = !!compact.smart;
+    $("compact-soft-pct").value = compact.soft_pct;
+    $("compact-cooldown").value = compact.cooldown_min;
+    $("compact-bot-requests").checked = !!compact.bot_requests;
+    $("compact-hard").textContent = `Claude and Codex bots compact their conversation by themselves at the hard limit: ${Number(compact.hard_tokens).toLocaleString()} tokens (BOT_OFFICE_COMPACT_TOKENS on the server), or 90% of a smaller model window.`;
+  }
 }
 for (const key of ["per-bot-day", "per-hour"]) {
   $("auto-" + key + "-unlimited").onchange = () => {
@@ -5073,7 +5132,9 @@ $("behavior-save").onclick = async () => {
     per_bot_day: cap("per-bot-day"), per_hour: cap("per-hour"), evidence: $("auto-evidence").checked,
     evidence_min: Number($("auto-evidence-min").value), hold_hours: Number($("auto-hold-hours").value)};
   try {
-    showBehavior(await api("/v1/settings", {method: "PUT", body: JSON.stringify({auto_continue})}));
+    const compaction = {smart: $("compact-smart").checked, soft_pct: Number($("compact-soft-pct").value),
+      cooldown_min: Number($("compact-cooldown").value), bot_requests: $("compact-bot-requests").checked};
+    showBehavior(await api("/v1/settings", {method: "PUT", body: JSON.stringify({auto_continue, compaction})}));
     $("behavior-state").textContent = "Saved.";
   } catch (e) { $("behavior-state").textContent = e.message; }
 };

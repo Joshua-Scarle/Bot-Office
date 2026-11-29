@@ -143,6 +143,16 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 0.12.54
+
+**Compaction at 400k tokens, and earlier when it cannot hurt the work.**
+
+- **Hard limit 400k.** Claude and Codex bots auto-compact at 400,000 tokens (was 100,000; `BOT_OFFICE_COMPACT_TOKENS`), or at 90% of a smaller model window.
+- **Smart compaction.** When a bot's context passes 60% of the hard limit and it is at a natural break (its turn finished, nothing queued or running, no waiting message, open question, approval or task in progress), Bot Office compacts it between turns with the usual keep/drop policy. Never mid-task.
+- **Bots can ask.** `desk compact` after finishing a task; done once the turn ends, at a natural break.
+- **Context meter** in each bot's settings (tokens used, hard limit, soft threshold, last compaction) and a **Compact now** button; Codex bots now accept `/compact` too.
+- **Logged.** Every compaction (hard, smart, bot, manual) goes to `data/compactions.jsonl` and shows one line in the chat with the tokens before and after. Settings > Bot behavior has the switches. Cursor, Antigravity and OpenCode are unchanged.
+
 ## What changed in 0.12.53
 
 **Sign in from the internet with a password. Passkeys are now optional.**
@@ -1177,11 +1187,23 @@ Each bot is **one continuous provider session**. Bot-Office saves the session id
 
 A resumed turn sends only a short prompt (the new message plus a reminder about `reply.txt`/`WORKING.md`); history is not re-sent. A fresh session (first turn, after **Reset session**, or when a resume fails) gets the rules, the bot's `WORKING.md` and the last 6 messages inline; `history.md` (last 30 messages) stays in the job directory as a backup. If a resume fails without a reply, Bot-Office drops the pointer and retries once with a fresh session.
 
-Compaction is left to each CLI's native auto-compaction, with a keep/drop policy (keep active and scheduled tasks with how-to, key decisions, open questions; drop finished detail; no lifetime summary), see `src/botoffice/compaction.py`:
+Compaction is done by each CLI's native auto-compaction, with a keep/drop policy (keep active and scheduled tasks with how-to, key decisions, open questions; drop finished detail; no lifetime summary), see `src/botoffice/compaction.py`:
 - Codex: `-c model_auto_compact_token_limit=<N> -c compact_prompt=<policy>`.
 - Claude: `--autocompact <N>` and session-only `--settings` hooks: `PreCompact` prints the policy (appended to the compaction instructions) and `SessionStart` (matcher `compact`) re-adds `WORKING.md`.
-- Cursor, Antigravity, OpenCode: native compaction only (no documented instruction hook).
-`N` defaults to 100000 tokens (`BOT_OFFICE_COMPACT_TOKENS`, minimum 100000).
+- Cursor, Antigravity, OpenCode: native compaction only (no documented instruction hook, no headless compaction command, no context report in their streams). Bot Office leaves them alone: no smart compaction and no context meter.
+
+**Hard limit (0.12.54).** `N` is 400,000 tokens by default (`BOT_OFFICE_COMPACT_TOKENS`, kept within 100,000 and 1,000,000, the range Claude's `--autocompact` accepts). If a model's context window is smaller, Bot Office uses 90% of that window instead (Claude reports the window in `result.modelUsage.<model>.contextWindow`, Codex in its session rollout as `model_context_window`; until a turn has reported one, Claude models count as 1M and Codex as 475k, what `gpt-6.1-terra` reports). Both CLIs also clamp a larger value themselves, checked on this host: Claude Code 2.1.319 clamps its auto-compact window to the model's window and then fires about 33k tokens before it (its summary buffer); Codex 0.167.0 with a 34,200 window and a limit of 400,000 compacted at about 33k, the same as with no limit set. So the limit can never overrun a window; the clamp makes the number Bot Office shows and plans with match.
+
+**Smart early compaction (0.12.54).** A Claude or Codex bot (full CLI access, a resumable session) may compact before the hard limit when that cannot hurt its work. After a turn has finished, Bot Office queues a compaction turn when both hold:
+- its context reached the soft threshold: `soft_pct` of the hard limit, 60% by default (240k of 400k);
+- it is at a natural break: the turn succeeded and the bot has no other turn queued or running, no message waiting to steer, no open `desk ask` question, no pending approval card and no task in progress (`active` or `waiting_on_bot`).
+It is also skipped within `cooldown_min` (10) minutes of the bot's last compaction, and when the last compaction could not bring the context below the threshold (until it has grown by another quarter of the hard limit).
+
+A bot can ask for it itself with `desk compact [--reason TEXT]` (`POST /v1/agent/compact`, job token) when it judges it is at a good break, typically right after finishing a task. The request is carried out after that turn ends, regardless of the threshold, but only at a natural break (same rules; at most once every two minutes); if it cannot be, the chat says why in one line. The owner can compact any time: **Compact now** in the bot's settings, or `/compact` in the chat box (Codex too).
+
+The compaction is a turn of its own, between turns, never inside one: Claude Code runs `/compact` (the `PreCompact` hook adds the policy); Codex (`codex exec` has no `/compact`) gets a one-line checkpoint turn with `model_auto_compact_token_limit` set to half its current context, so Codex's own pre-turn compaction runs with the policy, then it answers "OK". A compaction turn takes no steer (it is a slash turn): a message sent meanwhile becomes the next turn. Settings > Bot behavior > Context compaction, or `PUT /v1/settings` with `{"compaction": {"smart": true, "soft_pct": 60, "cooldown_min": 10, "bot_requests": true}}`; env defaults `BOT_OFFICE_SMART_COMPACT`, `BOT_OFFICE_SMART_COMPACT_PCT`, `BOT_OFFICE_SMART_COMPACT_COOLDOWN_MIN`, `BOT_OFFICE_BOT_COMPACT`.
+
+**Context meter and log.** After every turn Bot Office records the bot's context use: Claude, from the last top-level model call in the stream (input + cache write + cache read + output tokens); Codex, from the session rollout file (`$CODEX_HOME/sessions/.../rollout-*-<thread>.jsonl`, the last `token_count`'s `last_token_usage`, read from where the previous job stopped), since `codex exec --json` reports only the thread's running total. It is kept in `data/bots/<id>/context.json` (the private state dir when isolated) and shown as a bar in the bot's settings with the hard limit, the soft threshold mark and the last compaction (`GET /v1/bots/{id}/context`). Reset session clears it. Every compaction, by trigger `hard` (the CLI's own, inside a turn), `smart`, `bot` or `manual`, is appended to `data/compactions.jsonl` (0600: time, bot, engine, model, trigger, tokens before and after, job, whether it ran), and the chat gets one line, e.g. `Conversation compacted (smart, 262k → 21k tokens, 38.4s)`.
 
 `WORKING.md` is the bot's bounded working state (current tasks, upcoming tasks plus how-to, decisions, open questions; the bot prunes finished items). It is copied into each job directory, saved back to `data/bots/<id>/WORKING.md` after every turn and hard-capped at 6000 characters.
 

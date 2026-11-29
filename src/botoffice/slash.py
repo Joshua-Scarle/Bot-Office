@@ -46,7 +46,7 @@ from typing import Any
 
 from .catalog import ENGINE_LABELS, ENGINES
 
-CATALOG_VERSION = 2  # bump to drop every cached list
+CATALOG_VERSION = 3  # bump to drop every cached list (3: Codex /compact runs, 0.12.54)
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,79}$")
 MAX_ARGS = 20_000
 PROBE_TIMEOUT = 25.0
@@ -85,7 +85,8 @@ CODEX_BUILTINS: dict[str, tuple[str, str | None]] = {
     "model": ("choose the model and reasoning effort", None),
     "new": ("start a new chat during a conversation", None),
     "clear": ("clear the terminal and start a new chat", None),
-    "compact": ("summarize the conversation to free context", "Bot Office has no manual compaction control (auto-compaction is on); codex exec has no /compact"),
+    # 0.12.54: codex exec has no /compact; Bot Office runs a checkpoint turn that makes Codex compact first
+    "compact": ("summarize the conversation to free context (a Bot Office checkpoint turn)", None),
     "review": ("review my current changes and find issues", "runs as the separate `codex review` command, not inside a chat turn"),
     "diff": ("show the git diff", TUI),
     "status": ("show the session configuration and token usage", TUI),
@@ -797,8 +798,11 @@ def slash_job_text(name: str, args: str) -> str:
     return f"/{name} {args}".strip()
 
 
-def encode_slash(name: str, args: str, mode: str) -> str:
-    return json.dumps({"name": name, "args": args, "mode": mode}, ensure_ascii=False)
+def encode_slash(name: str, args: str, mode: str, trigger: str | None = None) -> str:
+    data = {"name": name, "args": args, "mode": mode}
+    if trigger:
+        data["trigger"] = trigger  # 0.12.54: a compaction turn's trigger (smart_compact.TRIGGERS)
+    return json.dumps(data, ensure_ascii=False)
 
 
 def decode_slash(value: str | None) -> dict[str, str] | None:
@@ -809,7 +813,11 @@ def decode_slash(value: str | None) -> dict[str, str] | None:
     except ValueError:
         return None
     if isinstance(data, dict) and isinstance(data.get("name"), str) and data.get("mode") in ("raw", "command", "expand"):
-        return {"name": data["name"], "args": str(data.get("args") or ""), "mode": data["mode"]}
+        out = {"name": data["name"], "args": str(data.get("args") or ""), "mode": data["mode"]}
+        if data["name"] == "compact" and data["mode"] == "raw":
+            trigger = data.get("trigger")
+            out["trigger"] = trigger if trigger in ("smart", "bot", "manual") else "manual"
+        return out
     return None
 
 

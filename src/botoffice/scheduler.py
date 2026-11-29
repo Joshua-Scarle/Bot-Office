@@ -19,12 +19,12 @@ from pathlib import Path
 from uuid import UUID
 
 from . import attachments, autocontinue, baseline, continuation, failures, git_guard, isolation, needs_you, procs
-from . import freshness, house_style, rules_sync, safefs, stall_sweep
+from . import freshness, house_style, rules_sync, safefs, smart_compact, stall_sweep
 from . import slash as slash_mod
 from . import usage as budgets
 from .assignments import BOT_ROUTINE_MIN_GAP, Assignments
 from .catalog import ENGINE_LABELS
-from .compaction import WORKING_FILE, cap_working
+from .compaction import WORKING_FILE, cap_working, hard_limit, window_for
 from .config import Settings
 from .cron import cron_matches, to_cron_time
 from .domain import Bot, Job, JobStatus, Routine
@@ -85,6 +85,10 @@ AUTO_CONTINUE_PROMPT = (
     "your previous reply: your final reply reports the whole task.")
 
 
+class _NotABreak(Exception):
+    """0.12.54: the natural break ended while a compaction turn was being queued (rolled back)."""
+
+
 class Scheduler:
     def __init__(
         self,
@@ -109,6 +113,7 @@ class Scheduler:
         self._prepared: dict[str, list[tuple[Path, str, str, tuple[str, Merge] | None]]] = {}
         self._sinks: dict[str, EventSink] = {}
         self._steer_deferrals: dict[str, int] = {}
+        self._compact_lines: dict[str, str] = {}  # 0.12.54: a compaction turn's chat line, by job id
         self._last_tick = 0.0
         self._last_watchdog = 0.0
         self._last_sweep = 0.0  # 0.12.39 stall sweep and the daily rules sync (every SWEEP_SECONDS)
@@ -611,6 +616,8 @@ class Scheduler:
         seed_generation: int | None = None
         turn_slash = slash_mod.decode_slash(job.slash)
         slash_turn = bool(turn_slash and turn_slash["mode"] in ("raw", "command"))  # 0.11.14: the CLI's own command line
+        # 0.12.54: a compaction turn (smart_compact): Claude's /compact, or Codex's checkpoint turn
+        compact_trigger = (turn_slash or {}).get("trigger") if job.provider in smart_compact.ENGINES else None
         try:
             sink.emit("start", provider=job.provider, model=job.model, effort=job.effort, slot=job.slot)
             workspace.mkdir(parents=True, exist_ok=True, mode=isolation.workspace_mode())
@@ -694,6 +701,11 @@ class Scheduler:
                     # a slash command turn is the CLI's own command line, not the wrapped Bot Office prompt
                     line = (slash_mod.slash_job_text(turn_slash["name"], turn_slash["args"]) if turn_slash["mode"] == "raw"
                             else turn_slash["args"])
+                    if compact_trigger and job.provider == "codex":
+                        line = smart_compact.CODEX_PROMPT
+                        known = smart_compact.read_state(bot_dir)
+                        run_job = run_job.model_copy(update={"compact_limit": smart_compact.codex_limit(
+                            known.get("tokens") if known.get("engine") == "codex" else None)})
                     run_job = run_job.model_copy(update={"prompt": line, "resume_prompt": line})
             else:
                 safefs.write_text(workspace / "prompt.txt", job.prompt, isolation.file_mode())
@@ -722,6 +734,15 @@ class Scheduler:
             status = JobStatus(result.status)
             if status not in {JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.NEEDS_LOGIN}:
                 status = JobStatus.FAILED
+            if bot:
+                try:
+                    line = self._record_context(job, bot, result, compact_trigger)
+                except Exception:
+                    log.exception("could not record the context use of job %s", job.id)
+                    line = None
+                if line and status == JobStatus.SUCCEEDED:
+                    self._compact_lines[str(job.id)] = line
+                    result.final_text = sink.final_text = line
             if result.final_text and sink.final_text is None:
                 sink.final_text = result.final_text
             if bot and status == JobStatus.SUCCEEDED:
@@ -793,6 +814,7 @@ class Scheduler:
         finally:
             if not self._stopping:
                 self._queue_pending_steers(job.id, sink)
+            self._compact_lines.pop(str(job.id), None)
             self.store.revoke_agent_token(job.id)
             self.rules.forget_job(str(job.id))
             if not job.bot_id:
@@ -802,6 +824,112 @@ class Scheduler:
             sink.close()
             self._sinks.pop(str(job.id), None)
             sink.uninstall(token)
+
+    # ---- 0.12.54: context meter and smart early compaction (smart_compact) ----
+    def _record_context(self, job: Job, bot: Bot, result: RunResult, trigger: str | None) -> str | None:
+        """Save what the turn reported about its context and log its compactions. A compaction turn gets
+        its chat line back; a compaction the CLI did by itself inside a turn (the hard limit) gets one too."""
+        context = result.context
+        if job.provider not in smart_compact.ENGINES or not isinstance(context, dict):
+            if trigger and result.status == "succeeded" and job.provider in smart_compact.ENGINES:
+                # a compaction turn whose CLI reported nothing (e.g. an unreadable Codex rollout): logged as unknown
+                bot_dir = self.memory.bot_dir(bot.id)
+                smart_compact.log_compaction(self.settings.data_dir, bot_dir, bot_id=str(bot.id), engine=job.provider,
+                                             model=job.model, trigger=trigger, before=None, after=None,
+                                             job_id=str(job.id), ran=False, unknown=True)
+                return smart_compact.status_line(trigger, None, None, ran=False, unknown=True)
+            return None
+        bot_dir = self.memory.bot_dir(bot.id)
+        before_state = smart_compact.read_state(bot_dir)
+        compactions = [c for c in context.get("compactions") or [] if isinstance(c, dict)]
+        line = None
+        for index, item in enumerate(compactions):
+            kind = trigger or (item.get("trigger") if item.get("trigger") in smart_compact.TRIGGERS else "hard")
+            before = item.get("before")
+            if before is None and index == 0 and before_state.get("engine") == job.provider:
+                before = before_state.get("tokens")
+            smart_compact.log_compaction(self.settings.data_dir, bot_dir, bot_id=str(bot.id), engine=job.provider,
+                                         model=job.model, trigger=kind, before=before, after=item.get("after"),
+                                         job_id=str(job.id), duration_ms=item.get("duration_ms"))
+            text = smart_compact.status_line(kind, before, item.get("after"), item.get("duration_ms"))
+            if trigger:
+                line = text
+            else:  # the CLI compacted inside the turn (also when the turn then failed)
+                with contextlib.suppress(Exception):
+                    self.store.add_message(bot.id, "system", text, source=job.source, job_id=job.id)
+        if trigger and not compactions:
+            smart_compact.log_compaction(self.settings.data_dir, bot_dir, bot_id=str(bot.id), engine=job.provider,
+                                         model=job.model, trigger=trigger, before=before_state.get("tokens"),
+                                         after=None, job_id=str(job.id), ran=False)
+            line = smart_compact.status_line(trigger, None, None, ran=False)
+        smart_compact.record_usage(bot_dir, engine=job.provider, model=job.model, session=context.get("session"),
+                                   tokens=context.get("tokens"), window=context.get("window"))
+        return line if result.status == "succeeded" else None
+
+    def _maybe_compact(self, job: Job, status: JobStatus) -> str:
+        """After a finished turn: queue a compaction turn if the bot asked for one (``desk compact``) or its
+        context passed the soft threshold, and only at a natural break (smart_compact.decide). Returns why."""
+        assert job.bot_id
+        bot = self.store.get_bot(job.bot_id)
+        if bot is None:
+            return "no bot"
+        bot_dir = self.memory.bot_dir(bot.id)
+        asked = smart_compact.take_request(bot_dir, str(job.id))
+        if (slash_mod.decode_slash(job.slash) or {}).get("trigger"):
+            return "a compaction turn"
+        trigger = "bot" if asked else "smart"
+
+        def skipped(why: str) -> str:
+            if asked:  # the bot asked: say why it did not happen
+                with contextlib.suppress(Exception):
+                    self.store.add_message(bot.id, "system", f"Compaction asked by the bot not run: {why}.",
+                                           source=job.source)
+            return why
+
+        if bot.default_provider not in smart_compact.ENGINES or job.provider != bot.default_provider:
+            return skipped("this engine compacts on its own")
+        if status not in (JobStatus.SUCCEEDED, JobStatus.INCOMPLETE) or (status == JobStatus.INCOMPLETE and not asked):
+            return skipped("the turn did not finish")
+        if self._stopping or self.paused():
+            return skipped("Bot Office is pausing")
+        adapter = self.providers.get(bot.default_provider)
+        effective = job.model_copy(update={"cli_access": bot.cli_access})
+        workspace = self.settings.data_dir / "workspaces" / str(job.id)
+        if bot.cli_access != "full" or adapter is None or not getattr(adapter, "_can_resume", lambda j: False)(effective):
+            return skipped("the bot has no resumable session (full CLI access only)")
+        if not getattr(adapter, "_saved_session", lambda w, j: None)(workspace, effective):
+            return skipped("there is no saved session to compact")
+        state = smart_compact.read_state(bot_dir)
+        same = state.get("engine") == bot.default_provider
+        observed = state.get("window") if same and state.get("model") == bot.model else None
+        hard = hard_limit(window_for(bot.default_provider, observed, bot.model))
+        go, why = smart_compact.decide(
+            trigger, tokens=state.get("tokens") if same else None, hard=hard, settings=smart_compact.get(self.store),
+            blockers=self.store.compaction_blockers(bot.id, job.id), last=state.get("last"), now=datetime.now(UTC))
+        if not go:
+            log.info("no early compaction for bot %s after job %s: %s", bot.id, job.id, why)
+            return skipped(why)
+        encoded = slash_mod.encode_slash("compact", "", "raw", trigger=trigger)
+
+        def mark(db, new_job: Job) -> None:
+            # checked again inside the enqueue transaction (BEGIN IMMEDIATE): a turn, question or task that
+            # arrived since the check above cancels it, so nothing can slip in ahead of the compaction
+            late = self.store.compaction_blockers(bot.id, new_job.id, db=db)
+            if late:
+                raise _NotABreak(", ".join(late))
+            db.execute("UPDATE jobs SET slash=? WHERE id=?", (encoded, str(new_job.id)))
+            new_job.slash = encoded
+            # the chat shows the result line, not a "/compact" the owner never typed
+            db.execute("UPDATE messages SET hidden=1 WHERE job_id=? AND role='user'", (str(new_job.id),))
+
+        try:
+            self.turns.post_message(bot, "/compact", source="chat", sender="Bot-Office", prompt="/compact", hook=mark)
+        except _NotABreak as exc:
+            return skipped(f"not at a natural break: {exc}")
+        except (TurnError, InboxLimitError) as exc:
+            return skipped(f"could not queue it ({exc})")
+        log.info("queued a %s compaction for bot %s after job %s: %s", trigger, bot.id, job.id, why)
+        return "queued"
 
     def _record_refusals(self, job: Job) -> None:
         """fix3 #4: what the gate, the shims and the pre-push check refused a job with no bot (it
@@ -843,6 +971,9 @@ class Scheduler:
         audit = self._read_text(reply, 10**9).strip() if job.bot_id and not (result and result.reply_file_stale) else ""
         if not audit and sink is not None:
             audit = sink.assembled
+        compact_line = self._compact_lines.get(str(job.id)) if status == JobStatus.SUCCEEDED else None
+        if compact_line:
+            audit = compact_line  # a compaction turn reports one line, never the checkpoint's "OK"
         with contextlib.suppress(OSError):
             log_path.chmod(0o600)
         outcome = None
@@ -947,6 +1078,11 @@ class Scheduler:
                 self.rules.resume_ended(job)
         if job.bot_id:
             self._wake_for_replies(job.bot_id)
+        if job.bot_id:
+            try:
+                self._maybe_compact(job, status)
+            except Exception:
+                log.exception("could not decide an early compaction after job %s", job.id)
         if sink is not None:
             with contextlib.suppress(Exception):
                 sink.emit("final", text=audit)
@@ -1111,6 +1247,10 @@ class Scheduler:
                 line += f"\n\n---\n{partial}"
             self.store.publish_outcome(job.bot_id, job.id, "system", line, source=job.source,
                                        cut_chars=max(0, len(audit) - REPLY_LIMIT))
+            return
+        if status == JobStatus.SUCCEEDED and self._compact_lines.get(str(job.id)):
+            # 0.12.54: a compaction turn is machinery: one system line (trigger, before -> after tokens)
+            self.store.publish_outcome(job.bot_id, job.id, "system", self._compact_lines[str(job.id)], source=job.source)
             return
         # chat shows a truncated copy and says so (cut_chars); the job keeps it all (GET /v1/jobs/{id})
         cut = max(0, len(audit) - REPLY_LIMIT)

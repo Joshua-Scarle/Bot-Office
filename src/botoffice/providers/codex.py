@@ -3,11 +3,12 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 from pathlib import Path
 
 from .. import house_style, isolation, safefs
 from ..catalog import DEFAULT_MODELS
-from ..compaction import COMPACT_POLICY, compact_token_limit
+from ..compaction import COMPACT_POLICY, cli_limit
 from .cli import CliAdapter, Segment
 
 REJECTED_FLAG_PHRASES = (
@@ -16,6 +17,60 @@ REJECTED_FLAG_PHRASES = (
     "unrecognized option",
     "unknown option",
 )
+
+
+SESSION_FILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{7,199}")
+
+
+def read_rollout(path: Path, offset: int, limit: int, prior: int | None = None) -> dict | None:
+    """What a Codex rollout file says after *offset*: the context of the last model call (tokens), the
+    window, and each compaction ({trigger "hard", before, after}). Reads at most *limit* bytes from the
+    end (a longer gap starts at the next full line). None if the file cannot be read."""
+    try:
+        with open(path, "rb") as handle:
+            size = os.fstat(handle.fileno()).st_size
+            if offset > size:
+                offset = 0  # rewritten file
+            start = max(offset, size - limit)
+            handle.seek(start)
+            data = handle.read(size - start)
+    except OSError:
+        return None
+    if start > offset:
+        cut = data.find(b"\n")
+        data = data[cut + 1:] if cut >= 0 else b""
+        start = size - len(data)
+    end = data.rfind(b"\n") + 1  # a line still being written is read next time
+    tokens, window = prior, None  # prior: the context the meter knew before this part
+    compactions: list[dict] = []
+    pending: dict | None = None
+    for raw in data[:end].splitlines():
+        if b'"token_count"' not in raw and b'"compacted"' not in raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("type") == "compacted":
+            pending = {"trigger": "hard", "before": tokens, "after": None, "duration_ms": None}
+            compactions.append(pending)
+            continue
+        payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+        info = payload.get("info") if payload.get("type") == "token_count" and isinstance(payload.get("info"), dict) else None
+        if not info:
+            continue
+        last = info.get("last_token_usage") if isinstance(info.get("last_token_usage"), dict) else {}
+        total = last.get("total_tokens")
+        if isinstance(total, int) and total > 0:  # 0: the marker Codex writes right after a compaction
+            tokens = total
+            if pending is not None and pending["after"] is None:
+                pending["after"] = total
+                pending = None
+        if isinstance(info.get("model_context_window"), int):
+            window = info["model_context_window"]
+    return {"tokens": tokens, "window": window, "compactions": compactions, "offset": start + end}
 
 
 def hook_overrides(job) -> list[str]:
@@ -85,8 +140,11 @@ class CodexAdapter(CliAdapter):
 
     def _exec_args(self, workspace: Path, job=None, session: str | None = None) -> list[str]:
         images = [f"--image={path}" for path in (job.attachment_paths if job else [])]
+        # 0.12.54: the hard limit (400k, or a safe share of a smaller window); a compaction checkpoint turn
+        # (smart_compact) sets it below the current context so Codex compacts before that turn
+        limit = job.compact_limit if job is not None and job.compact_limit else cli_limit("codex", self._observed_window(workspace, job), self._job_model(job))
         compaction = [
-            "-c", f"model_auto_compact_token_limit={compact_token_limit()}",
+            "-c", f"model_auto_compact_token_limit={limit}",
             "-c", f"compact_prompt={json.dumps(COMPACT_POLICY)}",
         ]
         # 0.12.37: the chat house style as developer instructions, so it outranks Codex's own formatting habits
@@ -123,6 +181,57 @@ class CodexAdapter(CliAdapter):
             *images,
             "-",
         ]
+
+    # --- context meter (0.12.54) ---
+    # `codex exec --json` reports only the thread's running token total (see below), never the context
+    # size, and nothing about a compaction. The session's rollout file does: each model call writes an
+    # event_msg token_count with info.last_token_usage (the context of that call) and model_context_window,
+    # and a compaction writes a top-level "compacted" line (verified on Codex 0.167.0). The controller reads
+    # only the part written since the last job (offset kept in codex-rollout.json), never the bot's own
+    # copy of anything, and a missing or unreadable file just leaves the meter as it was.
+    ROLLOUT_READ_LIMIT = 32 * 1024 * 1024
+
+    def _rollout_state_file(self, workspace: Path, job) -> Path:
+        return isolation.state_dir(self._bot_dir(workspace, job)) / "codex-rollout.json"
+
+    def _find_rollout(self, thread: str) -> Path | None:
+        if not SESSION_FILE_RE.fullmatch(thread):
+            return None
+        root = Path(self._auth_env()["CODEX_HOME"]) / "sessions"
+        found = sorted(root.glob(f"*/*/*/rollout-*-{thread}.jsonl"))
+        return found[-1] if found else None
+
+    def _job_context(self, workspace: Path, job, state) -> dict | None:
+        if job.bot_id is None:
+            return None
+        thread = next((p.session_id for p in reversed(state.parsers) if p.session_id), None) or state.session
+        if not thread:
+            return None
+        saved: dict = {}
+        with contextlib.suppress(OSError, ValueError):
+            saved = json.loads(safefs.read_text(self._rollout_state_file(workspace, job), limit=16 * 1024)) or {}
+        if not isinstance(saved, dict) or saved.get("thread") != thread:
+            saved = {}
+        path = Path(saved["path"]) if isinstance(saved.get("path"), str) else self._find_rollout(thread)
+        if path is None or not path.is_file():
+            path = self._find_rollout(thread)
+        if path is None:
+            return None
+        offset = saved.get("offset") if isinstance(saved.get("offset"), int) and saved.get("path") == str(path) else 0
+        from .. import smart_compact
+
+        known = smart_compact.read_state(self._bot_dir(workspace, job))
+        prior = known.get("tokens") if known.get("engine") == self.name and known.get("session") == thread else None
+        report = read_rollout(path, offset, self.ROLLOUT_READ_LIMIT, prior if isinstance(prior, int) else None)
+        if report is None:
+            return None
+        with contextlib.suppress(OSError):
+            safefs.write_text(self._rollout_state_file(workspace, job),
+                              json.dumps({"thread": thread, "path": str(path), "offset": report.pop("offset")}),
+                              0o600, dir_mode=isolation.dir_mode())
+        report.pop("offset", None)
+        report["session"] = thread
+        return report
 
     def _failure_error(self, code: int, stderr: bytes, parser=None) -> str | None:
         text = stderr.decode(errors="replace").lower()

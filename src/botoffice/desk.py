@@ -18,7 +18,7 @@ TIMEOUT = 30
 USAGE = (
     "usage: desk [--slot SLOT] screenshot [outfile] | click X Y [--sends WHAT] | type TEXT | key KEY [--sends WHAT]"
     "   (in a turn: your own desktop)"
-    " | open URL | message BOT TEXT | attach FILE | extend --reason TEXT\n"
+    " | open URL | message BOT TEXT | attach FILE | extend --reason TEXT | compact [--reason TEXT]\n"
     "       desk grok send --to NAME --kind question|result|blocker|fyi --text TEXT"
     " [--thread ID] [--from NAME]\n"
     "       desk team list | status BOT | read BOT [--limit N] [--since X] | message [--queue] BOT TEXT | ask BOT TEXT [--timeout S]\n"
@@ -275,6 +275,30 @@ def _extend(rest: list[str]) -> int:
     return 0
 
 
+def _compact(rest: list[str]) -> int:
+    """desk compact [--reason TEXT]: compact this bot's conversation after the turn ends (0.12.54)."""
+    reason = "the bot is at a good break"
+    if rest:
+        if rest[0] != "--reason" or len(rest) < 2:
+            raise DeskError('usage: desk compact [--reason "<why now is a good break>"]')
+        reason = " ".join(rest[1:])[:300]
+    if not _in_turn():
+        raise DeskError("desk compact works only inside a bot's turn")
+    from . import grok_bridge
+
+    status, data = grok_bridge._transport(grok_bridge._api_url(dict(os.environ)) + "/v1/agent/compact",
+                                          {"reason": reason}, os.environ["BOT_OFFICE_AGENT_TOKEN"])
+    detail = data.get("detail") if isinstance(data, dict) else None
+    if status != 200:
+        raise DeskError(detail if isinstance(detail, str) else f"compact failed (Bot-Office API HTTP {status})")
+    used = data.get("tokens")
+    limit = data.get("hard_limit")
+    if isinstance(used, int) and isinstance(limit, int):
+        print(f"Context now about {used:,} of {limit:,} tokens (hard limit).")
+    print(detail)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     try:
@@ -346,6 +370,8 @@ def main(argv: list[str] | None = None) -> int:
             return grok_bridge.desk_inbox(rest, data_dir=data_dir)
         if command == "extend":
             return _extend(rest)
+        if command == "compact":
+            return _compact(rest)
         if command in ("click", "key") and "--sends" in rest:
             # 0.12.47: the bot marked this click or key as sending or posting on a website; the gate asked the
             # owner (policy.py) and only then is it run; the flag and its text are not part of the input
