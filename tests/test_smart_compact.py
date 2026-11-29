@@ -444,3 +444,15 @@ def test_a_compaction_turn_with_no_report_is_logged_as_unknown(settings):
     _run_one(store, scheduler, "codex")
     assert _system(store, bot)[-1].startswith("Compaction turn finished (smart); the CLI did not report")
     assert smart_compact.recent(settings.data_dir, str(bot.id))[0]["ran"] is None
+
+
+def test_first_read_of_a_thread_skips_compactions_from_before_the_job(tmp_path):
+    path = tmp_path / "rollout.jsonl"
+    _rollout(path, [_count(99_000), {"timestamp": "2026-11-29T20:00:00.000Z", "type": "compacted", "payload": {}},
+                    _count(30_000), _count(120_000),
+                    {"timestamp": "2026-11-29T22:30:00.000Z", "type": "compacted", "payload": {}}, _count(25_000)])
+    since = datetime(2026, 11, 29, 22, 0, tzinfo=UTC)
+    report = read_rollout(path, 0, 1 << 20, since=since)
+    assert report["compactions"] == [{"trigger": "hard", "before": 120_000, "after": 25_000, "duration_ms": None}]
+    assert report["tokens"] == 25_000
+    assert len(read_rollout(path, 0, 1 << 20)["compactions"]) == 2
