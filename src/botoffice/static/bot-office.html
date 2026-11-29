@@ -5510,7 +5510,9 @@ $("lock-form").onsubmit = (event) => {
 };
 $("lock-btn").onclick = () => lock("");
 async function signOut() {
-  try { await fetch("/auth/logout", {method: "POST", credentials: "same-origin", cache: "no-store"}); } catch (_) { /* the cookie is cleared or the session ends anyway */ }
+  let ok = false;
+  try { ok = (await fetch("/auth/logout", {method: "POST", credentials: "same-origin", cache: "no-store"})).ok; } catch (_) { ok = false; }
+  if (!ok) { alert("Sign-out did not reach the server. Try again, or end the session in Settings > Passkeys."); return; }
   location.assign("/auth/login");
 }
 

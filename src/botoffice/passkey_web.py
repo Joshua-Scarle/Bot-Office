@@ -111,18 +111,22 @@ class PasskeyGate:
             await self._json(send, 405 if path.startswith("/auth/") else 404, {"detail": "not allowed"})
             return
         origin = (headers.get(b"origin") or [b""])[0].decode("latin-1")
-        if origin != f"https://{host}":
-            self.security.record("cross_site", ip, path, failure=True)
-            await self._json(send, 403, {"detail": "cross-site request refused"})
+        if path == "/auth/logout":
+            # never throttled (a signed-in owner must always be able to end the session), same-origin only
+            if origin != f"https://{host}":
+                await self._json(send, 403, {"detail": "cross-site request refused"})
+                return
+            await self._logout(send, host, ip, headers)
             return
-        wait = self.limiter.hit(ip)
+        wait = self.limiter.hit(ip)   # before anything is logged: a flood is bounded here first
         if wait:
             self.security.record("rate_limited", ip, path)
             await self._json(send, 429, {"detail": "Too many attempts. Wait a few minutes and try again."},
                              extra=[(b"retry-after", str(int(wait) + 1).encode())])
             return
-        if path == "/auth/logout":
-            await self._logout(send, host, ip, headers)
+        if origin != f"https://{host}":
+            self.security.record("cross_site", ip, path, failure=True)
+            await self._json(send, 403, {"detail": "cross-site request refused"})
             return
         ctype = (headers.get(b"content-type") or [b""])[0].split(b";")[0].strip().lower()
         if ctype != b"application/json":

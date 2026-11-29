@@ -67,6 +67,8 @@ LOCKOUT_SECONDS = 900.0
 BURST_WINDOW = 600.0
 BURST_FAILURES = 20                    # this many failures from anywhere within BURST_WINDOW is a burst
 ALERT_REPEAT_SECONDS = 6 * 3600.0      # at most one urgent mail per kind of burst per this
+LOG_PER_MINUTE = 120                   # security log lines (file + journal) per minute; the rest are counted
+MAX_TRACKED_IPS = 10000                # per-IP tables are cleared past this (a flood from many addresses)
 
 _DNS_NAME = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 _B64URL = re.compile(r"^[A-Za-z0-9_-]{16,1400}$")
@@ -411,6 +413,12 @@ class RateLimiter:
         while q and now - q[0] >= window:
             q.popleft()
 
+    def _prune_locks(self, now: float) -> None:
+        if len(self._locked) > 1000:
+            self._locked = {ip: until for ip, until in self._locked.items() if until > now}
+            if len(self._locked) > MAX_TRACKED_IPS:
+                self._locked.clear()
+
     def locked_for(self, ip: str) -> float:
         until = self._locked.get(ip, 0.0)
         left = until - self.clock()
@@ -425,8 +433,9 @@ class RateLimiter:
         locked = self.locked_for(ip)
         if locked:
             return locked
-        if len(self._hits) > 10000:
+        if len(self._hits) > MAX_TRACKED_IPS:
             self._hits.clear()
+        self._prune_locks(now)
         q = self._hits.setdefault(ip, deque())
         self._prune(q, AUTH_WINDOW, now)
         self._prune(self._all, AUTH_WINDOW, now)
@@ -441,7 +450,7 @@ class RateLimiter:
     def fail(self, ip: str) -> bool:
         """Count one failed attempt; True when this one locked the IP out."""
         now = self.clock()
-        if len(self._fails) > 10000:
+        if len(self._fails) > MAX_TRACKED_IPS:
             self._fails.clear()
         q = self._fails.setdefault(ip, deque())
         self._prune(q, FAIL_WINDOW, now)
@@ -462,22 +471,23 @@ class SecurityLog:
         self.path = path
         self.alert = alert
         self.clock = clock
-        self._failures: deque = deque()
+        self._failures: deque = deque(maxlen=BURST_FAILURES)   # only the newest few matter: bounded
         self._alerted: dict[str, float] = {}
         self._lock = threading.Lock()
+        self._minute = (0, 0, 0)   # (minute, lines written, lines dropped)
 
     def record(self, kind: str, ip: str, reason: str = "", failure: bool = False) -> None:
         now = self.clock()
         entry = {"ts": round(now, 3), "kind": kind, "ip": ip[:64], "reason": reason[:200]}
-        (log.warning if failure or kind == "lockout" else log.info)("remote auth %s from %s %s", kind, ip[:64], reason[:200])
-        self._write(entry)
+        if self._may_log(now):
+            (log.warning if failure or kind == "lockout" else log.info)("remote auth %s from %s %s", kind, ip[:64],
+                                                                        reason[:200])
+            self._write(entry)
         burst = None
         with self._lock:
             if failure:
                 self._failures.append(now)
-                while self._failures and now - self._failures[0] >= BURST_WINDOW:
-                    self._failures.popleft()
-                if len(self._failures) >= BURST_FAILURES:
+                if len(self._failures) >= BURST_FAILURES and now - self._failures[0] < BURST_WINDOW:
                     burst = "remote_login_failure_burst"
             if kind == "lockout":
                 burst = "remote_login_lockout"
@@ -492,6 +502,23 @@ class SecurityLog:
                     self.alert(burst)
                 except Exception as exc:   # noqa: BLE001  the mail path never breaks a login
                     log.warning("security alert could not be queued (%s)", type(exc).__name__)
+
+    def _may_log(self, now: float) -> bool:
+        """At most LOG_PER_MINUTE lines a minute: a flood cannot turn into unbounded disk or journal I/O.
+        The first line of the next minute says how many were dropped."""
+        minute = int(now // 60)
+        with self._lock:
+            current, written, dropped = self._minute
+            if minute != current:
+                if dropped:
+                    log.warning("remote auth: %d security log lines dropped in the last busy minute", dropped)
+                self._minute = (minute, 1, 0)
+                return True
+            if written >= LOG_PER_MINUTE:
+                self._minute = (current, written, dropped + 1)
+                return False
+            self._minute = (current, written + 1, dropped)
+            return True
 
     def _write(self, entry: dict) -> None:
         if self.path is None:

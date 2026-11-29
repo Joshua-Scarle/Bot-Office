@@ -529,3 +529,34 @@ def test_cli_enroll_list_revoke(tmp_path):
     assert "ended" in r.stdout
     r = subprocess.run(base[:2] + ["revoke", cid, *base[2:]], capture_output=True, text=True, env=env)
     assert "revoked" in r.stdout and store.list_credentials() == []
+
+
+def test_logout_works_while_rate_limited(app_client):
+    c = app_client
+    _, done = enroll(c, SoftAuthenticator(), ip="198.51.100.20")
+    token = cookie_of(done)
+    for _ in range(passkey.AUTH_PER_IP + 2):
+        c.post("/auth/login/options", headers=post_headers("198.51.100.20"), json={})
+    assert c.post("/auth/login/options", headers=post_headers("198.51.100.20"), json={}).status_code == 429
+    out = c.post("/auth/logout", headers=post_headers("198.51.100.20", **jar(token)))
+    assert out.status_code == 200
+    assert c.get("/v1/bots", headers=remote("198.51.100.20", **jar(token))).status_code == 401
+    assert c.post("/auth/logout", headers=remote("198.51.100.20", **jar(token))).status_code == 403  # no Origin
+
+
+def test_security_log_is_bounded_under_flood(tmp_path):
+    clock = Clock()
+    alerts = []
+    sec = passkey.SecurityLog(tmp_path / "sec.jsonl", alerts.append, clock)
+    for i in range(5000):
+        sec.record("bad_key", f"198.51.{i % 250}.{i % 200}", "x", failure=True)
+    assert len(sec._failures) == passkey.BURST_FAILURES
+    assert len((tmp_path / "sec.jsonl").read_text().splitlines()) <= passkey.LOG_PER_MINUTE + 1
+    assert alerts == ["remote_login_failure_burst"]
+    rl = passkey.RateLimiter(clock)
+    for i in range(3000):
+        for _ in range(passkey.FAILS_BEFORE_LOCKOUT):
+            rl.fail(f"10.0.{i // 250}.{i % 250}")
+    clock.t += passkey.LOCKOUT_SECONDS + 1
+    rl.hit("192.0.2.1")
+    assert len(rl._locked) <= 1000
