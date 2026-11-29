@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Bot Office: sign in</title>
+<link rel="stylesheet" href="/auth/static/login.css">
+<script src="/auth/static/login.js" defer></script>
+</head>
+<body>
+<main class="card">
+  <h1>Bot Office</h1>
+  <section id="login-view" hidden>
+    <p>Sign in with the passkey you set up for this Bot Office (your phone, laptop or security key).</p>
+    <button id="login-btn" type="button">Sign in with a passkey</button>
+  </section>
+  <section id="enroll-view" hidden>
+    <p>Set up a passkey for this device. The link works once and only for a short time.</p>
+    <label for="pk-name">Name for this passkey</label>
+    <input id="pk-name" maxlength="60" autocomplete="off" placeholder="for example: phone">
+    <button id="enroll-btn" type="button">Create a passkey</button>
+  </section>
+  <p id="status" role="status" aria-live="polite"></p>
+  <p class="muted" id="no-webauthn" hidden>This browser cannot use passkeys. Use a current Safari, Chrome, Edge or Firefox.</p>
+</main>
+</body>
+</html>

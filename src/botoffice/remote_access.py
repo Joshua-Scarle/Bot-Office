@@ -12,7 +12,13 @@ Stopgap without Cloudflare Access (0.12.23): ``shared_keys`` lets a caller that 
 in the ``X-Bot-Office-Key`` header in through the tunnel. Only the key's SHA-256 is stored, every key
 has an ``expires_at``, and a shared key can only ever have the ``remote-client`` role (never owner).
 
-Local requests (loopback, no Cloudflare headers) pass through completely unchanged.
+Public hostname with passkeys (0.12.52): when ``BOT_OFFICE_PUBLIC_HOST`` is set, that host is a remote
+hostname too (a reverse proxy such as Caddy terminates HTTPS for it and forwards here). There the owner signs
+in with a passkey (passkey.py, passkey_web.py): an HttpOnly, SameSite=Strict session cookie, checked here like
+a JWT, with an Origin check and a CSRF header on every state-changing request. ``/auth/*`` (the sign-in and
+one-time enrollment pages) is the only part reachable without a credential, plus a minimal ``/healthz``.
+
+Local requests (loopback, no Cloudflare or proxy headers) pass through completely unchanged.
 
 Pure standard library. ``httpx`` is imported lazily, only inside the default JWKS fetcher, so this
 module and its tests import without fastapi or httpx. No hostnames, emails or tokens live in code.
@@ -41,6 +47,13 @@ from pathlib import Path
 from typing import Any
 
 log = logging.getLogger("botoffice.remote")
+
+
+def _bound_log() -> None:
+    """0.12.52: the public hostname puts every refusal line within reach of anyone on the internet: cap them."""
+    from .passkey import RateLimitedLog
+    if not any(isinstance(f, RateLimitedLog) for f in log.filters):
+        log.addFilter(RateLimitedLog())
 
 # 0.12.35 review: JWT checks (which may wait on one JWKS refresh) run on their own small pool, so a burst of
 # remote requests can never take the default executor's threads away from the rest of the app.
@@ -73,11 +86,16 @@ CLOUDFLARE_HEADERS = (
     b"cf-ray", b"cf-connecting-ip", b"cf-access-jwt-assertion",
     b"cf-access-client-id", b"cf-access-client-secret", b"cf-visitor",
 )
+# 0.12.52: headers a reverse proxy adds (Caddy always sets X-Forwarded-For). Any of them also marks a request
+# REMOTE, so a request that came through the proxy can never pass as a local one, whatever its Host says.
+PROXY_HEADERS = (b"x-forwarded-for", b"forwarded", b"x-real-ip", b"x-forwarded-host", b"x-forwarded-proto")
+CSRF_HEADER = b"x-bot-office-csrf"
 JWT_HEADER = b"cf-access-jwt-assertion"
 KEY_HEADER = b"x-bot-office-key"
 # Remote credentials: never passed on to the app (0.12.35 review).
 CREDENTIAL_HEADERS = (JWT_HEADER, KEY_HEADER, b"cf-access-client-id", b"cf-access-client-secret")
-ACCESS_COOKIES = (b"CF_Authorization",)   # the Access session cookie: a replayable owner credential
+# the Access session cookie and the passkey session cookie: replayable owner credentials, never passed on
+ACCESS_COOKIES = (b"CF_Authorization", b"__Host-bo_session")
 KEY_MIN_CHARS = 43          # 256 bits of base64url, the shortest key we accept
 KEY_MAX_CHARS = 256
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
@@ -196,7 +214,7 @@ class RemoteIdentity:
     role: str          # "owner" or "remote-client"
     expires_at: float | None = field(default=None, compare=False)   # credential expiry: a stream ends then
     via: str = field(default="jwt", compare=False)                   # "jwt" or "shared-key"
-    binding: tuple = field(default=(), compare=False)   # jwt: (team, audiences); shared key: (digest,)
+    binding: tuple = field(default=(), compare=False)   # jwt: (team, audiences); shared key: (digest,); passkey: (session id, csrf)
     host: str = field(default="", compare=False)        # the public hostname the request was checked against
 
 
@@ -208,12 +226,14 @@ class RemoteConfig:
     owners: tuple[str, ...]
     clients: dict[str, tuple[str, str]]   # common_name -> (name, role)
     shared_keys: dict[str, tuple[str, float]] = field(default_factory=dict)  # sha256 hex -> (name, expires_at epoch seconds)
+    passkey_host: str | None = None       # 0.12.52: BOT_OFFICE_PUBLIC_HOST, where the owner signs in with a passkey
 
 
 @dataclass(frozen=True)
 class ConfigResult:
     state: str                              # "disabled" | "ok" | "broken"
     config: RemoteConfig | None = None
+    switched_off: bool = False              # the file exists and says enabled: false (the kill switch)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -232,8 +252,8 @@ def parse_config(raw: Any) -> RemoteConfig | None:
     team = raw.get("team_domain")
     audience = raw.get("audience")
     if team is None and audience is None:
-        if not shared_keys:
-            raise ConfigError("set team_domain and audience (Cloudflare Access), or at least one shared key")
+        # 0.12.52: no Cloudflare Access and no shared key is valid too (passkeys only, or every key revoked):
+        # such a config authenticates nothing by itself
         audience = []
     else:
         if not isinstance(team, str) or not _TEAM_DOMAIN.match(team):
@@ -377,8 +397,26 @@ class ConfigLoader:
                 log.error("remote access config invalid, failing closed: %s", type(exc).__name__)
                 self._result = ConfigResult("broken")
             else:
-                self._result = ConfigResult("ok", cfg) if cfg else ConfigResult("disabled")
+                self._result = ConfigResult("ok", cfg) if cfg else ConfigResult("disabled", switched_off=True)
             return self._result
+
+
+def with_public_host(result: ConfigResult) -> ConfigResult:
+    """0.12.52: add BOT_OFFICE_PUBLIC_HOST (the passkey hostname) to the file's configuration. A missing file
+    with the variable set is a passkeys-only configuration; ``enabled: false`` in the file still switches
+    all remote access off, and a broken file or a malformed variable fails closed."""
+    from . import passkey
+    try:
+        host = passkey.public_host()
+    except ValueError as exc:
+        log.error("remote access refused: %s", exc)
+        return ConfigResult("broken")
+    if host is None or result.state == "broken" or result.switched_off:
+        return result
+    if result.config is None:
+        return ConfigResult("ok", RemoteConfig(None, (), (host,), (), {}, {}, passkey_host=host))
+    hostnames = result.config.hostnames if host in result.config.hostnames else result.config.hostnames + (host,)
+    return ConfigResult("ok", replace(result.config, hostnames=hostnames, passkey_host=host))
 
 
 def config_path(settings: Any) -> Path:
@@ -619,36 +657,66 @@ def _log_path(path: str) -> str:
     return path[:200].encode("unicode_escape").decode("ascii")
 
 
+def client_ip(scope: dict, headers: dict[bytes, list[bytes]]) -> str:
+    """The client's address for rate limits and logs: the last X-Forwarded-For hop (the one our own proxy
+    added; anything to its left came from the client), else the socket peer."""
+    forwarded = headers.get(b"x-forwarded-for")
+    if forwarded:
+        last = forwarded[-1].decode("latin-1").split(",")[-1].strip()
+        if last and len(last) <= 64 and re.fullmatch(r"[0-9A-Fa-f:.\[\]]+", last):
+            return last
+    client = scope.get("client") or ("", 0)
+    return str(client[0] or "unknown")[:64]
+
+
+def _wants_page(scope: dict, headers: dict[bytes, list[bytes]]) -> bool:
+    if scope.get("method", "GET").upper() not in ("GET", "HEAD"):
+        return False
+    if scope.get("path", "") == "/":
+        return True
+    accept = b",".join(headers.get(b"accept", [])).lower()
+    mode = (headers.get(b"sec-fetch-mode") or [b""])[0].lower()
+    return mode == b"navigate" or accept.startswith(b"text/html")
+
+
 def route_allowed(method: str, path: str) -> bool:
     return any(m == method and pattern.fullmatch(path) for m, pattern in REMOTE_CLIENT_ALLOWLIST)
 
 
 class RemoteAccessMiddleware:
     def __init__(self, app, settings_or_loader, fetcher: Callable[[str], dict] | None = None,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time, gate: Any = None):
+        _bound_log()
         self.app = app
+        self.gate = gate   # passkey_web.PasskeyGate: the owner's passkey sessions on BOT_OFFICE_PUBLIC_HOST
         if isinstance(settings_or_loader, ConfigLoader):
             self.loader = settings_or_loader
         else:
             settings = settings_or_loader
             self.loader = ConfigLoader(lambda: config_path(settings), clock)
+            if gate is None:
+                self.gate = _default_gate(settings)
         self.verifier = AccessVerifier(fetcher, clock)
         self.clock = clock
         self.ws_recheck = WEBSOCKET_RECHECK_SECONDS
         self._pending_verify = 0   # touched only on the event loop thread
+
+    def _config(self) -> ConfigResult:
+        return with_public_host(self.loader.get())
 
     async def __call__(self, scope, receive, send):
         kind = scope["type"]
         if kind not in ("http", "websocket"):
             await self.app(scope, receive, send)
             return
-        result = self.loader.get()
+        result = self._config()
         headers: dict[bytes, list[bytes]] = {}
         for name, value in scope.get("headers", []):
             headers.setdefault(name.lower(), []).append(value)
         host = _host_of((headers.get(b"host") or [b""])[0])
         hostnames = result.config.hostnames if result.config else ()
-        remote = host in hostnames or any(h in headers for h in CLOUDFLARE_HEADERS)
+        remote = (host in hostnames or any(h in headers for h in CLOUDFLARE_HEADERS)
+                  or any(h in headers for h in PROXY_HEADERS))
         if not remote:
             # local requests keep the bearer-token policy; a stray key header is dropped, not passed on
             await self.app(_without_credentials(scope) if KEY_HEADER in headers else scope, receive, send)
@@ -669,12 +737,39 @@ class RemoteAccessMiddleware:
             return
         tokens = headers.get(JWT_HEADER, [])
         keys = headers.get(KEY_HEADER, [])
-        if len(tokens) > 1 or len(keys) > 1 or (tokens and keys) or not (tokens or keys):
+        passkey_host = bool(config.passkey_host) and host == config.passkey_host and self.gate is not None
+        ip = client_ip(scope, headers)
+        if passkey_host and (scope.get("path", "") == "/auth" or scope.get("path", "").startswith("/auth/")):
+            # the sign-in and enrollment endpoints: public, rate limited, same-origin POSTs (passkey_web)
+            if kind != "http":
+                await self._deny(kind, send, 403, "not allowed over remote access")
+                return
+            await self.gate.handle(scope, receive, send, host, ip, headers)
+            return
+        cookie = None
+        if passkey_host and not (tokens or keys):
+            from . import passkey_web
+            cookie = passkey_web.session_token(headers)
+        if len(tokens) > 1 or len(keys) > 1 or (tokens and keys) or not (tokens or keys or cookie):
+            if passkey_host and not (tokens or keys):
+                await self._sign_in_needed(kind, scope, receive, send, headers, ip, presented=b"cookie" in headers)
+                return
             log.warning("remote request refused: missing or repeated credentials (%s %s)", method, path)
             await self._deny(kind, send, 403, "remote access denied")
             return
         try:
-            if tokens:
+            if cookie is not None:
+                try:
+                    identity = await self.gate.identify_async(cookie, host)   # off the event loop unless cached
+                except Exception as exc:   # noqa: BLE001  busy (a flood) or a database error: refused, never open
+                    log.warning("remote request refused: session check failed (%s) (%s %s)", type(exc).__name__,
+                                method, path)
+                    await self._deny(kind, send, 503, "remote access busy")
+                    return
+                if identity is None:
+                    await self._sign_in_needed(kind, scope, receive, send, headers, ip, presented=True)
+                    return
+            elif tokens:
                 if config.team_domain is None:
                     raise AccessDenied("Cloudflare Access is not set up")
                 if self._pending_verify >= MAX_PENDING_VERIFY:
@@ -691,6 +786,8 @@ class RemoteAccessMiddleware:
                 identity = check_shared_key(keys[0], config, self.clock())
         except AccessDenied as exc:
             log.warning("remote request refused: %s (%s %s)", exc, method, path)
+            if self.gate is not None and keys:
+                self.gate.security.record("bad_key", ip, str(exc), failure=True)
             await self._deny(kind, send, 403, "remote access denied")
             return
         except Exception as exc:   # noqa: BLE001  anything unexpected fails closed too
@@ -704,7 +801,7 @@ class RemoteAccessMiddleware:
             # remote-desktop: only the desktop viewer, only for a person who is an owner (verified Access
             # JWT, never a service token or shared key), only same-origin. The socket is closed at the
             # JWT's exp, on revocation (re-checked while it is open) or at a hard maximum age.
-            if not (identity.role == ROLE_OWNER and identity.kind == "user" and identity.via == "jwt"
+            if not (identity.role == ROLE_OWNER and identity.kind == "user" and identity.via in ("jwt", "passkey")
                     and identity.expires_at is not None):
                 log.warning("remote websocket refused: not an owner (%s)", identity.display_name)
                 await self._deny(kind, send, 403, "not allowed over remote access")
@@ -731,6 +828,14 @@ class RemoteAccessMiddleware:
                 log.warning("cross-site request refused: %s %s %s", identity.identity, method, path)
                 await self._deny(kind, send, 403, "cross-site request refused")
                 return
+            if identity.via == "passkey" and method not in SAFE_METHODS:
+                # 0.12.52: on top of SameSite=Strict and the Origin check, the page sends the session's CSRF
+                # token (from /v1/remote/whoami, readable only same-origin) on every state-changing request
+                sent = (headers.get(CSRF_HEADER) or [b""])
+                if len(sent) != 1 or not hmac.compare_digest(sent[0], identity.binding[1].encode("ascii")):
+                    log.warning("request without a valid CSRF token refused: %s %s", method, path)
+                    await self._deny(kind, send, 403, "missing or wrong CSRF token")
+                    return
 
         identity = replace(identity, host=host)
         log.info("remote %s (%s) %s %s", identity.display_name, identity.role, method, path)
@@ -893,12 +998,15 @@ class RemoteAccessMiddleware:
         if identity.expires_at is not None and identity.expires_at <= self.clock() - (
                 CLOCK_SKEW_SECONDS if identity.via == "jwt" else 0):
             return False
-        result = self.loader.get()
+        result = self._config()
         if result.state != "ok" or result.config is None:
             return False
         config = result.config
         if identity.host not in config.hostnames:
             return False
+        if identity.via == "passkey":
+            return (self.gate is not None and identity.host == config.passkey_host
+                    and self.gate.still_valid(identity))
         if identity.via == "shared-key":
             entry = config.shared_keys.get(identity.binding[0]) if identity.binding else None
             return bool(entry) and self.clock() < entry[1]
@@ -954,6 +1062,55 @@ class RemoteAccessMiddleware:
 
         return bounded_receive, bounded_send, end, close_gate
 
+    async def _sign_in_needed(self, kind: str, scope, receive, send, headers, ip: str, presented: bool) -> None:
+        """No (or no live) passkey session on the public host: the sign-in page for a browser navigation,
+        a minimal /healthz, 401 for everything else."""
+        path = scope.get("path", "")
+        if presented and self.gate is not None:
+            from . import passkey_web
+            if passkey_web.session_token(headers) is not None:
+                self.gate.security.record("bad_session", ip, _log_path(path))
+        if kind == "websocket":
+            await self._deny(kind, send, 403, "sign in required")
+            return
+        if path == "/healthz" and scope.get("method", "GET").upper() in ("GET", "HEAD"):
+            await self._minimal_health(scope, receive, send)
+            return
+        if _wants_page(scope, headers):
+            await send({"type": "http.response.start", "status": 303, "headers": [
+                (b"location", b"/auth/login"), (b"cache-control", b"no-store"), (b"content-length", b"0")]})
+            await send({"type": "http.response.body", "body": b""})
+            return
+        body = json.dumps({"detail": "sign in required"}).encode()
+        await send({"type": "http.response.start", "status": 401, "headers": [
+            (b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
+            (b"cache-control", b"no-store")]})
+        await send({"type": "http.response.body", "body": body})
+
+    async def _minimal_health(self, scope, receive, send) -> None:
+        """/healthz for the internet: only {"ok": ...} and the status (the full body stays on loopback)."""
+        captured: dict = {"status": 503, "body": b""}
+
+        async def capture(message):
+            if message["type"] == "http.response.start":
+                captured["status"] = message.get("status", 503)
+            elif message["type"] == "http.response.body":
+                captured["body"] += message.get("body", b"")
+
+        inner = _without_credentials(dict(scope, method="GET", headers=[
+            (n, v) for n, v in scope.get("headers", []) if n.lower() not in (b"accept-encoding",)]))
+        try:
+            await self.app(inner, receive, capture)
+            ok = bool(json.loads(captured["body"] or b"{}").get("ok"))
+        except Exception as exc:   # noqa: BLE001  a broken health check is just not ok
+            log.warning("public health check failed (%s)", type(exc).__name__)
+            ok, captured["status"] = False, 503
+        body = json.dumps({"ok": ok}).encode()
+        await send({"type": "http.response.start", "status": 200 if ok else 503, "headers": [
+            (b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
+            (b"cache-control", b"no-store")]})
+        await send({"type": "http.response.body", "body": b"" if scope.get("method") == "HEAD" else body})
+
     @staticmethod
     async def _deny(kind: str, send, status: int, detail: str) -> None:
         if kind == "websocket":
@@ -963,3 +1120,19 @@ class RemoteAccessMiddleware:
         await send({"type": "http.response.start", "status": status, "headers": [
             (b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
         await send({"type": "http.response.body", "body": body})
+
+
+def _default_gate(settings: Any):
+    """The passkey gate for the real app: its database next to the controller's, its log beside it."""
+    from . import passkey, passkey_web
+    control = Path(settings.control_dir)
+    return passkey_web.PasskeyGate(passkey.PasskeyStore(passkey.store_path(control)),
+                                   passkey.SecurityLog(control / passkey.SECURITY_LOG_NAME, alert=_alert))
+
+
+SECURITY_ALERT: Callable[[str], None] | None = None   # set by the app: queues an urgent mail (bursts only)
+
+
+def _alert(code: str) -> None:
+    if SECURITY_ALERT is not None:
+        SECURITY_ALERT(code)

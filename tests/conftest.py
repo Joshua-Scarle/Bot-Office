@@ -86,3 +86,9 @@ def _sudo_secure_path(monkeypatch):
     (test_sudo_review covers the check itself)."""
     from botoffice import sudo_review
     monkeypatch.setattr(sudo_review, "secure_path_ok", lambda: True)
+
+
+@pytest.fixture(autouse=True)
+def _no_public_host(monkeypatch):
+    """0.12.52: the host's own BOT_OFFICE_PUBLIC_HOST (passkey sign-in) never leaks into a test."""
+    monkeypatch.delenv("BOT_OFFICE_PUBLIC_HOST", raising=False)

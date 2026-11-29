@@ -314,7 +314,7 @@ def test_api_gives_up_on_a_stalled_request():
 const assert = require('assert');
 class AuthError extends Error {}
 function getToken() { return 't'; }
-let REMOTE_OWNER = false;
+let REMOTE_OWNER = false, REMOTE_CSRF = "";
 let mode = 'hang';
 globalThis.fetch = (url, options) => new Promise((resolve, reject) => {
   if (mode === 'ok') return resolve({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ a: 1 }) });

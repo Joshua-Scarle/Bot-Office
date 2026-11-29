@@ -1,0 +1,27 @@
+# Bot Office on a public hostname with HTTPS (Caddy, automatic Let's Encrypt certificate). 0.12.52
+#
+# Copy to /etc/caddy/Caddyfile and replace office.example.test with your hostname (the same value as
+# BOT_OFFICE_PUBLIC_HOST for the bot-office service). Bot Office itself stays on 127.0.0.1:8787.
+# Caddy listens on 443, and on 80 only for the ACME challenge and the redirect to HTTPS.
+
+office.example.test {
+	# HSTS, and no server banner. Bot Office sets its own CSP and other headers per response.
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+
+	# chat attachments and voice uploads are far below this
+	request_body {
+		max_size 64MB
+	}
+
+	reverse_proxy 127.0.0.1:8787 {
+		# SSE (the live reply) and the desktop viewer's websocket pass straight through
+		flush_interval -1
+		# Caddy replaces any X-Forwarded-For from the client with the real peer address (no trusted
+		# proxies are configured). Bot Office treats any request carrying it as remote.
+	}
+
+	# no access log: the enrollment code travels in the URL fragment anyway and never reaches a server
+}

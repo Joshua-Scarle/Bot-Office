@@ -88,9 +88,9 @@ def run(args) -> int:
         return 0
 
     if args.action == "revoke":
+        # 0.12.52: "enabled" is left as it is: a config without keys authenticates nothing by itself, and
+        # switching it off here would also end passkey sign-in on BOT_OFFICE_PUBLIC_HOST
         cfg.pop("shared_keys", None)
-        if not cfg.get("team_domain"):
-            cfg["enabled"] = False
         save(args.config, cfg)
         if args.key_file.exists():
             args.key_file.unlink()

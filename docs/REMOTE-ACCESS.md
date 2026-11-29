@@ -1,8 +1,68 @@
-# Remote access (Cloudflare Tunnel + Cloudflare Access)
+# Remote access
+
+Two ways to reach Bot-Office from outside the host. Both keep the controller itself on `127.0.0.1:8787`.
+
+1. **Public hostname with passkeys (0.12.52, no Cloudflare).** A reverse proxy (Caddy) on the host serves HTTPS on 443 with a free Let's Encrypt certificate; the owner signs in to the full GUI with a passkey. Works with a free hostname such as `<your-ip-with-dashes>.sslip.io`, no domain to buy. See the next section.
+2. **Cloudflare Tunnel + Cloudflare Access** (0.12.23), further below: no inbound port at all, Access in front.
+
+All names below (`office.example.test`, `you@example.test`, `yourteam.cloudflareaccess.com`, `203-0-113-10.sslip.io`) are placeholders. Use your own.
+
+## Public hostname with passkeys (no Cloudflare)
+
+### What is reachable without signing in
+
+Everything on the public hostname needs a credential except:
+
+| Path | What it is |
+| --- | --- |
+| `/auth/login`, `/auth/enroll`, `/auth/static/login.js`, `/auth/static/login.css` | The sign-in / enrollment page (one static page, strict CSP, no inline script). |
+| `POST /auth/login/*`, `POST /auth/enroll/*` | The WebAuthn ceremonies. Same-origin only (`Origin` must be `https://<host>`), JSON only, rate limited per IP. |
+| `GET /healthz` | Only `{"ok": true|false}`. The full body (version, jobs, disk) stays on loopback. |
+
+Anything else without a valid session: a browser page load is sent to `/auth/login` (303); every other request gets `401 {"detail": "sign in required"}`; websockets are closed. That covers the GUI page, static files, uploads, attachments, MCP, `/v1/agent/*`, settings and admin routes alike.
+
+The existing `X-Bot-Office-Key` shared key keeps working on the same hostname, with the `remote-client` allowlist unchanged (no GUI, no settings, no passkeys API). Local use over SSH or by bots on loopback is unchanged. A request that carries any proxy header (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `X-Forwarded-Host`, `X-Forwarded-Proto`; Caddy always sets the first) is always treated as remote, whatever its Host says, so nothing that came through the proxy can pass as a local request.
+
+### How sign-in works
+
+- **Passkeys only, no passwords.** WebAuthn through py_webauthn: relying party id = the public hostname, origin = `https://<hostname>`, user verification (Face ID, fingerprint, device PIN) required, discoverable credentials (no user name to type). Several passkeys can be enrolled (phone, laptop, a security key).
+- **Enrollment is host-only.** There is no self-registration. A one-time link is made on the host with `deploy/remote-access/passkey.py enroll --days 1`. It is random (256 bits; only its SHA-256 is stored), single use (the code is consumed in the same transaction that stores the passkey), and expires (default 1 day, at most 7). The code is in the URL fragment (`#code=...`), so it is never sent in a request line or written to a proxy log; the page removes it from the address bar.
+- **Sessions.** A random cookie `__Host-bo_session` (`Secure; HttpOnly; SameSite=Strict; Path=/`, no Domain). Only its SHA-256 is stored. It ends after 30 days without use (sliding) and 90 days after sign-in at the latest. Logout (**Sign out** in the sidebar) ends it on the server. Revoking a passkey ends all of its sessions. A revocation made by the CLI is seen within 5 seconds; open streams and the desktop viewer are cut then too. The cookie is removed before a request reaches the app.
+- **CSRF.** Every state-changing request needs `Origin: https://<hostname>` **and** the session's CSRF token in `X-Bot-Office-CSRF` (the page reads it from `/v1/remote/whoami`, which only a same-origin script can read). Together with `SameSite=Strict` a cross-site form or fetch cannot change anything.
+- **Brute force.** Per client IP: 30 auth requests per 5 minutes (600 from all IPs), and 5 failed attempts within 15 minutes lock that IP out of the auth endpoints for 15 minutes (429 with `Retry-After`). A valid session is never locked out. The client IP is the last `X-Forwarded-For` hop, which Caddy sets.
+- **Security log.** Sign-ins, sign-outs, enrollments, failures, lockouts and bad shared keys go to `<data dir>/remote-security.jsonl` (0600; kinds, IPs and short reasons, never a secret) and to the service log. Only bursts (a lockout, or 20 failures from anywhere within 10 minutes) send an urgent mail through the 0.12.50 path, at most one per kind every 6 hours.
+- **Headers.** The GUI keeps its hash-based CSP; the sign-in page has `script-src 'self'` and `frame-ancestors 'none'`. Caddy adds HSTS.
+
+### Setup on the host
+
+1. **DNS.** Use a hostname that points to the host's public IPv4. Without a domain, `sslip.io` works: `203-0-113-10.sslip.io` resolves to `203.0.113.10`.
+2. **Caddy** from the official apt repository (see caddyserver.com/docs/install, "Debian, Ubuntu"): `sudo apt install caddy`. Copy `deploy/remote-access/Caddyfile.example` to `/etc/caddy/Caddyfile`, put your hostname in it, `sudo systemctl reload caddy`. Caddy gets the certificate by itself (ports 80 and 443 must be reachable). If you use a firewall, allow 22, 80 and 443 only, and allow 22 **before** enabling it.
+3. **Bot-Office.** Tell the service its public hostname, in a local drop-in (not in git):
+   ```
+   mkdir -p ~/.config/systemd/user/bot-office.service.d
+   printf '[Service]\nEnvironment=BOT_OFFICE_PUBLIC_HOST=203-0-113-10.sslip.io\n' > ~/.config/systemd/user/bot-office.service.d/public-host.conf
+   systemctl --user daemon-reload && systemctl --user restart bot-office
+   ```
+   The hostname is added to the remote hostnames; `remote_access.json` is optional for this mode (keep it for a shared key). `"enabled": false` in that file still switches all remote access off, passkeys included.
+4. **Enroll the first passkey.** On the host: `python3 deploy/remote-access/passkey.py enroll --days 1 --name phone`. Open the printed link on the phone (or laptop), give the passkey a name, tap **Create a passkey** and confirm with Face ID / fingerprint / PIN. You are signed in. Use `--out FILE` to write the link to a 0600 file instead of the terminal.
+5. **Check.** `deploy/remote-access/check.sh` reports the loopback listener, the hostname, Caddy, and that an unauthenticated API call answers 401.
+
+### Managing passkeys and sessions
+
+- **Settings, Passkeys** lists the passkeys and signed-in sessions; **Revoke** removes a passkey (its sessions end), **End** ends one session.
+- On the host: `passkey.py list`, `passkey.py revoke pk_... | --all`, `passkey.py logout s_... | --all`, `passkey.py cancel-codes` (expires every unused link).
+- Another device: make a new link with `passkey.py enroll` and open it there.
+- **Kill switch:** `sudo systemctl stop caddy` (nothing is reachable from outside), or unset `BOT_OFFICE_PUBLIC_HOST` and restart, or `"enabled": false` in `remote_access.json`.
+
+### Threat notes (passkey mode)
+
+- The owner session is full Bot-Office control, the same as the local GUI. Anyone who can unlock an enrolled device can sign in; revoke a lost device's passkey at once (`passkey.py revoke`).
+- An enrollment link is a one-time credential until it is used or expires: send it only over a private channel, keep `--days` short, and run `passkey.py cancel-codes` if one leaks. `passkey.py list` shows whether it was used.
+- The hostname is public, and so is the sign-in page; everything behind it needs a session. The shared key's threat notes below still apply.
+
+# Cloudflare Tunnel + Cloudflare Access
 
 This lets you open Bot-Office from a phone browser, and lets a Claude Code cloud session call its API, without opening an inbound port and without exposing the controller to the internet.
-
-All names below (`office.example.test`, `you@example.test`, `yourteam.cloudflareaccess.com`) are placeholders. Use your own.
 
 ## Why this design
 
@@ -60,7 +120,7 @@ up, a Claude cloud session can come in through the tunnel with a long random key
   The key goes to `<data dir>/remote_key.txt` (0600) and is never printed. Copy it into the cloud
   environment's network secret for the hostname, header name `X-Bot-Office-Key`, then `shred -u` the file.
 - **Revoke.** `python3 deploy/remote-access/shared_key.py revoke` (effective within 5 seconds), or stop
-  `cloudflared`. A key also stops working by itself at `expires_at`.
+  `cloudflared` (or Caddy, in the passkey mode). Since 0.12.52 revoking leaves `enabled` as it is. A key also stops working by itself at `expires_at`.
 - **Moving to Access.** Add `team_domain`, `audience`, `owners` and `clients` as below, then revoke the
   shared key. Both can run side by side while you switch over.
 
