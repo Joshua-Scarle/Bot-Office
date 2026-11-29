@@ -50,7 +50,8 @@ STATE_FILE = "context.json"
 LOG_FILE = "compactions.jsonl"
 CODEX_PROMPT = ("Bot-Office context checkpoint: your conversation is being compacted between turns. "
                 "Do no work and use no tools. Reply with only: OK")
-CODEX_LIMIT_FLOOR = 10_000
+CODEX_LIMIT_FLOOR = 1_000
+MIN_TOKENS = 2 * CODEX_LIMIT_FLOOR  # less than this is not worth a compaction turn
 _lock = threading.Lock()
 
 
@@ -256,7 +257,7 @@ def meter(store, bot, bot_dir: Path) -> dict[str, Any]:
     data = read_state(bot_dir)
     engine = bot.default_provider
     same = data.get("engine") == engine
-    window = window_for(engine, data.get("window") if same else None)
+    window = window_for(engine, data.get("window") if same and data.get("model") == bot.model else None, bot.model)
     hard = hard_limit(window)
     settings = get(store)
     tokens = data.get("tokens") if same else None
@@ -284,6 +285,8 @@ def decide(trigger: str, *, tokens: int | None, hard: int, settings: dict[str, A
     if trigger == "bot":
         if not settings["bot_requests"]:
             return False, "bot requests are turned off"
+        if isinstance(tokens, int) and tokens < MIN_TOKENS:
+            return False, "the context is too small to compact"
         if since is not None and since < BOT_COOLDOWN_SECONDS:
             return False, "compacted less than two minutes ago"
         return True, "asked by the bot"
@@ -304,5 +307,7 @@ def decide(trigger: str, *, tokens: int | None, hard: int, settings: dict[str, A
 
 
 def codex_limit(tokens: int | None) -> int:
-    """The per-turn limit that makes Codex compact before a checkpoint turn: below the current context."""
+    """The per-run limit that makes Codex compact before a checkpoint turn: half the current context (Codex
+    compacts before a turn whose context is at or over the limit). The checkpoint asks for no tools, so the
+    turn makes a single model call and the low limit cannot make Codex compact again inside it."""
     return max(CODEX_LIMIT_FLOOR, (tokens or 0) // 2)

@@ -69,7 +69,10 @@ def test_cli_flags_use_the_limit_and_the_observed_window(tmp_path, monkeypatch):
     codex = CodexAdapter(executable="codex")._exec_args(ws, job, SID)
     assert "model_auto_compact_token_limit=400000" in codex
     bot_dir = tmp_path / "data" / "bots" / str(job.bot_id)
-    smart_compact.record_usage(bot_dir, engine="claude", model="m", session=SID, tokens=1000, window=200_000)
+    smart_compact.record_usage(bot_dir, engine="claude", model="claude-sonnet-5-5", session=SID, tokens=1000, window=200_000)
+    claude = ClaudeAdapter(executable="claude")._exec_args(ws, job, SID)
+    assert claude[claude.index("--autocompact") + 1] == "400000"  # that window was another model's
+    job = job.model_copy(update={"model": "claude-sonnet-5-5"})
     claude = ClaudeAdapter(executable="claude")._exec_args(ws, job, SID)
     assert claude[claude.index("--autocompact") + 1] == "180000"
     codex = CodexAdapter(executable="codex")._exec_args(ws, job.model_copy(update={"compact_limit": 12345}), SID)
@@ -161,7 +164,7 @@ def test_decide_needs_a_natural_break_and_the_soft_threshold():
 
 
 def test_decide_for_a_bot_request():
-    assert _decide("bot", tokens=5_000)[0] is True  # the bot judged the break; no threshold
+    assert _decide("bot", tokens=5_000)[0] is True  # the bot judged the break; no soft threshold
     assert _decide("bot", blockers=["another turn is queued or running"])[0] is False
     assert _decide("bot", bot_requests=False)[0] is False
     assert _decide("bot", last={"at": (NOW - timedelta(seconds=30)).isoformat()})[0] is False
@@ -312,6 +315,30 @@ def test_bot_request_is_refused_with_a_line_when_work_is_queued(settings):
     assert [q["slash"] for q in _queued(store, bot)] == [None]
     assert _system(store, bot)[-1] == ("Compaction asked by the bot not run: not at a natural break: "
                                        "another turn is queued or running.")
+
+
+def test_a_turn_queued_while_the_compaction_is_queued_cancels_it(settings, monkeypatch):
+    adapter = ContextAdapter(reports=[{"tokens": 300_000}])
+    store, scheduler, bot = _setup(settings, adapter)
+    scheduler.turns.post_message(bot, "one")
+    real = store.compaction_blockers
+    calls = []
+
+    def racing(bot_id, job_id=None, db=None):
+        if db is not None and not calls:  # the owner's message lands between the check and the enqueue
+            calls.append(1)
+            db.execute("INSERT INTO jobs (id,prompt,status,provider,created_at,bot_id,source,priority) "
+                       "VALUES ('late','x','queued','claude','2026-11-29',?,'chat',0)", (str(bot.id),))
+        return real(bot_id, job_id, db=db)
+    monkeypatch.setattr(store, "compaction_blockers", racing)
+    _run_one(store, scheduler)
+    assert [q["slash"] for q in _queued(store, bot)] == []  # rolled back with the whole enqueue
+    assert calls
+
+
+def test_a_small_context_is_not_worth_a_bot_requested_compaction():
+    assert _decide("bot", tokens=1_500) == (False, "the context is too small to compact")
+    assert smart_compact.codex_limit(5_000) == 2_500 and smart_compact.codex_limit(None) == 1_000
 
 
 def test_a_running_compaction_turn_takes_no_steer(settings):

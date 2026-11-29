@@ -387,7 +387,9 @@ class CliAdapter:
         from .. import smart_compact
 
         data = smart_compact.read_state(self._bot_dir(workspace, job))
-        window = data.get("window") if data.get("engine") == self.name else None
+        # only the window of the same engine and model (a model switch may change it)
+        same = data.get("engine") == self.name and data.get("model") == self._job_model(job)
+        window = data.get("window") if same else None
         return window if isinstance(window, int) and window > 0 else None
 
     def _session_file(self, workspace: Path, job: Job) -> Path:

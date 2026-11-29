@@ -92,7 +92,7 @@ class ClaudeAdapter(CliAdapter):
         ]
         if full:
             # 0.12.54: the hard limit (400k), or a safe share of a smaller model window
-            args += ["--autocompact", str(cli_limit("claude", self._observed_window(workspace, job)))]
+            args += ["--autocompact", str(cli_limit("claude", self._observed_window(workspace, job), self._job_model(job)))]
         if settings:
             args += ["--settings", json.dumps(settings)]
         if job is not None and job.bot_id is not None:

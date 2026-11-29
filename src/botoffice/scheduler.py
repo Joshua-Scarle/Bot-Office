@@ -85,6 +85,10 @@ AUTO_CONTINUE_PROMPT = (
     "your previous reply: your final reply reports the whole task.")
 
 
+class _NotABreak(Exception):
+    """0.12.54: the natural break ended while a compaction turn was being queued (rolled back)."""
+
+
 class Scheduler:
     def __init__(
         self,
@@ -892,7 +896,8 @@ class Scheduler:
             return skipped("there is no saved session to compact")
         state = smart_compact.read_state(bot_dir)
         same = state.get("engine") == bot.default_provider
-        hard = hard_limit(window_for(bot.default_provider, state.get("window") if same else None))
+        observed = state.get("window") if same and state.get("model") == bot.model else None
+        hard = hard_limit(window_for(bot.default_provider, observed, bot.model))
         go, why = smart_compact.decide(
             trigger, tokens=state.get("tokens") if same else None, hard=hard, settings=smart_compact.get(self.store),
             blockers=self.store.compaction_blockers(bot.id, job.id), last=state.get("last"), now=datetime.now(UTC))
@@ -902,6 +907,11 @@ class Scheduler:
         encoded = slash_mod.encode_slash("compact", "", "raw", trigger=trigger)
 
         def mark(db, new_job: Job) -> None:
+            # checked again inside the enqueue transaction (BEGIN IMMEDIATE): a turn, question or task that
+            # arrived since the check above cancels it, so nothing can slip in ahead of the compaction
+            late = self.store.compaction_blockers(bot.id, new_job.id, db=db)
+            if late:
+                raise _NotABreak(", ".join(late))
             db.execute("UPDATE jobs SET slash=? WHERE id=?", (encoded, str(new_job.id)))
             new_job.slash = encoded
             # the chat shows the result line, not a "/compact" the owner never typed
@@ -909,6 +919,8 @@ class Scheduler:
 
         try:
             self.turns.post_message(bot, "/compact", source="chat", sender="Bot-Office", prompt="/compact", hook=mark)
+        except _NotABreak as exc:
+            return skipped(f"not at a natural break: {exc}")
         except (TurnError, InboxLimitError) as exc:
             return skipped(f"could not queue it ({exc})")
         log.info("queued a %s compaction for bot %s after job %s: %s", trigger, bot.id, job.id, why)

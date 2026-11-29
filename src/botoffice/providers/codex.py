@@ -142,7 +142,7 @@ class CodexAdapter(CliAdapter):
         images = [f"--image={path}" for path in (job.attachment_paths if job else [])]
         # 0.12.54: the hard limit (400k, or a safe share of a smaller window); a compaction checkpoint turn
         # (smart_compact) sets it below the current context so Codex compacts before that turn
-        limit = job.compact_limit if job is not None and job.compact_limit else cli_limit("codex", self._observed_window(workspace, job))
+        limit = job.compact_limit if job is not None and job.compact_limit else cli_limit("codex", self._observed_window(workspace, job), self._job_model(job))
         compaction = [
             "-c", f"model_auto_compact_token_limit={limit}",
             "-c", f"compact_prompt={json.dumps(COMPACT_POLICY)}",

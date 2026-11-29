@@ -17,8 +17,12 @@ HARD_CEILING = 1_000_000
 # a model whose window is smaller than the limit compacts at this share of its window
 SAFE_FRACTION = 0.9
 # windows used until a turn reports the real one (Claude: result.modelUsage.contextWindow; Codex: the
-# rollout's model_context_window, already Codex's usable share of the raw window)
+# rollout's model_context_window, already Codex's usable share of the raw window). Every Claude model in the
+# catalog reports 1M; for Codex only gpt-6.1-terra is known (475k). An unknown model gets the plain limit on
+# its first turn: a smaller window is then still safe, because Codex clamps the limit to its own share of the
+# window (verified, see hard_limit), and later turns use the window that turn reported.
 KNOWN_WINDOWS = {"claude": 1_000_000, "codex": 475_000}
+KNOWN_MODEL_WINDOWS = {("codex", "gpt-6.1-terra"): 475_000}
 
 
 def compact_token_limit() -> int:
@@ -41,13 +45,17 @@ def hard_limit(window: int | None = None) -> int:
     return limit
 
 
-def window_for(engine: str, observed: int | None = None) -> int | None:
-    return observed if isinstance(observed, int) and observed > 0 else KNOWN_WINDOWS.get(engine)
+def window_for(engine: str, observed: int | None = None, model: str | None = None) -> int | None:
+    if isinstance(observed, int) and observed > 0:
+        return observed
+    if engine == "codex" and model:
+        return KNOWN_MODEL_WINDOWS.get((engine, model))
+    return KNOWN_WINDOWS.get(engine)
 
 
-def cli_limit(engine: str, window: int | None = None) -> int:
+def cli_limit(engine: str, window: int | None = None, model: str | None = None) -> int:
     """What is passed to the CLI (Claude refuses less than 100k; it clamps to the model window itself)."""
-    limit = hard_limit(window_for(engine, window))
+    limit = hard_limit(window_for(engine, window, model))
     return max(HARD_FLOOR, limit) if engine == "claude" else limit
 
 
