@@ -119,6 +119,7 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .tools-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .tools-bar select { width: auto; max-width: 100%; }
 /* bounded: many items scroll inside the panel and never push the bot list or the footer off-screen */
+#yolo-banner { background: #9b3100; color: white; font-weight: bold; padding: 10px; }
 .needs-you { margin: 0 8px 8px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; flex: none; max-height: 40vh; overflow-y: auto; overscroll-behavior: contain; }
 /* starts collapsed: one row with a count badge; the list opens on click and the choice is remembered */
 .needs-toggle { all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 6px; width: 100%; padding: 3px 0; font-weight: 700; cursor: pointer; }
@@ -498,11 +499,13 @@ dialog textarea { min-height: 90px; resize: vertical; }
 <div id="app" class="app" hidden>
   <aside class="sidebar" aria-label="Bots">
     <div class="brand"><span>Bot-Office</span></div>
+    <div id="yolo-banner" role="status" hidden>YOLO: approvals off for all bots</div>
     <button id="new-bot" class="new-bot" title="New bot">+ <span>New bot</span></button>
     <button id="board-open" type="button">Board</button>
     <input id="bot-search" class="bot-search" type="search" placeholder="Search bots ( / )" aria-label="Search bots by name, description or model" autocomplete="off" spellcheck="false">
     <section id="needs-you" class="needs-you" aria-label="Needs you" hidden>
       <div class="needs-head"><button id="needs-toggle" class="needs-toggle" type="button" aria-expanded="false" aria-controls="needs-list"><span>Needs you</span><span id="needs-count" class="needs-count" hidden>0</span></button><button id="notify-enable" class="ghost" type="button" hidden>Turn on notifications</button><button id="needs-clear-all" class="ghost" type="button" title="Hide every item that is not waiting on an approval or an answer; an item shows again if it changes" hidden>Clear all</button></div>
+      <div id="needs-yolo" role="status" hidden></div>
       <div id="needs-list"></div>
     </section>
     <button id="new-section" class="ghost new-section" type="button" title="Create a section to group bots">+ New section</button>
@@ -669,6 +672,8 @@ dialog textarea { min-height: 90px; resize: vertical; }
       <h3 id="set-approvals-title">Approvals</h3>
       <p class="muted">Bots work on their own and rarely ask. Turn on the kinds of action you want done, but not without your yes. When Bot-Office recognises one, the bot pauses at that step and its chat shows an Approve / Deny card.</p>
       <p class="muted">This is defense in depth, not an inescapable boundary. A bot with full CLI access runs as the same Unix user as these checks, so it can get around them if it sets out to, and some actions will not be caught. Use GitHub rulesets and account permissions for what must never happen.</p>
+      <label>Office approval mode <select id="office-approval-mode"><option value="normal">Normal</option><option value="yolo">YOLO — approvals off</option></select></label>
+      <p id="yolo-count" class="muted"></p>
       <div id="approval-classes"></div>
       <details id="approval-add">
         <summary>Add your own</summary>
@@ -777,6 +782,7 @@ dialog textarea { min-height: 90px; resize: vertical; }
       <button type="button" id="context-compact" class="ghost" hidden>Compact now</button></div>
     <div id="session-zone" hidden><button type="button" id="session-reset">Reset session</button>
     <p class="hint">Starts a new provider session on the next turn (cheaper context; chat history, memory and WORKING.md are kept).</p></div>
+    <label id="f-approval-mode-row">Approval mode<select id="f-approval-mode"><option value="normal">Normal</option><option value="yolo">YOLO — approvals off</option></select></label>
     <label>Command-line access<select id="f-cli-access"><option value="full">Full (shell, files, network, no prompts)</option><option value="restricted">Restricted (edits only, sandboxed)</option></select></label>
     <p class="hint">Full lets the bot run any command as the server user. Applies from the next turn.</p>
     <label class="check"><input id="f-chat-only" type="checkbox"> Chat only: never continue automatically</label>
@@ -1559,7 +1565,7 @@ function botRow(lay, sec, bot, filtering) {
   setDot(dot, bot);
   wrap.append(avatar, dot);
   const meta = el("span", "meta");
-  meta.append(el("div", "name", bot.name), el("div", "sub", modelLabel(bot.engine, bot.model) + " · " + (bot.capability_tier || "")), el("div", "sub counts", countsText));
+  meta.append(el("div", "name", bot.name + ((bot.approval_mode === "yolo" || state.officeYolo) ? " · YOLO" : "")), el("div", "sub", modelLabel(bot.engine, bot.model) + " · " + (bot.capability_tier || "")), el("div", "sub counts", countsText));
   const badge = unreadBadge(bot);
   if (badge) item.classList.add("has-unread");
   item.append(wrap, meta, badge || el("span"));
@@ -1766,7 +1772,9 @@ try {
 }
 
 async function loadBots() {
-  const [bots] = await Promise.all([api("/v1/bots"), loadSections()]);
+  const [bots, , settings] = await Promise.all([api("/v1/bots"), loadSections(), api("/v1/settings")]);
+  $("yolo-banner").hidden = settings.approval_mode !== "yolo";
+  state.officeYolo = settings.approval_mode === "yolo";
   noteStatuses(state.bots, bots);
   state.bots = bots;
   if (!currentBot()) state.selected = state.bots.length ? state.bots[0].id : null;
@@ -1878,7 +1886,7 @@ function renderHeader() {
   fillAvatar($("head-icon"), bot);
   paintOwnerBubbles($("thread"), bot);
   setDot($("head-dot"), bot);
-  $("head-name").textContent = bot.name;
+  $("head-name").textContent = bot.name + ((bot.approval_mode === "yolo" || state.officeYolo) ? " · YOLO" : "");
   $("head-desc").textContent = bot.description || "";
   $("head-model").textContent = modelLabel(bot.engine, bot.model);
   const shownEffort = modelCarriesEffort(bot.engine, bot.model) ? "" : bot.effort;
@@ -4574,6 +4582,8 @@ async function openDialog(bot) {
       $("session-reset").disabled = false;
     }
   } : null;
+  $("f-approval-mode-row").hidden = !bot;
+  $("f-approval-mode").value = bot ? bot.approval_mode || "normal" : "normal";
   $("f-cli-access").value = bot && bot.cli_access === "restricted" ? "restricted" : "full";
   $("delete-zone").hidden = !bot;
   $("loop-zone").hidden = !bot;
@@ -4694,6 +4704,7 @@ $("bot-form").onsubmit = async (event) => {
   if (!bot || $("f-cli-access").value !== (bot.cli_access || "full")) body.cli_access = $("f-cli-access").value;
   if ($("f-chat-only").checked !== Boolean(bot && bot.chat_only)) body.chat_only = $("f-chat-only").checked;
   if (bot) {
+    if ($("f-approval-mode").value !== (bot.approval_mode || "normal")) body.approval_mode = $("f-approval-mode").value;
     const timeout = $("f-timeout").value ? Math.round(Number($("f-timeout").value) * 60) : null;
     if (timeout !== (bot.job_timeout || null)) body.job_timeout = timeout;
     if ($("f-notify").checked !== (bot.notify !== false)) body.notify = $("f-notify").checked;
@@ -5052,6 +5063,8 @@ async function loadSettings() {
   const [rules, system, settings, engines] = await Promise.all([
     api("/v1/rules-for-all-bots"), api("/v1/system-prompt"), api("/v1/settings"),
     api("/v1/providers").catch(() => [])]);
+  $("office-approval-mode").value = settings.approval_mode || "normal";
+  $("yolo-count").textContent = "YOLO actions audited: " + settings.yolo_audit_count;
   showLayer("rules", rules); showLayer("system", system); showBehavior(settings); showNotify(settings); showApprovals(settings.approvals);
   showEngines(engines);
 }
@@ -5174,6 +5187,14 @@ $("notify-digest-now").onclick = async () => {
     $("notify-state").textContent = sent.queued ? `Digest queued (${sent.lines} lines); it goes out within a few minutes.` : "Nothing to report, so no digest was sent.";
     showNotify(await api("/v1/notifications"));
   } catch (e) { $("notify-state").textContent = e.message; }
+};
+$("office-approval-mode").onchange = async () => {
+  try {
+    const data = await api("/v1/settings", {method: "PUT", body: JSON.stringify({approval_mode: $("office-approval-mode").value})});
+    $("yolo-banner").hidden = data.approval_mode !== "yolo";
+    await loadBots();
+    $("approvals-state").textContent = "Approval mode saved.";
+  } catch (e) { $("approvals-state").textContent = e.message; }
 };
 $("approvals-save").onclick = () => {
   const enabled = {};
@@ -5459,7 +5480,10 @@ async function needsAction(item, action) {
   await loadNeedsYou();
 }
 async function loadNeedsYou() {
-  const [items] = await Promise.all([api("/v1/needs-you"), loadTaskCounts()]);
+  const [items, , settings] = await Promise.all([api("/v1/needs-you"), loadTaskCounts(), api("/v1/settings")]);
+  const yoloActive = settings.approval_mode === "yolo" || state.bots.some((bot) => bot.approval_mode === "yolo");
+  $("needs-yolo").hidden = !yoloActive;
+  $("needs-yolo").textContent = "YOLO actions audited: " + settings.yolo_audit_count;
   const labels = {reply: "Reply", start: "Continue", done: "Done", retry: "Retry", dismiss: "Dismiss",
     approve: "Approve once", deny: "Deny", rerun: "Re-run", resume: "Resume", allow: "Allow +10 today",
     answer: "Answer", skip: "Skip", keep: "Keep waiting", settings: "Open Settings", clear: "Clear"};
@@ -5484,7 +5508,7 @@ async function loadNeedsYou() {
     else row.append(ask, bar);
     return row;
   }));
-  $("needs-you").hidden = !items.length;
+  $("needs-you").hidden = !items.length && !yoloActive;
   needsClearable = items.filter((item) => item.clearable).map((item) => item.id);
   $("needs-clear-all").hidden = !needsClearable.length;
   $("needs-count").textContent = String(items.length);

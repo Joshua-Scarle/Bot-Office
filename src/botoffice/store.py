@@ -42,6 +42,7 @@ BOT_FIELDS = {
     "description",
     "effort",
     "cli_access",
+    "approval_mode",
     "job_timeout",
     "notify",
     "allow_sudo",
@@ -817,6 +818,7 @@ class JobStore:
                 ("description", "TEXT NOT NULL DEFAULT ''"),
                 ("effort", "TEXT"),
                 ("cli_access", "TEXT NOT NULL DEFAULT 'full'"),
+                ("approval_mode", "TEXT NOT NULL DEFAULT 'normal'"),
                 # id of the replacement message of an edit whose provider-session reset
                 # (saved <engine>-session pointers) is not yet reconciled; NULL when nothing is pending
                 ("session_reset", "INTEGER"),

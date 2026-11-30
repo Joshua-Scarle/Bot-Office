@@ -854,7 +854,10 @@ def self_extra(store: JobStore, bot: Bot, job: Job, working: str, moment: dateti
                               + _list_lines('Project paths in WORKING.md', paths, budget=350)) + "\n"
              + f"- Your tasks: {counts}\n" + _list_lines('Last job directories', dirs, budget=350))
     from . import approval_classes
-    approvals = approval_classes.self_note(store, job.provider or bot.default_provider, bot.cli_access)
+    from . import yolo
+    approvals = ("\n- YOLO approval mode is on: approval prompts are off; never rules still apply.\n"
+                 if yolo.enabled(store, bot.id) else
+                 approval_classes.self_note(store, job.provider or bot.default_provider, bot.cli_access))
     extra += approvals
     cards = pending_cards_line(store, bot)
     extra += cards

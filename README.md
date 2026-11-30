@@ -143,6 +143,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 0.12.64
+
+**YOLO approval mode.** The owner can turn off approval prompts for one bot or the whole office. Actions that would ask are recorded in `data/yolo-audit.jsonl`; never rules and protected secrets still block. Settings shows the audit count.
+
 ## What changed in 0.12.59
 
 **White chat text on both sides.** Bot replies are white text (`#ffffff`) on dark grey `#2a2a2a` (14.4:1; before: `#e4e7ec` on `#1a1e25`), and so are the messages between bots in the "messages with" overlay. Your own bubbles keep the bot's colour (0.12.51) and now always have white text. Colours too light for white text are darkened just enough to reach WCAG AA (4.5:1). The hue stays the same; each RGB channel is scaled down equally. For example, green `#22c55e` becomes `#178841` and yellow `#facc15` becomes `#8c720c`. White and near-white grey bots, and views where no single bot is addressed, still use grey `#4b5563` (7.6:1). A light pastel such as cream `#fde68a` keeps its hue and is darkened (`#817546`). Before this, most bot colours had black text. Links inside bubbles are white and underlined. Quotes are white too, with a grey bar. Inline code and code blocks stay at least 4.5:1 (inline code in a bot reply is 11.7:1). Messages are no longer faded: archived ones (50%) get a dashed outline and " · archived" instead, progress notes (72%) keep their "progress" tag, and a message being sent keeps its delivery pill. The fades took quotes and the grey sender line below 4.5:1. The grey sender and status lines (`--muted` on the page, 6.2:1) are unchanged. `tests/test_bubble_white.py` and `tests/test_owner_bubble.py` check these ratios.
