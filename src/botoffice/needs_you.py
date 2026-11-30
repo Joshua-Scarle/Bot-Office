@@ -317,7 +317,8 @@ def _approvals(db, bots: dict, items: list[dict], store: JobStore | None = None)
         items.append({
             "id": f"p:{row['id']}:{row['status']}", "kind": "approval", "state": row["status"],
             "bot_id": row["bot_id"], "bot_name": bot["name"], "notify": bool(bot["notify"]),
-            "approval_id": row["id"], "job_id": row["job_id"], "title": f"Approval #{row['id']}",
+            "approval_id": row["id"], "decisions": int(row["decisions"] or 0), "job_id": row["job_id"],
+            "title": f"Approval #{row['id']}",
             "class": (approval_card(store, dict(row))["label"] if store is not None else row["preset"]),
             "ask": (f"{bot['name']} asks to run ({row['source']}, {row['preset'] or 'rule'}): {_preview(row['summary'])} "
                     f"({len(row['summary'])} characters, fingerprint {row['input_hash'][:12]}; the whole command is below)"

@@ -172,7 +172,8 @@ def test_deny_endpoint_takes_a_note(settings):
         approval = d.app.state.scheduler.rules.decide(job, bash(ASKS)).approval_id
         r = d.client.post(f"/v1/approvals/{approval}/deny", headers=MASTER, json={"note": "no", "follow_up": False})
         assert r.status_code == 200 and r.json()["owner_note"] == "no"
-        assert d.client.post(f"/v1/approvals/{approval}/deny", headers=MASTER).status_code == 409
+        again = d.client.post(f"/v1/approvals/{approval}/deny", headers=MASTER)  # 0.12.65: a no-op, not 409
+        assert again.status_code == 200 and again.json()["already_decided"] and again.json()["owner_note"] == "no"
 
 
 # --- item 4: labels and Reviewed-by lines on private PRs stay card-free (0.12.48: status:ready-to-deploy asks) ---
@@ -747,17 +748,15 @@ def test_a_chat_card_moved_to_a_wake_up_still_holds_back_later_chat_turns(tmp_pa
 
 def test_an_allow_settles_the_tasks_open_card_so_a_later_approve_cannot_run_it_twice(tmp_path):
     # Codex r12 #2, allow first: the card is closed in the allow's transaction; approve and deny then refuse
-    from botoffice.rules import RuleError
     store, bot, rules = setup(tmp_path)
     a = running(store, bot)
     approval = rules.decide(a, bash(ASKS)).approval_id
     allow_curl(store)
     assert rules.decide(a, bash(ASKS)).decision == "allow"
     assert rules.get(approval)["status"] == "settled"
-    with pytest.raises(RuleError):
-        rules.approve(approval)
-    with pytest.raises(RuleError):
-        rules.deny(approval)
+    assert rules.approve(approval)["already_decided"]   # 0.12.65: no-ops, not errors
+    assert rules.deny(approval)["already_decided"]
+    assert rules.get(approval)["status"] == "settled"
     with closing(store._connect()) as db:
         assert db.execute("SELECT COUNT(*) FROM jobs WHERE origin_job_id IS NOT NULL").fetchone()[0] == 0
     assert any(r["tool"] == "approval settled" for r in audit(store))
@@ -863,7 +862,6 @@ def test_a_second_card_for_a_step_already_approved_and_in_flight_is_refused(tmp_
 
 def test_using_a_grant_closes_the_tasks_older_card_for_the_same_step(tmp_path):
     # Codex r13 #1: an old timed-out card must not run the step again after a newer card's grant ran it
-    from botoffice.rules import RuleError
     store, bot, rules = setup(tmp_path)
     a = running(store, bot)
     old = rules.decide(a, bash(ASKS)).approval_id
@@ -874,13 +872,11 @@ def test_using_a_grant_closes_the_tasks_older_card_for_the_same_step(tmp_path):
     resume_id = rules.approve(new)["resume_job_id"]
     assert rules.decide(store.get(resume_id), bash(ASKS)).decision == "allow"
     assert rules.get(old)["status"] == "settled"
-    with pytest.raises(RuleError):
-        rules.approve(old)
+    assert rules.approve(old)["already_decided"]   # 0.12.65: a no-op, not an error
 
 
 def test_a_routines_resume_turn_belongs_to_the_routines_task(tmp_path):
     # Codex r14: the resume turn carries no routine id; it still settles that routine's older card
-    from botoffice.rules import RuleError
     store, bot, rules = setup(tmp_path)
     rid = "55555555-5555-4555-8555-555555555555"
 
@@ -901,8 +897,7 @@ def test_a_routines_resume_turn_belongs_to_the_routines_task(tmp_path):
     assert resume.routine_id is None
     assert rules.decide(resume, bash(ASKS)).decision == "allow"
     assert rules.get(old)["status"] == "settled"
-    with pytest.raises(RuleError):
-        rules.approve(old)
+    assert rules.approve(old)["already_decided"]   # 0.12.65: a no-op, not an error
 
 
 def test_task_key_backfill_follows_a_resume_turn_to_its_routine(tmp_path):
@@ -939,7 +934,6 @@ def test_task_key_follows_a_long_resume_chain_to_its_routine(tmp_path):
 
 def test_an_allow_settles_a_card_whose_resume_turn_ended_unused(tmp_path):
     # Codex r16: the resume turn ended without the grant, before resume_ended expired the card
-    from botoffice.rules import RuleError
     store, bot, rules = setup(tmp_path)
     a = running(store, bot)
     approval = rules.decide(a, bash(ASKS)).approval_id
@@ -953,8 +947,8 @@ def test_an_allow_settles_a_card_whose_resume_turn_ended_unused(tmp_path):
     assert rules.resume_ended(store.get(resume_id)) == []
     rules.expire()
     assert rules.get(approval)["status"] == "settled"
-    with pytest.raises(RuleError):
-        rules.approve(approval)
+    assert rules.approve(approval)["already_decided"]   # 0.12.65: a no-op, not an error
+    assert rules.get(approval)["status"] == "settled"
 
 
 def test_the_resume_prompt_says_to_run_the_command_as_written_from_the_new_workspace():

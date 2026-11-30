@@ -143,6 +143,14 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 0.12.65
+
+**Approving a card twice resumes the bot once.**
+
+- **Approve and Deny are idempotent.** A double click or a retried request on a card that is already decided (approved, used, settled or denied) returns the card as it is with `already_decided: true`: no new grant, no second resume turn, no extra chat line. A Deny after an Approve (or the other way round) is a no-op too. Before, a second click could land after the first resume turn ended unused and re-opened the card, and ran as a Re-run, so the bot was resumed twice.
+- **The click names the card it was made on.** Cards and Needs-you items carry a `decisions` count; the page sends it back as `seen`, and the decision applies only while the count still matches, in the same conditional update that records it, so of two concurrent clicks exactly one resumes the bot. Re-run on an expired card still works: it grants once and resumes once, and a second click on it is again a no-op. Requests without `seen` still work.
+- **Questions and tripwire alerts too.** Answering a question twice delivers the answer once (the second submit returns `already_decided`), and dismissing an alert twice is no longer an error. The page shows a short note instead of an error.
+
 ## What changed in 0.12.64
 
 **YOLO approval mode.** The owner can turn off approval prompts for one bot or the whole office. Actions that would ask are recorded in `data/yolo-audit.jsonl`; never rules and protected secrets still block. GitHub repository deletion and settings, secrets, branch protection, force-pushes to main/master/release, gh alias changes and gh commands that are not built in (an alias or extension) are refused; a sudo step the sudo auto-review stopped or could not answer still gets its card; jobs with no bot never use YOLO; option credentials (`--password x`, `sshpass -p`, `mysql -px`) are redacted in the audit. Settings shows the audit count.

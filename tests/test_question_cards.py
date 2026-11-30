@@ -70,7 +70,8 @@ def test_answer_validation_and_running_steer(setup):
     assert respond(client, bot, item, {"selected": ["unknown"]}).status_code == 400
     assert respond(client, bot, item, {"selected": ["1", "Two"]}).status_code == 400
     assert respond(client, bot, item, {"selected": ["One"]}).status_code == 200
-    assert respond(client, bot, item, {"skip": True}).status_code == 409
+    again = respond(client, bot, item, {"skip": True})  # 0.12.65: a second submit is a no-op, not 409
+    assert again.status_code == 200 and again.json()["already_decided"] and again.json()["status"] == "answered"
     message = store.list_messages(bot.id)[-1]
     assert message.steer_job_id == job.id and message.steer_status == "pending"
     assert "1" in message.text

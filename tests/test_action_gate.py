@@ -196,9 +196,9 @@ def test_grant_is_one_shot_bound_to_the_resume_turn_and_expires(tmp_path):
     replay = rules.decide(resume, bash("git push origin main"))
     assert replay.decision == "deny" and replay.approval_id != approval
     assert rules.get(approval)["status"] == "consumed" and rules.get(approval)["consumed_by"] == str(resume.id)
-    # approving twice is refused
-    with pytest.raises(rules_mod.RuleError):
-        rules.approve(approval)
+    # approving twice changes nothing (0.12.65: a no-op that says so)
+    again = rules.approve(approval)
+    assert again["already_decided"] and again["status"] == "consumed"
     # unattended requests expire after the TTL; a grant after 24 h
     pending = rules.get(replay.approval_id)
     with closing(store._connect()) as db:
@@ -267,7 +267,8 @@ def test_gate_endpoint_needs_you_cards_and_approve(settings):
         store.finish(job.id, JobStatus.INCOMPLETE)
         approved = client.post(f"/v1/approvals/{card['approval_id']}/approve", headers=H).json()
         assert approved["status"] == "approved" and approved["resume_job_id"]
-        assert client.post(f"/v1/approvals/{card['approval_id']}/deny", headers=H).status_code == 409
+        late = client.post(f"/v1/approvals/{card['approval_id']}/deny", headers=H)  # 0.12.65: a no-op, not 409
+        assert late.status_code == 200 and late.json()["already_decided"] and late.json()["status"] == "approved"
         assert [item for item in client.get("/v1/needs-you", headers=H).json() if item["kind"] != "job"] == []
         # rules CRUD is master-only
         made = client.post("/v1/rules", headers=H, json={"effect": "never", "kind": "domain", "pattern": "evil.example"})

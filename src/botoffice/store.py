@@ -245,6 +245,10 @@ def _init_control_tables(db: sqlite3.Connection) -> None:
     # 0.12.47: the owner's note on a decision, and the follow-up turn a deny wakes (the bot carries on
     # without the action; the same action is not carded again in that turn)
     add_columns(db, "approvals", (("owner_note", "TEXT"), ("followup_job_id", "TEXT")))
+    # 0.12.65: owner decisions (approve / deny) taken on this card so far. A click names the count it was shown
+    # (seen); the decision applies only while the count still matches, so a double click or a retried POST
+    # never grants and resumes twice (also across a resume turn that ended unused and re-opened the card)
+    add_columns(db, "approvals", (("decisions", "INTEGER NOT NULL DEFAULT 0"),))
     # 0.12.47: the task a card belongs to (rules.task_key): one assignment, the bot's chat (chat, API and
     # wake-up turns), or one routine/watcher. Card reuse, the in-flight hold and settling all key on it. A
     # resume turn's card belongs to the task of the turn the resumes started from (task_root).
@@ -685,7 +689,8 @@ def approval_card(store: JobStore, item: dict) -> dict:
     label = approval_classes.label(store, item["preset"]) or PRESET_LABELS.get(item["preset"]) or item["preset"]
     return {"id": item["id"], "status": item["status"], "label": label, "summary": item["summary"],
             "tool": item["tool"], "scope": item["scope"], "expires_at": item["expires_at"],
-            "decided_at": item["decided_at"], "resumed": bool(item["resume_job_id"])}
+            "decided_at": item["decided_at"], "resumed": bool(item["resume_job_id"]),
+            "decisions": int(item.get("decisions") or 0)}
 
 
 def _model(cls, row: sqlite3.Row | None, dates: tuple[str, ...]):

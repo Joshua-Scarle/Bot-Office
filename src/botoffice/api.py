@@ -594,6 +594,14 @@ def _tail(path: str | None, limit: int = 8192) -> str:
 class ApprovalDeny(BaseModel):
     note: str | None = Field(default=None, max_length=500)
     follow_up: bool = True
+    # 0.12.65: the decisions count the card showed (approval card / Needs-you item); see ApprovalApprove
+    seen: int | None = Field(default=None, ge=0)
+
+
+class ApprovalApprove(BaseModel):
+    """0.12.65: optional. *seen* is the decisions count the clicked card showed: if the card was decided
+    since (a double click across a resume turn that ended unused), the click is a no-op (already_decided)."""
+    seen: int | None = Field(default=None, ge=0)
 
 
 class RemoteApprove(BaseModel):
@@ -2244,6 +2252,8 @@ def create_app(
         try:
             body = await request.json()
             item = questions.answer(store, bot_id, question_id, body)
+            if item.get("already_decided"):
+                return item  # 0.12.65: a second submit; the first answer already reached the bot
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except RuntimeError as exc:
@@ -3551,10 +3561,13 @@ def create_app(
             raise HTTPException(status_code=409, detail=getattr(exc, "detail", str(exc))) from exc
 
     @app.post("/v1/approvals/{approval_id}/approve", dependencies=[Depends(auth)])
-    async def approve(approval_id: int) -> dict:
-        """Approve once (also Re-run of an expired request): one-shot grant + resume turn."""
+    async def approve(approval_id: int, body: ApprovalApprove | None = None) -> dict:
+        """Approve once (also Re-run of an expired request): one-shot grant + resume turn. 0.12.65: idempotent:
+        a card already decided (or decided again since *seen*) comes back unchanged with already_decided: true
+        and no new grant or resume turn."""
         rules.expire()
-        return _approval_call(rules.approve, approval_id, assignments)
+        body = body or ApprovalApprove()
+        return _approval_call(rules.approve, approval_id, assignments, body.seen)
 
     @app.post("/v1/approvals/{approval_id}/approve-remote", dependencies=[Depends(auth)])
     async def approve_remote(approval_id: int, body: RemoteApprove | None = None) -> dict:
@@ -3563,18 +3576,18 @@ def create_app(
         decision only while the card is still pending and unexpired, in one transaction. 409 otherwise."""
         body = body or RemoteApprove()
         rules.expire()
-        return _approval_call(rules.approve, approval_id, assignments, body.channel)
+        return _approval_call(rules.approve, approval_id, assignments, None, body.channel)  # seen=None, remote
 
     @app.post("/v1/approvals/{approval_id}/deny", dependencies=[Depends(auth)])
     async def deny(approval_id: int, body: ApprovalDeny | None = None) -> dict:
         """Deny (0.12.47: with an optional note for the bot; the bot is woken to carry on without the action
         when its task is still open, unless follow_up is false). Recorded in policy_audit."""
         body = body or ApprovalDeny()
-        return _approval_call(rules.deny, approval_id, assignments, body.note, body.follow_up)
+        return _approval_call(rules.deny, approval_id, assignments, body.note, body.follow_up, body.seen)
 
     @app.post("/v1/gate-alerts/{alert_id}/dismiss", status_code=204, dependencies=[Depends(auth)])
     async def dismiss_alert(alert_id: int) -> None:
-        if not rules.dismiss_alert(alert_id):
+        if not rules.dismiss_alert(alert_id):  # 0.12.65: dismissing twice is fine (204 both times)
             raise HTTPException(status_code=404, detail="alert not found")
 
     # --- 0.11.0 watchers (master token; webhooks use their own per-watcher secret) ---

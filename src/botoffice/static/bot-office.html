@@ -3123,7 +3123,14 @@ function renderApproval(a, bot) {
       button.type = "button";
       button.onclick = async () => {
         yes.disabled = no.disabled = true;
-        try { await api("/v1/approvals/" + a.id + "/" + action, { method: "POST" }); state.msgSig = ""; await loadMessages(); }
+        // 0.12.65: seen = the decisions count this card showed; a second click after the card was decided
+        // (or re-opened by a resume turn that ended unused) is a no-op the server reports as already_decided
+        try {
+          const done = await api("/v1/approvals/" + a.id + "/" + action,
+            { method: "POST", body: JSON.stringify({seen: a.decisions || 0}) });
+          if (done && done.already_decided) setStatus("Approval #" + a.id + " was already decided; nothing more was done.");
+          state.msgSig = ""; await loadMessages();
+        }
         catch (e) { yes.disabled = no.disabled = false; setStatus(e.message, true); }
       };
     }
@@ -5462,10 +5469,11 @@ async function needsAction(item, action) {
       await api("/v1/assignments/" + item.assignment_id, {method: "PATCH", body: JSON.stringify({status: "done"})});
     } else if (action === "retry") {
       await api("/v1/jobs/" + item.job_id + "/retry", {method: "POST"});
-    } else if (action === "approve" || action === "rerun") {
-      await api("/v1/approvals/" + item.approval_id + "/approve", {method: "POST"});
-    } else if (action === "deny") {
-      await api("/v1/approvals/" + item.approval_id + "/deny", {method: "POST"});
+    } else if (action === "approve" || action === "rerun" || action === "deny") {
+      // 0.12.65: a double click is a no-op (already_decided), shown as a note, not an error
+      const done = await api("/v1/approvals/" + item.approval_id + "/" + (action === "deny" ? "deny" : "approve"),
+        {method: "POST", body: JSON.stringify({seen: item.decisions || 0})});
+      if (done && done.already_decided) setStatus("Approval #" + item.approval_id + " was already decided; nothing more was done.");
     } else if (action === "settings") {
       $("office-settings").click();
       return;

@@ -160,7 +160,9 @@ def answer(store, bot_id, key, body):
             if not row:
                 raise LookupError("question not found")
             if row["status"] != "open":
-                raise RuntimeError("question is already closed")
+                # 0.12.65: a second submit (double click, retried POST) is a no-op: the first answer stands
+                db.rollback()
+                return {**get(store, key), "already_decided": True}
             value = validate_answer(json.loads(row["payload"]), body)
             stamp = now().isoformat()
             db.execute("UPDATE questions SET status=?,answer=?,answered_at=? WHERE id=?",

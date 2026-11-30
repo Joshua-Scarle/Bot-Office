@@ -278,6 +278,10 @@ class RuleError(ValueError):
     pass
 
 
+class AlreadyDecided(RuleError):
+    """0.12.65: the card was decided (or re-decided) since the click was made: the click is a no-op."""
+
+
 @dataclass
 class Action:
     """What a hook event asks to do, normalised across CLIs."""
@@ -1710,7 +1714,20 @@ class Rules:
                 rows = db.execute("SELECT * FROM approvals ORDER BY id DESC LIMIT ?", (limit,))
             return [dict(row) for row in rows.fetchall()]
 
-    def deny(self, approval_id: int, assignments=None, note: str | None = None, follow_up: bool = True) -> dict:
+    def _already_decided(self, item: dict, seen: int | None) -> bool:
+        """0.12.65: the owner's click comes too late to act: the card is decided (approved and waiting for or
+        used by its resume turn, consumed, settled, denied), or it was decided again since the click was
+        shown (*seen*: the decisions count the card showed; a re-opened card after a resume turn that ended
+        unused counts one more, so the second click of a double click does not run it again)."""
+        if item["status"] not in ("pending", "expired") or item["resume_job_id"]:
+            return True
+        return seen is not None and int(item.get("decisions") or 0) != int(seen)
+
+    def _decided_result(self, approval_id: int, item: dict) -> dict:
+        return {**(self.get(approval_id) or item), "already_decided": True}
+
+    def deny(self, approval_id: int, assignments=None, note: str | None = None, follow_up: bool = True,
+             seen: int | None = None) -> dict:
         """Deny a pending (or timed-out) card. 0.12.47: recorded in policy_audit, and the bot is woken for a
         follow-up turn when the task is still open (the asking turn ended unfinished, or its assignment is
         open): it carries on without that action (refused there without a card) and reports plainly. The
@@ -1720,16 +1737,19 @@ class Rules:
         item = self.get(approval_id)
         if item is None:
             raise LookupError("approval not found")
-        if item["status"] not in ("pending", "expired"):
-            raise RuleError(f"approval is {item['status']}")
+        if self._already_decided(item, seen):
+            # 0.12.65: a second click (or a deny after the approve) changes nothing and says so
+            return self._decided_result(approval_id, item)
         stamp = now().isoformat()
+        decisions = int(item.get("decisions") or 0)
 
         def decide(db: sqlite3.Connection, failed: str | None = None) -> int:
             """The deny and its audit row, in the caller's transaction; 0 when the card was decided or moved
             to another turn since it was read (the owner's click then gets a 409 and the card reloads)."""
-            changed = db.execute("UPDATE approvals SET status='denied', decided_at=?, owner_note=? WHERE id=? "
-                                 "AND status IN ('pending','expired') AND job_id=?",
-                                 (stamp, note, approval_id, item["job_id"])).rowcount
+            changed = db.execute("UPDATE approvals SET status='denied', decided_at=?, owner_note=?, "
+                                 "decisions=decisions+1 WHERE id=? AND status IN ('pending','expired') AND "
+                                 "resume_job_id IS NULL AND job_id=? AND decisions=?",
+                                 (stamp, note, approval_id, item["job_id"], decisions)).rowcount
             if changed:
                 self.store.policy_audit_insert(
                     db, bot_id=item["bot_id"], job_id=item["job_id"], source="owner", tool="approval deny",
@@ -1743,6 +1763,8 @@ class Rules:
         if follow_up and self._follow_up_due(item, assignments):
             try:
                 woken = self._deny_follow_up(item, note, assignments, decide)
+            except AlreadyDecided:
+                return self._decided_result(approval_id, item)
             except RuleError:
                 raise
             except Exception as exc:  # noqa: BLE001 — the deny stands without the follow-up; said below
@@ -1758,6 +1780,8 @@ class Rules:
                     raise
             if not changed:
                 current = self.get(approval_id) or item
+                if current["job_id"] == item["job_id"] and self._already_decided(current, decisions):
+                    return self._decided_result(approval_id, item)
                 raise RuleError(f"approval is {current['status']}" if current["status"] not in ("pending", "expired")
                                 else "the card moved to a newer turn; reload and decide again")
         self.store.add_message(item["bot_id"], "system", (
@@ -1793,7 +1817,7 @@ class Rules:
 
         def bind(db: sqlite3.Connection, job_id: str) -> None:
             if not decide(db):
-                raise RuleError("approval was decided meanwhile")
+                raise AlreadyDecided("approval was decided meanwhile")
             db.execute("UPDATE approvals SET followup_job_id=? WHERE id=?", (job_id, item["id"]))
             db.execute("UPDATE messages SET hidden=1 WHERE job_id=? AND role='user'", (job_id,))
 
@@ -1918,12 +1942,19 @@ class Rules:
         except Exception as exc:  # noqa: BLE001 - fail closed
             return f"the card could not be checked ({type(exc).__name__})"
 
-    def approve(self, approval_id: int, assignments=None, remote: str | None = None) -> dict:
+    def approve(self, approval_id: int, assignments=None, seen: int | None = None,
+                remote: str | None = None) -> dict:
         """Approve once: a 24 h one-shot grant and a priority-1 resume turn that names the
         originating job (only that turn can consume the grant). An open assignment resumes as
-        a reply in that assignment. 0.12.62: *remote* names a remote channel (the Sheets bridge):
-        only a pending, unexpired card the server judges safe (remote_refusal) is approved, and the
-        status, expiry and action are re-checked atomically in the decision's transaction."""
+        a reply in that assignment. An expired card (Re-run) is approved the same way. 0.12.62: *remote*
+        names a remote channel (the Sheets bridge): only a pending, unexpired card the server judges safe
+        (remote_refusal) is approved, and the status, expiry and action are re-checked atomically in the
+        decision's transaction; a remote click on a decided card is refused (409), not a no-op.
+
+        0.12.65: idempotent. A card already decided, or decided again since the click was shown (*seen*,
+        the decisions count the card showed), is returned as it is with already_decided: true: no grant, no
+        resume turn. The check and the decision are one conditional UPDATE in the enqueue transaction, so of
+        two concurrent clicks exactly one resumes the bot."""
         item = self.get(approval_id)
         if item is None:
             raise LookupError("approval not found")
@@ -1933,8 +1964,9 @@ class Rules:
             refused = self.remote_refusal(item)
             if refused:
                 raise RuleError(f"not approvable from {remote}: {refused}")
-        if item["status"] not in ("pending", "expired") or item["resume_job_id"]:
-            raise RuleError(f"approval is {item['status']}")
+        if self._already_decided(item, seen):
+            return self._decided_result(approval_id, item)
+        decisions = int(item.get("decisions") or 0)
         text = resume_prompt(approval_id, item["summary"],
                              str(self.workspaces / str(item["job_id"])) if self.workspaces is not None else None)
         stamp = now()
@@ -1949,22 +1981,27 @@ class Rules:
             # decision itself commits here too, with the resume turn and the audit row (all or nothing)
             if remote is not None:
                 # 0.12.62: a remote approval binds only a card still pending, unexpired at this instant and
-                # holding the exact action that was checked (no TOCTOU between the check and the decision)
+                # holding the exact action that was checked (no TOCTOU between the check and the decision);
+                # 0.12.65: and not decided since it was read (decisions count unchanged)
                 changed = db.execute(
-                    "UPDATE approvals SET status='approved', decided_at=?, grant_expires_at=?, resume_job_id=? "
+                    "UPDATE approvals SET status='approved', decided_at=?, grant_expires_at=?, resume_job_id=?, "
+                    "decisions=decisions+1 "
                     "WHERE id=? AND status='pending' AND (expires_at IS NULL OR expires_at>?) AND "
                     "resume_job_id IS NULL AND job_id=? AND input_hash=? AND summary=? AND tool=? AND "
-                    "COALESCE(preset,'')=?",
+                    "COALESCE(preset,'')=? AND decisions=?",
                     (stamp.isoformat(), (stamp + timedelta(hours=GRANT_HOURS)).isoformat(), resume_job_id,
                      approval_id, now().isoformat(), item["job_id"], item["input_hash"], item["summary"],
-                     item["tool"], item.get("preset") or "")).rowcount
+                     item["tool"], item.get("preset") or "", decisions)).rowcount
                 if not changed:
                     raise RuleError("the card expired, was decided or changed meanwhile; not approved")
             elif not db.execute("UPDATE approvals SET status='approved', decided_at=?, grant_expires_at=?, "
-                                "resume_job_id=? WHERE id=? AND status IN ('pending','expired') AND "
-                                "resume_job_id IS NULL AND job_id=?",
+                                "resume_job_id=?, decisions=decisions+1 WHERE id=? AND status IN "
+                                "('pending','expired') AND resume_job_id IS NULL AND job_id=? AND decisions=?",
                                 (stamp.isoformat(), (stamp + timedelta(hours=GRANT_HOURS)).isoformat(),
-                                 resume_job_id, approval_id, item["job_id"])).rowcount:
+                                 resume_job_id, approval_id, item["job_id"], decisions)).rowcount:
+                row = db.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
+                if row is not None and row["job_id"] == item["job_id"] and self._already_decided(dict(row), decisions):
+                    raise AlreadyDecided("the card was decided meanwhile")
                 raise RuleError("the card was decided or moved meanwhile; reload and decide again")
             other = db.execute(self._IN_FLIGHT, (item["bot_id"], item["input_hash"], item.get("task_key") or "",
                                                  stamp.isoformat(), resume_job_id)).fetchone()
@@ -1983,16 +2020,20 @@ class Rules:
             # 0.11.10: the resume prompt is machinery, not the owner's words; the card shows "Approved"
             db.execute("UPDATE messages SET hidden=1 WHERE job_id=? AND role='user'", (resume_job_id,))
 
-        if item["assignment_id"] and assignments is not None:
-            current = assignments.get(item["assignment_id"])
-            if current is not None and current.status not in ("done", "dropped"):
-                job_id = assignments.reply(item["assignment_id"], text, hook=bind)
-        if job_id is None:
-            source = origin.source if origin is not None else "chat"
-            _, job = self.store.enqueue_message(bot, text, text, origin.reason if origin else None, source, None,
-                                                None, None, priority=1,
-                                                hook=lambda db, queued: bind(db, str(queued.id)))
-            job_id = str(job.id)
+        try:
+            if item["assignment_id"] and assignments is not None:
+                current = assignments.get(item["assignment_id"])
+                if current is not None and current.status not in ("done", "dropped"):
+                    job_id = assignments.reply(item["assignment_id"], text, hook=bind)
+            if job_id is None:
+                source = origin.source if origin is not None else "chat"
+                _, job = self.store.enqueue_message(bot, text, text, origin.reason if origin else None, source,
+                                                    None, None, None, priority=1,
+                                                    hook=lambda db, queued: bind(db, str(queued.id)))
+                job_id = str(job.id)
+        except AlreadyDecided:
+            # the other click won the race; its resume turn is the only one (this one rolled back)
+            return self._decided_result(approval_id, item)
         return self.get(approval_id) or item
 
     def alerts(self) -> list[dict]:
@@ -2004,9 +2045,14 @@ class Rules:
                 "AND created_at>=? ORDER BY id DESC LIMIT 20", (since,)).fetchall()]
 
     def dismiss_alert(self, log_id: int) -> bool:
+        """Dismiss a tripwire alert; False only when there is no such alert. 0.12.65: an alert already
+        dismissed (a double click) is True too, so the second click is not an error."""
         with closing(self.store._connect()) as db:
-            return db.execute("UPDATE gate_log SET dismissed_at=? WHERE id=? AND dismissed_at IS NULL",
-                              (now().isoformat(), log_id)).rowcount > 0
+            if db.execute("UPDATE gate_log SET dismissed_at=? WHERE id=? AND dismissed_at IS NULL",
+                          (now().isoformat(), log_id)).rowcount:
+                return True
+            return db.execute("SELECT 1 FROM gate_log WHERE id=? AND dismissed_at IS NOT NULL",
+                              (log_id,)).fetchone() is not None
 
 
 # --- GitHub credentials for bot runs (bin/bot-office-credential, the gh shim) ---
