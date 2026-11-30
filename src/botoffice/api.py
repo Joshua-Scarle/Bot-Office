@@ -28,7 +28,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from . import approval_classes, attachments, auto_merge, avatars, baseline, continuation, duet_bridge, git_guard, github_access, grok_bridge, health
-from . import bot_desktops, email_policy, failures, grouping, isolation, needs_you, notify, recall, safefs, team, vnc
+from . import bot_desktops, email_policy, failures, grouping, isolation, needs_you, notify, recall, safefs, team, vnc, yolo
 from . import policy as policy_mod
 from . import sections as sections_mod
 from . import slash as slash_mod
@@ -247,6 +247,7 @@ class AgentCompactRequest(BaseModel):
 
 
 class SettingsBody(BaseModel):
+    approval_mode: Literal["normal", "yolo"] | None = None
     auto_continue: AutoContinueBody | None = None
     compaction: CompactionBody | None = None
     approvals: ApprovalsBody | None = None
@@ -632,6 +633,7 @@ def create_app(
             raise RuntimeError(f"BOT_OFFICE_PRIVATE_DIR {settings.private_dir} is missing; "
                                "run deploy/install-isolation.sh --apply or unset it")
     store = store or JobStore(settings.db_path, initialize=False)
+    store.yolo_audit_path = settings.data_dir / "yolo-audit.jsonl"
     providers = providers or _default_providers(settings)
     scheduler = Scheduler(store, settings, providers)
     slash_catalog = slash_mod.SlashCatalog(providers, settings.data_dir)
@@ -1287,7 +1289,7 @@ def create_app(
             fields["description"] = (fields["description"] or "").strip()
         for key in ("name", "instructions", "default_provider", "model", "icon", "cli_access", "notify", "allow_sudo",
                     "scheduled_runs", "daily_budget", "digest", "bot_steer", "chat_only", "auto_start_tasks", "team_read", "team_private",
-                    "app_admin", "sudo_review"):
+                    "app_admin", "sudo_review", "approval_mode"):
             if key in fields and fields[key] is None:
                 del fields[key]
         if "daily_budget" in fields:
@@ -1825,7 +1827,9 @@ def create_app(
         """Settings for all bots (0.11.10). The two layers have their own routes (large texts)."""
         gates = {name: action_rules.gate_state(settings.control_dir, name) for name in action_rules.WIRED}
         auto = baseline.auto_continue(store)
-        return {"auto_continue": auto,
+        return {"approval_mode": store.get_meta("approval_mode") or "normal",
+                "yolo_audit_count": yolo.count(store),
+                "auto_continue": auto,
                 "auto_continue_max_limit": baseline.AUTO_CONTINUE_MAX,
                 # what a chat chain really gets (max, or consecutive if lower)
                 "auto_continue_chat_limit": continuation.chat_limit(auto),
@@ -1837,6 +1841,8 @@ def create_app(
 
     @app.put("/v1/settings", dependencies=[Depends(auth)])
     async def put_settings(body: SettingsBody) -> dict[str, object]:
+        if body.approval_mode is not None:
+            store.set_meta("approval_mode", body.approval_mode)
         if body.auto_continue is not None:
             given = body.auto_continue.model_dump(exclude_unset=True)
             # null means "not given", except for a cap, where it means unlimited

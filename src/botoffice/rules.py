@@ -49,7 +49,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from . import auto_merge, git_guard, github_access, nested_agents, policy, sudo_review, team
+from . import auto_merge, git_guard, github_access, nested_agents, policy, sudo_review, team, yolo
 from .domain import Job
 from .store import JobStore, now, task_root
 
@@ -1100,6 +1100,7 @@ class Rules:
                 action.data.get("default_source") == "remote":
             git_guard.learn_default(action.cwd, str(action.data.get("remote") or ""),
                                     str(action.data.get("default_branch") or "") or None)
+        reviewed_out = False  # a sudo step the auto-review did not clear: always the owner's card, YOLO or not
         if effect == "review":
             verdict, reason = self._sudo_review(job, action)
             if verdict == "allow" and self._sudo_log(job, action, "allowed", "auto-review", verdict, reason):
@@ -1121,11 +1122,17 @@ class Rules:
             if verdict == "stop":  # sec-fixes: the reviewer's own deterministic re-check (hard stop, injected text)
                 self._sudo_log(job, action, "card", "auto-review", verdict, reason)
                 effect, preset, why = "ask", "system", f"sudo ({reason}) waits for your approval"
+                reviewed_out = True
             else:  # no answer in time: the owner's card, as before 0.12.28
                 self._sudo_log(job, action, "review-failed", "auto-review", verdict, reason)
                 effect, preset, why = "ask", "system", "sudo (the auto-review could not answer) waits for your approval"
+                reviewed_out = True
         if effect == "auto-merge":
             effect, why = self._auto_merge(job, provider, action, preset)
+        if yolo.enabled(self.store, job.bot_id):
+            forbidden = yolo.hard_stop(action)
+            if forbidden:
+                return Decision("deny", "never", f"Blocked by Bot-Office: {forbidden}", preset)
         if effect == "allow":
             held = self._reserve_allow(job, provider, preset, action)
             if held is not None:
@@ -1136,6 +1143,16 @@ class Rules:
             reason = f"Blocked by Bot-Office: {why}. Do not retry this or work around it. {KEEP_GOING} {STOP_LINE}"
             self._log(job, provider, "deny", "never", preset, action, None)
             return Decision("deny", "never", reason, preset)
+        if effect == "ask" and not reviewed_out and yolo.enabled(self.store, job.bot_id):
+            forbidden = yolo.hard_stop(action)
+            if forbidden:
+                return Decision("deny", "never", f"Blocked by Bot-Office: {forbidden}", preset)
+            try:
+                yolo.audit(self.store, job, action, preset, why)
+            except OSError:
+                return Decision("deny", "never", "Blocked by Bot-Office: the YOLO audit could not be written.", preset)
+            self._log(job, provider, "allow", "ask", preset, action, None, note="YOLO")
+            return Decision("allow", "allow", "YOLO: " + why, preset)
         if not job.bot_id:
             # A16 (fix3): a job with no bot cannot pause and resume (no session to continue; running it
             # again would repeat its earlier steps): refused, and a Needs-you notice says so
@@ -1466,7 +1483,25 @@ class Rules:
             return [], "not a GitHub operation"
         command = git_guard.shlex_join(argv)
         guarded = git_guard.judge("Bash", command, None, cwd)
-        if guarded:
+        action = Action(tool="Bash", command=command, data={"command": command}, cwd=cwd)
+        effect, preset, why = self.evaluate(job, action)
+        forbidden = self._github_merge_refused(action)
+        if effect == "never" or forbidden:
+            return [], forbidden or why
+        yolo_on = yolo.enabled(self.store, job.bot_id)
+        if yolo_on and yolo.hard_stop(action):
+            return [], yolo.hard_stop(action)
+        if yolo_on and job.bot_id and self._owner_denied(job, action) is not None:
+            return [], "the owner denied this exact command"
+        if yolo_on and (guarded or effect == "ask"):
+            if effect in ("ask", "auto-merge"):
+                try:
+                    yolo.audit(self.store, job, action, preset, why)
+                except OSError:
+                    return [], "the YOLO audit could not be written"
+            else:
+                return [], "the guarded GitHub operation could not be classified as ask"
+        elif guarded:
             if op == "push" and not self._push_allowed(job, repos):
                 return [], f"{guarded}: waits for the owner's approval"
             if op != "push" and not self._approved_command(job, argv):

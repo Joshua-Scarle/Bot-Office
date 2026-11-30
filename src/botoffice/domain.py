@@ -178,6 +178,7 @@ class Bot(BaseModel):
     model: str | None = None
     effort: str | None = None
     cli_access: CliAccess = "full"
+    approval_mode: Literal["normal", "yolo"] = "normal"
     reason: str | None = None
     created_at: datetime
     updated_at: datetime
@@ -298,6 +299,7 @@ class BotUpdate(_BotFields):
     team_read: Literal["section", "all", "none"] | None = None
     team_private: bool | None = None
     app_admin: bool | None = None  # master token only (this model is never used by an agent route)
+    approval_mode: Literal["normal", "yolo"] | None = None  # owner only
     sudo_review: bool | None = None  # master token only
 
 
