@@ -1,5 +1,5 @@
 """0.12.51: the owner's chat bubbles take the addressed bot's character color; white, near-white, colorless and
-no-bot views get a neutral grey; since 0.12.58 the text is always white and a light colour is darkened until white reaches AA (node runs the real
+no-bot views get a neutral grey; since 0.12.59 the text is always white and a light colour is darkened until white reaches AA (node runs the real
 page code)."""
 
 import re
@@ -23,7 +23,7 @@ def _code() -> str:
 
 
 def test_owner_bubble_colors_contrast_and_greys():
-    # 0.12.58: the ink is always white; a bot colour too light for white is darkened (same hue) until it reaches AA
+    # 0.12.59: the ink is always white; a bot colour too light for white is darkened (same hue) until it reaches AA
     _node('''
 const assert = require("assert");
 const state = {};

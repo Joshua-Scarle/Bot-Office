@@ -12,7 +12,7 @@
   --bg: #0f1115; --side: #14171c; --panel: #1a1e25; --raised: #222731;
   --line: #2a303b; --text: #e4e7ec; --muted: #8b94a3; --accent: #8ab4f8;
   --accent-ink: #0f1115; --danger: #f28b82; --ok: #81c995; --warn: #fdd663;
-  /* 0.12.58: chat bubbles (Joshua's reference): white text on both sides; bot replies on dark grey */
+  /* 0.12.59: chat bubbles (Joshua's reference): white text on both sides; bot replies on dark grey */
   --bubble-ink: #ffffff; --bubble-bot: #2a2a2a; --bubble-muted: #b4b9c2;
 }
 * { box-sizing: border-box; }
@@ -176,14 +176,14 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .msg .body { white-space: pre-wrap; overflow-wrap: anywhere; padding: 10px 14px; border-radius: 14px; }
 .msg.user { align-self: flex-end; align-items: flex-end; }
 .msg.user .body { background: var(--owner-bubble, #4b5563); color: var(--owner-ink, #fff); border-bottom-right-radius: 4px; }
-/* 0.12.51: inside an owner bubble everything follows the bubble's ink (white since 0.12.58: the bubble colour is
+/* 0.12.51: inside an owner bubble everything follows the bubble's ink (white since 0.12.59: the bubble colour is
    darkened until white text reaches 4.5:1) */
 .msg.user .body .md-link, .msg.user .body a { color: inherit; }
 .msg.user .body blockquote { color: inherit; border-left-color: currentColor; }
 .msg.user .body code, .msg.user .body th { background: rgba(0,0,0,.25); }
 .msg.user .body th, .msg.user .body td, .msg.user .body hr { border-color: currentColor; }
 .msg.assistant { align-self: flex-start; }
-/* 0.12.58: a bot's reply is white text on dark grey; links are white and underlined, quotes a lighter grey */
+/* 0.12.59: a bot's reply is white text on dark grey; links are white and underlined, quotes a lighter grey */
 .msg.assistant .body, .agent-bubble { background: var(--bubble-bot); color: var(--bubble-ink); }
 .msg.assistant .body { border: 1px solid var(--line); border-bottom-left-radius: 4px; }
 .msg.assistant .body .md-link, .msg.assistant .body a, .agent-bubble .md-link, .agent-bubble a { color: inherit; }
@@ -1990,7 +1990,7 @@ function botByName(name) {
 }
 /* 0.12.51: the owner's bubbles take the colour of the bot they are written to (its character colour). A white or
    near-white bot, a bot without a character colour (emoji or uploaded picture) and a view with no one bot addressed
-   get a neutral grey. 0.12.58 (Joshua: "text messages, both back and forth, should be white"): the text is always
+   get a neutral grey. 0.12.59 (Joshua: "text messages, both back and forth, should be white"): the text is always
    white; a colour too light for white text is darkened (same hue, each channel scaled down) until white reaches
    WCAG AA, 4.5:1. */
 const OWNER_BUBBLE_GREY = "#4b5563";

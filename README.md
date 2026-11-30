@@ -143,6 +143,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 0.12.59
+
+**White chat text on both sides.** Bot replies are white text (`#ffffff`) on dark grey `#2a2a2a` (14.4:1; before: `#e4e7ec` on `#1a1e25`), and so are the messages between bots in the "messages with" overlay. Your own bubbles keep the bot's colour (0.12.51) and now always have white text. Colours too light for white text are darkened just enough to reach WCAG AA (4.5:1). The hue stays the same; each RGB channel is scaled down equally. For example, green `#22c55e` becomes `#178841` and yellow `#facc15` becomes `#8c720c`. White and near-white bots, and views where no single bot is addressed, still use grey `#4b5563` (7.6:1). Before this, most bot colours had black text. Links inside bubbles are white and underlined. Quotes in bot replies are `#b4b9c2` (7.3:1). Code blocks only add a darker layer, so they keep at least 4.5:1. The grey sender and status lines (`--muted` on the page, 6.2:1) are unchanged. `tests/test_bubble_white.py` and `tests/test_owner_bubble.py` check these ratios.
+
 ## What changed in 0.12.58
 
 **No daily cap on the tasks a bot creates.** A bot was refused its 6th task of the day with "429 the assignments a bot creates may budget at most 100 turns per day". The two per-day caps on what one bot creates (`BOT_OFFICE_BOT_ASSIGNMENTS_PER_DAY`, 10 tasks, and `BOT_OFFICE_BOT_TURNS_PER_DAY`, 100 budgeted turns) are gone, and the env vars no longer do anything. Every other guard stays: a bot-made task's budget is at most 20 turns / 120 minutes (the owner can set more), at most 3 open children per parent and 2 levels of nesting, `BOT_OFFICE_TASK_WRITES_PER_HOUR` (200), the approval gates, the stall sweep and the wake-up limits (5 pending, 24 fired per day). SELF.md no longer mentions "new assignments per day".
