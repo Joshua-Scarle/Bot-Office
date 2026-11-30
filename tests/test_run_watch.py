@@ -159,7 +159,8 @@ def test_slow_regex_is_killed_not_run_in_process(settings, tmp_path, monkeypatch
         started = time.monotonic()
         assert run_watch.poll(a) == 1
         assert time.monotonic() - started < 10
-        assert 'took over 1 s' in jobs_of(a.store, task['id'])[0].prompt
+        # the >1 s check gives 0.12.63 self-start time to queue the task's own first turn; look at all of them
+        assert any('took over 1 s' in job.prompt for job in jobs_of(a.store, task['id']))
         assert not run_watch.listing(a, bot['id'])
 
 
