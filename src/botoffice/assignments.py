@@ -638,6 +638,8 @@ class Assignments:
         db.execute(f"UPDATE jobs SET status='cancelled', finished_at=?, error='assignment stopped' "
                    f"WHERE assignment_id IN ({marks}) AND status='queued'", (stamp, *ids))
         db.execute(f"UPDATE wakeups SET status='cancelled' WHERE assignment_id IN ({marks}) AND status='pending'", ids)
+        from . import run_watch
+        run_watch.cancel_pending(db, assignment_ids=ids)  # 0.12.61: the owner's Stop outranks background watches
         running = [r["id"] for r in db.execute(
             f"SELECT id FROM jobs WHERE assignment_id IN ({marks}) AND status='running'", ids)]
         for key in ids:
@@ -664,6 +666,8 @@ class Assignments:
                 for row in db.execute("SELECT * FROM assignments WHERE bot_id=? AND status NOT IN "
                                       "('open','done','dropped')", (str(bot_id),)).fetchall():
                     running += self._stop_tree(db, row, "stopped by the user", actor="user")
+                from . import run_watch
+                run_watch.cancel_pending(db, bot_id=bot_id)
                 db.commit()
             except BaseException:
                 db.rollback()
@@ -1539,7 +1543,7 @@ class Assignments:
         return fired
 
     def _fire(self, db: sqlite3.Connection, wakeup: sqlite3.Row, *, change: tuple[str, str, str] | None = None,
-              reply: tuple[str, str] | None = None, custom: tuple[str, str] | None = None, watch: bool = False) -> int:
+              reply: tuple[str, str] | None = None, custom: tuple[str, str] | None = None) -> int:
         """Mark *wakeup* fired and queue its turn, or cancel it (daily cap, bot gone, assignment closed or
         out of budget, or ``continuation.decide`` stops it: chat-only bot, auto-continue off, task
         waiting on the owner or blocked) with a chat line. Runs inside the caller's transaction. A *reply*
@@ -1565,14 +1569,14 @@ class Assignments:
             if row is None or row["status"] in CLOSED_STATUSES:
                 return cancel("its assignment is closed")
             # never a task the owner stopped (paused and blocked ones: continuation.decide below)
-            if not watch and self._owner_stopped(db, row):
+            if self._owner_stopped(db, row):
                 return cancel("its task was stopped by you; Start it to resume")
         # a wake-up is an automatic turn: the one continuation rule decides (chat-only, off, paused task)
         decision = continuation.decide(continuation.read(db), continuation.Turn(
             path="task" if row else "chat", kind="wakeup", state=row["status"] if row else "continue",
             chat_only=bool(bot["chat_only"]),
             automatic=self._automatic_since_owner(db, wakeup["bot_id"]) if reply else 0))
-        if not decision.go and not watch:
+        if not decision.go:
             if decision.code == "chat_only":
                 return cancel(f"{bot['name']} is chat-only, so it does not wake itself")
             return cancel(decision.why)

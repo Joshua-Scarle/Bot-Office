@@ -118,6 +118,7 @@ class Scheduler:
         self._last_tick = 0.0
         self._last_watchdog = 0.0
         self._last_run_watch = 0.0
+        self._run_watch_thread: threading.Thread | None = None
         self._last_sweep = 0.0  # 0.12.39 stall sweep and the daily rules sync (every SWEEP_SECONDS)
         self._pause_seen = False
         self._pause_seen_at = 0.0
@@ -147,6 +148,9 @@ class Scheduler:
         self.memory.ensure_shared()
         with contextlib.suppress(Exception):
             self.assignments.settle_pending()  # turns that finished just before a crash
+        with contextlib.suppress(Exception):
+            from . import run_watch
+            run_watch.after_restart(self.assignments)  # the restart stopped the watched processes
         self._stopping = False
         self._loop_task = asyncio.create_task(self._run_loop(), name="botoffice-scheduler")
 
@@ -232,8 +236,7 @@ class Scheduler:
             self.assignments.fire_due()
             if time.monotonic() - self._last_run_watch >= 60:
                 self._last_run_watch = time.monotonic()
-                from . import run_watch
-                run_watch.poll(self.assignments)
+                self._start_run_watch_poll()
             self.watchers.tick(lambda fn: threading.Thread(target=fn, name="botoffice-poll", daemon=True).start())
             if time.monotonic() - self._last_sweep >= SWEEP_SECONDS:
                 self._last_sweep = time.monotonic()
@@ -241,6 +244,24 @@ class Scheduler:
         if time.monotonic() - self._last_watchdog >= WATCHDOG_SECONDS:
             self._last_watchdog = time.monotonic()
             self.watchdog()
+
+    def _start_run_watch_poll(self) -> threading.Thread | None:
+        """Background-work watches are checked in their own thread (file reads, a bot's regex in a
+        child process), never on the tick; a poll still running is not started twice."""
+        running = self._run_watch_thread
+        if running is not None and running.is_alive():
+            return None
+
+        def run() -> None:
+            from . import run_watch
+            try:
+                run_watch.poll(self.assignments)
+            except Exception:
+                log.exception("background watch poll failed")
+
+        self._run_watch_thread = threading.Thread(target=run, name="botoffice-run-watch", daemon=True)
+        self._run_watch_thread.start()
+        return self._run_watch_thread
 
     def sweep(self) -> None:
         """0.12.39, every SWEEP_SECONDS while not paused: the stall sweep (stall_sweep.py) and, once a day,
@@ -1061,7 +1082,7 @@ class Scheduler:
             usage=result.usage if result else None,
             outcome=outcome, verified=verified, evidence=evidence,
         )
-        if job.bot_id:
+        if job.bot_id and status != JobStatus.CANCELLED:  # a turn the owner stopped leaves nothing to resume
             from . import run_watch
             with contextlib.suppress(Exception):
                 run_watch.auto_watch(self.assignments, job, f"BOT-OFFICE-STATUS: {stated[0]} — {stated[1]}" if stated[0] else (outcome or str(status)))

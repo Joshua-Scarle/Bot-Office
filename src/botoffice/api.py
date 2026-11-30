@@ -762,6 +762,13 @@ def create_app(
         except AssignmentError as exc:
             raise HTTPException(status_code=exc.status, detail=exc.detail) from exc
 
+    def _cancel_job_watches(job_id) -> None:
+        """The owner stopped this turn: the background watches it registered never wake the bot."""
+        from . import run_watch
+        with closing(assignments._tx()) as db:
+            run_watch.cancel_pending(db, job_id=str(job_id))
+            db.commit()
+
     def _cancel_jobs(job_ids: list[str]) -> None:
         for job_id in job_ids:
             job = store.get(job_id)
@@ -1042,6 +1049,7 @@ def create_app(
         before = store.get(job_id)
         if not before:
             raise HTTPException(status_code=404, detail="job not found")
+        _cancel_job_watches(job_id)
         if before.status == JobStatus.RUNNING:
             scheduler.cancel(before, "cancelled by you")
             job = store.get(job_id)
