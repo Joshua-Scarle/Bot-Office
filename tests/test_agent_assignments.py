@@ -206,7 +206,7 @@ def test_task_cli_against_task_api(settings):
     def run(*args):
         return subprocess.run([sys.executable, '-I', str(helper), *args], env=env, capture_output=True, text=True, timeout=10)
     try:
-        assert run('add', 'First').returncode == 0
+        assert run('add', 'First', '--no-start').returncode == 0  # 0.12.63: an own add starts by default
         tasks = client.get('/v1/agent/tasks', headers=token).json()
         task = tasks[0]
         ref = task['id'][:8]
@@ -216,9 +216,9 @@ def test_task_cli_against_task_api(settings):
         assert conflict.returncode == 3 and 'Revised' in conflict.stderr and 'edited' in conflict.stderr
         other = Assignments(store).create(bea.id, {'title': 'Other'})
         assert run('edit', str(other.id)[:8], '--version', '1', '--title', 'No').returncode == 4
-        # out of the task's own turn a bot does not start it: the owner does (409, said on stderr)
-        refused = run('start', ref)
-        assert refused.returncode != 0 and "task's own turn" in refused.stderr
+        # 0.12.63: a bot starts a not-started task on its own list itself
+        started = run('start', ref)
+        assert started.returncode == 0, started.stderr
         assert run('drop', ref, '--note', 'obsolete').returncode == 0
         changes = run('changes', '--since', '0')
         assert changes.returncode == 0 and 'Last event:' in changes.stdout

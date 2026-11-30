@@ -61,7 +61,7 @@ assert.strictEqual(cls.has("open"), true);
 
 
 def test_needs_you_count_badge_hides_at_zero():
-    block = _slice('$("needs-you").hidden = !items.length;', "const stored = sessionStorage")
+    block = _slice('$("needs-you").hidden = !items.length', "const stored = sessionStorage")
     assert '$("needs-count").hidden = !items.length' in block and "String(items.length)" in block
 
 
