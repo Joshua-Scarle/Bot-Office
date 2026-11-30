@@ -691,7 +691,7 @@ def test_bot_task_cli_priority(rig):
     client, store, (ada, *_), tokens = rig
     with _CliServer(client, tokens["Ada"]) as cli:
         run = cli.run
-        assert run("add", "Hot", "--priority", "urgent").returncode == 0
+        assert run("add", "Hot", "--priority", "urgent", "--no-start").returncode == 0  # 0.12.63: an own add starts by default
         task = client.get("/v1/agent/tasks", headers=tokens["Ada"]).json()[0]
         assert task["priority"] == "urgent"
         assert run("edit", task["id"][:8], "--version", "1", "--priority", "low").returncode == 0
