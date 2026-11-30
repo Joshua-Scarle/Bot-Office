@@ -385,7 +385,7 @@ def test_task_write_limit_on_both_apis_owner_exempt(rig, monkeypatch):
     assert client.patch(f"/v1/agent/tasks/{item.id}", headers=tokens["Ada"],
                         json={"version": 1, "title": "x"}).status_code == 429
     assert client.post(f"/v1/agent/tasks/{item.id}/note", headers=tokens["Ada"], json={"text": "n"}).status_code == 429
-    # another bot has its own allowance and the owner none
+    # another bot has its own hourly write allowance and the owner none
     assert client.post("/v1/agent/tasks", headers=tokens["Bea"], json={"title": "b"}).status_code == 201
     for index in range(5):
         assert client.post("/v1/bots/Ada/tasks", headers=H, json={"title": f"o{index}"}).status_code == 201
@@ -435,13 +435,13 @@ def test_parent_closed_during_the_create_is_refused_and_nothing_is_inserted(rig,
     client, store, (ada, *_), _ = rig
     book = Assignments(store)
     parent = book.agent_create(ada.id, {"title": "parent"})
-    original = Assignments._check_allowance
+    original = Assignments._check_writes
 
-    def close_parent(db, created_by, budget_turns):
-        original(db, created_by, budget_turns)
+    def close_parent(db, actor):
+        original(db, actor)
         db.execute("UPDATE assignments SET status='done' WHERE id=?", (str(parent.id),))
 
-    monkeypatch.setattr(Assignments, "_check_allowance", staticmethod(close_parent))
+    monkeypatch.setattr(Assignments, "_check_writes", staticmethod(close_parent))
     with pytest.raises(AssignmentError) as caught:
         book.agent_create(ada.id, {"title": "child"}, parent_id=parent.id)
     assert caught.value.status == 409

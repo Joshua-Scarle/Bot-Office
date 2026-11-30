@@ -267,26 +267,30 @@ def test_needs_you_panel_is_bounded_and_collapses_on_narrow_screens():
     assert 'id="needs-toggle"' in page and 'aria-expanded' in page
 
 
-# --- security 1: a bot's daily allowance for the work it creates ---
+# --- security 1 (0.12.58): no per-day cap on the work a bot creates; the other guards stay ---
 
-def test_bot_created_work_has_a_daily_allowance(settings, monkeypatch):
-    monkeypatch.setenv("BOT_OFFICE_BOT_ASSIGNMENTS_PER_DAY", "3")
+def test_bot_can_create_more_than_ten_tasks_and_100_turns_in_a_day(settings, monkeypatch):
+    # the old settings are dead: even set low they refuse nothing
+    monkeypatch.setenv("BOT_OFFICE_BOT_ASSIGNMENTS_PER_DAY", "1")
+    monkeypatch.setenv("BOT_OFFICE_BOT_TURNS_PER_DAY", "1")
     settings.ensure_dirs()
     store = JobStore(settings.data_dir / "agentdesk.sqlite3")
     book = Assignments(store)
-    ada = store.create_bot("Ada", "", "codex", None)
-    made = [book.agent_create(ada.id, {"title": f"r{i}", "start": False}) for i in range(3)]
-    for item in made:  # closing (or replacing) them gives nothing back
-        book.update(item.id, {"status": "dropped"})
-    with pytest.raises(AssignmentError) as refused:
-        book.agent_create(ada.id, {"title": "one more", "start": False})
-    assert refused.value.status == 429
-    monkeypatch.setenv("BOT_OFFICE_BOT_ASSIGNMENTS_PER_DAY", "10")
-    monkeypatch.setenv("BOT_OFFICE_BOT_TURNS_PER_DAY", "90")
-    book.agent_create(ada.id, {"title": "fits", "start": False})  # 80 of 90 turns; a fifth 20 would be 100
-    with pytest.raises(AssignmentError) as refused:
-        book.agent_create(ada.id, {"title": "too many turns", "start": False, "budget_turns": 20})
-    assert refused.value.status == 429
+    ada, bea = (store.create_bot(name, "", "codex", None) for name in ("Ada", "Bea"))
+    roots = [book.agent_create(ada.id, {"title": f"r{i}", "start": False}) for i in range(8)]
+    roots += [book.agent_create(ada.id, {"title": f"b{i}", "start": False}, for_bot=bea.id) for i in range(4)]
+    children = [book.agent_create(ada.id, {"title": f"c{i}", "start": False}, parent_id=roots[i // 3].id)
+                for i in range(6)]  # 3 per parent, under two parents
+    made = roots + children
+    assert len(made) == 18 and sum(item.budget_turns for item in made) == 360  # > 10 tasks, > 100 turns
+    assert all(item.budget_turns == 20 and item.budget_minutes == 120 for item in made)  # per-task budget kept
+    with pytest.raises(AssignmentError) as refused:  # MAX_CHILDREN still applies
+        book.agent_create(ada.id, {"title": "4th child", "start": False}, parent_id=roots[0].id)
+    assert refused.value.status == 429 and "child" in str(refused.value)
+    grandchild = book.agent_create(ada.id, {"title": "g", "start": False}, parent_id=children[0].id)
+    with pytest.raises(AssignmentError) as deeper:  # MAX_DEPTH (2 levels below the root) still applies
+        book.agent_create(ada.id, {"title": "too deep", "start": False}, parent_id=grandchild.id)
+    assert deeper.value.status == 409
 
 
 # --- security 4: cross-bot text is delimited as untrusted data ---
