@@ -426,3 +426,17 @@ def test_task_list_gui_contract(settings, monkeypatch):
     assert all(label in page for label in ('Not started', 'In progress', 'Completed', 'id="board-panel"'))
     assert page.count('/v1/tasks?counts=1') == 1
     assert 'Promise.all([api("/v1/needs-you"), loadTaskCounts()' in page  # 0.12.64 also loads settings (YOLO banner)
+
+
+def test_version_badge_element_and_fill(settings):
+    import re
+    from botoffice import __version__
+    app = create_app(settings, {"codex": FakeAdapter()})
+    with TestClient(app) as client:
+        page = client.get("/").text
+        assert re.search(r'<div id="version-badge" class="version-badge" hidden></div>', page)
+        assert ".version-badge" in page and "pointer-events: none" in page
+        assert 'fetch("/healthz"' in page and '"v" + body.version' in page
+        assert "style=" not in re.search(r'<div id="version-badge"[^>]*>', page).group(0)
+        # the badge text comes from the same field /healthz serves
+        assert client.get("/healthz").json()["version"] == __version__

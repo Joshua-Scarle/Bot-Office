@@ -284,7 +284,7 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .empty { margin: auto; text-align: center; color: var(--muted); max-width: 420px; padding: 40px 20px; }
 .empty .avatar { margin: 0 auto 12px; width: 56px; height: 56px; font-size: 30px; border-radius: 16px; }
 
-.composer { padding: 12px 20px 16px; border-top: 1px solid var(--line); }
+.composer { padding: 12px 20px 20px; border-top: 1px solid var(--line); }
 .attachment-list { display: flex; flex-wrap: wrap; gap: 8px; }
 .attachment-item { position: relative; font-size: 12px; }
 .file-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 260px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); color: inherit; font: inherit; font-size: 12px; text-align: left; }
@@ -399,6 +399,10 @@ dialog textarea { min-height: 90px; resize: vertical; }
 .actions { display: flex; justify-content: flex-end; gap: 8px; }
 
 #board-columns { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1em; }
+/* 0.12.68: version badge, bottom-right; #8b94a3 on #0f1115 is about 6:1 (AA); never intercepts clicks */
+.version-badge { position: fixed; right: 8px; bottom: 3px; z-index: 5; font-size: 11px; line-height: 1.2; color: var(--muted); background: transparent; pointer-events: none; user-select: none; }
+.version-badge[hidden] { display: none; }
+@media (max-width: 720px) { .version-badge { display: none; } }
 @media (max-width: 1100px) {
   .chat-head { gap: 6px 8px; padding: 10px 14px; }
   .chat-head > button { padding: 6px 9px; }
@@ -495,6 +499,8 @@ dialog textarea { min-height: 90px; resize: vertical; }
     <p id="lock-error" class="error" role="alert"></p>
   </form>
 </section>
+
+<div id="version-badge" class="version-badge" hidden></div>
 
 <div id="app" class="app" hidden>
   <aside class="sidebar" aria-label="Bots">
@@ -5673,6 +5679,17 @@ async function signOut() {
   location.assign("/auth/login");
 }
 
+(async function showVersion() {
+  // 0.12.68: the running version for the bottom-right badge, from /healthz (no auth, nothing beyond what it already returns)
+  try {
+    const response = await fetch("/healthz", { cache: "no-store", credentials: "omit" });
+    const body = await response.json();
+    if (body && typeof body.version === "string" && /^[0-9A-Za-z.+-]{1,32}$/.test(body.version)) {
+      const badge = $("version-badge");
+      badge.textContent = "v" + body.version; badge.title = "Bot-Office " + body.version; badge.hidden = false;
+    }
+  } catch (_) { /* no badge when the version cannot be read */ }
+})();
 (async function boot() {
   // 0.12.23: through Cloudflare Access as the owner there is no token to ask for
   try {

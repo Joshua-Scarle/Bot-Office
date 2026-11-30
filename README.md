@@ -143,6 +143,12 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 0.12.68
+
+**A version indicator in the bottom-right corner of the UI.**
+
+- A small, low-contrast `v0.12.68` badge sits fixed at the bottom right. It reads the version from `/healthz` (the same unauthenticated, non-sensitive body as before; no new endpoint), shows the full version as its tooltip, ignores clicks so it never covers a control, and is hidden on narrow (mobile) widths. The composer got a few extra pixels of bottom padding to clear it.
+
 ## What changed in 0.12.67
 
 **GitHub repository deletion, archival and transfer are blocked without an approval card.**
