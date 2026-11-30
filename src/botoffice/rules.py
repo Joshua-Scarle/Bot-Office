@@ -1091,6 +1091,7 @@ class Rules:
                 action.data.get("default_source") == "remote":
             git_guard.learn_default(action.cwd, str(action.data.get("remote") or ""),
                                     str(action.data.get("default_branch") or "") or None)
+        reviewed_out = False  # a sudo step the auto-review did not clear: always the owner's card, YOLO or not
         if effect == "review":
             verdict, reason = self._sudo_review(job, action)
             if verdict == "allow" and self._sudo_log(job, action, "allowed", "auto-review", verdict, reason):
@@ -1112,9 +1113,11 @@ class Rules:
             if verdict == "stop":  # sec-fixes: the reviewer's own deterministic re-check (hard stop, injected text)
                 self._sudo_log(job, action, "card", "auto-review", verdict, reason)
                 effect, preset, why = "ask", "system", f"sudo ({reason}) waits for your approval"
+                reviewed_out = True
             else:  # no answer in time: the owner's card, as before 0.12.28
                 self._sudo_log(job, action, "review-failed", "auto-review", verdict, reason)
                 effect, preset, why = "ask", "system", "sudo (the auto-review could not answer) waits for your approval"
+                reviewed_out = True
         if effect == "auto-merge":
             effect, why = self._auto_merge(job, provider, action, preset)
         if yolo.enabled(self.store, job.bot_id):
@@ -1131,7 +1134,7 @@ class Rules:
             reason = f"Blocked by Bot-Office: {why}. Do not retry this or work around it. {KEEP_GOING} {STOP_LINE}"
             self._log(job, provider, "deny", "never", preset, action, None)
             return Decision("deny", "never", reason, preset)
-        if effect == "ask" and yolo.enabled(self.store, job.bot_id):
+        if effect == "ask" and not reviewed_out and yolo.enabled(self.store, job.bot_id):
             forbidden = yolo.hard_stop(action)
             if forbidden:
                 return Decision("deny", "never", f"Blocked by Bot-Office: {forbidden}", preset)

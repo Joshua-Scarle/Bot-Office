@@ -145,7 +145,7 @@ In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS u
 
 ## What changed in 0.12.64
 
-**YOLO approval mode.** The owner can turn off approval prompts for one bot or the whole office. Actions that would ask are recorded in `data/yolo-audit.jsonl`; never rules and protected secrets still block. Settings shows the audit count.
+**YOLO approval mode.** The owner can turn off approval prompts for one bot or the whole office. Actions that would ask are recorded in `data/yolo-audit.jsonl`; never rules and protected secrets still block. GitHub repository deletion and settings, secrets, branch protection, force-pushes to main/master/release, gh alias changes and gh commands that are not built in (an alias or extension) are refused; a sudo step the sudo auto-review stopped or could not answer still gets its card; jobs with no bot never use YOLO; option credentials (`--password x`, `sshpass -p`, `mysql -px`) are redacted in the audit. Settings shows the audit count.
 
 ## What changed in 0.12.59
 

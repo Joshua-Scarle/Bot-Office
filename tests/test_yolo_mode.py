@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 from guard_repo import clone_workspace
 
-from botoffice import git_guard
+from botoffice import git_guard, yolo
 from botoffice.api import create_app
 from botoffice.providers.fake import FakeAdapter
 from botoffice.rules import Rules
@@ -120,3 +120,100 @@ def test_gh_guard_uses_yolo_for_ask_but_not_never(tmp_path, monkeypatch):
     assert not rules.issue_ticket(job, ["gh", "secret", "set", "TOKEN", "-R", "o/r"], WORK)[0]
     rules.add_rule(bot_id=bot.id, effect="never", kind="shell", pattern="pr merge")
     assert not rules.issue_ticket(job, ["gh", "pr", "merge", "12", "-R", "o/r"], WORK)[0]
+
+
+# --- review fixes (0.12.64) -------------------------------------------------------------------------
+
+@pytest.mark.parametrize("verdict", ["stop", "error"])
+def test_sudo_the_review_did_not_clear_keeps_its_card_in_yolo(tmp_path, monkeypatch, verdict):
+    # High 1: a hard stop or injected text found by the sudo review ("stop"), or no answer, is the owner's card
+    store, bot, rules, job = setup(tmp_path)
+    store.update_bot(bot.id, approval_mode="yolo")
+    monkeypatch.setattr(rules, "evaluate", lambda job, action: ("review", "sudo-review", "sudo"))
+    monkeypatch.setattr(rules, "_sudo_log", lambda *args, **kw: True)
+    monkeypatch.setattr(rules, "_sudo_review", lambda job, action: (verdict, "prompt injection detected"))
+    decision = rules.decide(job, bash("sudo systemctl restart x"))
+    assert decision.decision != "allow" and decision.effect == "ask"
+    assert not (tmp_path / "yolo-audit.jsonl").exists()
+
+
+@pytest.mark.parametrize("command", [
+    "gh api repos/o/r/branches/main/protection -X DELETE",
+    "gh api repos/o/r/actions/secrets/X -X PUT",
+    "gh api /repos/o/r/environments/prod/secrets/X -X PUT",
+    'curl -X "DELETE" https://api.github.com/repos/o/r',
+    "curl -X DELETE https://api.github.com/repos/o/r/",
+    "curl -XDELETE -H 'Authorization: token x' https://api.github.com/repos/o/r",
+    "gh api --method=PATCH repos/o/r -f private=false",
+    "gh api repos/o/r -f visibility=public",
+    "gh alias set rr 'repo delete'",
+    "gh alias import aliases.yml",
+    "gh rr o/r",
+    "cd /tmp && gh rr o/r",
+    "bash -c 'gh rr o/r'",
+    "echo $(gh rr o/r)",
+    "GH_TOKEN=x sudo -u bob gh rr o/r",
+    "gh $CMD o/r",
+    "gh repo delete o/r --yes",
+    "gh -R o/r secret set TOKEN",
+])
+def test_repo_admin_forms_are_hard_stopped(tmp_path, command):
+    # High 2: path without leading slash, quoted method, trailing slash, repo PATCH, gh aliases
+    store, bot, rules, job = setup(tmp_path)
+    store.update_bot(bot.id, approval_mode="yolo")
+    decision = rules.decide(job, bash(command))
+    assert decision.decision == "deny" and decision.effect == "never", command
+
+
+@pytest.mark.parametrize("command", [
+    "gh api repos/o/r", "gh api repos/o/r/pulls -f title=x", "curl https://api.github.com/repos/o/r",
+    "gh pr list -R o/r", "gh co 12", "grep -rn gh src", "echo gh rr", "git commit -m 'the gh cli'",
+    "git push --force origin main-fix", "git push -f origin feature/main-ui", "git push origin main && rm -rf x",
+    "git push -f origin feature && git log main",
+])
+def test_ordinary_commands_are_not_hard_stopped(command):
+    from types import SimpleNamespace
+    assert yolo.hard_stop(SimpleNamespace(tool="Bash", command=command, data={})) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "git push --force origin main", "git push -f origin HEAD:main", "git push origin +master",
+    "git push --force-with-lease origin 'release/1.2'", "git -C repo push -fu origin refs/heads/main"])
+def test_force_push_to_protected_still_stopped(command):
+    from types import SimpleNamespace
+    assert yolo.hard_stop(SimpleNamespace(tool="Bash", command=command, data={})) == \
+        "force-push to a protected branch", command
+
+
+def test_force_push_to_main_fix_is_not_blocked_in_yolo(tmp_path):
+    # Low 4b: main-fix is not main
+    store, bot, rules, job = setup(tmp_path)
+    store.update_bot(bot.id, approval_mode="yolo")
+    assert rules.decide(job, bash("git push --force origin main-fix")).effect != "never"
+
+
+def test_audit_redacts_option_credentials(tmp_path):
+    # Medium 3
+    from types import SimpleNamespace
+    store, bot, rules, job = setup(tmp_path)
+    command = ("tool --password hunter2 --token=tok999 && sshpass -p s3cr3tpw ssh h && mysql -u root -pmysqlpw db"
+               " && curl -u me:curlpw -H 'Authorization: Bearer brr123' https://u:urlpw@h/x")
+    yolo.audit(store, job, SimpleNamespace(tool="Bash", command=command), "p", "r")
+    line = (tmp_path / "yolo-audit.jsonl").read_text()
+    for secret in ("hunter2", "tok999", "s3cr3tpw", "mysqlpw", "curlpw", "brr123", "urlpw"):
+        assert secret not in line, secret
+    assert "sshpass" in line and "mysql -u root" in line
+
+
+def test_office_wide_yolo_does_not_cover_jobs_with_no_bot(tmp_path, monkeypatch):
+    # Low 4a
+    store, bot, rules, job = setup(tmp_path)
+    store.set_meta("approval_mode", "yolo")
+    orphan = running(store, None)
+    decision = rules.decide(orphan, bash("npm publish"))
+    assert decision.decision == "deny" and not decision.reason.startswith("YOLO")
+    monkeypatch.setattr(git_guard, "git_targets", lambda argv, cwd: ("gh", ["github.com/o/r"]))
+    monkeypatch.setattr(rules, "_github_merge_refused", lambda action: None)
+    assert not rules.issue_ticket(orphan, ["gh", "pr", "merge", "12", "-R", "o/r"], WORK)[0]
+    assert not (tmp_path / "yolo-audit.jsonl").exists()
+    assert rules.decide(job, bash("npm publish")).decision == "allow"
