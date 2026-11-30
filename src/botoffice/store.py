@@ -1066,6 +1066,8 @@ class JobStore:
                        "WHERE direction='out'")
             self._import_bridge_json(db)
             _init_assignment_tables(db)
+            from . import run_watch
+            run_watch.init(db)
             db.execute("CREATE TABLE IF NOT EXISTS questions (id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, "
                        "job_id TEXT, assignment_id TEXT, message_id INTEGER NOT NULL, payload TEXT NOT NULL, "
                        "status TEXT NOT NULL, answer TEXT, blocking INTEGER NOT NULL, created_at TEXT NOT NULL, "
@@ -2435,6 +2437,7 @@ class JobStore:
             for assignment_id in dropped:
                 assignment_event(db, assignment_id, "status", "dropped: bot deleted", actor="user")
             db.execute("UPDATE wakeups SET status='cancelled' WHERE bot_id=? AND status='pending'", (key,))
+            db.execute("UPDATE run_watches SET status='cancelled' WHERE bot_id=? AND status='pending'", (key,))
             db.execute("DELETE FROM bots WHERE id=?", (key,))
             db.commit()
         return [self._job(row) for row in running]

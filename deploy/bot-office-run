@@ -201,6 +201,18 @@ def main(argv):
             return 1
         print(found)
         return 0
+    if argv[:1] == ["--scan-job"]:
+        if len(argv) != 2 or not JOB_ID.match(argv[1]):
+            return fail("--scan-job needs one job id", 2)
+        for pid in job_pids(argv[1], os.getuid()):
+            try:
+                with open(f"/proc/{pid}/stat") as f:
+                    fields = f.read().rsplit(")", 1)[1].split()
+                if fields[0] not in ("Z", "X"):
+                    print(pid, int(fields[19]))
+            except (OSError, ValueError, IndexError):
+                continue
+        return 0
     if argv[:1] == ["--stop-job"]:
         if len(argv) != 2 or not JOB_ID.match(argv[1]):
             return fail("--stop-job needs one job id", 2)

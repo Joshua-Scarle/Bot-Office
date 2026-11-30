@@ -638,6 +638,8 @@ class Assignments:
         db.execute(f"UPDATE jobs SET status='cancelled', finished_at=?, error='assignment stopped' "
                    f"WHERE assignment_id IN ({marks}) AND status='queued'", (stamp, *ids))
         db.execute(f"UPDATE wakeups SET status='cancelled' WHERE assignment_id IN ({marks}) AND status='pending'", ids)
+        from . import run_watch
+        run_watch.cancel_pending(db, assignment_ids=ids)  # 0.12.61: the owner's Stop outranks background watches
         running = [r["id"] for r in db.execute(
             f"SELECT id FROM jobs WHERE assignment_id IN ({marks}) AND status='running'", ids)]
         for key in ids:
@@ -664,6 +666,8 @@ class Assignments:
                 for row in db.execute("SELECT * FROM assignments WHERE bot_id=? AND status NOT IN "
                                       "('open','done','dropped')", (str(bot_id),)).fetchall():
                     running += self._stop_tree(db, row, "stopped by the user", actor="user")
+                from . import run_watch
+                run_watch.cancel_pending(db, bot_id=bot_id)
                 db.commit()
             except BaseException:
                 db.rollback()

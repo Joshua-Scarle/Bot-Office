@@ -420,6 +420,16 @@ class AgentWakeup(BaseModel):
     note: str = Field(default="", max_length=2000)
 
 
+class AgentRunWatch(BaseModel):
+    pid: int | None = Field(default=None, gt=0)
+    path: str | None = Field(default=None, max_length=4096)
+    pattern: str | None = Field(default=None, max_length=500)
+    log_path: str | None = Field(default=None, max_length=4096)
+    note: str = Field(min_length=1, max_length=2000)
+    max_wait: int = Field(default=10800, gt=0, le=86400)
+    assignment_id: str | None = Field(default=None, max_length=64)
+
+
 class AgentRoutine(BaseModel):
     name: str | None = Field(default=None, max_length=80)
     for_bot: str | None = Field(default=None, max_length=200)  # 0.12.26: app admin only
@@ -752,6 +762,13 @@ def create_app(
         except AssignmentError as exc:
             raise HTTPException(status_code=exc.status, detail=exc.detail) from exc
 
+    def _cancel_job_watches(job_id) -> None:
+        """The owner stopped this turn: the background watches it registered never wake the bot."""
+        from . import run_watch
+        with closing(assignments._tx()) as db:
+            run_watch.cancel_pending(db, job_id=str(job_id))
+            db.commit()
+
     def _cancel_jobs(job_ids: list[str]) -> None:
         for job_id in job_ids:
             job = store.get(job_id)
@@ -1032,6 +1049,7 @@ def create_app(
         before = store.get(job_id)
         if not before:
             raise HTTPException(status_code=404, detail="job not found")
+        _cancel_job_watches(job_id)
         if before.status == JobStatus.RUNNING:
             scheduler.cancel(before, "cancelled by you")
             job = store.get(job_id)
@@ -2415,6 +2433,30 @@ def create_app(
     async def agent_task_checkpoint(ref: str, body: AgentText, job: Job = Depends(agent_scope)) -> Task:  # noqa: B008
         item = assignments.save_checkpoint(_agent_task_id(job, ref), job.bot_id, job.id, body.text)
         return assignments.task(item.id)
+
+    @app.get("/v1/agent/watches")
+    async def agent_list_watches(job: Job = Depends(agent_scope)):
+        from . import run_watch
+        return run_watch.listing(assignments, job.bot_id)
+
+    @app.post("/v1/agent/watches", status_code=201)
+    async def agent_add_watch(body: AgentRunWatch, job: Job = Depends(agent_scope)):
+        from . import run_watch
+        linked = _agent_assignment_id(job, body.assignment_id) if body.assignment_id else job.assignment_id
+        workspace = settings.data_dir / "workspaces" / str(job.id)
+        for field in ("path", "log_path"):
+            value = getattr(body, field)
+            if value:
+                setattr(body, field, str((workspace / value).absolute()))
+        watch_id = _assignment_call(run_watch.add, assignments, job.bot_id, job.id, linked,
+                                    pid=body.pid, path=body.path, pattern=body.pattern,
+                                    log_path=body.log_path, note=body.note, max_wait=body.max_wait)
+        return {"id": watch_id}
+
+    @app.delete("/v1/agent/watches/{watch_id}", status_code=204)
+    async def agent_remove_watch(watch_id: str, job: Job = Depends(agent_scope)):
+        from . import run_watch
+        _assignment_call(run_watch.remove, assignments, job.bot_id, watch_id)
 
     @app.get("/v1/agent/wakeups")
     async def agent_list_wakeups(job: Job = Depends(agent_scope)) -> list[Wakeup]:  # noqa: B008

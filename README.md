@@ -143,6 +143,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 0.12.61
+
+Bots can register background work with `bot-task watch` and resume when a process exits, a file appears, a log pattern matches, or the watch times out. Bot-Office also watches leftover job processes automatically. Watches persist across restarts.
+
 ## What changed in 0.12.60
 
 **Cursor replies no longer show twice, and the test suite runs cleanly from a bot job.**
@@ -162,6 +166,7 @@ In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS u
 ## What changed in 0.12.57
 
 **Readable sign-in pages.** In dark mode the sign-in card stayed white (a later `.card { background: #fff }` rule beat the dark override) while the text switched to near-white `#f3f4f6`, so the title, labels and "Show password" were about 1.1:1. The pages also used a light grey (`#6b7280`) for hints, the "Other ways to sign in" link and helper text; in dark mode it was 3.0:1 against the card, and the blue link and red error text were below 3:1 too. All colours on those pages now come from CSS variables in `static/login.css` and meet WCAG AA (at least 4.5:1) in both light and dark themes: hint text is `#374151` on white (10.3:1) in light mode and `#d1d5db` on `#1f2937` (10.0:1) in dark mode. `tests/test_login_contrast.py` checks each text/background token pair, including disabled buttons (no more 60% opacity). The main app is unchanged (its muted grey is already 6.2:1).
+
 
 ## What changed in 0.12.56
 

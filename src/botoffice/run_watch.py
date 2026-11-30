@@ -1,0 +1,411 @@
+"""Persistent, model-free watches for work started during a bot turn.
+
+Review fixes (0.12.61):
+- poll runs off the scheduler tick (scheduler starts it in its own thread) and never runs a bot's
+  regex in this process: new log bytes (at most READ_CAP per poll, from a stored offset) are
+  matched in a short-lived child process with a time limit, so a slow regex or a huge file
+  cannot stall other bots. Manual watches are capped per bot (MAX_MANUAL).
+- a watch wakes the bot through the normal wake-up rules (owner stop, paused task, chat-only,
+  auto-continue off); the owner's Stop (task, bot, or cancelling the running turn) cancels the
+  pending watches it covers.
+- auto_watch adds one watch per turn covering all its leftover processes; it fires once, when all
+  have exited. An auto watch that reaches its deadline (a daemon, a dev server) expires with a
+  chat line instead of a turn. Watches that fire in the same poll for the same bot and task share
+  one turn.
+- a manual PID watch only accepts processes owned by the user bots run as.
+- after a restart, pending PID watches whose processes are gone (the restart stops them) end with
+  a chat line instead of waking every bot at once.
+"""
+from contextlib import closing
+from datetime import datetime, timedelta
+from pathlib import Path
+import json
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+
+from . import attachments
+from uuid import uuid4
+
+from . import isolation, procs
+from .assignments import AssignmentError, now
+
+MAX_AUTO = 10  # pending auto watches per bot (one per turn)
+MAX_MANUAL = 10  # pending manual watches per bot
+READ_CAP = 4 * 1024 * 1024  # bytes of new log text matched per poll; further behind skips to the tail
+LINE_CAP = 65536  # characters of one line given to the regex
+REGEX_SECONDS = 5.0
+
+# runs in a child process (python -I -S): a catastrophic regex is killed by the timeout
+_MATCHER = (
+    "import re,sys\n"
+    "p=re.compile(sys.argv[1]);n=int(sys.argv[2])\n"
+    "for l in sys.stdin.buffer.read().decode(errors='replace').splitlines():\n"
+    "    if p.search(l[:n]):\n"
+    "        print('match');break\n"
+)
+
+
+def init(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS run_watches (
+        id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, assignment_id TEXT, job_id TEXT,
+        pid INTEGER, pid_start INTEGER, path TEXT, pattern TEXT, log_path TEXT,
+        note TEXT NOT NULL, created_at TEXT NOT NULL, deadline TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending', auto INTEGER NOT NULL DEFAULT 0,
+        wakeup_id TEXT, pids TEXT, offset INTEGER NOT NULL DEFAULT 0)""")
+    have = {row[1] for row in db.execute("PRAGMA table_info(run_watches)")}
+    if "pids" not in have:
+        db.execute("ALTER TABLE run_watches ADD COLUMN pids TEXT")
+    if "offset" not in have:
+        db.execute("ALTER TABLE run_watches ADD COLUMN offset INTEGER NOT NULL DEFAULT 0")
+
+
+def _runner_uid():
+    """The uid bot processes run as: the isolation user, else this service's own."""
+    launcher = isolation.active()
+    if launcher is not None:
+        try:
+            return pwd.getpwnam(launcher.user).pw_uid
+        except (KeyError, AttributeError):
+            return None
+    return os.getuid()
+
+
+def _bots_process(pid):
+    uid = _runner_uid()
+    try:
+        return uid is not None and os.stat(f'/proc/{pid}').st_uid == uid
+    except OSError:
+        return False
+
+
+def add(assignments, bot_id, job_id=None, assignment_id=None, *, pid=None, path=None, pattern=None,
+        log_path=None, note='', max_wait=10800, auto=False, pid_start=None, pids=None):
+    if not (pid or path or pids):
+        raise AssignmentError(400, 'give a PID or a file condition')
+    if pid is not None and pid <= 0:
+        raise AssignmentError(400, 'PID must be positive')
+    if pattern and not path:
+        raise AssignmentError(400, 'a regex needs a file')
+    try:
+        if pattern:
+            re.compile(pattern)
+    except re.error as exc:
+        raise AssignmentError(400, f'invalid regex: {exc}') from exc
+    if not note.strip() or not 0 < max_wait <= 86400:
+        raise AssignmentError(400, 'give a note and a max wait between 1 second and 24 hours')
+    if pid and not auto and not _bots_process(pid):
+        # never another user's process: whether it exists or when it exits is not the bot's to learn
+        raise AssignmentError(403, 'not a process the bots run')
+    stamp = now()
+    watch_id = str(uuid4())
+    with closing(assignments._tx()) as db:
+        if assignment_id:
+            row = assignments._assignee_row(db, assignment_id, bot_id)
+            if row['status'] in ('done', 'dropped'):
+                raise AssignmentError(409, 'task is closed')
+            assignment_id = row['id']
+        count = db.execute("SELECT count(*) FROM run_watches WHERE bot_id=? AND status='pending' AND auto=?",
+                           (str(bot_id), int(auto))).fetchone()[0]
+        if auto and count >= MAX_AUTO:
+            db.rollback()
+            return None
+        if not auto and count >= MAX_MANUAL:
+            db.rollback()
+            raise AssignmentError(409, f'at most {MAX_MANUAL} pending watches; remove one first')
+        if auto and job_id and db.execute("SELECT 1 FROM run_watches WHERE job_id=? AND auto=1 AND status='pending'",
+                                          (str(job_id),)).fetchone():
+            db.rollback()
+            return None
+        if pid and pid_start is None:
+            pid_start = procs._starttime(pid) or -1
+        db.execute("INSERT INTO run_watches (id,bot_id,assignment_id,job_id,pid,pid_start,path,pattern,log_path,note,"
+                   "created_at,deadline,auto,pids) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (watch_id, str(bot_id), str(assignment_id) if assignment_id else None, str(job_id) if job_id else None,
+                    pid, pid_start if pid else None, path, pattern,
+                    log_path, note.strip()[:2000], stamp.isoformat(), (stamp + timedelta(seconds=max_wait)).isoformat(),
+                    int(auto), json.dumps([list(p) for p in pids]) if pids else None))
+        db.commit()
+    return watch_id
+
+
+def listing(assignments, bot_id):
+    with closing(assignments.store._connect()) as db:
+        return [dict(r) for r in db.execute("SELECT * FROM run_watches WHERE bot_id=? AND status='pending' ORDER BY created_at", (str(bot_id),))]
+
+
+def remove(assignments, bot_id, ref):
+    with closing(assignments._tx()) as db:
+        rows = db.execute("SELECT id FROM run_watches WHERE bot_id=? AND status='pending' AND id LIKE ?", (str(bot_id), ref + '%')).fetchall()
+        if len(ref) < 8 or len(rows) != 1:
+            raise AssignmentError(404, 'watch not found or ambiguous')
+        db.execute("UPDATE run_watches SET status='cancelled' WHERE id=?", (rows[0][0],))
+        db.commit()
+
+
+def cancel_pending(db, *, assignment_ids=(), bot_id=None, job_id=None):
+    """The owner stopped something: its pending watches never fire (runs in the caller's transaction).
+    Returns how many were cancelled."""
+    try:
+        cancelled = 0
+        if assignment_ids:
+            ids = list(assignment_ids)
+            cancelled += db.execute(f"UPDATE run_watches SET status='cancelled' WHERE status='pending' AND "
+                                    f"assignment_id IN ({','.join('?' * len(ids))})", ids).rowcount
+        if bot_id is not None:
+            cancelled += db.execute("UPDATE run_watches SET status='cancelled' WHERE status='pending' AND bot_id=?",
+                                    (str(bot_id),)).rowcount
+        if job_id is not None:
+            cancelled += db.execute("UPDATE run_watches SET status='cancelled' WHERE status='pending' AND job_id=?",
+                                    (str(job_id),)).rowcount
+        return cancelled
+    except Exception as exc:  # an old database without the table: nothing to cancel
+        if 'no such table' in str(exc):
+            return 0
+        raise
+
+
+def _open_file(assignments, row, name):
+    """Open a regular, unprotected file; check the actual descriptor against link swaps."""
+    path = Path(name)
+    data_dir = assignments.store.path.resolve().parent
+    own = data_dir / 'workspaces' / str(row['job_id']) if row['job_id'] else None
+    dirs, files = attachments.denylist(data_dir, getattr(assignments, 'watch_private_dir', None))
+    def allowed(candidate):
+        candidate = Path(candidate)
+        in_own = own and (candidate == own or own in candidate.parents)
+        if in_own:
+            return not attachments._name_denied(candidate)
+        return not attachments.is_denied(candidate, dirs, files)
+    lexical = Path(os.path.abspath(path))
+    real = Path(os.path.realpath(path))
+    if not allowed(lexical) or not allowed(real):
+        raise OSError('protected path')
+    fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        actual = Path(os.readlink(f'/proc/self/fd/{fd}'))
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not allowed(actual):
+            raise OSError('not an allowed regular file')
+        return os.fdopen(fd, 'rb')
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _regex_matches(pattern, data):
+    """True/False, or None when the regex ran out of time (killed with its child process)."""
+    try:
+        done = subprocess.run([sys.executable, '-I', '-S', '-c', _MATCHER, pattern, str(LINE_CAP)],
+                              input=data, capture_output=True, timeout=REGEX_SECONDS, check=False)
+    except subprocess.TimeoutExpired:
+        return None
+    return b'match' in done.stdout
+
+
+def _scan_new(assignments, row, path):
+    """Match the pattern against the bytes added since the last poll. Returns (result, new offset)."""
+    with _open_file(assignments, row, path) as f:
+        size = os.fstat(f.fileno()).st_size
+        offset = row['offset'] or 0
+        if size < offset:  # truncated or replaced: start again
+            offset = 0
+        if size - offset > READ_CAP:  # far behind (a huge file): only its tail is read
+            offset = size - READ_CAP
+        if size == offset:
+            return None, offset
+        f.seek(offset)
+        data = f.read(READ_CAP)
+    matched = _regex_matches(row['pattern'], data)
+    if matched is None:
+        return (f'the regex took over {REGEX_SECONDS:g} s to check {path}, so the watch stopped; '
+                'register it again with a simpler pattern'), offset
+    if matched:
+        return f'pattern matched in {path}', offset
+    # a trailing partial line is read again next time, complete
+    # (a full chunk with no line end is consumed: one over-long line is not read forever)
+    cut = data.rfind(b'\n') + 1
+    return None, offset + (len(data) if len(data) >= READ_CAP else cut)
+
+
+def _gone(pid, start):
+    now_start = procs._starttime(pid)
+    return now_start is None or procs._zombie(pid) or (start is not None and now_start != start)
+
+
+def _group(row):
+    return [tuple(p) for p in json.loads(row['pids'])] if row['pids'] else []
+
+
+def _processes_gone(row):
+    """True when every watched process has exited (or no process is watched: None)."""
+    if row['pids']:
+        return all(_gone(pid, start) for pid, start in _group(row))
+    if row['pid']:
+        return _gone(row['pid'], row['pid_start'])
+    return None
+
+
+def _result(assignments, row, updates):
+    """Why *row* fires now, 'expired' for an auto watch past its deadline, else None.
+    *updates* collects column changes (the regex offset) to save if it does not fire."""
+    if now() >= datetime.fromisoformat(row['deadline']):
+        return 'expired' if row['auto'] else 'timed out'
+    if row['pids']:
+        pids = _group(row)
+        if _processes_gone(row):
+            return f"the {len(pids)} background process{'es' if len(pids) != 1 else ''} of that turn exited"
+        return None
+    if row['pid']:
+        pid = row['pid']
+        if _gone(pid, row['pid_start']):
+            detail = 'exit status unavailable'
+            try:
+                info = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                if info is not None:
+                    detail = (f'exit status {info.si_status}' if info.si_code == os.CLD_EXITED
+                              else f'terminated by signal {info.si_status}')
+            except (ChildProcessError, OSError):
+                pass
+            return f'PID {pid} exited ({detail})'
+    if row['path']:
+        try:
+            path = Path(row['path'])
+            if row['pattern']:
+                result, offset = _scan_new(assignments, row, path)
+                if offset != (row['offset'] or 0):
+                    updates['offset'] = offset
+                return result
+            with _open_file(assignments, row, path):
+                return f'{path} appeared'
+        except OSError:
+            pass
+    return None
+
+
+def _log_tail(assignments, row):
+    if not row['log_path']:
+        return ''
+    try:
+        with _open_file(assignments, row, row['log_path']) as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 16384))
+            return '\n'.join(f.read().decode(errors='replace').splitlines()[-20:])
+    except OSError:
+        return ''
+
+
+def poll(assignments):
+    """Check every pending watch; fire one turn per (bot, task) for those that are due.
+    Slow work (file reads, the bot's regex in a child process) happens outside any transaction."""
+    with closing(assignments.store._connect()) as db:
+        rows = db.execute("SELECT * FROM run_watches WHERE status='pending' ORDER BY created_at").fetchall()
+    due = {}
+    for row in rows:
+        updates = {}
+        try:
+            result = _result(assignments, row, updates)
+        except Exception:
+            continue
+        if updates and not result:
+            with closing(assignments.store._connect()) as db:
+                db.execute("UPDATE run_watches SET offset=? WHERE id=? AND status='pending'", (updates['offset'], row['id']))
+                db.commit()
+        if result:
+            due.setdefault((row['bot_id'], row['assignment_id']), []).append((row, result, _log_tail(assignments, row)))
+    fired = 0
+    for (bot_id, assignment_id), items in due.items():
+        fired += _fire_group(assignments, bot_id, assignment_id, items)
+    return fired
+
+
+def _fire_group(assignments, bot_id, assignment_id, items):
+    with closing(assignments._tx()) as db:
+        try:
+            live = []
+            for row, result, log in items:
+                if db.execute("SELECT 1 FROM run_watches WHERE id=? AND status='pending'", (row['id'],)).fetchone():
+                    live.append((row, result, log))
+            expired = [row for row, result, _ in live if result == 'expired']
+            live = [item for item in live if item[1] != 'expired']
+            for row in expired:
+                db.execute("UPDATE run_watches SET status='expired' WHERE id=?", (row['id'],))
+            if expired:
+                assignments._system_line(db, bot_id, "Stopped watching background work still running after its "
+                                         f"time limit (no wake-up): {'; '.join(r['note'][:80] for r in expired)}.")
+            if not live:
+                db.commit()
+                return 0
+            ids = [row['id'] for row, _, _ in live]
+            marks = ','.join('?' * len(ids))
+            bot = db.execute("SELECT * FROM bots WHERE id=?", (bot_id,)).fetchone()
+            task = db.execute("SELECT status FROM assignments WHERE id=?", (assignment_id,)).fetchone() if assignment_id else None
+            retired = db.execute("SELECT 1 FROM bot_section_members m JOIN bot_sections s ON s.id=m.section_id WHERE m.bot_id=? AND lower(s.name) IN ('retired','hidden')", (bot_id,)).fetchone()
+            if not bot or bot['chat_only'] or retired or (assignment_id and (not task or task['status'] in ('done', 'dropped'))):
+                db.execute(f"UPDATE run_watches SET status='cancelled' WHERE id IN ({marks})", ids)
+                db.commit()
+                return 0
+            parts = []
+            for row, result, log in live:
+                part = f"Background watch {row['id']} fired: {result}.\nNext: {row['note']}"
+                if log:
+                    part += f"\nLast lines of {row['log_path']}:\n{log}"
+                parts.append(part)
+            prompt = '\n\n'.join(parts)
+            note = live[0][0]['note'] if len(live) == 1 else f"{len(live)} background watches fired"
+            wake_id = str(uuid4())
+            db.execute("INSERT INTO wakeups (id,bot_id,assignment_id,note,status,created_at) VALUES (?,?,?,?,'pending',?)",
+                       (wake_id, bot_id, assignment_id, note[:2000], now().isoformat()))
+            wake = db.execute('SELECT * FROM wakeups WHERE id=?', (wake_id,)).fetchone()
+            # the normal wake-up rules apply: an owner-stopped or paused task, chat-only, auto-continue off
+            fired = assignments._fire(db, wake, custom=(prompt, f"Background watch: {note}"))
+            db.execute(f"UPDATE run_watches SET status=?, wakeup_id=? WHERE id IN ({marks})",
+                       ('fired' if fired else 'cancelled', wake_id, *ids))
+            db.commit()
+            return fired
+        except BaseException:
+            db.rollback()
+            raise
+
+
+def after_restart(assignments):
+    """At startup: a restart stops the processes bots left running, so pending PID watches whose
+    processes are gone end with one chat line per bot rather than all waking their bots at once."""
+    with closing(assignments.store._connect()) as db:
+        rows = db.execute("SELECT * FROM run_watches WHERE status='pending' AND (pid IS NOT NULL OR pids IS NOT NULL)").fetchall()
+    ended = {}
+    for row in rows:
+        if _processes_gone(row):
+            ended.setdefault(row['bot_id'], []).append(row)
+    with closing(assignments._tx()) as db:
+        try:
+            for bot_id, items in ended.items():
+                db.execute(f"UPDATE run_watches SET status='cancelled' WHERE status='pending' AND id IN "
+                           f"({','.join('?' * len(items))})", [r['id'] for r in items])
+                assignments._system_line(db, bot_id, "Bot-Office restarted and the background processes it was "
+                                         "watching are gone, so these watches ended without a wake-up: "
+                                         f"{'; '.join(r['note'][:80] for r in items)}.")
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+    return sum(len(items) for items in ended.values())
+
+
+def auto_watch(assignments, job, note):
+    """One watch for all the turn's leftover processes: it fires once, when every one has exited."""
+    if not job.bot_id:
+        return
+    launcher = isolation.active()
+    found = launcher.scan_job(str(job.id)) if launcher else procs.scan(str(job.id)).found
+    alive = sorted({(pid, start) for pid, start in found if not procs._zombie(pid)})
+    if not alive:
+        return
+    try:
+        return add(assignments, job.bot_id, job.id, job.assignment_id, pids=alive,
+                   note=note or 'Background work from the previous turn finished; check its result.', auto=True)
+    except AssignmentError:
+        return None
