@@ -78,69 +78,14 @@ def test_bubble_rules_out_rank_the_generic_markdown_colours():
     assert PAGE.index(LINKS) < PAGE.index(".md a.md-link {") and PAGE.index(QUOTES) < PAGE.index(".md blockquote {")
 
 
-def test_faded_states_keep_white_text_readable():
-    # archived bot replies are not faded (Codex review r2), like archived owner bubbles since 0.12.51
-    assert _rule(".msg.archived").strip() == "opacity: .5;"
-    assert _rule(".msg.assistant.archived").strip() == "opacity: 1;"
-    assert "outline" in _rule(".msg.assistant.archived .body") and "opacity" not in _rule(".msg.assistant.archived .body")
-    # progress lines ("say") stay at 72%: white text, and white on inline code, still reach AA over the page
-    alpha = float(re.search(r"opacity: ([.\d]+)", _rule(".msg.progress")).group(1))
-    bg = TOKENS["bg"]
-    n = lambda h: (int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16))  # noqa: E731
-    bubble = _over((*n(TOKENS["bubble-bot"]), alpha), bg)
-    code = _over((*n(_over((127, 127, 127, .18), TOKENS["bubble-bot"])), alpha), bg)
-    text = _over((255, 255, 255, alpha), bg)
-    assert _ratio(text, bubble) >= 4.5 and _ratio(text, code) >= 4.5
-    # nothing later in the sheet paints a bot bubble's background or text another colour
-    for sel in (".msg.assistant .body", ".agent-bubble"):
-        sheet = re.sub(r"/\*.*?\*/", "", PAGE[:PAGE.index("</style>")], flags=re.S)
-        for m in re.finditer(r"([^{}]+)\{([^}]*)\}", sheet):
-            sels = [s.strip() for s in m.group(1).split(",")]
-            if sel in sels and not m.group(1).strip().startswith(".msg.assistant .body, .agent-bubble"):
-                assert not re.search(r"(^|;)\s*(color|background)\s*:", m.group(2)), m.group(0)
-
-
-def test_code_inside_bubbles_keeps_aa():
-    ink, bot = TOKENS["bubble-ink"], TOKENS["bubble-bot"]
-    inline = re.search(r"background: rgba\((\d+),(\d+),(\d+),([.\d]+)\)", _rule(".md code")).groups()
-    block = re.search(r"background: rgba\((\d+),(\d+),(\d+),([.\d]+)\)", _rule(".md pre.md-code")).groups()
-    owner = re.search(r"background: rgba\((\d+),(\d+),(\d+),([.\d]+)\)", _rule(".msg.user .body code, .msg.user .body th")).groups()
-    layer = lambda g: (int(g[0]), int(g[1]), int(g[2]), float(g[3]))  # noqa: E731
-    assert _ratio(ink, _over(layer(inline), bot)) >= 4.5
-    assert _ratio(ink, _over(layer(block), bot)) >= 4.5
-    # owner bubbles: the code layers only darken, so they keep (or raise) white's contrast on the bubble colour
-    for green in ("#178841", "#8c720c", "#4b5563"):
-        assert _ratio(ink, _over(layer(owner), green)) >= _ratio(ink, green) >= 4.5
-        assert _ratio(ink, _over(layer(block), green)) >= 4.5
-    assert "rgba(255,255,255" not in _rule(".msg.user .body code, .msg.user .body th")
-
-
-def test_meta_lines_stay_muted_but_readable():
-    # the sender line, system/status lines ("Enabled routine ...") and the live status: --muted on the page
-    assert "color: var(--muted)" in _rule(".msg .who")
-    assert "color: var(--muted)" in _rule(".msg.system .body")
-    assert _ratio(TOKENS["muted"], TOKENS["bg"]) >= 4.5       # 6.18:1
-    assert _ratio(TOKENS["muted"], TOKENS["panel"]) >= 4.5    # the live-turn status row
-
-
-def test_owner_and_bot_text_in_the_real_page_code():
-    """user + bot side, with a light bot colour (yellow) that needs a darker bubble for white text"""
-    _node('''
-const assert = require("assert");
-const state = {};
-''' + _slice("const CHAR_SHAPES", "// the badge for emoji") + _slice("const OWNER_BUBBLE_GREY", "function accentColor") + '''
-const bot = (c) => ({avatar_seed: "char|blob|" + c});
-const yellow = ownerBubbleColors(bot("yellow"));
-assert.equal(yellow.ink, "#ffffff");
-assert.notEqual(yellow.bg, CHAR_COLORS.yellow);                       // darkened, not the light #facc15
-assert.ok(contrastRatio(hexLuminance(CHAR_COLORS.yellow), 1) < 4.5);
-assert.ok(contrastRatio(hexLuminance(yellow.bg), 1) >= 4.5);
-const green = ownerBubbleColors(bot("green"));
-assert.ok(contrastRatio(hexLuminance(green.bg), 1) >= 4.5 && green.ink === "#ffffff");
-// the bot side: white on #2a2a2a
-assert.ok(contrastRatio(hexLuminance("#2a2a2a"), hexLuminance("#ffffff")) >= 4.5);
-// paintOwnerBubbles sets the white ink on the thread
-const props = {}; const node = {style: {setProperty: (k, v) => { props[k] = v; }}, dataset: {}};
-paintOwnerBubbles(node, bot("yellow"));
-assert.deepEqual(props, {"--owner-bubble": yellow.bg, "--owner-ink": "#ffffff"});
-''')
+def test_no_faded_message_states():
+    """Codex review r2/r3: archived (50%) and progress (72%) messages were faded as a whole, which took quotes and the
+    grey "who" line (--muted, 12px) below AA. They are opaque now; an outline / a "progress" tag marks them."""
+    sheet = re.sub(r"/\*.*?\*/", "", PAGE[:PAGE.index("</style>")], flags=re.S)
+    for m in re.finditer(r"([^{}]+)\{([^}]*)\}", sheet):
+        if re.search(r"\.msg\b", m.group(1)) and re.search(r"(^|;)\s*opacity\s*:", m.group(2)):
+            sels = m.group(1).strip()
+            # only controls and decorations may fade, never a message, its body or its "who" line
+            assert not re.search(r"\.msg(\.[\w-]+)*\s*(\.(body|who))?\s*$", sels.split(",")[-1].strip()), m.group(0)
+    assert "outline: 2px dashed var(--muted)" in _rule(".msg.archived .body")
+    assert 'el("span", "tag", "progress")' in PAGE

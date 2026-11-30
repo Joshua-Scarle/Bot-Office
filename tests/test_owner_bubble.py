@@ -87,12 +87,12 @@ def test_owner_bubble_css_and_wiring():
     assert 'paintOwnerBubbles($("thread"), bot);' in PAGE and 'paintOwnerBubbles($("thread"), null);' in PAGE
     assert ".msg.user .body .md-link, .msg.user .body a { color: inherit; }" in PAGE
     # nothing fades an owner bubble while it is sending (a translucent bubble would lose the contrast it was picked for)
-    assert ".msg.user.sending { opacity" not in PAGE and ".msg.user.sending .who { opacity: .8; }" in PAGE
+    assert ".msg.user.sending { opacity" not in PAGE and ".msg.user.sending .who { opacity" not in PAGE
     # attachments are drawn beside the bubble (in the message, not in the colored body), so they keep the page's text color
     assert "showAttachment(wrap, bot.id, id)" in PAGE
-    # an archived owner message is an opaque outline, not a faded colored bubble
-    assert ".msg.user.archived { opacity: 1; }" in PAGE
-    archived = re.search(r"\.msg\.user\.archived \.body \{([^}]*)\}", PAGE).group(1)
+    # an archived message (owner's included) is an opaque outline, not a faded colored bubble (0.12.59: all messages)
+    assert not re.search(r"\.msg(\.user)?\.archived \{[^}]*opacity", PAGE)
+    archived = re.search(r"\.msg\.archived \.body \{([^}]*)\}", PAGE).group(1)
     assert "outline" in archived and "background" not in archived and "color:" not in archived and "opacity" not in archived
 
 

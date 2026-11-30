@@ -263,16 +263,9 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .msg .foot.cut { color: var(--warn); border: 1px solid var(--warn); border-radius: 8px; padding: 4px 8px; }
 .msg .foot.cut button { margin-left: 8px; }
 .pill.notverified { color: #1a1300; background: var(--warn); border-color: var(--warn); font-weight: 600; }
-.msg.archived { opacity: .5; }
-/* 0.12.51: an archived owner message is not faded (a translucent colored bubble would lose its contrast): it keeps
-   the bot's color and its ink, gets a dashed outline, and only its "who" line (" · archived") fades */
-.msg.user.archived { opacity: 1; }
-.msg.user.archived .who { opacity: .5; }
-.msg.user.archived .body { outline: 2px dashed var(--muted); outline-offset: 2px; }
-/* 0.12.59: an archived bot reply likewise stays opaque (white text at half opacity would drop below AA) */
-.msg.assistant.archived { opacity: 1; }
-.msg.assistant.archived .who { opacity: .5; }
-.msg.assistant.archived .body { outline: 2px dashed var(--muted); outline-offset: 2px; }
+/* 0.12.51 (owner bubbles), 0.12.59 (all messages): an archived message is not faded (half-opacity text, and the
+   grey "who" line, fell below WCAG AA): it keeps its colours, gets a dashed outline and " · archived" */
+.msg.archived .body { outline: 2px dashed var(--muted); outline-offset: 2px; }
 .msg.archived .who::after { content: " · archived"; }
 .edit-box { display: grid; gap: 6px; width: min(640px, 80vw); }
 .edit-box textarea { min-height: 80px; resize: vertical; }
@@ -446,7 +439,7 @@ dialog textarea { min-height: 90px; resize: vertical; }
 .question-option { display: block; text-align: left; }
 .question-option small { display: block; opacity: .75; }
 .question-prompt { white-space: pre-wrap; }
-.msg.progress { opacity: .72; font-size: .88em; }
+.msg.progress { font-size: .88em; }   /* 0.12.59: not faded (the grey "who" line fell below AA); tagged "progress" */
 
 /* live turn indicator (0.11.6): animated dots, a shimmering status line and the elapsed time */
 .msg.turn .working { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 14px; border-bottom-left-radius: 4px; background: var(--panel); color: var(--muted); font-size: 13px; }
@@ -467,7 +460,8 @@ dialog textarea { min-height: 90px; resize: vertical; }
 .msg .delivery { margin-left: 6px; font-size: 11px; padding: 0 7px; border: 1px solid var(--line); border-radius: 999px; font-style: normal; }
 .msg .delivery.delivered { color: var(--ok); border-color: #2f5a3d; }
 .msg .delivery.pending, .msg .delivery.queued { color: var(--warn); border-color: #5a4f2a; }
-.msg.user.sending .who { opacity: .8; }   /* 0.12.51: the bubble itself stays opaque, so its text keeps the contrast it was chosen for */
+/* 0.12.51: a sending owner message is not faded (its bubble keeps the contrast it was chosen for); 0.12.59: nor is
+   its grey "who" line (80% fell below AA); the delivery pill shows it is still on its way */
 .msg .delivery-note { font-size: 12px; color: var(--warn); margin-top: 3px; }
 .msg.user.steered .body { border-right: 3px solid var(--accent); }
 .steer-hint { font-size: 12px; color: var(--muted); margin: 0; }
