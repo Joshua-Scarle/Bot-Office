@@ -12,6 +12,8 @@
   --bg: #0f1115; --side: #14171c; --panel: #1a1e25; --raised: #222731;
   --line: #2a303b; --text: #e4e7ec; --muted: #8b94a3; --accent: #8ab4f8;
   --accent-ink: #0f1115; --danger: #f28b82; --ok: #81c995; --warn: #fdd663;
+  /* 0.12.58: chat bubbles (Joshua's reference): white text on both sides; bot replies on dark grey */
+  --bubble-ink: #ffffff; --bubble-bot: #2a2a2a; --bubble-muted: #b4b9c2;
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; }
@@ -174,14 +176,18 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .msg .body { white-space: pre-wrap; overflow-wrap: anywhere; padding: 10px 14px; border-radius: 14px; }
 .msg.user { align-self: flex-end; align-items: flex-end; }
 .msg.user .body { background: var(--owner-bubble, #4b5563); color: var(--owner-ink, #fff); border-bottom-right-radius: 4px; }
-/* 0.12.51: inside an owner bubble everything follows the bubble's ink (black or white, chosen by contrast) */
+/* 0.12.51: inside an owner bubble everything follows the bubble's ink (white since 0.12.58: the bubble colour is
+   darkened until white text reaches 4.5:1) */
 .msg.user .body .md-link, .msg.user .body a { color: inherit; }
 .msg.user .body blockquote { color: inherit; border-left-color: currentColor; }
-.msg.user .body code, .msg.user .body th { background: rgba(127,127,127,.22); }
-[data-owner-ink="dark"] .msg.user .body pre.md-code { background: rgba(255,255,255,.4); }
+.msg.user .body code, .msg.user .body th { background: rgba(0,0,0,.25); }
 .msg.user .body th, .msg.user .body td, .msg.user .body hr { border-color: currentColor; }
 .msg.assistant { align-self: flex-start; }
-.msg.assistant .body { background: var(--panel); border: 1px solid var(--line); border-bottom-left-radius: 4px; }
+/* 0.12.58: a bot's reply is white text on dark grey; links are white and underlined, quotes a lighter grey */
+.msg.assistant .body, .agent-bubble { background: var(--bubble-bot); color: var(--bubble-ink); }
+.msg.assistant .body { border: 1px solid var(--line); border-bottom-left-radius: 4px; }
+.msg.assistant .body .md-link, .msg.assistant .body a, .agent-bubble .md-link, .agent-bubble a { color: inherit; }
+.msg.assistant .body blockquote, .agent-bubble blockquote { color: var(--bubble-muted); }
 .msg.system { align-self: center; max-width: 95%; }
 .msg.system .body { font-size: 13px; color: var(--muted); background: transparent; border: 1px dashed var(--line); padding: 6px 12px; }
 /* 0.11.10: messages between bots: a time and "N messages with <bot>"; click opens #agent-chat */
@@ -198,7 +204,7 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 #agent-chat-list { flex: 1; overflow-y: auto; padding: 4px 16px 12px; display: flex; flex-direction: column; gap: 14px; }
 .agent-msg .agent-name { font-size: 12px; margin: 0 0 4px 30px; }
 .agent-msg .agent-row { display: flex; align-items: flex-end; gap: 8px; }
-.agent-bubble { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; border-bottom-left-radius: 4px; padding: 8px 14px; overflow-wrap: anywhere; min-width: 0; }
+.agent-bubble { border: 1px solid var(--line); border-radius: 14px; border-bottom-left-radius: 4px; padding: 8px 14px; overflow-wrap: anywhere; min-width: 0; }
 .agent-bubble .md p { margin: 0 0 8px; } .agent-bubble .md p:last-child { margin-bottom: 0; }
 .agent-bubble .md ul, .agent-bubble .md ol { margin: 0 0 8px; padding-left: 20px; }
 .agent-bubble .md pre { white-space: pre-wrap; background: rgba(0,0,0,.25); padding: 8px; border-radius: 8px; margin: 0 0 8px; }
@@ -1984,9 +1990,12 @@ function botByName(name) {
 }
 /* 0.12.51: the owner's bubbles take the colour of the bot they are written to (its character colour). A white or
    near-white bot, a bot without a character colour (emoji or uploaded picture) and a view with no one bot addressed
-   get a neutral grey. The text is black or white, whichever has the higher WCAG contrast on that bubble: with pure
-   black and white one of the two always reaches 4.5:1 (AA), on any colour, so the text is readable in every theme. */
+   get a neutral grey. 0.12.58 (Joshua: "text messages, both back and forth, should be white"): the text is always
+   white; a colour too light for white text is darkened (same hue, each channel scaled down) until white reaches
+   WCAG AA, 4.5:1. */
 const OWNER_BUBBLE_GREY = "#4b5563";
+const OWNER_INK = "#ffffff";
+const OWNER_MIN_CONTRAST = 4.5;
 const NEAR_WHITE_LUMINANCE = 0.75;   // #fde68a-and-lighter pastels and light greys count as white
 function hexLuminance(hex) {
   const m = /^#([0-9a-f]{6})$/i.exec(String(hex || ""));
@@ -1995,19 +2004,25 @@ function hexLuminance(hex) {
   return 0.2126 * lin((n >> 16) & 255) + 0.7152 * lin((n >> 8) & 255) + 0.0722 * lin(n & 255);
 }
 function contrastRatio(a, b) { return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05); }
+// the lightest shade of *hex* (its channels scaled by the same factor) on which white text reaches 4.5:1
+function darkenForWhite(hex) {
+  const n = parseInt(hex.slice(1), 16), rgb = [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  for (let k = 100; k >= 0; k--) {
+    const out = "#" + rgb.map((v) => Math.round(v * k / 100).toString(16).padStart(2, "0")).join("");
+    if (contrastRatio(hexLuminance(out), 1) >= OWNER_MIN_CONTRAST) return out;
+  }
+  return "#000000";
+}
 // {bg, ink, grey}: the bubble colour for the owner's messages to *bot* (null: no one bot addressed)
 function ownerBubbleColors(bot) {
   const ch = charOf(bot), base = ch ? CHAR_COLORS[ch.color] : null, lum = hexLuminance(base);
   const grey = lum === null || lum >= NEAR_WHITE_LUMINANCE;
-  const bg = grey ? OWNER_BUBBLE_GREY : base, bgLum = hexLuminance(bg);
-  const ink = contrastRatio(bgLum, 1) >= contrastRatio(bgLum, 0) ? "#ffffff" : "#000000";
-  return { bg, ink, grey };
+  return { bg: darkenForWhite(grey ? OWNER_BUBBLE_GREY : base.toLowerCase()), ink: OWNER_INK, grey };
 }
 function paintOwnerBubbles(node, bot) {
   const c = ownerBubbleColors(bot);
   node.style.setProperty("--owner-bubble", c.bg);
   node.style.setProperty("--owner-ink", c.ink);
-  node.dataset.ownerInk = c.ink === "#ffffff" ? "light" : "dark";
 }
 function accentColor(name) {
   let h = 0;
