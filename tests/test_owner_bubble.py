@@ -1,5 +1,6 @@
 """0.12.51: the owner's chat bubbles take the addressed bot's character color; white, near-white, colorless and
-no-bot views get a neutral grey; the text is black or white by WCAG contrast (node runs the real page code)."""
+no-bot views get a neutral grey; since 0.12.59 the text is always white and a light colour is darkened until white reaches AA (node runs the real
+page code)."""
 
 import re
 
@@ -22,37 +23,61 @@ def _code() -> str:
 
 
 def test_owner_bubble_colors_contrast_and_greys():
+    # 0.12.59: the ink is always white; a bot colour too light for white is darkened (same hue) until it reaches AA
     _node('''
 const assert = require("assert");
 const state = {};
 ''' + _code() + '''
 const bot = (seed, extra) => ({avatar_seed: seed, ...(extra || {})});
-// every palette color: a solid bubble whose ink reaches WCAG AA (4.5:1)
+const rgb = (h) => { const n = parseInt(h.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; };
 for (const [name, hex] of Object.entries(CHAR_COLORS)) {
   const c = ownerBubbleColors(bot("char|star|" + name));
-  const ratio = contrastRatio(hexLuminance(c.bg), hexLuminance(c.ink));
+  assert.equal(c.ink, "#ffffff", name);
+  const ratio = contrastRatio(hexLuminance(c.bg), 1);
   assert.ok(ratio >= 4.5, name + " " + ratio);
-  if (name === "white") assert.deepEqual([c.bg, c.grey], [OWNER_BUBBLE_GREY, true]);
-  else assert.deepEqual([c.bg, c.grey], [hex, false], name);
+  if (name === "white") { assert.deepEqual([c.bg, c.grey], [OWNER_BUBBLE_GREY, true]); continue; }
+  assert.equal(c.grey, false, name);
+  // the lightest shade that reaches AA: one step lighter would not (the colour is not darkened more than needed)
+  if (c.bg !== hex) {
+    const [r, g, b] = rgb(hex), top = Math.max(r, g, b), k = Math.max(...rgb(c.bg)) / top;   // the scale factor, from the largest channel
+    const lighter = "#" + [r, g, b].map((v) => Math.min(255, Math.round(v * (k + 0.02))).toString(16).padStart(2, "0")).join("");
+    assert.ok(contrastRatio(hexLuminance(lighter), 1) < 4.5, name + " darkened too far");
+    // same hue: the channels keep their order
+    const before = [r, g, b], after = rgb(c.bg);
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) if (before[i] > before[j]) assert.ok(after[i] >= after[j], name);
+  }
 }
-assert.equal(ownerBubbleColors(bot("char|star|blue")).ink, "#000000");
-assert.equal(ownerBubbleColors(bot("char|star|white")).ink, "#ffffff");
-// no single bot addressed, an emoji bot, an uploaded picture: grey
+// the shipped palette: every colour needs a darker shade for white text (pinned so a palette change is noticed)
+assert.equal(ownerBubbleColors(bot("char|star|green")).bg, "#178841");
+assert.equal(ownerBubbleColors(bot("char|star|yellow")).bg, "#8c720c");
+assert.equal(ownerBubbleColors(bot("char|star|cyan")).bg, "#158191");
+// a colour already dark enough is kept as is
+assert.equal(darkenForWhite("#1d4ed8"), "#1d4ed8");
+// no single bot addressed, an emoji bot, an uploaded picture: grey, white text
 for (const b of [null, undefined, {}, bot("preset-2"), bot("char|star|blue", {icon_image: "image/png"})])
   assert.deepEqual(ownerBubbleColors(b), {bg: OWNER_BUBBLE_GREY, ink: "#ffffff", grey: true});
-// near-white counts as white; a saturated light color does not
+// near-white (light and colourless) counts as white; a light pastel or a saturated light color does not
 assert.ok(hexLuminance("#fde68a") >= NEAR_WHITE_LUMINANCE && hexLuminance("#e5e7eb") >= NEAR_WHITE_LUMINANCE);
 assert.ok(hexLuminance("#facc15") < NEAR_WHITE_LUMINANCE && hexLuminance("#22d3ee") < NEAR_WHITE_LUMINANCE);
-// black or white always reaches AA, whatever the color (the worst case is about 4.58:1)
+// any colour at all: the darkened shade reaches AA with white text
 for (let v = 0; v < 0x1000000; v += 0x010307) {
-  const l = hexLuminance("#" + v.toString(16).padStart(6, "0"));
-  assert.ok(Math.max(contrastRatio(l, 1), contrastRatio(l, 0)) >= 4.5, v.toString(16));
+  const hex = "#" + v.toString(16).padStart(6, "0");
+  assert.ok(contrastRatio(hexLuminance(darkenForWhite(hex)), 1) >= 4.5, hex);
 }
 assert.equal(hexLuminance("red"), null);
-// a near-white palette color (as another install might add) gives the grey bubble; a saturated light one keeps its color
+// a near-white grey palette color (as another install might add) gives the grey bubble; pastels and saturated light
+// colours keep their hue, darkened (Codex review r1: cream must not turn grey)
 CHAR_COLORS.cream = "#fde68a"; CHAR_COLORS.mist = "#e5e7eb"; CHAR_COLORS.lemon = "#fef08a"; CHAR_COLORS.sun = "#facc15";
-for (const c of ["cream", "mist", "lemon"]) assert.equal(ownerBubbleColors(bot("char|star|" + c)).bg, OWNER_BUBBLE_GREY, c);
-assert.deepEqual(ownerBubbleColors(bot("char|star|sun")), {bg: "#facc15", ink: "#000000", grey: false});
+CHAR_COLORS.upper = "#FACC15"; CHAR_COLORS.paper = "#fafaf9";
+for (const c of ["mist", "paper"]) assert.equal(ownerBubbleColors(bot("char|star|" + c)).bg, OWNER_BUBBLE_GREY, c);
+for (const c of ["cream", "lemon"]) {
+  const o = ownerBubbleColors(bot("char|star|" + c));
+  assert.equal(o.grey, false, c);
+  assert.equal(o.bg, darkenForWhite(CHAR_COLORS[c]), c);
+  assert.ok(contrastRatio(hexLuminance(o.bg), 1) >= 4.5, c);
+}
+assert.deepEqual(ownerBubbleColors(bot("char|star|sun")), {bg: "#8c720c", ink: "#ffffff", grey: false});
+assert.equal(ownerBubbleColors(bot("char|star|upper")).bg, "#8c720c");
 ''')
 
 
@@ -62,12 +87,12 @@ def test_owner_bubble_css_and_wiring():
     assert 'paintOwnerBubbles($("thread"), bot);' in PAGE and 'paintOwnerBubbles($("thread"), null);' in PAGE
     assert ".msg.user .body .md-link, .msg.user .body a { color: inherit; }" in PAGE
     # nothing fades an owner bubble while it is sending (a translucent bubble would lose the contrast it was picked for)
-    assert ".msg.user.sending { opacity" not in PAGE and ".msg.user.sending .who { opacity: .8; }" in PAGE
+    assert ".msg.user.sending { opacity" not in PAGE and ".msg.user.sending .who { opacity" not in PAGE
     # attachments are drawn beside the bubble (in the message, not in the colored body), so they keep the page's text color
     assert "showAttachment(wrap, bot.id, id)" in PAGE
-    # an archived owner message is an opaque outline, not a faded colored bubble
-    assert ".msg.user.archived { opacity: 1; }" in PAGE
-    archived = re.search(r"\.msg\.user\.archived \.body \{([^}]*)\}", PAGE).group(1)
+    # an archived message (owner's included) is an opaque outline, not a faded colored bubble (0.12.59: all messages)
+    assert not re.search(r"\.msg(\.user)?\.archived \{[^}]*opacity", PAGE)
+    archived = re.search(r"\.msg\.archived \.body \{([^}]*)\}", PAGE).group(1)
     assert "outline" in archived and "background" not in archived and "color:" not in archived and "opacity" not in archived
 
 
