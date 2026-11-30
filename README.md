@@ -146,14 +146,17 @@ In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS u
 ## What changed in 0.12.64
 
 **YOLO approval mode.** The owner can turn off approval prompts for one bot or the whole office. Actions that would ask are recorded in `data/yolo-audit.jsonl`; never rules and protected secrets still block. GitHub repository deletion and settings, secrets, branch protection, force-pushes to main/master/release, gh alias changes and gh commands that are not built in (an alias or extension) are refused; a sudo step the sudo auto-review stopped or could not answer still gets its card; jobs with no bot never use YOLO; option credentials (`--password x`, `sshpass -p`, `mysql -px`) are redacted in the audit. Settings shows the audit count.
+
 ## What changed in 0.12.63
 
 Bots can start not-started tasks on their own lists. Idle bots automatically start their highest-priority waiting task; this can be switched off per bot in settings.
+
 ## What changed in 0.12.62
 
 The Sheets control-plane bridge supports spreadsheet commands, including approving and denying cards.
 
 Review fixes: a Sheet row approves through `POST /v1/approvals/{id}/approve-remote`. The server approves only low-risk card classes (sending, posting, messaging, web writes, outbound shell commands) after the gate re-judges the card's command. It never approves protected git/GitHub actions, sudo, secrets or anything the policy marks never. Status and expiry are re-checked in the approval's own transaction. Card decisions also need `Command_Queue` protected to `SHEETS_BRIDGE_OWNER_EMAILS`. See `docs/SHEETS_BRIDGE.md`.
+
 ## What changed in 0.12.61
 
 Bots can register background work with `bot-task watch` and resume when a process exits, a file appears, a log pattern matches, or the watch times out. Bot-Office also watches leftover job processes automatically. Watches persist across restarts.
