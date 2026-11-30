@@ -1,0 +1,23 @@
+[Unit]
+Description=Bot-Office Google Sheets Control Plane Bridge
+After=default.target bot-office.service
+Wants=bot-office.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/printpilot-agentdesk
+EnvironmentFile=%h/bot-office-private/sheets-bridge.env
+Environment=GOOGLE_SHEETS_SA_JSON=%h/bot-office-private/google-sheets-sa.json
+Environment=BOT_OFFICE_API_URL=http://127.0.0.1:8787
+Environment=BOT_OFFICE_TOKEN_FILE=%h/printpilot-agentdesk/data/token
+Environment=SHEETS_BRIDGE_STATE_DB=%h/.local/state/bot-office-sheets-bridge/seen.db
+Environment=BOT_OFFICE_REPORTS_DIR=%h/bot-office-reports
+ExecStart=%h/printpilot-agentdesk/.venv/bin/python -m botoffice.sheets_bridge --env-file %h/bot-office-private/sheets-bridge.env
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target
