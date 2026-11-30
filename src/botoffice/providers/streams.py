@@ -379,6 +379,7 @@ class CursorParser(StreamParser):
         self._streamed = ""
         self._segment = ""
         self._deltas = 0
+        self._chunks: list[str] = []
         self._new_segment = False
 
     def feed(self, obj: Any) -> list[Event]:
@@ -397,6 +398,7 @@ class CursorParser(StreamParser):
                 # even an empty one: the final reply is then empty, not the earlier narration
                 self._segment = ""
                 self._deltas = 0
+                self._chunks = []
             if not text:
                 return []
             if not self._new_segment and self._deltas > 1 and text.strip() == self._segment.strip():
@@ -411,6 +413,7 @@ class CursorParser(StreamParser):
             self._new_segment = False
             self._segment += text
             self._deltas += 1
+            self._chunks.append(text)
             self._streamed += text
             return [("text", {"text": prefix + text})]
         if etype in ("thinking", "tool_call"):
@@ -431,6 +434,14 @@ class CursorParser(StreamParser):
                 self.error_text = str(result or "error")
                 return [("error", {"message": _clip(self.error_text, 500)})]
             final = self._segment.strip() if self._streamed else result
+            # A one-chunk segment can be followed by a timestamped full snapshot. Two
+            # equal chunks may also be genuine, so use the result to distinguish them.
+            # The result may also include earlier narration, so only its tail is compared.
+            if (len(self._chunks) == 2 and self._chunks[0] == self._chunks[1]
+                    and isinstance(result, str)):
+                one, tail = self._chunks[0].strip(), result.strip()
+                if one and tail.endswith(one) and not tail.endswith(self._segment.strip()):
+                    final = one
             if isinstance(final, str):
                 self.final_text = final
                 return [("final", {"text": final})]

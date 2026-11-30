@@ -1,6 +1,7 @@
 """0.10.0 review-round fixes: budgets at claim, durable stop, replies win, rewind, routine gaps,
 due dates, Needs-you filtering, wake-ups on active, panel bounds, bot allowance, untrusted text."""
 import asyncio
+import re
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -263,7 +264,12 @@ def test_needs_you_panel_is_bounded_and_collapses_on_narrow_screens():
     page = (Path(__file__).parents[1] / "src/botoffice/static/bot-office.html").read_text()
     panel = next(line for line in page.splitlines() if line.startswith(".needs-you {"))
     assert "max-height: 40vh" in panel and "overflow-y: auto" in panel
-    assert ".needs-you:not(.open) #needs-list { display: none; }" in page
+    rules = re.findall(r"([^{}]+)\{([^{}]+)\}", page)
+    hidden_selectors = {selector.strip() for selectors, declarations in rules
+                        if re.search(r"\bdisplay\s*:\s*none\s*;", declarations)
+                        for selector in selectors.split(",")}
+    assert ".needs-you:not(.open) #needs-list" in hidden_selectors
+    assert ".needs-you:not(.open) #needs-clear-all" in hidden_selectors
     assert 'id="needs-toggle"' in page and 'aria-expanded' in page
 
 

@@ -1,5 +1,6 @@
 """0.11.13: chat uploads of any file type (stored in uploads/, never executed, served as downloads)."""
 import os
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -179,6 +180,13 @@ def test_lowering_the_limit_does_not_hide_files_already_sent(client_bot, monkeyp
 
 def test_unsent_uploads_are_pruned_even_for_a_bot_with_no_images(client_bot):
     client, bot, settings = client_bot
+    # A sent file is indexed under attachments/ when its job starts. Keep the
+    # job queued so this exercises pruning when that directory is absent.
+    (settings.data_dir / "PAUSE").write_text("tests\n")
+    deadline = time.monotonic() + 5
+    while not client.app.state.scheduler.pause_acknowledged() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert client.app.state.scheduler.pause_acknowledged()
     old = up(client, bot, "old.bin", b"1").json()["id"]
     sent = up(client, bot, "sent.bin", b"2").json()["id"]
     client.post(f"/v1/bots/{bot}/messages", headers=H, json={"text": "x", "attachments": [sent]})

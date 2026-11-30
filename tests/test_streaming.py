@@ -149,6 +149,60 @@ def test_cursor_parser_drops_consolidated_duplicate_and_uses_result():
     ]
 
 
+def test_cursor_single_chunk_snapshot_does_not_duplicate_final_reply():
+    parser = CursorParser()
+    def chunk(text, timestamp):
+        return {"type": "assistant", "timestamp_ms": timestamp,
+                "message": {"content": [{"type": "text", "text": text}]}}
+
+    for line in (chunk("Hello", 1), chunk("Hello", 2)):
+        parser.feed(line)
+    assert parser.feed({"type": "result", "result": "Hello"}) == [("final", {"text": "Hello"})]
+    assert parser.final_text == "Hello"
+
+    # Identical chunks can also be real output: the authoritative result preserves them.
+    parser = CursorParser()
+    for line in (chunk("ha", 1), chunk("ha", 2)):
+        parser.feed(line)
+    assert parser.feed({"type": "result", "result": "haha"}) == [("final", {"text": "haha"})]
+
+
+def test_cursor_single_chunk_snapshot_after_narration_and_with_spaces():
+    def chunk(text, timestamp):
+        return {"type": "assistant", "timestamp_ms": timestamp,
+                "message": {"content": [{"type": "text", "text": text}]}}
+    tool = {"type": "tool_call", "subtype": "started", "tool_call": {"readToolCall": {"args": {"path": "a.md"}}}}
+
+    # Cursor's result also carries the earlier narration.
+    parser = CursorParser()
+    for line in (chunk("Checking.", 1), tool, chunk("Done.", 2), chunk("Done.", 3)):
+        parser.feed(line)
+    assert parser.feed({"type": "result", "result": "Checking.Done."}) == [("final", {"text": "Done."})]
+
+    # Trailing whitespace on the chunk does not hide the duplicate.
+    parser = CursorParser()
+    for line in (chunk("Done. ", 1), chunk("Done. ", 2)):
+        parser.feed(line)
+    assert parser.feed({"type": "result", "result": "Done. "}) == [("final", {"text": "Done."})]
+
+    # Genuine repeats after narration are kept.
+    parser = CursorParser()
+    for line in (chunk("Checking.", 1), tool, chunk("ha", 2), chunk("ha", 3)):
+        parser.feed(line)
+    assert parser.feed({"type": "result", "result": "Checking.haha"}) == [("final", {"text": "haha"})]
+
+
+def test_cursor_distinct_deltas_are_never_truncated_by_result():
+    def chunk(text, timestamp):
+        return {"type": "assistant", "timestamp_ms": timestamp,
+                "message": {"content": [{"type": "text", "text": text}]}}
+
+    parser = CursorParser()
+    for line in (chunk("h", 1), chunk("aha", 2)):
+        parser.feed(line)
+    assert parser.feed({"type": "result", "result": "ha"}) == [("final", {"text": "haha"})]
+
+
 # ---------- adapters stream live ----------
 
 

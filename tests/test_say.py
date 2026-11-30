@@ -24,6 +24,8 @@ def setup(settings):
     app = create_app(settings, {"codex": FakeAdapter()})
     with TestClient(app) as client:
         store = app.state.store
+        # Paused: the scheduler must not pick up and finish the hand-made "running" jobs.
+        (settings.data_dir / "PAUSE").write_text("tests\n")
         bot = store.create_bot("Ada", "", "codex", None)
         job = store.create("work", "codex", bot_id=bot.id, source="chat")
         with closing(store._connect()) as db:
