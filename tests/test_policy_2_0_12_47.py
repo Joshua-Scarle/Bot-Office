@@ -490,7 +490,7 @@ def test_unused_resume_card_can_be_approved_again(tmp_path):
     store.finish(first.id, JobStatus.SUCCEEDED, outcome="done")
     rules.resume_ended(store.get(first.id))
     assert rules.get(approval)["status"] == "expired"
-    again = rules.approve(approval)
+    again = rules.approve(approval, seen=1, rerun=True)
     assert again["status"] == "approved" and again["resume_job_id"] not in (None, str(first.id))
     second = start(store, again["resume_job_id"])
     assert rules.decide(second, bash(ASKS)).decision == "allow"
@@ -545,7 +545,7 @@ def test_lapsed_grant_is_unbound_and_can_be_approved_again(tmp_path):
     rules.expire()
     item = rules.get(approval)
     assert item["status"] == "expired" and item["resume_job_id"] is None
-    assert rules.approve(approval)["status"] == "approved"
+    assert rules.approve(approval, seen=1, rerun=True)["status"] == "approved"
 
 
 def test_an_old_unchanged_screenshot_does_not_judge_later_clicks():
@@ -641,7 +641,7 @@ def test_a_cancelled_resume_turn_leaves_the_card_approvable(tmp_path):
     item = rules.get(approval)
     assert item["status"] == "expired" and item["resume_job_id"] is None
     assert any("resume turn cancelled before running" in m.text for m in store.list_messages(bot.id))
-    assert rules.approve(approval)["status"] == "approved"
+    assert rules.approve(approval, seen=1, rerun=True)["status"] == "approved"
 
 
 def test_a_cancelled_deny_follow_up_is_reported(tmp_path):

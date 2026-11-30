@@ -3127,7 +3127,7 @@ function renderApproval(a, bot) {
         // (or re-opened by a resume turn that ended unused) is a no-op the server reports as already_decided
         try {
           const done = await api("/v1/approvals/" + a.id + "/" + action,
-            { method: "POST", body: JSON.stringify({seen: a.decisions || 0}) });
+            { method: "POST", body: JSON.stringify({seen: a.decisions || 0, rerun: action === "approve" && a.status === "expired"}) });
           if (done && done.already_decided) setStatus("Approval #" + a.id + " was already decided; nothing more was done.");
           state.msgSig = ""; await loadMessages();
         }
@@ -5472,7 +5472,7 @@ async function needsAction(item, action) {
     } else if (action === "approve" || action === "rerun" || action === "deny") {
       // 0.12.65: a double click is a no-op (already_decided), shown as a note, not an error
       const done = await api("/v1/approvals/" + item.approval_id + "/" + (action === "deny" ? "deny" : "approve"),
-        {method: "POST", body: JSON.stringify({seen: item.decisions || 0})});
+        {method: "POST", body: JSON.stringify({seen: item.decisions || 0, rerun: action === "rerun"})});
       if (done && done.already_decided) setStatus("Approval #" + item.approval_id + " was already decided; nothing more was done.");
     } else if (action === "settings") {
       $("office-settings").click();

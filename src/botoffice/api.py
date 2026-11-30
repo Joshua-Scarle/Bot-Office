@@ -602,6 +602,8 @@ class ApprovalApprove(BaseModel):
     """0.12.65: optional. *seen* is the decisions count the clicked card showed: if the card was decided
     since (a double click across a resume turn that ended unused), the click is a no-op (already_decided)."""
     seen: int | None = Field(default=None, ge=0)
+    # 0.12.65 review: a card already decided once is granted again only by an explicit Re-run (rerun + seen)
+    rerun: bool = False
 
 
 class RemoteApprove(BaseModel):
@@ -3567,7 +3569,7 @@ def create_app(
         and no new grant or resume turn."""
         rules.expire()
         body = body or ApprovalApprove()
-        return _approval_call(rules.approve, approval_id, assignments, body.seen)
+        return _approval_call(rules.approve, approval_id, assignments, body.seen, body.rerun)
 
     @app.post("/v1/approvals/{approval_id}/approve-remote", dependencies=[Depends(auth)])
     async def approve_remote(approval_id: int, body: RemoteApprove | None = None) -> dict:
@@ -3576,7 +3578,7 @@ def create_app(
         decision only while the card is still pending and unexpired, in one transaction. 409 otherwise."""
         body = body or RemoteApprove()
         rules.expire()
-        return _approval_call(rules.approve, approval_id, assignments, None, body.channel)  # seen=None, remote
+        return _approval_call(lambda: rules.approve(approval_id, assignments, remote=body.channel))
 
     @app.post("/v1/approvals/{approval_id}/deny", dependencies=[Depends(auth)])
     async def deny(approval_id: int, body: ApprovalDeny | None = None) -> dict:

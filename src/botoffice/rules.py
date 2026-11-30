@@ -1942,7 +1942,7 @@ class Rules:
         except Exception as exc:  # noqa: BLE001 - fail closed
             return f"the card could not be checked ({type(exc).__name__})"
 
-    def approve(self, approval_id: int, assignments=None, seen: int | None = None,
+    def approve(self, approval_id: int, assignments=None, seen: int | None = None, rerun: bool = False,
                 remote: str | None = None) -> dict:
         """Approve once: a 24 h one-shot grant and a priority-1 resume turn that names the
         originating job (only that turn can consume the grant). An open assignment resumes as
@@ -1954,7 +1954,12 @@ class Rules:
         0.12.65: idempotent. A card already decided, or decided again since the click was shown (*seen*,
         the decisions count the card showed), is returned as it is with already_decided: true: no grant, no
         resume turn. The check and the decision are one conditional UPDATE in the enqueue transaction, so of
-        two concurrent clicks exactly one resumes the bot."""
+        two concurrent clicks exactly one resumes the bot.
+
+        0.12.65 review: a card the owner already decided once (decisions > 0, e.g. re-opened as expired after
+        its resume turn ended unused) is granted again only by an explicit Re-run (*rerun* with the *seen* the
+        card showed); a bare approve (a script, a retried POST, an old page without seen) is a no-op, so the
+        server never relies on the optional seen to stop a second grant."""
         item = self.get(approval_id)
         if item is None:
             raise LookupError("approval not found")
@@ -1962,9 +1967,14 @@ class Rules:
             if remote not in REMOTE_CHANNELS:
                 raise RuleError(f"unknown approval channel {remote!r}")
             refused = self.remote_refusal(item)
+            if not refused and int(item.get("decisions") or 0) > 0:
+                # a card the owner decided once is granted again only by a Re-run in Bot-Office
+                refused = "the card was already decided once; Re-run it in Bot-Office"
             if refused:
                 raise RuleError(f"not approvable from {remote}: {refused}")
         if self._already_decided(item, seen):
+            return self._decided_result(approval_id, item)
+        if int(item.get("decisions") or 0) > 0 and not (rerun and seen is not None):
             return self._decided_result(approval_id, item)
         decisions = int(item.get("decisions") or 0)
         text = resume_prompt(approval_id, item["summary"],

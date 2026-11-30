@@ -159,10 +159,13 @@ def answer(store, bot_id, key, body):
                              (str(key), str(bot_id))).fetchone()
             if not row:
                 raise LookupError("question not found")
-            if row["status"] != "open":
+            if row["status"] == "answered":
                 # 0.12.65: a second submit (double click, retried POST) is a no-op: the first answer stands
                 db.rollback()
                 return {**get(store, key), "already_decided": True}
+            if row["status"] != "open":
+                # closed without an answer (skipped, superseded, rewound): an error as before, never a silent drop
+                raise RuntimeError("question is already closed")
             value = validate_answer(json.loads(row["payload"]), body)
             stamp = now().isoformat()
             db.execute("UPDATE questions SET status=?,answer=?,answered_at=? WHERE id=?",
