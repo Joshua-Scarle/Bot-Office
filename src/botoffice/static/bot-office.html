@@ -12,7 +12,7 @@
   --bg: #0f1115; --side: #14171c; --panel: #1a1e25; --raised: #222731;
   --line: #2a303b; --text: #e4e7ec; --muted: #8b94a3; --accent: #8ab4f8;
   --accent-ink: #0f1115; --danger: #f28b82; --ok: #81c995; --warn: #fdd663;
-  /* 0.12.59: chat bubbles (Joshua's reference): white text on both sides; bot replies on dark grey */
+  /* 0.12.59: chat bubbles: white text on both sides; bot replies on dark grey */
   --bubble-ink: #ffffff; --bubble-bot: #2a2a2a;
 }
 * { box-sizing: border-box; }
@@ -1989,7 +1989,7 @@ function botByName(name) {
 }
 /* 0.12.51: the owner's bubbles take the colour of the bot they are written to (its character colour). A white or
    near-white grey bot (no real hue), a bot without a character colour (emoji or uploaded picture) and a view with no one bot addressed
-   get a neutral grey. 0.12.59 (Joshua: "text messages, both back and forth, should be white"): the text is always
+   get a neutral grey. 0.12.59 ("text messages, both back and forth, should be white"): the text is always
    white; a colour too light for white text is darkened (same hue, each channel scaled down) until white reaches
    WCAG AA, 4.5:1. A light pastel (cream, lemon) has a hue, so it is darkened too rather than turned grey. */
 const OWNER_BUBBLE_GREY = "#4b5563";

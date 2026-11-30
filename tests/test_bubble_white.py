@@ -1,4 +1,4 @@
-"""0.12.59 (Joshua, Nov 30): chat text is white on both sides. Bot replies are white on dark grey (#2a2a2a), the
+"""0.12.59: chat text is white on both sides. Bot replies are white on dark grey (#2a2a2a), the
 owner's bubbles white on the bot's colour (darkened when needed, see test_owner_bubble.py); links, code and quotes
 inside a bubble and the grey meta lines around the bubbles stay at WCAG AA (4.5:1)."""
 
