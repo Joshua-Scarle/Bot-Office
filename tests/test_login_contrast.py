@@ -55,6 +55,9 @@ def test_dark_theme_overrides_every_background():
 def test_no_hardcoded_text_colours_outside_tokens():
     rules = CSS.split("@media", 1)[1].split("}\n}", 1)[1]
     assert not re.findall(r"(?<![-\w])color:\s*#", rules), "use the --tokens so the contrast test covers it"
+    # pre-0.12.57 bug: a later hardcoded `.card { background: #fff }` beat the dark-mode override, leaving
+    # near-white dark-theme text on a white card (1.1:1)
+    assert not re.findall(r"background(?:-color)?:\s*#", rules), "backgrounds must come from the theme tokens too"
 
 
 def test_disabled_buttons_use_tokens_not_opacity():
