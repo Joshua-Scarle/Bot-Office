@@ -17,6 +17,12 @@ from uuid import uuid4
 from test_assignments import H, client_for, make, jobs_of
 
 
+@pytest.fixture(autouse=True)
+def _no_auto_start(monkeypatch):
+    """0.12.63 auto-starts idle bots' waiting tasks from the scheduler; these tests count only watch turns."""
+    monkeypatch.setattr(Assignments, 'auto_start', lambda self: None)
+
+
 def test_pid_exit_restart_and_no_duplicate(settings):
     with client_for(settings) as client:
         bot, task = make(client)
