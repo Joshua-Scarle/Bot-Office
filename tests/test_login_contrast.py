@@ -34,7 +34,7 @@ def contrast(a: str, b: str) -> float:
 # (foreground token, background token, minimum ratio)
 PAIRS = [(fg, bg, 4.5) for fg in ("text", "muted", "link", "error") for bg in ("card", "page")]
 PAIRS += [("text", "field", 4.5), ("placeholder", "field", 4.5), ("btn-text", "btn", 4.5),
-          ("link", "field", 4.5),
+          ("link", "field", 4.5), ("btn-off-text", "btn-off", 4.5),  # disabled buttons, no opacity
           ("border", "field", 3.0), ("border", "card", 3.0)]  # input outline: WCAG 1.4.11 non-text
 
 
@@ -55,3 +55,8 @@ def test_dark_theme_overrides_every_background():
 def test_no_hardcoded_text_colours_outside_tokens():
     rules = CSS.split("@media", 1)[1].split("}\n}", 1)[1]
     assert not re.findall(r"(?<![-\w])color:\s*#", rules), "use the --tokens so the contrast test covers it"
+
+
+def test_disabled_buttons_use_tokens_not_opacity():
+    assert "opacity: .6" not in CSS
+    assert "button:disabled { background: var(--btn-off); color: var(--btn-off-text);" in CSS
