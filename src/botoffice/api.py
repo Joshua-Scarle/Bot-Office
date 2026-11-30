@@ -596,6 +596,11 @@ class ApprovalDeny(BaseModel):
     follow_up: bool = True
 
 
+class RemoteApprove(BaseModel):
+    """0.12.62: POST /v1/approvals/{id}/approve-remote (the Google Sheets bridge)."""
+    channel: str = Field(default="sheets", min_length=1, max_length=32)
+
+
 class AgentDesktopRequest(BaseModel):
     """POST /v1/agent/desktop: empty for the bot's own desktop, or the turn's leased pool slot. 0.12.47: desk
     names the command it is about to run (and a digest of its input), or reports a screenshot's digest, so the
@@ -3535,6 +3540,15 @@ def create_app(
         """Approve once (also Re-run of an expired request): one-shot grant + resume turn."""
         rules.expire()
         return _approval_call(rules.approve, approval_id, assignments)
+
+    @app.post("/v1/approvals/{approval_id}/approve-remote", dependencies=[Depends(auth)])
+    async def approve_remote(approval_id: int, body: RemoteApprove | None = None) -> dict:
+        """0.12.62: approve from a remote channel (the Sheets bridge). The server decides what may be approved
+        this way (rules.REMOTE_APPROVE_KEYS plus a re-check of the card's command by the gate) and binds the
+        decision only while the card is still pending and unexpired, in one transaction. 409 otherwise."""
+        body = body or RemoteApprove()
+        rules.expire()
+        return _approval_call(rules.approve, approval_id, assignments, body.channel)
 
     @app.post("/v1/approvals/{approval_id}/deny", dependencies=[Depends(auth)])
     async def deny(approval_id: int, body: ApprovalDeny | None = None) -> dict:

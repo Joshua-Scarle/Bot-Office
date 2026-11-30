@@ -592,6 +592,56 @@ def judge(tool: str, command: str, paths: list[str], data: dict, scope: Scope, f
     return Verdict("allow", allow_notes[0] if allow_notes else "ordinary", "; ".join(dict.fromkeys(allow_notes)))
 
 
+_SECRET_VAR = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)")
+_SECRET_VAR_NAME = re.compile(r"(?i)token|secret|passw|api_?key|private_?key|credential|cookie|session|auth")
+_ENV_DUMPERS = frozenset({"env", "printenv", "set", "declare", "export", "compgen", "typeset"})
+
+
+def credential_reference(command: str, scope: Scope) -> str | None:
+    """0.12.62: why *command* may read or send a secret (a credential file or dir, a secret-looking
+    variable, an environment dump, inline interpreter code that cannot be judged), or None. Used where
+    the owner is not looking at the command (a remote approval): it errs towards a hit."""
+    parsed = parse(command, scope)
+    if parsed.unreadable:
+        return "a command too long or too nested to check"
+    if parsed.code:
+        return "inline interpreter code"
+    try:
+        raw, _ = git_guard.split_words(command)
+    except Exception:  # noqa: BLE001
+        return "a command that could not be read"
+    for words in raw:
+        bare = [git_guard._base(word) for word in words if not _ASSIGN.match(word)]
+        for index, program in enumerate(bare):
+            rest = bare[index + 1:]
+            if program in ("env", "printenv") and not [w for w in rest if not w.startswith("-")]:
+                return f"{program} prints the environment"
+    targets = [(target, where) for target, where, _known in parsed.redirects]
+    for cmd in parsed.commands:
+        if not cmd.words:
+            continue
+        program = git_guard._base(cmd.words[0])
+        if program in _ENV_DUMPERS and (program not in ("export", "declare", "set", "typeset") or
+                                        len(cmd.words) == 1 or cmd.words[1] in ("-p", "-x")):
+            return f"{program} prints the environment"
+        for word in cmd.words:
+            for name in _SECRET_VAR.findall(word):
+                if _SECRET_VAR_NAME.search(name):
+                    return f"the variable ${name}"
+            value = word.split("=", 1)[1] if word.startswith("-") and "=" in word else word
+            targets.append((value.lstrip("@<"), cmd.cwd))
+    for target, where in targets:
+        for candidate in {target, target.split(":", 1)[-1]}:
+            full = _path(where or scope.cwd, candidate, scope) if candidate else None
+            if not full:
+                continue
+            if _CRED_NAME.search(posixpath.basename(full.rstrip("/"))) or any(d in full + "/" for d in _CRED_DIRS):
+                return f"a credential path ({candidate})"
+            if posixpath.basename(full) in (".env", ".envrc") or posixpath.basename(full).startswith(".env."):
+                return f"an environment file ({candidate})"
+    return None
+
+
 WRITE_TOOLS = frozenset({"write", "edit", "multiedit", "notebookedit", "str_replace_editor", "apply_patch",
                          "create_file", "write_file", "edit_file", "replace"})
 

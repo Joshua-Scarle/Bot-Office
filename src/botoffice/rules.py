@@ -75,6 +75,15 @@ APPROVAL_LIMIT = 4000
 # Sec 10: a bot cannot flood Needs-you or the gate log from one job
 APPROVALS_PER_JOB = 20
 CHAT_KINDS = ("chat", "api", "wakeup")   # 0.12.47: unassigned runs that are one task for card reuse
+# 0.12.62 (review fixes): what a remote channel (the Google Sheets bridge) may approve. A card qualifies
+# only if the server's own classes say so: its preset is one of these AND re-judging its recorded command
+# with the gate (git guard, sudo, presets, policy classes, never rules) finds nothing outside them. Never
+# the git guard's protected actions (default branch, merge, force-push, deletes, repo settings or
+# visibility), sudo/system, deploys, remote hosts, publishing, secrets, credentials, scope or MCP tools.
+REMOTE_APPROVE_KEYS = frozenset({"send", "post", "message", "http-write", "outbound"})
+REMOTE_PRESET_HITS = frozenset({"outbound"})
+REMOTE_SHELL_TOOLS = frozenset({"bash", "shell", "exec_command", "run_shell_command"})
+REMOTE_CHANNELS = ("sheets",)
 
 
 def task_key(job) -> str:
@@ -1802,13 +1811,93 @@ class Rules:
             raise RuleError(f"approval is {item['status']}")
         return item
 
-    def approve(self, approval_id: int, assignments=None) -> dict:
+    @staticmethod
+    def _remote_commands(item: dict) -> list[tuple[str, str | None]]:
+        """The (command, cwd) readings of a card's recorded action (summary = "<tool>: <detail>", detail =
+        the whole command plus " (in <cwd>)" when the CLI named one). Both the split and the unsplit text
+        are returned, so a command that itself ends in "(in ...)" cannot hide its tail from the check."""
+        tool, summary = str(item.get("tool") or ""), str(item.get("summary") or "")
+        prefix = f"{tool}: "
+        if not tool or not summary.startswith(prefix):
+            return []
+        detail = summary[len(prefix):]
+        readings: list[tuple[str, str | None]] = [(detail, None)]
+        match = re.fullmatch(r"(?s)(.*) \(in (/[^()\n]*)\)", detail)
+        if match and match.group(1).strip():
+            readings.append((match.group(1), match.group(2)))
+        return readings
+
+    def remote_refusal(self, item: dict) -> str | None:
+        """0.12.62: why a remote channel (the Sheets bridge) may not approve this card, or None. Fails closed:
+        anything it cannot judge is refused (the owner can still approve it in Bot-Office)."""
+        try:
+            if item.get("status") != "pending" or item.get("resume_job_id"):
+                return f"the card is {item.get('status')}, not pending"
+            expires = item.get("expires_at")
+            if expires and str(expires) <= now().isoformat():
+                return "the card has expired"
+            preset = item.get("preset") or ""
+            if preset not in REMOTE_APPROVE_KEYS:
+                return f"cards of class {preset or 'unclassified'!r} are approved in Bot-Office only"
+            tool = str(item.get("tool") or "")
+            if tool.lower() not in REMOTE_SHELL_TOOLS or item.get("push_plan"):
+                return f"{tool or 'this'} tool calls are approved in Bot-Office only"
+            if len(str(item.get("summary") or "")) > APPROVAL_LIMIT:
+                return "the recorded action is too long to check"
+            readings = self._remote_commands(item)
+            if not readings:
+                return "the recorded action could not be read"
+            job = self.store.get(item["job_id"])
+            if job is None:
+                return "the card's job is gone"
+            for command, cwd in readings:
+                if not command.strip():
+                    return "the recorded action is empty"
+                if sudo_review.is_sudo(command):
+                    return "sudo is approved in Bot-Office only"
+                guarded = git_guard.classify("Bash", command, None, cwd)
+                if guarded:
+                    return f"a protected action ({guarded}) is approved in Bot-Office only"
+                action = Action(tool=tool, command=command, cwd=cwd, data={"command": command})
+                if self.workspaces is not None:
+                    action.workspace = str(self.workspaces / str(job.id))
+                scope = self.scope(job, action)
+                secret = secret_hit(action, str(job.bot_id) if job.bot_id else None, tuple(self.extra_secrets)) \
+                    or policy.credential_reference(command, scope)
+                if secret:
+                    return f"it may read or send a secret ({secret})"
+                extra = set(presets_hit(action)) - REMOTE_PRESET_HITS
+                if extra:
+                    return f"{', '.join(sorted(extra))} actions are approved in Bot-Office only"
+                verdict = policy.judge(tool, command, [], action.data, scope)
+                keys = set(verdict.all_keys) if verdict.effect != "allow" else set()
+                if verdict.locked or keys - REMOTE_APPROVE_KEYS:
+                    return f"{', '.join(sorted(keys - REMOTE_APPROVE_KEYS) or keys)} actions are approved in " \
+                           "Bot-Office only"
+                effect, found, _why = self.evaluate(job, action)
+                if effect == "never":
+                    return "the policy never allows this action"
+                if found and found not in REMOTE_APPROVE_KEYS and found not in REMOTE_PRESET_HITS:
+                    return f"{found} actions are approved in Bot-Office only"
+            return None
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            return f"the card could not be checked ({type(exc).__name__})"
+
+    def approve(self, approval_id: int, assignments=None, remote: str | None = None) -> dict:
         """Approve once: a 24 h one-shot grant and a priority-1 resume turn that names the
         originating job (only that turn can consume the grant). An open assignment resumes as
-        a reply in that assignment."""
+        a reply in that assignment. 0.12.62: *remote* names a remote channel (the Sheets bridge):
+        only a pending, unexpired card the server judges safe (remote_refusal) is approved, and the
+        status, expiry and action are re-checked atomically in the decision's transaction."""
         item = self.get(approval_id)
         if item is None:
             raise LookupError("approval not found")
+        if remote is not None:
+            if remote not in REMOTE_CHANNELS:
+                raise RuleError(f"unknown approval channel {remote!r}")
+            refused = self.remote_refusal(item)
+            if refused:
+                raise RuleError(f"not approvable from {remote}: {refused}")
         if item["status"] not in ("pending", "expired") or item["resume_job_id"]:
             raise RuleError(f"approval is {item['status']}")
         text = resume_prompt(approval_id, item["summary"],
@@ -1823,11 +1912,24 @@ class Rules:
         def bind(db: sqlite3.Connection, resume_job_id: str) -> None:
             # inside the enqueue transaction (gen 10): the turn is never claimable unbound. 0.12.47 (r10): the
             # decision itself commits here too, with the resume turn and the audit row (all or nothing)
-            if not db.execute("UPDATE approvals SET status='approved', decided_at=?, grant_expires_at=?, "
-                              "resume_job_id=? WHERE id=? AND status IN ('pending','expired') AND "
-                              "resume_job_id IS NULL AND job_id=?",
-                              (stamp.isoformat(), (stamp + timedelta(hours=GRANT_HOURS)).isoformat(),
-                               resume_job_id, approval_id, item["job_id"])).rowcount:
+            if remote is not None:
+                # 0.12.62: a remote approval binds only a card still pending, unexpired at this instant and
+                # holding the exact action that was checked (no TOCTOU between the check and the decision)
+                changed = db.execute(
+                    "UPDATE approvals SET status='approved', decided_at=?, grant_expires_at=?, resume_job_id=? "
+                    "WHERE id=? AND status='pending' AND (expires_at IS NULL OR expires_at>?) AND "
+                    "resume_job_id IS NULL AND job_id=? AND input_hash=? AND summary=? AND tool=? AND "
+                    "COALESCE(preset,'')=?",
+                    (stamp.isoformat(), (stamp + timedelta(hours=GRANT_HOURS)).isoformat(), resume_job_id,
+                     approval_id, now().isoformat(), item["job_id"], item["input_hash"], item["summary"],
+                     item["tool"], item.get("preset") or "")).rowcount
+                if not changed:
+                    raise RuleError("the card expired, was decided or changed meanwhile; not approved")
+            elif not db.execute("UPDATE approvals SET status='approved', decided_at=?, grant_expires_at=?, "
+                                "resume_job_id=? WHERE id=? AND status IN ('pending','expired') AND "
+                                "resume_job_id IS NULL AND job_id=?",
+                                (stamp.isoformat(), (stamp + timedelta(hours=GRANT_HOURS)).isoformat(),
+                                 resume_job_id, approval_id, item["job_id"])).rowcount:
                 raise RuleError("the card was decided or moved meanwhile; reload and decide again")
             other = db.execute(self._IN_FLIGHT, (item["bot_id"], item["input_hash"], item.get("task_key") or "",
                                                  stamp.isoformat(), resume_job_id)).fetchone()
@@ -1840,7 +1942,8 @@ class Rules:
             # 0.12.47: the decision's audit row commits with the resume turn
             self.store.policy_audit_insert(db, bot_id=item["bot_id"], job_id=item["job_id"], source="owner",
                                            tool="approval approve", summary=f"#{approval_id} {item['summary']}",
-                                           policy="approved by the owner: one-time grant, resume turn queued",
+                                           policy=("approved by the owner: one-time grant, resume turn queued"
+                                                   + (f" (via {remote}, server allowlist)" if remote else "")),
                                            legacy=item.get("preset") or "")
             # 0.11.10: the resume prompt is machinery, not the owner's words; the card shows "Approved"
             db.execute("UPDATE messages SET hidden=1 WHERE job_id=? AND role='user'", (resume_job_id,))
