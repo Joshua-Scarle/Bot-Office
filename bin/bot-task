@@ -34,6 +34,8 @@ HELP = """bot-task: your assignments, wake-ups and routines (works only inside a
 
   bot-task wake <id>|current|- (--at ISO | --in 2h | --on-change <id>) [--note TEXT]
         wake yourself later (5 min .. 30 days ahead; at most 5 pending, 24 a day); "-" = no assignment
+  bot-task watch --pid PID|--file PATH [--regex PATTERN] [--log PATH] --note TEXT [--max-wait 3h]
+  bot-task watch list | rm <id>                    background work watches
   bot-task wakes                                  your pending wake-ups
   bot-task unwake <wake-up id>
   bot-task routine add --cron "0 9 * * 1-5" --prompt TEXT [--name N]   (at most 10, at least 15 min apart)
@@ -286,6 +288,29 @@ def main(argv):
         if args.on_change:
             body["on_assignment"] = args.on_change
         show_wakeup(call("POST", "/v1/agent/wakeups", body))
+    elif command == "watch":
+        if rest and rest[0] == "list":
+            for item in call("GET", "/v1/agent/watches"):
+                print(f"{item['id']}  PID {item['pid'] or '-'}  {item['path'] or ''}  {item['note']}")
+        elif rest and rest[0] == "rm":
+            if len(rest) != 2:
+                raise SystemExit("bot-task: watch rm needs an id")
+            call("DELETE", f"/v1/agent/watches/{quote(rest[1])}")
+            print("cancelled")
+        else:
+            parser.add_argument("--pid", type=int)
+            parser.add_argument("--file", dest="path")
+            parser.add_argument("--regex", dest="pattern")
+            parser.add_argument("--log", dest="log_path")
+            parser.add_argument("--note", required=True)
+            parser.add_argument("--max-wait", default="3h")
+            args = parser.parse_args(rest)
+            amount, unit = args.max_wait[:-1], args.max_wait[-1:].lower()
+            if not amount.isdigit() or unit not in UNITS:
+                raise SystemExit("bot-task: --max-wait takes e.g. 30m or 3h")
+            body = vars(args)
+            body["max_wait"] = int(amount) * UNITS[unit] * 60
+            print(call("POST", "/v1/agent/watches", body)["id"])
     elif command == "wakes":
         for wakeup in call("GET", "/v1/agent/wakeups"):
             show_wakeup(wakeup)

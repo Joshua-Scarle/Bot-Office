@@ -105,6 +105,7 @@ class Scheduler:
         self.memory = Memory(settings.data_dir)
         self.turns = Turns(store, settings, providers)
         self.assignments = Assignments(store)
+        self.assignments.watch_private_dir = settings.private_dir
         self.assignments.cancel_running = self._cancel_dropped
         self.rules = Rules(store, settings.approval_ttl_min, self.protected_paths(),
                            workspaces=settings.data_dir / "workspaces")
@@ -116,6 +117,7 @@ class Scheduler:
         self._compact_lines: dict[str, str] = {}  # 0.12.54: a compaction turn's chat line, by job id
         self._last_tick = 0.0
         self._last_watchdog = 0.0
+        self._last_run_watch = 0.0
         self._last_sweep = 0.0  # 0.12.39 stall sweep and the daily rules sync (every SWEEP_SECONDS)
         self._pause_seen = False
         self._pause_seen_at = 0.0
@@ -228,6 +230,10 @@ class Scheduler:
             self._fire_routines()
             self._read_inboxes()
             self.assignments.fire_due()
+            if time.monotonic() - self._last_run_watch >= 60:
+                self._last_run_watch = time.monotonic()
+                from . import run_watch
+                run_watch.poll(self.assignments)
             self.watchers.tick(lambda fn: threading.Thread(target=fn, name="botoffice-poll", daemon=True).start())
             if time.monotonic() - self._last_sweep >= SWEEP_SECONDS:
                 self._last_sweep = time.monotonic()
@@ -1055,6 +1061,10 @@ class Scheduler:
             usage=result.usage if result else None,
             outcome=outcome, verified=verified, evidence=evidence,
         )
+        if job.bot_id:
+            from . import run_watch
+            with contextlib.suppress(Exception):
+                run_watch.auto_watch(self.assignments, job, f"BOT-OFFICE-STATUS: {stated[0]} — {stated[1]}" if stated[0] else (outcome or str(status)))
         if sink is not None:
             self._queue_pending_steers(job.id, sink)
         if job.bot_id and self.store.get_bot(job.bot_id):

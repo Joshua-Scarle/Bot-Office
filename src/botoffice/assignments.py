@@ -1539,7 +1539,7 @@ class Assignments:
         return fired
 
     def _fire(self, db: sqlite3.Connection, wakeup: sqlite3.Row, *, change: tuple[str, str, str] | None = None,
-              reply: tuple[str, str] | None = None, custom: tuple[str, str] | None = None) -> int:
+              reply: tuple[str, str] | None = None, custom: tuple[str, str] | None = None, watch: bool = False) -> int:
         """Mark *wakeup* fired and queue its turn, or cancel it (daily cap, bot gone, assignment closed or
         out of budget, or ``continuation.decide`` stops it: chat-only bot, auto-continue off, task
         waiting on the owner or blocked) with a chat line. Runs inside the caller's transaction. A *reply*
@@ -1565,14 +1565,14 @@ class Assignments:
             if row is None or row["status"] in CLOSED_STATUSES:
                 return cancel("its assignment is closed")
             # never a task the owner stopped (paused and blocked ones: continuation.decide below)
-            if self._owner_stopped(db, row):
+            if not watch and self._owner_stopped(db, row):
                 return cancel("its task was stopped by you; Start it to resume")
         # a wake-up is an automatic turn: the one continuation rule decides (chat-only, off, paused task)
         decision = continuation.decide(continuation.read(db), continuation.Turn(
             path="task" if row else "chat", kind="wakeup", state=row["status"] if row else "continue",
             chat_only=bool(bot["chat_only"]),
             automatic=self._automatic_since_owner(db, wakeup["bot_id"]) if reply else 0))
-        if not decision.go:
+        if not decision.go and not watch:
             if decision.code == "chat_only":
                 return cancel(f"{bot['name']} is chat-only, so it does not wake itself")
             return cancel(decision.why)

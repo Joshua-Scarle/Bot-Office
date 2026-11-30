@@ -827,6 +827,10 @@ def self_extra(store: JobStore, bot: Bot, job: Job, working: str, moment: dateti
     for wake in assignments.wakeups(bot.id):
         when = to_cron_time(wake.due_at).strftime('%Y-%m-%d %H:%M %Z') if wake.due_at else "on assignment change"
         schedule.append(f"wake-up {when}: {_short(wake.note, 60)}")
+    from . import run_watch
+    watches = [f"Watching: {watch['id'][:8]} {_short(watch['note'], 40)}"
+               for watch in run_watch.listing(assignments, bot.id)]
+    schedule = watches + schedule
     data_dir = store.path.resolve().parent
     paths = []
     for candidate in islice(re.finditer(r'(?<![\w/])/(?:[\w.~-]+/)*[\w.~-]+', working), 20):

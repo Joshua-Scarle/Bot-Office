@@ -1066,6 +1066,8 @@ class JobStore:
                        "WHERE direction='out'")
             self._import_bridge_json(db)
             _init_assignment_tables(db)
+            from . import run_watch
+            run_watch.init(db)
             db.execute("CREATE TABLE IF NOT EXISTS questions (id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, "
                        "job_id TEXT, assignment_id TEXT, message_id INTEGER NOT NULL, payload TEXT NOT NULL, "
                        "status TEXT NOT NULL, answer TEXT, blocking INTEGER NOT NULL, created_at TEXT NOT NULL, "

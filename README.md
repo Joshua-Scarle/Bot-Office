@@ -143,6 +143,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 0.12.61
+
+Bots can register background work with `bot-task watch` and resume when a process exits, a file appears, a log pattern matches, or the watch times out. Bot-Office also watches leftover job processes automatically. Watches persist across restarts.
+
 ## What changed in 0.12.59
 
 **White chat text on both sides.** Bot replies are white text (`#ffffff`) on dark grey `#2a2a2a` (14.4:1; before: `#e4e7ec` on `#1a1e25`), and so are the messages between bots in the "messages with" overlay. Your own bubbles keep the bot's colour (0.12.51) and now always have white text. Colours too light for white text are darkened just enough to reach WCAG AA (4.5:1). The hue stays the same; each RGB channel is scaled down equally. For example, green `#22c55e` becomes `#178841` and yellow `#facc15` becomes `#8c720c`. White and near-white grey bots, and views where no single bot is addressed, still use grey `#4b5563` (7.6:1). A light pastel such as cream `#fde68a` keeps its hue and is darkened (`#817546`). Before this, most bot colours had black text. Links inside bubbles are white and underlined. Quotes are white too, with a grey bar. Inline code and code blocks stay at least 4.5:1 (inline code in a bot reply is 11.7:1). Messages are no longer faded: archived ones (50%) get a dashed outline and " · archived" instead, progress notes (72%) keep their "progress" tag, and a message being sent keeps its delivery pill. The fades took quotes and the grey sender line below 4.5:1. The grey sender and status lines (`--muted` on the page, 6.2:1) are unchanged. `tests/test_bubble_white.py` and `tests/test_owner_bubble.py` check these ratios.
@@ -154,6 +158,7 @@ In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS u
 ## What changed in 0.12.57
 
 **Readable sign-in pages.** In dark mode the sign-in card stayed white (a later `.card { background: #fff }` rule beat the dark override) while the text switched to near-white `#f3f4f6`, so the title, labels and "Show password" were about 1.1:1. The pages also used a light grey (`#6b7280`) for hints, the "Other ways to sign in" link and helper text; in dark mode it was 3.0:1 against the card, and the blue link and red error text were below 3:1 too. All colours on those pages now come from CSS variables in `static/login.css` and meet WCAG AA (at least 4.5:1) in both light and dark themes: hint text is `#374151` on white (10.3:1) in light mode and `#d1d5db` on `#1f2937` (10.0:1) in dark mode. `tests/test_login_contrast.py` checks each text/background token pair, including disabled buttons (no more 60% opacity). The main app is unchanged (its muted grey is already 6.2:1).
+
 
 ## What changed in 0.12.56
 

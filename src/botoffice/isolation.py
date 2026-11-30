@@ -79,6 +79,17 @@ class Launcher:
         _which_cache[key] = (time.monotonic(), found)
         return found
 
+    def scan_job(self, job_id: str) -> list[tuple[int, int]]:
+        """Read marked bot-user processes through the installed launcher."""
+        try:
+            done = subprocess.run([SUDO, "-n", "-u", self.user, str(self.path), "--scan-job", job_id],
+                                  capture_output=True, timeout=15, check=False, stdin=subprocess.DEVNULL)
+            if done.returncode:
+                return []
+            return [tuple(map(int, line.split())) for line in done.stdout.decode().splitlines()]
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return []
+
     def stop_job(self, job_id: str, timeout: float = 15) -> bool:
         """Stop a job's processes (they belong to the bots user); True when none is left."""
         try:
