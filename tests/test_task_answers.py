@@ -435,13 +435,13 @@ def test_parent_closed_during_the_create_is_refused_and_nothing_is_inserted(rig,
     client, store, (ada, *_), _ = rig
     book = Assignments(store)
     parent = book.agent_create(ada.id, {"title": "parent"})
-    original = Assignments._check_allowance
+    original = Assignments._check_writes
 
-    def close_parent(db, created_by, budget_turns):
-        original(db, created_by, budget_turns)
+    def close_parent(db, actor):
+        original(db, actor)
         db.execute("UPDATE assignments SET status='done' WHERE id=?", (str(parent.id),))
 
-    monkeypatch.setattr(Assignments, "_check_allowance", staticmethod(close_parent))
+    monkeypatch.setattr(Assignments, "_check_writes", staticmethod(close_parent))
     with pytest.raises(AssignmentError) as caught:
         book.agent_create(ada.id, {"title": "child"}, parent_id=parent.id)
     assert caught.value.status == 409

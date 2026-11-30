@@ -383,18 +383,18 @@ def test_assignee_adds_to_its_own_list_lands_open_unless_start(rig):
     assert started["status"] == "active"
 
 
-def test_other_bot_can_add_to_any_list_within_daily_allowance(rig, monkeypatch):
+def test_other_bot_can_add_to_any_list_without_a_daily_cap(rig):
     client, _store, (ada, _bea, _), tokens = rig
-    monkeypatch.setenv("BOT_OFFICE_BOT_ASSIGNMENTS_PER_DAY", "2")
     first = client.post("/v1/agent/tasks", headers=tokens["Bea"],
                         json={"title": "for Ada", "for_bot": "Ada", "start": True, "budget_turns": 200})
     assert first.status_code == 201
     item = first.json()
     # lands open on Ada's list (nothing starts it), budget capped at the bot defaults
     assert item["bot_id"] == str(ada.id) and item["status"] == "open" and item["budget_turns"] == 20
-    assert client.post("/v1/agent/tasks", headers=tokens["Bea"], json={"title": "2", "for_bot": "Ada"}).status_code == 201
-    over = client.post("/v1/agent/tasks", headers=tokens["Bea"], json={"title": "3", "for_bot": "Ada"})
-    assert over.status_code == 429  # counted against the creator (Bea), not the list's bot
+    # 0.12.58: no per-day cap; 11 more (12 tasks, 240 budgeted turns) are all accepted
+    for index in range(11):
+        response = client.post("/v1/agent/tasks", headers=tokens["Bea"], json={"title": str(index), "for_bot": "Ada"})
+        assert response.status_code == 201, response.text
     assert client.post("/v1/agent/tasks", headers=tokens["Ada"], json={"title": "own"}).status_code == 201
 
 

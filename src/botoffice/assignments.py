@@ -38,10 +38,8 @@ BOT_BUDGET_TURNS = 20
 BOT_BUDGET_MINUTES = 120
 MAX_CHILDREN = 3
 MAX_DEPTH = 2
-# what one bot may create per rolling day (root and child assignments, replacements included);
-# counted from the rows it created, so stopping, closing or replacing them gives nothing back
-BOT_ASSIGNMENTS_PER_DAY = ("BOT_OFFICE_BOT_ASSIGNMENTS_PER_DAY", 10)
-BOT_TURNS_PER_DAY = ("BOT_OFFICE_BOT_TURNS_PER_DAY", 100)
+# 0.12.58: no per-day cap on how many tasks (or budgeted turns) a bot creates; the per-task
+# budget, MAX_CHILDREN, MAX_DEPTH, task writes per hour and the approval gates still apply
 # self-scheduled wake-ups (B-3): due 5 min .. 30 days ahead, pending and fired per bot
 WAKE_MIN_AHEAD = timedelta(minutes=5)
 WAKE_MAX_AHEAD = timedelta(days=30)
@@ -459,7 +457,6 @@ class Assignments:
                     raise AssignmentError(404, "bot not found")
                 if created_by.startswith("bot:"):
                     self._check_writes(db, created_by)
-                    self._check_allowance(db, created_by, fields.get("budget_turns", BOT_BUDGET_TURNS))
                 if parent_owner is not None and parent_id:
                     self._check_parent(db, parent_id, parent_owner)
                 if start and admin_start is not None and not self._admin_reach(db, admin_start, bot_id):
@@ -501,18 +498,6 @@ class Assignments:
                 db.rollback()
                 raise
         return self.get(assignment_id)
-
-    @staticmethod
-    def _check_allowance(db: sqlite3.Connection, created_by: str, budget_turns: int) -> None:
-        """A bot's daily allowance for the work it creates (any assignment, for itself or others)."""
-        since = (now() - timedelta(days=1)).isoformat()
-        made, turns = db.execute("SELECT COUNT(*), COALESCE(SUM(budget_turns),0) FROM assignments "
-                                 "WHERE created_by=? AND created_at>=?", (created_by, since)).fetchone()
-        if made >= _limit(BOT_ASSIGNMENTS_PER_DAY):
-            raise AssignmentError(429, f"at most {_limit(BOT_ASSIGNMENTS_PER_DAY)} assignments per bot per day")
-        if turns + budget_turns > _limit(BOT_TURNS_PER_DAY):
-            raise AssignmentError(429, f"the assignments a bot creates may budget at most {_limit(BOT_TURNS_PER_DAY)} "
-                                       f"turns per day ({turns} used)")
 
     @staticmethod
     def _check_parent(db: sqlite3.Connection, parent_id: UUID | str, owner: UUID | str) -> None:
@@ -773,8 +758,8 @@ class Assignments:
 
     def agent_create(self, bot_id: UUID | str, fields: dict, *, for_bot: UUID | str | None = None,
                      parent_id: UUID | str | None = None, job_id: UUID | str | None = None) -> Assignment:
-        """A bot creates an assignment for itself or (0.11.4) for any other bot. It counts against
-        the creator's daily allowance and its budget is capped at the bot defaults. One for another
+        """A bot creates an assignment for itself or (0.11.4) for any other bot. Its budget is
+        capped at the bot defaults. One for another
         bot lands open (nothing starts it; that bot picks it up), on the legacy route too; a child of
         one of the creator's own assignments (at most MAX_CHILDREN open per parent, MAX_DEPTH levels
         below the root) may start only under BOT_OFFICE_CROSS_BOT_SUBTASK_START=allow."""

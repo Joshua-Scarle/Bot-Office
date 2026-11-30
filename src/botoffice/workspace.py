@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from . import attachments, baseline as baseline_mod, context, continuation, failures, freshness, house_style, isolation, safefs
-from .assignments import BOT_ASSIGNMENTS_PER_DAY, BOT_BUDGET_MINUTES, BOT_BUDGET_TURNS, Assignments, _limit, drop_rule
+from .assignments import BOT_BUDGET_MINUTES, BOT_BUDGET_TURNS, Assignments, drop_rule
 from .cron import _matches, parse_cron, to_cron_time
 from .catalog import ENGINE_LABELS
 from .compaction import RECENT_MESSAGES, WORKING_FILE, cap_working
@@ -295,8 +295,8 @@ def task_rules() -> str:
             f"New commands: `bot-task tasks`, `bot-task board`, `bot-task add`, `bot-task start`, `bot-task block`, "
             f"`bot-task wait`, `bot-task drop`, `bot-task edit`, `bot-task changes`. Each task has a priority "
             f"(urgent, high, normal, low); work on higher ones first. You may add a task to another bot's list "
-            f"(it lands not started and waits for that bot to pick it up; {children}; it counts against your "
-            f"{_limit(BOT_ASSIGNMENTS_PER_DAY)} new assignments per day; budget at most {BOT_BUDGET_TURNS} turns / "
+            f"(it lands not started and waits for that bot to pick it up; {children}; "
+            f"budget at most {BOT_BUDGET_TURNS} turns / "
             f"{BOT_BUDGET_MINUTES} minutes), edit only the tasks you created there, and add notes to any task; only "
             f"a list's own bot changes a task's status, completes it or reorders the list; {owner_edit}. Edits need "
             "the version you last saw (a stale one is refused). You may drop tasks you created and bot-made tasks "
