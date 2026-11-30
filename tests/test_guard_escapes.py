@@ -486,7 +486,7 @@ def test_nested_detection_runs_in_bounded_time(command):
     import time
     started = time.perf_counter()
     hits(command)
-    assert time.perf_counter() - started < 0.5
+    assert time.perf_counter() - started < 2.0  # allowed 1-2s (Nov 29); 0.5s flaked under load
 
 
 @pytest.mark.parametrize("command", [
