@@ -624,6 +624,45 @@ class Assignments:
                 raise
         return self.get(assignment_id)
 
+    def agent_start(self, assignment_id: UUID | str, bot_id: UUID | str, job_id: UUID | str) -> Assignment:
+        with closing(self._tx()) as db:
+            try:
+                row = self._assignee_row(db, assignment_id, bot_id)
+                self._check_writes(db, actor_of(bot_id))
+                if row["status"] != "open":
+                    raise AssignmentError(409, "only a not-started task can be started; resume other tasks with the owner")
+                self._start(db, row, priority=LOOP_PRIORITY, actor=actor_of(bot_id))
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+        return self.get(assignment_id)
+
+    def auto_start(self) -> None:
+        """Atomically start at most one never-started task for each idle, eligible bot."""
+        from . import usage
+        with closing(self._tx()) as db:
+            try:
+                bots = db.execute("SELECT b.id FROM bots b WHERE b.auto_start_tasks=1 AND b.chat_only=0 "
+                    "AND NOT EXISTS (SELECT 1 FROM bot_section_members m JOIN bot_sections s ON s.id=m.section_id "
+                    "WHERE m.bot_id=b.id AND lower(s.name)='retired') "
+                    "AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.bot_id=b.id AND j.status IN ('queued','running')) "
+                    "AND NOT EXISTS (SELECT 1 FROM jobs j JOIN assignments a ON a.id=j.assignment_id "
+                    "WHERE j.bot_id=b.id AND a.status='active' AND j.assignment_settled=0)").fetchall()
+                for bot in bots:
+                    bot_id = bot["id"]
+                    if usage.over_budget(db, bot_id, now()):
+                        continue
+                    row = db.execute("SELECT * FROM assignments WHERE bot_id=? AND status='open' AND next_turn=0 "
+                        "AND turns_used < budget_turns AND minutes_used < budget_minutes "
+                        f"ORDER BY {PRIORITY_RANK.format('')}, created_at, id LIMIT 1", (bot_id,)).fetchone()
+                    if row:
+                        self._start(db, row, priority=LOOP_PRIORITY, actor="system", note="auto-started")
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+
     def _stop_tree(self, db: sqlite3.Connection, row: sqlite3.Row, note: str, *, actor: str) -> list[str]:
         """Pause *row* and its open descendants; cancel their queued turns and pending wake-ups.
         Returns the ids of their running jobs (the caller cancels those tasks)."""
@@ -949,7 +988,7 @@ class Assignments:
         is kept for the loop (the turn's own status line, if any, comes later and wins); otherwise it
         applies now. *evidence* (how the work was verified) is kept as an ``evidence`` event. Out of
         its turn, a done without evidence (setting on) is refused (409), and so is any continue
-        (``_check_continue``): only the owner starts or resumes a task from outside its turn."""
+        (``_check_continue``): continuing a task is limited to its current turn."""
         if state not in REPORT_STATES:
             raise AssignmentError(400, f"state must be one of {', '.join(REPORT_STATES)}")
         actor = actor_of(bot_id)
@@ -999,11 +1038,11 @@ class Assignments:
         it would start or revive work the owner did not: refused (409)."""
         if not own_turn:
             raise AssignmentError(409, "not continued: a bot continues a task only from that task's own turn. "
-                                       "To have it worked on, ask the owner to start it (Start in the task panel), "
-                                       "or say so in your reply")
+                                       "Start a not-started task on your list with bot-task start ID, "
+                                       "or ask the owner to resume it.")
         if row["status"] != "active":
             raise AssignmentError(409, f"not continued: the task is {row['status'].replace('_', ' ')}, not active; "
-                                       "only the owner starts or resumes it")
+                                       "only the owner resumes it")
         current = db.execute("SELECT id FROM jobs WHERE assignment_id=? AND status='running' "
                              "ORDER BY assignment_turn DESC LIMIT 1", (row["id"],)).fetchone()
         if current is None or current["id"] != job_id:

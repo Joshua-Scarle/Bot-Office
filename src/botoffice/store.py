@@ -50,6 +50,7 @@ BOT_FIELDS = {
     "digest",
     "bot_steer",
     "chat_only",
+    "auto_start_tasks",
     "team_read",
     "team_private",
     "app_admin",
@@ -843,6 +844,7 @@ class JobStore:
                 ("tasks_seen_event", "INTEGER NOT NULL DEFAULT 0"),
                 # 0.11.10: a chat-only bot never continues by itself (no loop, verify or wake-up turns)
                 ("chat_only", "INTEGER NOT NULL DEFAULT 0"),
+                ("auto_start_tasks", "INTEGER NOT NULL DEFAULT 1"),
                 # 0.12.18 teammate tools: team_read section|all|none; team_private hides the bot from reads
                 ("team_read", "TEXT NOT NULL DEFAULT 'section'"),
                 ("team_private", "INTEGER NOT NULL DEFAULT 0"),
