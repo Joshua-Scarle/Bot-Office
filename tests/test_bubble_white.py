@@ -42,18 +42,55 @@ def test_tokens_are_white_on_dark_grey():
     assert TOKENS["bubble-ink"].lower() == "#ffffff"
     assert TOKENS["bubble-bot"].lower() == "#2a2a2a"
     assert _ratio(TOKENS["bubble-ink"], TOKENS["bubble-bot"]) >= 4.5      # 14.35:1
-    assert _ratio(TOKENS["bubble-muted"], TOKENS["bubble-bot"]) >= 4.5    # quotes inside a bot bubble, 7.29:1
     # the bubble stands out from the near-black page
     assert _lum(TOKENS["bubble-bot"]) > _lum(TOKENS["bg"])
+
+
+def _specificity(selector: str) -> tuple[int, int, int]:
+    s = re.sub(r"::?[\w-]+(\([^)]*\))?", lambda m: " .x" if not m.group(0).startswith("::") else " y", selector)
+    return (s.count("#"), len(re.findall(r"\.[\w-]+|\[[^\]]+\]", s)), len(re.findall(r"(?:^|[\s>+~])([a-z][\w-]*)", s)))
+
+
+LINKS = ".msg.assistant .body a.md-link, .msg.assistant .body a, .agent-bubble .md a.md-link, .agent-bubble .md a"
+QUOTES = ".msg.assistant .body blockquote, .agent-bubble .md blockquote"
 
 
 def test_bot_bubble_css_uses_the_tokens():
     both = _rule(".msg.assistant .body, .agent-bubble")
     assert "background: var(--bubble-bot)" in both and "color: var(--bubble-ink)" in both
-    # links inside follow the white text (underlined by .md a.md-link), quotes use the light grey
-    assert ".msg.assistant .body .md-link, .msg.assistant .body a, .agent-bubble .md-link, .agent-bubble a { color: inherit; }" in PAGE
+    # links and quotes inside follow the white text (links stay underlined by .md a.md-link)
+    assert "color: inherit" in _rule(LINKS)
+    assert "color: inherit" in _rule(QUOTES) and "border-left-color: var(--muted)" in _rule(QUOTES)
     assert "text-decoration: underline" in _rule(".md a.md-link")
-    assert "color: var(--bubble-muted)" in _rule(".msg.assistant .body blockquote, .agent-bubble blockquote")
+    assert _ratio(TOKENS["muted"], TOKENS["bubble-bot"]) >= 3     # the quote bar, a non-text mark (4.69:1)
+
+
+def test_bubble_rules_out_rank_the_generic_markdown_colours():
+    """Codex review r2: ".agent-bubble .md-link" lost to the later ".md a.md-link" (links stayed blue). Each bubble
+    selector must be more specific than the generic rule that colours the same element, since it comes earlier."""
+    assert _specificity(".md a.md-link") == (0, 2, 1) and _specificity(".agent-bubble a") == (0, 1, 1)
+    md_links = [sel for sel in LINKS.split(", ") if sel.endswith("a.md-link")]   # the plain "a" ones: no generic rival
+    assert len(md_links) == 2
+    for sel in md_links:
+        assert _specificity(sel) > _specificity(".md a.md-link"), sel
+    for sel in QUOTES.split(", "):
+        assert _specificity(sel) > _specificity(".md blockquote"), sel
+    assert PAGE.index(LINKS) < PAGE.index(".md a.md-link {") and PAGE.index(QUOTES) < PAGE.index(".md blockquote {")
+
+
+def test_faded_states_keep_white_text_readable():
+    # archived bot replies are not faded (Codex review r2), like archived owner bubbles since 0.12.51
+    assert _rule(".msg.archived").strip() == "opacity: .5;"
+    assert _rule(".msg.assistant.archived").strip() == "opacity: 1;"
+    assert "outline" in _rule(".msg.assistant.archived .body") and "opacity" not in _rule(".msg.assistant.archived .body")
+    # progress lines ("say") stay at 72%: white text, and white on inline code, still reach AA over the page
+    alpha = float(re.search(r"opacity: ([.\d]+)", _rule(".msg.progress")).group(1))
+    bg = TOKENS["bg"]
+    n = lambda h: (int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16))  # noqa: E731
+    bubble = _over((*n(TOKENS["bubble-bot"]), alpha), bg)
+    code = _over((*n(_over((127, 127, 127, .18), TOKENS["bubble-bot"])), alpha), bg)
+    text = _over((255, 255, 255, alpha), bg)
+    assert _ratio(text, bubble) >= 4.5 and _ratio(text, code) >= 4.5
     # nothing later in the sheet paints a bot bubble's background or text another colour
     for sel in (".msg.assistant .body", ".agent-bubble"):
         sheet = re.sub(r"/\*.*?\*/", "", PAGE[:PAGE.index("</style>")], flags=re.S)

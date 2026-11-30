@@ -13,7 +13,7 @@
   --line: #2a303b; --text: #e4e7ec; --muted: #8b94a3; --accent: #8ab4f8;
   --accent-ink: #0f1115; --danger: #f28b82; --ok: #81c995; --warn: #fdd663;
   /* 0.12.59: chat bubbles (Joshua's reference): white text on both sides; bot replies on dark grey */
-  --bubble-ink: #ffffff; --bubble-bot: #2a2a2a; --bubble-muted: #b4b9c2;
+  --bubble-ink: #ffffff; --bubble-bot: #2a2a2a;
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; }
@@ -183,11 +183,12 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .msg.user .body code, .msg.user .body th { background: rgba(0,0,0,.25); }
 .msg.user .body th, .msg.user .body td, .msg.user .body hr { border-color: currentColor; }
 .msg.assistant { align-self: flex-start; }
-/* 0.12.59: a bot's reply is white text on dark grey; links are white and underlined, quotes a lighter grey */
+/* 0.12.59: a bot's reply is white text on dark grey; links (underlined) and quotes are white too. The selectors
+   must out-rank the generic ".md a.md-link" and ".md blockquote" rules below (Codex review r2) */
 .msg.assistant .body, .agent-bubble { background: var(--bubble-bot); color: var(--bubble-ink); }
 .msg.assistant .body { border: 1px solid var(--line); border-bottom-left-radius: 4px; }
-.msg.assistant .body .md-link, .msg.assistant .body a, .agent-bubble .md-link, .agent-bubble a { color: inherit; }
-.msg.assistant .body blockquote, .agent-bubble blockquote { color: var(--bubble-muted); }
+.msg.assistant .body a.md-link, .msg.assistant .body a, .agent-bubble .md a.md-link, .agent-bubble .md a { color: inherit; }
+.msg.assistant .body blockquote, .agent-bubble .md blockquote { color: inherit; border-left-color: var(--muted); }
 .msg.system { align-self: center; max-width: 95%; }
 .msg.system .body { font-size: 13px; color: var(--muted); background: transparent; border: 1px dashed var(--line); padding: 6px 12px; }
 /* 0.11.10: messages between bots: a time and "N messages with <bot>"; click opens #agent-chat */
@@ -268,6 +269,10 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .msg.user.archived { opacity: 1; }
 .msg.user.archived .who { opacity: .5; }
 .msg.user.archived .body { outline: 2px dashed var(--muted); outline-offset: 2px; }
+/* 0.12.59: an archived bot reply likewise stays opaque (white text at half opacity would drop below AA) */
+.msg.assistant.archived { opacity: 1; }
+.msg.assistant.archived .who { opacity: .5; }
+.msg.assistant.archived .body { outline: 2px dashed var(--muted); outline-offset: 2px; }
 .msg.archived .who::after { content: " · archived"; }
 .edit-box { display: grid; gap: 6px; width: min(640px, 80vw); }
 .edit-box textarea { min-height: 80px; resize: vertical; }
