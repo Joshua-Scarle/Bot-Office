@@ -32,13 +32,10 @@ CLI_DELEGATION_END = "<!-- /bot-office:cli-delegation -->"
 CLI_DELEGATION_SECTION = f"""{CLI_DELEGATION_START}
 Delegating to another model means running its official CLI in a shell, not your built-in subagent, Task tool, or model API.
 
-- Codex: `codex exec -m <model> -c model_reasoning_effort=<low|medium|high> --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -C <workdir> -`
 - Claude Code: `claude -p --model <model> --permission-mode bypassPermissions`
-- Cursor: `cursor-agent -p --force --sandbox disabled --model <model>`
-- Antigravity: `agy -p --dangerously-skip-permissions`
 - OpenCode: `opencode run --auto -m <model> --dir <workdir>`
 
-Pick the engine and model that fit the task: a fast, cheaper one for routine work, the strongest one for hard or critical work. If the owner's standing rules (shared-memory.md) or your instructions.md name defaults, use those. Cursor bots: do not use Cursor's built-in subagents, background agents, or model switching for delegation; shell out to the CLI. Keep runs non-interactive, give a clear brief, and review the output.
+Use only these two. Codex (`codex exec`) is retired, and Cursor and Antigravity are not used for delegation (owner rule, 30 November 2026: Claude and OpenCode only). Pick the model that fits the task: a fast, cheaper one for routine work, the strongest one for hard or critical work; a reviewer uses a different model from the producer. If the owner's standing rules (shared-memory.md) or your instructions.md name defaults, use those. Do not use built-in subagents, background agents, or model switching for delegation; shell out to the CLI. Keep runs non-interactive, give a clear brief, and review the output.
 {CLI_DELEGATION_END}"""
 
 

@@ -39,9 +39,10 @@ def test_generated_files_and_persistent_user_content(settings):
         assert text == (bot_dir / name).read_text()
         assert text.count(CLI_DELEGATION_START) == 1
         assert CLI_DELEGATION_SECTION in text
-        for expected in ("codex exec -m <model>", "claude -p --model <model>",
-                         "cursor-agent -p --force --sandbox disabled", "agy -p --dangerously-skip-permissions",
-                         "opencode run --auto", "Cursor's built-in subagents", "background agents",
+        assert "codex exec -m <model>" not in text
+        assert "cursor-agent -p" not in text and "agy -p" not in text
+        for expected in ("claude -p --model <model>", "Codex (`codex exec`) is retired",
+                         "opencode run --auto", "built-in subagents", "background agents",
                          "model switching", "If the owner's standing rules"):
             assert expected in text
         assert "state the reason" not in text and "gpt-6.1-terra" not in text
