@@ -56,7 +56,7 @@ assert.equal(darkenForWhite("#1d4ed8"), "#1d4ed8");
 // no single bot addressed, an emoji bot, an uploaded picture: grey, white text
 for (const b of [null, undefined, {}, bot("preset-2"), bot("char|star|blue", {icon_image: "image/png"})])
   assert.deepEqual(ownerBubbleColors(b), {bg: OWNER_BUBBLE_GREY, ink: "#ffffff", grey: true});
-// near-white counts as white; a saturated light color does not
+// near-white (light and colourless) counts as white; a light pastel or a saturated light color does not
 assert.ok(hexLuminance("#fde68a") >= NEAR_WHITE_LUMINANCE && hexLuminance("#e5e7eb") >= NEAR_WHITE_LUMINANCE);
 assert.ok(hexLuminance("#facc15") < NEAR_WHITE_LUMINANCE && hexLuminance("#22d3ee") < NEAR_WHITE_LUMINANCE);
 // any colour at all: the darkened shade reaches AA with white text
@@ -65,10 +65,17 @@ for (let v = 0; v < 0x1000000; v += 0x010307) {
   assert.ok(contrastRatio(hexLuminance(darkenForWhite(hex)), 1) >= 4.5, hex);
 }
 assert.equal(hexLuminance("red"), null);
-// a near-white palette color (as another install might add) gives the grey bubble; a saturated light one is darkened
+// a near-white grey palette color (as another install might add) gives the grey bubble; pastels and saturated light
+// colours keep their hue, darkened (Codex review r1: cream must not turn grey)
 CHAR_COLORS.cream = "#fde68a"; CHAR_COLORS.mist = "#e5e7eb"; CHAR_COLORS.lemon = "#fef08a"; CHAR_COLORS.sun = "#facc15";
-CHAR_COLORS.upper = "#FACC15";
-for (const c of ["cream", "mist", "lemon"]) assert.equal(ownerBubbleColors(bot("char|star|" + c)).bg, OWNER_BUBBLE_GREY, c);
+CHAR_COLORS.upper = "#FACC15"; CHAR_COLORS.paper = "#fafaf9";
+for (const c of ["mist", "paper"]) assert.equal(ownerBubbleColors(bot("char|star|" + c)).bg, OWNER_BUBBLE_GREY, c);
+for (const c of ["cream", "lemon"]) {
+  const o = ownerBubbleColors(bot("char|star|" + c));
+  assert.equal(o.grey, false, c);
+  assert.equal(o.bg, darkenForWhite(CHAR_COLORS[c]), c);
+  assert.ok(contrastRatio(hexLuminance(o.bg), 1) >= 4.5, c);
+}
 assert.deepEqual(ownerBubbleColors(bot("char|star|sun")), {bg: "#8c720c", ink: "#ffffff", grey: false});
 assert.equal(ownerBubbleColors(bot("char|star|upper")).bg, "#8c720c");
 ''')

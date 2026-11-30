@@ -1989,14 +1989,15 @@ function botByName(name) {
   return (state.bots || []).find((b) => b && b.name === label) || { id: "peer:" + label, name: label, icon: null };
 }
 /* 0.12.51: the owner's bubbles take the colour of the bot they are written to (its character colour). A white or
-   near-white bot, a bot without a character colour (emoji or uploaded picture) and a view with no one bot addressed
+   near-white grey bot (no real hue), a bot without a character colour (emoji or uploaded picture) and a view with no one bot addressed
    get a neutral grey. 0.12.59 (Joshua: "text messages, both back and forth, should be white"): the text is always
    white; a colour too light for white text is darkened (same hue, each channel scaled down) until white reaches
-   WCAG AA, 4.5:1. */
+   WCAG AA, 4.5:1. A light pastel (cream, lemon) has a hue, so it is darkened too rather than turned grey. */
 const OWNER_BUBBLE_GREY = "#4b5563";
 const OWNER_INK = "#ffffff";
 const OWNER_MIN_CONTRAST = 4.5;
-const NEAR_WHITE_LUMINANCE = 0.75;   // #fde68a-and-lighter pastels and light greys count as white
+const NEAR_WHITE_LUMINANCE = 0.75;   // this light and ...
+const NEAR_WHITE_CHROMA = 32;        // ... this colourless (largest minus smallest channel): white or a light grey
 function hexLuminance(hex) {
   const m = /^#([0-9a-f]{6})$/i.exec(String(hex || ""));
   if (!m) return null;
@@ -2016,7 +2017,8 @@ function darkenForWhite(hex) {
 // {bg, ink, grey}: the bubble colour for the owner's messages to *bot* (null: no one bot addressed)
 function ownerBubbleColors(bot) {
   const ch = charOf(bot), base = ch ? CHAR_COLORS[ch.color] : null, lum = hexLuminance(base);
-  const grey = lum === null || lum >= NEAR_WHITE_LUMINANCE;
+  const n = lum === null ? 0 : parseInt(base.slice(1), 16), ch3 = [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  const grey = lum === null || (lum >= NEAR_WHITE_LUMINANCE && Math.max(...ch3) - Math.min(...ch3) < NEAR_WHITE_CHROMA);
   return { bg: darkenForWhite(grey ? OWNER_BUBBLE_GREY : base.toLowerCase()), ink: OWNER_INK, grey };
 }
 function paintOwnerBubbles(node, bot) {
