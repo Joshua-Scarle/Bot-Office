@@ -780,6 +780,7 @@ dialog textarea { min-height: 90px; resize: vertical; }
     <label>Command-line access<select id="f-cli-access"><option value="full">Full (shell, files, network, no prompts)</option><option value="restricted">Restricted (edits only, sandboxed)</option></select></label>
     <p class="hint">Full lets the bot run any command as the server user. Applies from the next turn.</p>
     <label class="check"><input id="f-auto-start-tasks" type="checkbox"> Automatically start tasks when idle</label>
+    <p class="hint">When the bot has no task in progress, it starts its top not-started task, including tasks other bots add. Your Stop holds the tasks already on its list until you start them.</p>
     <label class="check"><input id="f-chat-only" type="checkbox"> Chat only: never continue automatically</label>
     <p class="hint">A chat-only bot answers your messages and does nothing by itself: no automatic continuation, no task steps, checks or wake-ups of its own. Your Start and Reply still give it one turn.</p>
     <div id="loop-zone" hidden>

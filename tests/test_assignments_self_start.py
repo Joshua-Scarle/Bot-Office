@@ -46,7 +46,11 @@ def test_agent_start_own_only_and_closed_or_stopped(tmp_path):
     tasks.stop(own.id)
     tasks.auto_start()
     assert tasks.get(own.id).status == 'open'
-    assert tasks.agent_start(own.id, ada.id, 'job').status == 'active'
+    # review 1130c #2: the owner's stop is not undone by the bot
+    with pytest.raises(AssignmentError) as error:
+        tasks.agent_start(own.id, ada.id, 'job')
+    assert error.value.status == 409 and 'owner stopped' in str(error.value)
+    assert tasks.start(own.id).status == 'active'
     tasks.update(other.id, {'status': 'done'})
     with pytest.raises(AssignmentError):
         tasks.agent_start(other.id, bea.id, 'job')
@@ -140,3 +144,108 @@ def test_bot_task_cli_start_and_add(monkeypatch, capsys):
     assert calls[1][1]['start'] is True
     assert calls[2][1]['start'] is False
     assert calls[3][1]['start'] is False
+
+
+def _settle(store, assignment_id):
+    with closing(store._connect()) as db:
+        db.execute("UPDATE jobs SET status='done', assignment_settled=1 WHERE assignment_id=?", (str(assignment_id),))
+
+
+def test_bot_stop_holds_existing_open_tasks(tmp_path):
+    """review 1130c #1: Bot Stop is not overridden by auto-start a tick later."""
+    store = JobStore(tmp_path / 'db.sqlite')
+    bot = store.create_bot('Ada', '', 'codex', None)
+    tasks = Assignments(store)
+    first = tasks.create(bot.id, {'title': 'first', 'priority': 'high'})
+    parked = tasks.create(bot.id, {'title': 'parked'})
+    tasks.auto_start()
+    assert tasks.get(first.id).status == 'active'
+    tasks.stop_for_bot(bot.id)
+    _settle(store, first.id)
+    for _ in range(3):
+        tasks.auto_start()
+    assert tasks.get(first.id).status == 'open' and tasks.get(parked.id).status == 'open'
+    # a task added after the stop may start; the owner's own Start still works for the held ones
+    later = tasks.create(bot.id, {'title': 'later'})
+    tasks.auto_start()
+    assert tasks.get(later.id).status == 'active' and tasks.get(parked.id).status == 'open'
+    assert tasks.start(parked.id).status == 'active'
+
+
+def test_owner_cancel_holds_auto_start(settings):
+    """review 1130c #1: the chat Stop (cancel the bot's job) holds its list the same way."""
+    with TestClient(create_app(settings, {'codex': FakeAdapter(enabled=False)})) as client:
+        store = client.app.state.store
+        tasks = client.app.state.scheduler.assignments
+        bot = store.create_bot('Ada', '', 'codex', None)
+        item = tasks.create(bot.id, {'title': 'parked'})
+        job = store.create('work', 'codex', bot_id=bot.id, source='chat')
+        headers = {'Authorization': 'Bearer test-token'}
+        assert client.post(f'/v1/jobs/{job.id}/cancel', headers=headers).status_code == 200
+        tasks.auto_start()
+        assert tasks.get(item.id).status == 'open'
+
+
+def test_agent_start_refuses_started_chat_only_and_retired(tmp_path):
+    """review 1130c #2 and #4: only never-started tasks, and never for chat-only or retired bots."""
+    store = JobStore(tmp_path / 'db.sqlite')
+    bot = store.create_bot('Ada', '', 'codex', None)
+    store.update_bot(bot.id, auto_start_tasks=0)
+    tasks = Assignments(store)
+    ran = tasks.create(bot.id, {'title': 'ran before'})
+    with closing(store._connect()) as db:
+        db.execute("UPDATE assignments SET next_turn=2 WHERE id=?", (str(ran.id),))
+    with pytest.raises(AssignmentError) as error:
+        tasks.agent_start(ran.id, bot.id, 'job')
+    assert error.value.status == 409
+    item = tasks.create(bot.id, {'title': 'new'})
+    store.update_bot(bot.id, chat_only=1)
+    with pytest.raises(AssignmentError) as error:
+        tasks.agent_start(item.id, bot.id, 'job')
+    assert error.value.status == 409 and 'chat-only' in str(error.value)
+    store.update_bot(bot.id, chat_only=0)
+    from botoffice.grouping import retire_bot
+    retire_bot(store, bot.id)
+    with pytest.raises(AssignmentError) as error:
+        tasks.agent_start(item.id, bot.id, 'job')
+    assert error.value.status == 409 and 'retired' in str(error.value)
+    assert tasks.get(item.id).status == 'open'
+
+
+def test_auto_start_waits_while_a_task_is_in_progress(tmp_path):
+    """review 1130c #4: between turns or waiting on another bot, the bot is not idle."""
+    store = JobStore(tmp_path / 'db.sqlite')
+    bot = store.create_bot('Ada', '', 'codex', None)
+    tasks = Assignments(store)
+    first = tasks.create(bot.id, {'title': 'first', 'priority': 'high'})
+    second = tasks.create(bot.id, {'title': 'second'})
+    tasks.auto_start()
+    _settle(store, first.id)  # active, no job: between turns
+    tasks.auto_start()
+    assert tasks.get(second.id).status == 'open'
+    with closing(store._connect()) as db:
+        db.execute("UPDATE assignments SET status='waiting_on_bot' WHERE id=?", (str(first.id),))
+    tasks.auto_start()
+    assert tasks.get(second.id).status == 'open'
+    with closing(store._connect()) as db:
+        db.execute("UPDATE assignments SET status='blocked' WHERE id=?", (str(first.id),))
+    tasks.auto_start()
+    assert tasks.get(second.id).status == 'active'
+
+
+def test_migration_leaves_existing_bots_off(tmp_path):
+    """review 1130c #3: deploying 0.12.63 does not opt existing bots in; new bots are on."""
+    path = tmp_path / 'db.sqlite'
+    store = JobStore(path)
+    old = store.create_bot('Old', '', 'codex', None)
+    with closing(store._connect()) as db:
+        db.execute('ALTER TABLE bots DROP COLUMN auto_start_after')
+        db.execute('ALTER TABLE bots DROP COLUMN auto_start_tasks')
+    store = JobStore(path)
+    tasks = Assignments(store)
+    parked = tasks.create(old.id, {'title': 'parked'})
+    assert store.get_bot(old.id).auto_start_tasks is False
+    tasks.auto_start()
+    assert tasks.get(parked.id).status == 'open'
+    assert store.create_bot('New', '', 'codex', None).auto_start_tasks is True
+    assert store.get_bot(store.find_bot('New').id).auto_start_tasks is True

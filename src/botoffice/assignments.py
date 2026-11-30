@@ -624,12 +624,24 @@ class Assignments:
                 raise
         return self.get(assignment_id)
 
+    RETIRED_SQL = ("EXISTS (SELECT 1 FROM bot_section_members m JOIN bot_sections s ON s.id=m.section_id "
+                   "WHERE m.bot_id={0} AND lower(s.name)='retired')")
+
     def agent_start(self, assignment_id: UUID | str, bot_id: UUID | str, job_id: UUID | str) -> Assignment:
+        """A bot starts a never-started task on its own list. A task that ran before (resume) or
+        that the owner stopped stays with the owner; chat-only and retired bots start nothing."""
         with closing(self._tx()) as db:
             try:
                 row = self._assignee_row(db, assignment_id, bot_id)
+                bot = db.execute("SELECT chat_only FROM bots WHERE id=?", (str(bot_id),)).fetchone()
+                if bot is None or bot["chat_only"]:
+                    raise AssignmentError(409, "a chat-only bot does not start tasks by itself; ask the owner")
+                if db.execute("SELECT " + self.RETIRED_SQL.format("?"), (str(bot_id),)).fetchone()[0]:
+                    raise AssignmentError(409, "a retired bot does not start tasks")
                 self._check_writes(db, actor_of(bot_id))
-                if row["status"] != "open":
+                if self._owner_stopped(db, row):
+                    raise AssignmentError(409, "the owner stopped this task; only the owner starts it again")
+                if row["status"] != "open" or row["next_turn"]:
                     raise AssignmentError(409, "only a not-started task can be started; resume other tasks with the owner")
                 self._start(db, row, priority=LOOP_PRIORITY, actor=actor_of(bot_id))
                 db.commit()
@@ -638,26 +650,41 @@ class Assignments:
                 raise
         return self.get(assignment_id)
 
+    def hold_auto_start(self, bot_id: UUID | str, db: sqlite3.Connection | None = None) -> None:
+        """The owner stopped the bot: tasks already on its list no longer start automatically
+        (only tasks added after this moment do; the owner's Start or the bot's own start still work)."""
+        if db is not None:
+            db.execute("UPDATE bots SET auto_start_after=? WHERE id=?", (now().isoformat(), str(bot_id)))
+            return
+        with closing(self.store._connect()) as conn:
+            conn.execute("UPDATE bots SET auto_start_after=? WHERE id=?", (now().isoformat(), str(bot_id)))
+
     def auto_start(self) -> None:
-        """Atomically start at most one never-started task for each idle, eligible bot."""
+        """Atomically start at most one never-started task for each idle, eligible bot. A bot is
+        idle with no queued or running job and no task in progress (active, between turns, or
+        waiting on another bot); waiting on the owner or blocked does not keep it busy."""
         from . import usage
         with closing(self._tx()) as db:
             try:
-                bots = db.execute("SELECT b.id FROM bots b WHERE b.auto_start_tasks=1 AND b.chat_only=0 "
-                    "AND NOT EXISTS (SELECT 1 FROM bot_section_members m JOIN bot_sections s ON s.id=m.section_id "
-                    "WHERE m.bot_id=b.id AND lower(s.name)='retired') "
+                bots = db.execute("SELECT b.id, b.auto_start_after FROM bots b WHERE b.auto_start_tasks=1 "
+                    "AND b.chat_only=0 AND NOT " + self.RETIRED_SQL.format("b.id") + " "
                     "AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.bot_id=b.id AND j.status IN ('queued','running')) "
+                    "AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.bot_id=b.id "
+                    "AND a.status IN ('active','waiting_on_bot')) "
                     "AND NOT EXISTS (SELECT 1 FROM jobs j JOIN assignments a ON a.id=j.assignment_id "
                     "WHERE j.bot_id=b.id AND a.status='active' AND j.assignment_settled=0)").fetchall()
                 for bot in bots:
                     bot_id = bot["id"]
                     if usage.over_budget(db, bot_id, now()):
                         continue
-                    row = db.execute("SELECT * FROM assignments WHERE bot_id=? AND status='open' AND next_turn=0 "
-                        "AND turns_used < budget_turns AND minutes_used < budget_minutes "
-                        f"ORDER BY {PRIORITY_RANK.format('')}, created_at, id LIMIT 1", (bot_id,)).fetchone()
-                    if row:
+                    for row in db.execute("SELECT * FROM assignments WHERE bot_id=? AND status='open' AND next_turn=0 "
+                            "AND turns_used < budget_turns AND minutes_used < budget_minutes AND created_at > ? "
+                            f"ORDER BY {PRIORITY_RANK.format('')}, created_at, id",
+                            (bot_id, bot["auto_start_after"] or "")).fetchall():
+                        if self._owner_stopped(db, row):
+                            continue
                         self._start(db, row, priority=LOOP_PRIORITY, actor="system", note="auto-started")
+                        break
                 db.commit()
             except BaseException:
                 db.rollback()
@@ -703,6 +730,7 @@ class Assignments:
                 for row in db.execute("SELECT * FROM assignments WHERE bot_id=? AND status NOT IN "
                                       "('open','done','dropped')", (str(bot_id),)).fetchall():
                     running += self._stop_tree(db, row, "stopped by the user", actor="user")
+                self.hold_auto_start(bot_id, db)
                 db.commit()
             except BaseException:
                 db.rollback()

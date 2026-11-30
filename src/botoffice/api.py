@@ -1031,6 +1031,9 @@ def create_app(
         before = store.get(job_id)
         if not before:
             raise HTTPException(status_code=404, detail="job not found")
+        if before.bot_id is not None and before.status in (JobStatus.QUEUED, JobStatus.RUNNING):
+            # 0.12.63 review: the owner's Stop must not be undone by auto-start a second later
+            assignments.hold_auto_start(before.bot_id)
         if before.status == JobStatus.RUNNING:
             scheduler.cancel(before, "cancelled by you")
             job = store.get(job_id)
