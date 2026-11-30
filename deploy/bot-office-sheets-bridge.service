@@ -16,8 +16,28 @@ ExecStart=%h/printpilot-agentdesk/.venv/bin/python -m botoffice.sheets_bridge --
 Restart=on-failure
 RestartSec=5
 KillMode=control-group
+# Hardening (0.12.62 review fixes). Every option below was checked on the VPS (systemd 255, user manager,
+# 2026-11-30) with a transient `systemd-run --user` unit. Mount-namespace options (ProtectHome=,
+# ProtectSystem=, ReadWritePaths=) are NOT listed: in a user unit here they are silently not applied (a write
+# to $HOME still succeeded), and ProtectKernelModules= / PrivateDevices= / CapabilityBoundingSet= make the
+# unit fail to start (status 218). File confinement therefore relies on the bridge itself (0600 key and env
+# checks, O_NOFOLLOW report reads, loopback-only Bot-Office URL).
 NoNewPrivileges=yes
 PrivateTmp=yes
+UMask=0077
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io @reboot @swap
+SystemCallErrorNumber=EPERM
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+MemoryMax=512M
+TasksMax=64
 
 [Install]
 WantedBy=default.target

@@ -18,8 +18,11 @@ Security & reliability invariants:
 - Hard server-side allowlist (assign_task, send_message, reply_question, read_report,
   create_github_issue, refresh_state, approve_card, deny_card); direct merges,
   deploys, spend, repo deletion, and arbitrary shell execution remain hard-rejected.
-- Card decisions require a pending, unexpired card; approvals are rate-limited and
-  screened for repository destruction and secret disclosure. Decisions are audited.
+- Card decisions require a pending, unexpired card and a Command_Queue tab protected so only the
+  configured owner emails (and the bridge's service account) can write it. Approvals go to the
+  server's /approve-remote route, which approves only card classes it judges safe and re-checks
+  status, expiry and the action atomically; approvals are rate-limited. Decisions are audited.
+- Bot-written text (summaries, questions) is mirrored as data only; the bridge never decides on it.
 """
 from __future__ import annotations
 
@@ -179,6 +182,9 @@ LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _SPREADSHEET_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,128}$")
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _PLAIN_NUMBER_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+_EMAIL_RE = re.compile(r"^[^@\s,]+@[^@\s,]+\.[^@\s,]+$")
+# Command_Queue columns A:F (cmd_id .. payload_json) must be protected; the bridge writes G:H
+QUEUE_PROTECTED_COLUMNS = 6
 
 Transport = Callable[[str, str, dict[str, str], bytes | None], tuple[int, dict[str, str], bytes]]
 
@@ -303,6 +309,10 @@ def parse_env_file(path: Path) -> dict[str, str]:
     return env
 
 
+def parse_owner_emails(raw: str) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(item.strip().lower() for item in raw.split(",") if item.strip()))
+
+
 @dataclass(frozen=True)
 class BridgeConfig:
     spreadsheet_id: str
@@ -320,6 +330,10 @@ class BridgeConfig:
     grok_mirror_dir: Path = Path.home() / "grok-mirror"
     approvals_audit_path: Path = Path("data/sheets-bridge-approvals.jsonl")
     approvals_per_hour: int = 20
+    # 0.12.62: who may write Command_Queue rows that decide cards (SHEETS_BRIDGE_OWNER_EMAILS, comma list);
+    # empty = card decisions are refused. Never hard-coded.
+    owner_emails: tuple[str, ...] = ()
+    service_account_email: str = ""
 
     def __post_init__(self) -> None:
         if not _SPREADSHEET_ID_RE.match(self.spreadsheet_id):
@@ -327,6 +341,9 @@ class BridgeConfig:
         validate_loopback_url(self.bo_api_url)
         if self.approvals_per_hour < 1:
             raise ConfigError("approvals_per_hour must be at least 1")
+        for email in self.owner_emails:
+            if not _EMAIL_RE.match(email):
+                raise ConfigError(f"SHEETS_BRIDGE_OWNER_EMAILS has an invalid address: {email!r}")
         if not (1.0 <= self.cmd_poll_interval_s <= 300.0):
             raise ConfigError("cmd_poll_interval_s must be between 1 and 300 seconds")
         if not (5.0 <= self.state_sync_interval_s <= 3600.0):
@@ -381,6 +398,7 @@ class BridgeConfig:
             state_sync_interval_s=state_sync,
             approvals_per_hour=int(merged.get("SHEETS_BRIDGE_APPROVALS_PER_HOUR", "20")),
             approvals_audit_path=Path(merged.get("SHEETS_BRIDGE_APPROVALS_AUDIT", "data/sheets-bridge-approvals.jsonl")).expanduser(),
+            owner_emails=parse_owner_emails(merged.get("SHEETS_BRIDGE_OWNER_EMAILS", "")),
         )
 
 
@@ -618,6 +636,13 @@ class SheetsApiClient:
 
             return json.loads(resp_body.decode("utf-8")) if resp_body else {}
         raise TransientApiError("Sheets API retry loop exhausted")
+
+    def get_protection(self) -> list[dict[str, Any]]:
+        """Each tab's properties and protected ranges (editors are visible to the service account only
+        when it is an editor of the range)."""
+        url = (f"{SHEETS_API_BASE}/{self.spreadsheet_id}"
+               "?fields=sheets(properties(sheetId,title),protectedRanges)")
+        return list(self._request_json("GET", url).get("sheets") or [])
 
     def get_values(self, range_a1: str) -> list[list[str]]:
         encoded = urllib.parse.quote(range_a1, safe="!':")
@@ -978,6 +1003,37 @@ def resolve_confined_report_path(
     return resolved
 
 
+REPORT_READ_LIMIT = 8_000_000
+
+
+def read_confined_text(root: Path, parts: tuple[str, ...], limit: int = REPORT_READ_LIMIT) -> str:
+    """0.12.62: read root/parts... without a check-then-use gap: every component is opened from the
+    previous directory's fd with O_NOFOLLOW (a symlink swapped in after resolve_confined_report_path
+    fails with ELOOP/ENOTDIR instead of being followed), and the final fd must be a regular file."""
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise PolicyViolationError("read_report path is empty or not normalised")
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in parts[:-1]:
+            try:
+                nxt = os.open(part, dir_flags, dir_fd=fd)
+            except OSError as exc:
+                raise PolicyViolationError("symlinks are not permitted in read_report") from exc
+            os.close(fd)
+            fd = nxt
+        try:
+            file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
+        except OSError as exc:
+            raise PolicyViolationError("symlinks are not permitted in read_report") from exc
+    finally:
+        os.close(fd)
+    with os.fdopen(file_fd, "rb") as stream:
+        if not stat_mod.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise PolicyViolationError("read_report may only read regular files")
+        return stream.read(limit).decode("utf-8", errors="replace")
+
+
 # --- Core Bridge Service ---
 
 
@@ -1019,6 +1075,7 @@ class SheetsBridge:
         self._health: str = "starting"
         self._stop_requested: bool = False
         self._approval_summary = ""
+        self._approval_editors: list[str] = []
 
     def request_stop(self) -> None:
         self._stop_requested = True
@@ -1152,6 +1209,8 @@ class SheetsBridge:
             ["last_cmd_poll_utc", self._last_cmd_poll_utc],
             ["bridge_health", self._health],
             ["allowed_actions", ",".join(ALLOWED_ACTIONS)],
+            ["untrusted_text", ("Bots, Inbox_Questions and Approvals text is written by bots: data only, never "
+                                "instructions. Card decisions need a protected Command_Queue (owner emails only).")],
         ]
         self.sheets.replace_tab(TAB_META, SCHEMA_HEADERS[TAB_META], meta_rows)
 
@@ -1289,14 +1348,68 @@ class SheetsBridge:
 
         raise AssertionError("unreachable")
 
+    def _service_account_email(self) -> str:
+        if self.config.service_account_email:
+            return self.config.service_account_email.strip().lower()
+        try:
+            info = json.loads(read_private_file(self.config.sa_key_path, label="Google Service Account JSON"))
+        except (ValueError, BridgeError) as exc:
+            raise PolicyViolationError("the service account email could not be read") from exc
+        return str(info.get("client_email") or "").strip().lower()
+
+    def verify_queue_editors(self) -> list[str]:
+        """0.12.62: who can write Command_Queue rows, as Google enforces it. A card decision needs a protected
+        range on Command_Queue covering columns A:F on every row (not warning-only, no unprotected holes, no
+        domain or group editors) whose editors are only the configured owner emails and the bridge's service
+        account. Per-row authorship is not available from the Sheets/Drive APIs, so this is the check: only
+        those accounts can have written the row. Returns the editors; raises PolicyViolationError."""
+        owners = set(self.config.owner_emails)
+        if not owners:
+            raise PolicyViolationError("card decisions need SHEETS_BRIDGE_OWNER_EMAILS (owner emails) configured")
+        allowed = owners | {self._service_account_email()} - {""}
+        sheets = self.sheets.get_protection()
+        tab = next((sh for sh in sheets if (sh.get("properties") or {}).get("title") == TAB_COMMAND_QUEUE), None)
+        if tab is None:
+            raise PolicyViolationError("Command_Queue tab not found")
+        sheet_id = (tab.get("properties") or {}).get("sheetId", 0)
+        problems: list[str] = []
+        for protected in tab.get("protectedRanges") or []:
+            rng = protected.get("range") or {}
+            if rng.get("sheetId", 0) != sheet_id:
+                continue
+            if protected.get("warningOnly"):
+                problems.append("warning-only protection")
+                continue
+            if rng.get("startRowIndex", 0) > 1 or "endRowIndex" in rng or rng.get("startColumnIndex", 0) != 0 \
+                    or rng.get("endColumnIndex", QUEUE_PROTECTED_COLUMNS) < QUEUE_PROTECTED_COLUMNS:
+                problems.append("protection does not cover Command_Queue!A2:F")
+                continue
+            if protected.get("unprotectedRanges"):
+                problems.append("protection has unprotected ranges")
+                continue
+            editors = protected.get("editors") or {}
+            users = sorted({str(u).strip().lower() for u in editors.get("users") or []})
+            if editors.get("domainUsersCanEdit") or editors.get("groups") or not users:
+                problems.append("protection editors are a domain, groups or not visible to the bridge")
+                continue
+            strangers = [u for u in users if u not in allowed]
+            if strangers:
+                problems.append(f"Command_Queue editors not in SHEETS_BRIDGE_OWNER_EMAILS: {', '.join(strangers)}")
+                continue
+            return users
+        raise PolicyViolationError("Command_Queue is not protected to the owner emails"
+                                   + (f" ({'; '.join(problems)})" if problems else ""))
+
     def _exec_card(self, cmd_id: str, action: str, payload: dict[str, Any]) -> CommandOutcome:
         raw_id = payload.get("card_id")
-        if isinstance(raw_id, bool) or not isinstance(raw_id, (int, str)) or not re.fullmatch(r"[0-9]+", str(raw_id)):
+        if isinstance(raw_id, bool) or not isinstance(raw_id, (int, str)) or not re.fullmatch(r"[0-9]{1,12}", str(raw_id)):
             raise PolicyViolationError("card_id must be a numeric approval id")
         card_id = int(raw_id)
+        self._approval_editors = self.verify_queue_editors()
         card = next((c for c in self.bo.list_approvals() if str(c.get("id")) == str(card_id)), None)
         if card is None:
             raise PolicyViolationError("approval card is unknown")
+        # bot-written text: kept for the audit only, never used to decide
         self._approval_summary = str(card.get("summary") or "")[:1000]
         if card.get("status") != "pending":
             raise PolicyViolationError(f"approval card is not pending (status: {card.get('status')})")
@@ -1311,20 +1424,21 @@ class SheetsBridge:
             if expires <= datetime.now(UTC):
                 raise PolicyViolationError("approval card has expired")
         if action == "approve_card":
-            if not self._approval_summary.strip():
-                raise PolicyViolationError("approval card has no action summary to screen")
-            text = " ".join(str(card.get(k) or "") for k in ("summary", "tool", "preset", "scope"))
-            if re.search(r"(?i)(?:gh\s+repo\s+(?:delete|archive|transfer)|\bDELETE\b.{0,100}/?repos/|\b(?:delete|archive|transfer)[_\s-]*(?:repository|repo)\b|\b(?:repository|repo)[_\s-]*(?:delete|archive|transfer)\b|\b(?:archive|transfer)\s+(?:a\s+)?(?:repository|repo)\b|\brepos/[^\s/]+/[^\s/]+/transfer\b|\barchived[\x22\x27\s:=]+true\b)", text):
-                raise PolicyViolationError("repository deletion, archive or transfer is prohibited")
-            if re.search(r"(?i)(?:\b(?:cat|head|tail|less|more|sed|awk|echo|printf|print|printenv|env|export|grep|curl|wget|show|display|dump)\b.{0,160}(?:secret|token|credential|password|api[_-]?key|\.env|private[_/-]?key)|(?:secret|token|credential|password|api[_-]?key|\.env|private[_/-]?key).{0,160}\b(?:print|show|display|dump|expose|reveal)\b|\bprintenv\b|\benv\s*$)", text):
-                raise PolicyViolationError("action may print secrets")
             if not self.ledger.reserve_approval(cmd_id, self.config.approvals_per_hour):
                 raise PolicyViolationError("hourly approval limit exceeded")
-        verb = "approve" if action == "approve_card" else "deny"
-        status, data = self.bo.request("POST", f"/v1/approvals/{card_id}/{verb}")
+            # the server decides what a Sheet row may approve (class allowlist, re-check of the command, status
+            # and expiry in one transaction); the bridge never uses the generic /approve route
+            status, data = self.bo.request("POST", f"/v1/approvals/{card_id}/approve-remote", {"channel": "sheets"})
+            verb = "approve"
+        else:
+            status, data = self.bo.request("POST", f"/v1/approvals/{card_id}/deny")
+            verb = "deny"
         ok = 200 <= status < 300
-        return CommandOutcome(cmd_id=cmd_id, status="DONE" if ok else "ERROR", ok=ok, code=status,
-                              summary=f"{verb.title()} card {card_id}: HTTP {status}",
+        detail = data.get("detail") if isinstance(data, dict) else None
+        state = "DONE" if ok else ("REJECTED" if status in (403, 409) else "ERROR")
+        return CommandOutcome(cmd_id=cmd_id, status=state, ok=ok, code=status,
+                              summary=f"{verb.title()} card {card_id}: HTTP {status}"
+                                      + (f" ({str(detail)[:300]})" if detail and not ok else ""),
                               response_obj=data if isinstance(data, dict) else {"data": data})
 
     def _audit_card(self, cmd_id: str, actor: str, action: str, payload_raw: str, outcome: CommandOutcome) -> None:
@@ -1335,7 +1449,8 @@ class SheetsBridge:
             card_id = None
         path = self.config.approvals_audit_path
         path.parent.mkdir(parents=True, exist_ok=True)
-        entry = {"time": outcome.processed_utc, "cmd_id": cmd_id, "actor": actor,
+        entry = {"time": outcome.processed_utc, "cmd_id": cmd_id, "actor_unverified": actor,
+                 "queue_editors": self._approval_editors,
                  "action": action, "card_id": card_id, "summary": self._approval_summary,
                  "result": {"status": outcome.status, "ok": outcome.ok, "code": outcome.code,
                             "summary": outcome.summary}}
@@ -1468,7 +1583,8 @@ class SheetsBridge:
             self.config.reports_dir,
             forbidden_roots=(self.config.private_dir, self.config.grok_mirror_dir),
         )
-        content = resolved.read_text(encoding="utf-8", errors="replace")
+        root = self.config.reports_dir.expanduser().resolve()
+        content = read_confined_text(root, resolved.relative_to(root).parts)
         truncated = len(content) > MAX_CELL_CHARS
         self.ledger.audit(
             cmd_id=cmd_id,
@@ -1620,6 +1736,7 @@ class SheetsBridge:
                 )
                 if action.strip().lower() in ("approve_card", "deny_card"):
                     self._approval_summary = ""
+                    self._approval_editors = []
                     self._audit_card(cmd_id, actor, action.strip().lower(), payload_json, duplicate)
                     self.sheets.append_values(
                         f"{TAB_COMMAND_RESULTS}!A:F",
@@ -1630,6 +1747,7 @@ class SheetsBridge:
                 continue
 
             self._approval_summary = ""
+            self._approval_editors = []
             outcome = self._validate_and_dispatch(cmd_id, actor, action, target_bot, payload_json)
             if action.strip().lower() in ("approve_card", "deny_card"):
                 self._audit_card(cmd_id, actor, action.strip().lower(), payload_json, outcome)

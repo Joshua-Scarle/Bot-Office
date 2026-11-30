@@ -15,6 +15,19 @@ from botoffice import sheets_bridge as sb
 # --- Fakes / helpers ---
 
 
+OWNER = "owner@example.com"
+SA_EMAIL = "bridge@project.iam.gserviceaccount.com"
+QUEUE_SHEET_ID = list(sb.SCHEMA_HEADERS).index(sb.TAB_COMMAND_QUEUE)
+
+
+def protected_queue(**change: Any) -> dict[str, Any]:
+    entry = {"protectedRangeId": 1, "range": {"sheetId": QUEUE_SHEET_ID, "startColumnIndex": 0,
+                                              "endColumnIndex": 6},
+             "warningOnly": False, "editors": {"users": [OWNER, SA_EMAIL]}}
+    entry.update(change)
+    return entry
+
+
 class FakeSheetsTransport:
     """In-memory Google Sheets v4 HTTP transport capturing every request for assertions."""
 
@@ -24,6 +37,8 @@ class FakeSheetsTransport:
         }
         self.calls: list[dict[str, Any]] = []
         self.inject_errors: list[tuple[int, dict[str, str]]] = []
+        # 0.12.62: Command_Queue protected to the owner and the bridge's service account
+        self.protection: list[dict[str, Any]] = [protected_queue()]
 
     def __call__(
         self,
@@ -44,7 +59,10 @@ class FakeSheetsTransport:
 
         # Metadata GET
         if method == "GET" and "/values/" not in path:
-            sheets = [{"properties": {"title": name}} for name in self.tabs]
+            sheets = [{"properties": {"title": name, "sheetId": index}} for index, name in enumerate(self.tabs)]
+            for sheet in sheets:
+                if sheet["properties"]["title"] == sb.TAB_COMMAND_QUEUE:
+                    sheet["protectedRanges"] = self.protection
             return 200, {}, json.dumps({"sheets": sheets}).encode("utf-8")
 
         # batchUpdate (addSheet)
@@ -170,6 +188,7 @@ class FakeBotOfficeTransport:
             }
         ]
         self.calls: list[dict[str, Any]] = []
+        self.server_refusal = ""
 
     def __call__(
         self,
@@ -192,7 +211,9 @@ class FakeBotOfficeTransport:
             return 200, {}, json.dumps(self.needs_you).encode("utf-8")
         if method == "GET" and path == "/v1/approvals":
             return 200, {}, json.dumps(self.approvals).encode("utf-8")
-        if method == "POST" and path in ("/v1/approvals/42/approve", "/v1/approvals/42/deny"):
+        if method == "POST" and path == "/v1/approvals/42/approve-remote" and self.server_refusal:
+            return 409, {}, json.dumps({"detail": self.server_refusal}).encode()
+        if method == "POST" and path in ("/v1/approvals/42/approve-remote", "/v1/approvals/42/deny"):
             return 200, {}, json.dumps({"status": "decided"}).encode()
         if method == "POST" and path.endswith("/tasks"):
             return 201, {}, json.dumps({"id": "new-task-1", **(payload or {})}).encode("utf-8")
@@ -228,6 +249,8 @@ def harness(tmp_path: Path):
         github_token="ghp_test_token_12345",
         private_dir=private_dir,
         grok_mirror_dir=grok_mirror_dir,
+        owner_emails=(OWNER,),
+        service_account_email=SA_EMAIL,
     )
     sheets_transport = FakeSheetsTransport()
     bo_transport = FakeBotOfficeTransport()
@@ -638,14 +661,15 @@ def queue_card(harness, action="approve_card", card_id=42, cmd_id="card-command"
     return harness["bridge"].poll_commands()[-1]
 
 
-@pytest.mark.parametrize("action,verb", [("approve_card", "approve"), ("deny_card", "deny")])
+@pytest.mark.parametrize("action,verb", [("approve_card", "approve-remote"), ("deny_card", "deny")])
 def test_card_decision_and_audit(harness, action, verb):
     outcome = queue_card(harness, action)
     assert outcome.ok
     assert any(c["path"] == f"/v1/approvals/42/{verb}" for c in harness["bo"].calls)
     audit = json.loads(harness["config"].approvals_audit_path.read_text())
-    assert (audit["actor"], audit["card_id"], audit["summary"], audit["result"]["status"]) == (
+    assert (audit["actor_unverified"], audit["card_id"], audit["summary"], audit["result"]["status"]) == (
         "joshua", 42, "git push origin main", "DONE")
+    assert audit["queue_editors"] == sorted([OWNER, SA_EMAIL])
     assert harness["sheets"].tabs[sb.TAB_COMMAND_RESULTS][-1][0] == "card-command"
     rows = harness["bridge"].build_approvals_rows()
     assert rows[0][0] == "42" and rows[0][1] and rows[0][4] and rows[0][5] and rows[0][6]
@@ -667,18 +691,115 @@ def test_card_must_be_pending(harness, change, card_id, reason, action):
     assert len(harness["config"].approvals_audit_path.read_text().splitlines()) == 1
 
 
-@pytest.mark.parametrize("text,reason", [
-    ("gh repo delete owner/name", "repository"), ("gh repo archive owner/name", "repository"),
-    ("gh repo transfer owner/name", "repository"), ("DELETE repos/o/r", "repository"),
-    ("deleteRepository mutation", "repository"), ("gh api -X DELETE /repos/o/r", "repository"),
-    ("PATCH repos/o/r archived=true", "repository"), ("cat ~/.env", "secrets"),
-    ("echo $API_KEY", "secrets"), ("printenv", "secrets"),
-])
-def test_unsafe_approval_rejected(harness, text, reason):
-    harness["bo"].approvals[0]["summary"] = text
+def test_approve_uses_only_the_server_checked_route(harness):
+    """Review #1: the bridge never screens text or calls the generic /approve route; the server decides."""
+    harness["bo"].approvals[0]["summary"] = "gh api repos/o/r -X DELETE"
+    harness["bo"].server_refusal = "not approvable from sheets: a protected action (deleting a repository)"
     result = queue_card(harness)
+    posts = [c for c in harness["bo"].calls if c["method"] == "POST"]
+    assert [c["path"] for c in posts] == ["/v1/approvals/42/approve-remote"]
+    assert posts[0]["payload"] == {"channel": "sheets"}
+    assert result.status == "REJECTED" and result.code == 409 and "protected action" in result.summary
+
+
+def test_card_without_summary_goes_to_the_server(harness):
+    harness["bo"].approvals[0]["summary"] = ""
+    assert queue_card(harness).ok   # bot-written text is data only: the server's classes decide
+
+
+@pytest.mark.parametrize("protection,reason", [
+    ([], "not protected"),
+    ([protected_queue(editors={"users": [OWNER, SA_EMAIL, "gemini-helper@example.com"]})], "not in SHEETS_BRIDGE"),
+    ([protected_queue(editors={"users": [OWNER], "domainUsersCanEdit": True})], "domain"),
+    ([protected_queue(editors={"users": [OWNER], "groups": ["team@example.com"]})], "groups"),
+    ([protected_queue(editors={})], "not visible"),
+    ([protected_queue(warningOnly=True)], "warning-only"),
+    ([protected_queue(range={"sheetId": QUEUE_SHEET_ID, "startColumnIndex": 0, "endColumnIndex": 3})], "A2:F"),
+    ([protected_queue(range={"sheetId": QUEUE_SHEET_ID, "startRowIndex": 5})], "A2:F"),
+    ([protected_queue(range={"sheetId": QUEUE_SHEET_ID, "endRowIndex": 50})], "A2:F"),
+    ([protected_queue(range={"sheetId": QUEUE_SHEET_ID + 1})], "not protected"),
+    ([protected_queue(unprotectedRanges=[{"sheetId": QUEUE_SHEET_ID, "startRowIndex": 9}])], "unprotected"),
+])
+@pytest.mark.parametrize("action", ["approve_card", "deny_card"])
+def test_card_decisions_need_owner_only_queue(harness, protection, reason, action):
+    """Review #2: only rows Google lets the configured owner emails (or the bridge) write can decide cards."""
+    harness["sheets"].protection = protection
+    result = queue_card(harness, action)
     assert result.status == "REJECTED" and reason in result.summary
     assert not [c for c in harness["bo"].calls if c["method"] == "POST"]
+
+
+def test_whole_sheet_protection_is_accepted(harness):
+    harness["sheets"].protection = [protected_queue(range={"sheetId": QUEUE_SHEET_ID})]
+    assert queue_card(harness).ok
+
+
+def test_card_decisions_need_configured_owner_emails(harness):
+    from dataclasses import replace
+    harness["bridge"].config = replace(harness["config"], owner_emails=())
+    result = queue_card(harness)
+    assert result.status == "REJECTED" and "SHEETS_BRIDGE_OWNER_EMAILS" in result.summary
+    assert not [c for c in harness["bo"].calls if c["method"] == "POST"]
+
+
+def test_owner_emails_from_env():
+    config = sb.BridgeConfig.from_env({"SPREADSHEET_ID": "abcdefghij",
+                                       "SHEETS_BRIDGE_OWNER_EMAILS": " Owner@Example.com, b@example.org ,"})
+    assert config.owner_emails == ("owner@example.com", "b@example.org")
+    assert sb.BridgeConfig.from_env({"SPREADSHEET_ID": "abcdefghij"}).owner_emails == ()
+    with pytest.raises(sb.ConfigError, match="invalid address"):
+        sb.BridgeConfig.from_env({"SPREADSHEET_ID": "abcdefghij", "SHEETS_BRIDGE_OWNER_EMAILS": "joshua"})
+
+
+def test_service_account_email_read_from_key(harness):
+    from dataclasses import replace
+    key = harness["private_dir"] / "google-sheets-sa.json"
+    key.write_text(json.dumps({"client_email": SA_EMAIL}), encoding="utf-8")
+    harness["bridge"].config = replace(harness["config"], service_account_email="")
+    assert queue_card(harness).ok
+
+
+def test_meta_marks_bot_text_as_data(harness):
+    harness["bridge"].sync_state(force=True)
+    meta = dict((row + [""])[:2] for row in harness["sheets"].tabs[sb.TAB_META][1:])
+    assert "data only" in meta["untrusted_text"]
+
+
+def test_read_report_symlink_swapped_after_the_check(harness, monkeypatch):
+    """Review Low: a symlink swapped in between the path check and the read is not followed."""
+    reports: Path = harness["reports_dir"]
+    secret = harness["private_dir"] / "secret.txt"
+    secret.write_text("TOP-SECRET", encoding="utf-8")
+    (reports / "sub").mkdir()
+    (reports / "sub" / "r.md").write_text("ok", encoding="utf-8")
+    checked = sb.resolve_confined_report_path
+
+    def check_then_swap(requested, root, **kw):
+        resolved = checked(requested, root, **kw)
+        (reports / "sub" / "r.md").unlink()
+        (reports / "sub" / "r.md").symlink_to(secret)
+        return resolved
+
+    monkeypatch.setattr(sb, "resolve_confined_report_path", check_then_swap)
+    harness["sheets"].tabs[sb.TAB_COMMAND_QUEUE].append(
+        ["cmd-race", "", "gemini", "read_report", "", json.dumps({"path": "sub/r.md"}), "PENDING", ""])
+    outcome = harness["bridge"].poll_commands()[-1]
+    assert outcome.status == "REJECTED" and "TOP-SECRET" not in json.dumps(outcome.response_obj)
+
+
+def test_read_confined_text_refuses_links_and_specials(tmp_path):
+    root = tmp_path / "root"
+    (root / "d").mkdir(parents=True)
+    (root / "d" / "f.md").write_text("hello", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "f.md").write_text("nope", encoding="utf-8")
+    (root / "ld").symlink_to(outside)
+    os.mkfifo(root / "fifo")
+    assert sb.read_confined_text(root, ("d", "f.md")) == "hello"
+    for parts in (("ld", "f.md"), ("fifo",), ("d", "..", "d", "f.md"), ()):
+        with pytest.raises(sb.PolicyViolationError):
+            sb.read_confined_text(root, parts)
 
 
 def test_approval_rate_and_idempotency(harness):
@@ -698,7 +819,14 @@ def test_approval_limit_configuration(harness):
     assert sb.BridgeConfig.from_env({"SPREADSHEET_ID": "abcdefghij", "SHEETS_BRIDGE_APPROVALS_PER_HOUR": "3"}).approvals_per_hour == 3
 
 
-def test_approval_without_summary_is_rejected(harness):
-    harness["bo"].approvals[0]["summary"] = ""
-    assert "no action summary" in queue_card(harness).summary
-    assert not [c for c in harness["bo"].calls if c["method"] == "POST"]
+def test_systemd_unit_is_hardened():
+    """Review Low: the unit carries the hardening verified to work in a user unit on the VPS."""
+    unit = (Path(__file__).resolve().parents[1] / "deploy" / "bot-office-sheets-bridge.service").read_text()
+    lines = {line.strip() for line in unit.splitlines() if line.strip() and not line.startswith("#")}
+    for option in ("NoNewPrivileges=yes", "PrivateTmp=yes", "UMask=0077", "RestrictNamespaces=yes",
+                   "RestrictSUIDSGID=yes", "LockPersonality=yes", "SystemCallArchitectures=native",
+                   "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX", "SystemCallFilter=@system-service"):
+        assert option in lines
+    # options that break (status 218) or are silently ignored in a user unit here stay out
+    assert not any(line.startswith(("CapabilityBoundingSet", "PrivateDevices", "ProtectKernelModules",
+                                    "ProtectHome", "ReadWritePaths")) for line in lines)

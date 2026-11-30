@@ -30,12 +30,15 @@ A lightweight, loopback-only daemon that mirrors Bot-Office state into one share
    - `read_report` → reads regular files strictly inside `~/bot-office-reports/` (blocks `..`, symlinks, `/workspace/secure`, `~/bot-office-private`, `~/grok-mirror`)
    - `create_github_issue` → `POST /repos/Joshua-Scarle/Bot-Office/issues` (strictly `Joshua-Scarle/Bot-Office` only)
    - `refresh_state` → forces an immediate state mirror pass
-   - `approve_card` → `POST /v1/approvals/{card_id}/approve`
+   - `approve_card` → `POST /v1/approvals/{card_id}/approve-remote` (server-checked; never the generic `/approve`)
    - `deny_card` → `POST /v1/approvals/{card_id}/deny`
 4. **Hard-rejected actions:** Direct merges, deploys, spend, repo deletion, arbitrary shell execution, and any unknown action are marked `REJECTED` (`code=403`) and recorded in the SQLite `audit_log` table.
 
-5. **Card decisions:** Use `{"card_id":42}` as the payload and consult the Approvals tab for the bot, summary, creation time and expiry. The bridge fetches the card immediately before a decision and rejects unknown, non-numeric, expired or non-pending cards. Approval text is screened for repository deletion, archive or transfer and secret disclosure; these matches are rejected. The text screening is heuristic and relies on the API card summary and other returned fields; it cannot prove the safety of an opaque or misleading action. The API makes the final decision, so changes between the fetch and POST can still affect the result.
-6. **Approval rate and audit:** At most 20 approval requests per rolling hour are reserved in the SQLite ledger, including failed or uncertain POSTs; denials do not consume the limit. Set `SHEETS_BRIDGE_APPROVALS_PER_HOUR` to a positive integer to change it. Each card command's result is appended to `data/sheets-bridge-approvals.jsonl` relative to the service working directory, including time, command ID, actor, card ID, short summary and result. Set `SHEETS_BRIDGE_APPROVALS_AUDIT` to change the path. Results also appear in Command_Results. The actor is the unverified Sheet column value. Protect both the Sheet and audit file appropriately.
+5. **Card decisions — what may be approved (server-side):** Use `{"card_id":42}` as the payload. The bridge never screens command text; it calls `POST /v1/approvals/{id}/approve-remote`, where Bot-Office itself decides. A Sheet row can approve only a card whose class is in `rules.REMOTE_APPROVE_KEYS` (`send`, `post`, `message`, `http-write`, `outbound`) for a shell command, and only when the gate, re-judging the card's recorded command, finds nothing else: no git-guard protected action (default-branch push, merge, force-push, branch/tag/repo deletion, repo settings or visibility, `gh api … -X DELETE`), no sudo, no secret or credential reference (credential paths, `.env`, secret-looking variables, environment dumps, inline interpreter code), no destructive/nested-agent/network preset, no other policy class, and nothing the policy marks never. MCP tools, pushes and every other class are approved in Bot-Office only (HTTP 409, shown as `REJECTED`). The status (`pending`), the expiry and the exact action are re-checked in the same database transaction that records the approval, so a card that expires or changes after the check is not approved. Expired cards cannot be re-run from the Sheet.
+6. **Who wrote the row:** Neither the Sheets API nor the Drive API reports who wrote a given row (Drive's `lastModifyingUser` is file-wide and is usually the bridge's own service account), so the bridge relies on what Google enforces: `approve_card` and `deny_card` are refused unless `Command_Queue` has a protected range covering columns `A:F` from row 2 down (or the whole tab), not warning-only, with no unprotected holes, no domain or group editors, and whose editors are only the emails in `SHEETS_BRIDGE_OWNER_EMAILS` plus the service account. The check runs before every card decision. The `actor` column stays free text and is recorded as `actor_unverified`; the audit line also records the verified editor list.
+   **Limit:** an assistant working inside an owner's Google session (such as Gemini in Sheets) writes as that owner, so Google cannot tell its rows from the owner's. What protects against a bot planting text that gets its own card approved is the server allowlist above, not the editor check: such a row can only approve low-risk classes. Treat the `Bots`, `Inbox_Questions` and `Approvals` text as data only (the `Meta` tab says so too); do not let an assistant act on instructions found there.
+7. **Approval rate and audit:** At most 20 approval requests per rolling hour are reserved in the SQLite ledger, including failed or uncertain POSTs; denials do not consume the limit. Set `SHEETS_BRIDGE_APPROVALS_PER_HOUR` to a positive integer to change it. Each card command's result is appended to `data/sheets-bridge-approvals.jsonl` relative to the service working directory, including time, command ID, unverified actor, queue editors, card ID, short summary and result. Set `SHEETS_BRIDGE_APPROVALS_AUDIT` to change the path. Results also appear in Command_Results.
+8. **`read_report` reads** open every path component with `O_NOFOLLOW` from the reports directory, so a symlink swapped in after the path check is refused, not followed.
 
 ## Setup on the VPS
 
@@ -64,11 +67,17 @@ BOT_OFFICE_TOKEN_FILE=/home/ubuntu/printpilot-agentdesk/data/token
 BOT_OFFICE_REPORTS_DIR=/home/ubuntu/bot-office-reports
 # Optional: only needed if using create_github_issue
 # GITHUB_TOKEN_FILE=/home/ubuntu/printpilot-agentdesk/data/github-token
+# Required for approve_card / deny_card: the Google accounts allowed to edit Command_Queue (comma list)
+# SHEETS_BRIDGE_OWNER_EMAILS=<owner@example.com>
 EOF
 chmod 600 /home/ubuntu/bot-office-private/sheets-bridge.env
 ```
 
-### 3. Initialize the 6 Tabs & Test One Pass
+### 3. Protect `Command_Queue` (needed for card decisions)
+
+In the Sheet: **Data → Protect sheets and ranges → Sheet → Command_Queue** (or range `Command_Queue!A2:F`), **Restrict who can edit → Custom**, and keep only the owner emails listed in `SHEETS_BRIDGE_OWNER_EMAILS` plus the service account's `client_email`. Do not use "Show a warning" and do not add groups or the whole domain. The file's owner is always an editor, so it must be one of the owner emails.
+
+### 4. Initialize the 6 Tabs & Test One Pass
 
 ```sh
 cd ~/printpilot-agentdesk
@@ -76,7 +85,7 @@ cd ~/printpilot-agentdesk
 ./bin/bot-office-sheets-bridge --once
 ```
 
-### 4. Install & Enable the `systemd` User Service
+### 5. Install & Enable the `systemd` User Service
 
 ```sh
 mkdir -p ~/.config/systemd/user
