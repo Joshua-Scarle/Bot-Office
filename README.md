@@ -143,6 +143,9 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 0.12.63
+
+Bots can start not-started tasks on their own lists. Idle bots automatically start their highest-priority waiting task; this can be switched off per bot in settings.
 ## What changed in 0.12.62
 
 The Sheets control-plane bridge supports spreadsheet commands, including approving and denying cards.

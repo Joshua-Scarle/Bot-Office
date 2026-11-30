@@ -50,6 +50,7 @@ BOT_FIELDS = {
     "digest",
     "bot_steer",
     "chat_only",
+    "auto_start_tasks",
     "team_read",
     "team_private",
     "app_admin",
@@ -843,6 +844,11 @@ class JobStore:
                 ("tasks_seen_event", "INTEGER NOT NULL DEFAULT 0"),
                 # 0.11.10: a chat-only bot never continues by itself (no loop, verify or wake-up turns)
                 ("chat_only", "INTEGER NOT NULL DEFAULT 0"),
+                # 0.12.63: idle bots start their top never-started task. Off for bots that existed before
+                # (the owner opts them in); create_bot turns it on for new bots. auto_start_after: the
+                # owner's Stop holds tasks created before it (ISO time; NULL: no hold)
+                ("auto_start_tasks", "INTEGER NOT NULL DEFAULT 0"),
+                ("auto_start_after", "TEXT"),
                 # 0.12.18 teammate tools: team_read section|all|none; team_private hides the bot from reads
                 ("team_read", "TEXT NOT NULL DEFAULT 'section'"),
                 ("team_private", "INTEGER NOT NULL DEFAULT 0"),
@@ -2182,7 +2188,8 @@ class JobStore:
             with closing(self._connect()) as db:
                 db.execute(
                     "INSERT INTO bots (id,name,instructions,default_provider,reason,created_at,"
-                    "updated_at,model,icon,description,effort,cli_access,avatar_seed) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "updated_at,model,icon,description,effort,cli_access,avatar_seed,auto_start_tasks) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1)",
                     (
                         str(bot.id),
                         name,

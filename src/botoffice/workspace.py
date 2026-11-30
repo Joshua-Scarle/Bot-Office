@@ -294,7 +294,7 @@ def task_rules() -> str:
     return (f"Every bot's list is readable (`bot-task list`; `bot-task help` lists all commands). "
             f"New commands: `bot-task tasks`, `bot-task board`, `bot-task add`, `bot-task start`, `bot-task block`, "
             f"`bot-task wait`, `bot-task drop`, `bot-task edit`, `bot-task changes`. Each task has a priority "
-            f"(urgent, high, normal, low); work on higher ones first. You may add a task to another bot's list "
+            f"(urgent, high, normal, low); work on higher ones first. Start not-started tasks on your list with `bot-task start ID` (not one the owner stopped; only the owner resumes those); idle bots may also start them automatically when the owner allows it. You may add a task to another bot's list "
             f"(it lands not started and waits for that bot to pick it up; {children}; "
             f"budget at most {BOT_BUDGET_TURNS} turns / "
             f"{BOT_BUDGET_MINUTES} minutes), edit only the tasks you created there, and add notes to any task; only "

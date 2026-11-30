@@ -779,6 +779,8 @@ dialog textarea { min-height: 90px; resize: vertical; }
     <p class="hint">Starts a new provider session on the next turn (cheaper context; chat history, memory and WORKING.md are kept).</p></div>
     <label>Command-line access<select id="f-cli-access"><option value="full">Full (shell, files, network, no prompts)</option><option value="restricted">Restricted (edits only, sandboxed)</option></select></label>
     <p class="hint">Full lets the bot run any command as the server user. Applies from the next turn.</p>
+    <label class="check"><input id="f-auto-start-tasks" type="checkbox"> Automatically start tasks when idle</label>
+    <p class="hint">When the bot has no task in progress, it starts its top not-started task, including tasks other bots add. Your Stop holds the tasks already on its list until you start them.</p>
     <label class="check"><input id="f-chat-only" type="checkbox"> Chat only: never continue automatically</label>
     <p class="hint">A chat-only bot answers your messages and does nothing by itself: no automatic continuation, no task steps, checks or wake-ups of its own. Your Start and Reply still give it one turn.</p>
     <div id="loop-zone" hidden>
@@ -4580,6 +4582,7 @@ async function openDialog(bot) {
   $("f-timeout").value = bot && bot.job_timeout ? Math.round(bot.job_timeout / 60) : "";
   $("f-notify").checked = !bot || bot.notify !== false;
   $("f-bot-steer").checked = !bot || bot.bot_steer !== false;
+  $("f-auto-start-tasks").checked = !bot || bot.auto_start_tasks !== false;
   $("f-chat-only").checked = Boolean(bot && bot.chat_only);
   state.hiddenAtOpen = Boolean(bot && state.sections && state.sections.hidden && state.sections.hidden.bot_ids.includes(bot.id));
   $("f-hidden").checked = state.hiddenAtOpen; state.hiddenTouched = false;
@@ -4692,6 +4695,7 @@ $("bot-form").onsubmit = async (event) => {
   if (!bot || engine !== bot.engine || model !== bot.model) { body.engine = engine; body.model = model; }
   if (!$("f-effort-row").hidden && (!bot || $("f-effort").value !== (bot.effort || "") || engine !== bot.engine)) body.effort = $("f-effort").value || null;
   if (!bot || $("f-cli-access").value !== (bot.cli_access || "full")) body.cli_access = $("f-cli-access").value;
+  if (bot && $("f-auto-start-tasks").checked !== (bot.auto_start_tasks !== false)) body.auto_start_tasks = $("f-auto-start-tasks").checked;
   if ($("f-chat-only").checked !== Boolean(bot && bot.chat_only)) body.chat_only = $("f-chat-only").checked;
   if (bot) {
     const timeout = $("f-timeout").value ? Math.round(Number($("f-timeout").value) * 60) : null;
@@ -4718,6 +4722,10 @@ $("bot-form").onsubmit = async (event) => {
       ? await api("/v1/bots/" + bot.id, { method: "PATCH", body: JSON.stringify(body) })
       : await api("/v1/bots", { method: "POST", body: JSON.stringify(body) });
     if (!bot) { state.editing = saved; $("dialog-title").textContent = "Bot settings"; loadBots().catch(() => {}); }   // a failed avatar step must not make a retry create a second bot
+    if (!bot && !$("f-auto-start-tasks").checked) {
+      saved = await api("/v1/bots/" + saved.id, { method: "PATCH", body: JSON.stringify({auto_start_tasks: false}) });
+      state.editing = saved;
+    }
     if (state.pendingImage) {
       saved = await api("/v1/bots/" + saved.id + "/icon", { method: "PUT", body: state.pendingImage.file });
     } else if (state.pendingChar && !(saved.avatar === "character" && saved.avatar_seed === charSeed(parseChar(state.pendingChar)))) {

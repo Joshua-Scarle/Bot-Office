@@ -300,7 +300,6 @@ class AgentAdminBotUpdate(BaseModel):
 
 
 class AgentTaskCreate(AgentAssignmentCreate):
-    # 0.11.4: lands open unless the bot asks to start one on its own list (or a child it delegates)
     start: bool = False
     position: float | None = Field(default=None, allow_inf_nan=False, ge=-POSITION_LIMIT, le=POSITION_LIMIT)
 
@@ -1055,6 +1054,9 @@ def create_app(
         if not before:
             raise HTTPException(status_code=404, detail="job not found")
         _cancel_job_watches(job_id)
+        if before.bot_id is not None and before.status in (JobStatus.QUEUED, JobStatus.RUNNING):
+            # 0.12.63 review: the owner's Stop must not be undone by auto-start a second later
+            assignments.hold_auto_start(before.bot_id)
         if before.status == JobStatus.RUNNING:
             scheduler.cancel(before, "cancelled by you")
             job = store.get(job_id)
@@ -1284,7 +1286,7 @@ def create_app(
         if "description" in fields:
             fields["description"] = (fields["description"] or "").strip()
         for key in ("name", "instructions", "default_provider", "model", "icon", "cli_access", "notify", "allow_sudo",
-                    "scheduled_runs", "daily_budget", "digest", "bot_steer", "chat_only", "team_read", "team_private",
+                    "scheduled_runs", "daily_budget", "digest", "bot_steer", "chat_only", "auto_start_tasks", "team_read", "team_private",
                     "app_admin", "sudo_review"):
             if key in fields and fields[key] is None:
                 del fields[key]
@@ -1299,6 +1301,8 @@ def create_app(
             fields["bot_steer"] = int(fields["bot_steer"])
         if "chat_only" in fields:
             fields["chat_only"] = int(fields["chat_only"])
+        if "auto_start_tasks" in fields:
+            fields["auto_start_tasks"] = int(fields["auto_start_tasks"])
         if "team_private" in fields:
             fields["team_private"] = int(fields["team_private"])
         if "app_admin" in fields:
@@ -2417,6 +2421,11 @@ def create_app(
     async def agent_reorder_tasks(body: AgentTaskReorder, job: Job = Depends(agent_scope)) -> list[Task]:  # noqa: B008
         ids = [_agent_task_id(job, ref) for ref in body.order]
         return assignments.reorder(job.bot_id, ids, actor=f"bot:{job.bot_id}")
+
+    @app.post("/v1/agent/tasks/{ref}/start", response_model=Task)
+    async def agent_start_task(ref: str, job: Job = Depends(agent_scope)) -> Task:  # noqa: B008
+        item = assignments.agent_start(_agent_task_id(job, ref), job.bot_id, job.id)
+        return assignments.task(item.id)
 
     @app.post("/v1/agent/tasks/{ref}/status", response_model=Task)
     async def agent_task_status(ref: str, body: AgentStatus, job: Job = Depends(agent_scope)) -> Task:  # noqa: B008

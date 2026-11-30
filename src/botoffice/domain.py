@@ -199,6 +199,7 @@ class Bot(BaseModel):
     bot_steer: bool = True
     # 0.11.10: never continues by itself (no auto-continue, loop, verify or wake-up turns)
     chat_only: bool = False
+    auto_start_tasks: bool = True
     # 0.12.18: which bots' status and chat this bot may read through the teammate tools
     # (section: its own section and unsectioned bots; all; none), and whether others may read it at all
     team_read: Literal["section", "all", "none"] = "section"
@@ -293,6 +294,7 @@ class BotUpdate(_BotFields):
     digest: bool | None = None
     bot_steer: bool | None = None
     chat_only: bool | None = None
+    auto_start_tasks: bool | None = None
     team_read: Literal["section", "all", "none"] | None = None
     team_private: bool | None = None
     app_admin: bool | None = None  # master token only (this model is never used by an agent route)

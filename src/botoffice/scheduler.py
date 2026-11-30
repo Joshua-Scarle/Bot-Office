@@ -237,6 +237,7 @@ class Scheduler:
             if time.monotonic() - self._last_run_watch >= 60:
                 self._last_run_watch = time.monotonic()
                 self._start_run_watch_poll()
+            self.assignments.auto_start()
             self.watchers.tick(lambda fn: threading.Thread(target=fn, name="botoffice-poll", daemon=True).start())
             if time.monotonic() - self._last_sweep >= SWEEP_SECONDS:
                 self._last_sweep = time.monotonic()
