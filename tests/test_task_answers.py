@@ -385,7 +385,7 @@ def test_task_write_limit_on_both_apis_owner_exempt(rig, monkeypatch):
     assert client.patch(f"/v1/agent/tasks/{item.id}", headers=tokens["Ada"],
                         json={"version": 1, "title": "x"}).status_code == 429
     assert client.post(f"/v1/agent/tasks/{item.id}/note", headers=tokens["Ada"], json={"text": "n"}).status_code == 429
-    # another bot has its own allowance and the owner none
+    # another bot has its own hourly write allowance and the owner none
     assert client.post("/v1/agent/tasks", headers=tokens["Bea"], json={"title": "b"}).status_code == 201
     for index in range(5):
         assert client.post("/v1/bots/Ada/tasks", headers=H, json={"title": f"o{index}"}).status_code == 201
