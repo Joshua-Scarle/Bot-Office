@@ -425,4 +425,4 @@ def test_task_list_gui_contract(settings, monkeypatch):
     assert '$("board-heading").textContent = tasksLabel' in page
     assert all(label in page for label in ('Not started', 'In progress', 'Completed', 'id="board-panel"'))
     assert page.count('/v1/tasks?counts=1') == 1
-    assert 'Promise.all([api("/v1/needs-you"), loadTaskCounts()])' in page
+    assert 'Promise.all([api("/v1/needs-you"), loadTaskCounts()' in page  # 0.12.64 also loads settings (YOLO banner)
