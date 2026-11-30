@@ -29,6 +29,11 @@ HELP = """bot-task: your assignments, wake-ups and routines (works only inside a
   bot-task note <id> TEXT                         add a note to your own assignment or to a child you created
   bot-task create --title T [--goal G] [--done-when D] [--for BOT --parent <id>|current] [--no-start]
 
+  bot-task bot-new NAME [--engine claude|opencode] [--model M] [--effort E] [--description D]
+        [--instructions-file PATH | --instructions TEXT] [--section S] [--chat-only]
+        create a bot (default engine claude; it joins your section unless --section is given);
+        at most 10 a day; it never gets admin, sudo or private visibility. Then give it tasks with --for
+
   bot-task approvals [N ...]                      live status of approval cards: yours (no N), or cards #N
         check this before saying a card is pending, approved or gone; never trust a remembered status
 
@@ -209,6 +214,8 @@ def main(argv):
         print(f"Last event: {result['last_event']}")
         if result.get("more"):
             print(f"More changes: bot-task changes --since {result['last_event']}")
+    elif command == "bot-new":
+        return bot_new(parser, rest)
     elif command == "approvals":
         parser.add_argument("ids", nargs="*")
         args = parser.parse_args(rest)
@@ -330,6 +337,40 @@ def main(argv):
     else:
         print(HELP, file=sys.stderr)
         return 2
+    return 0
+
+
+BOT_ENGINES = ("claude", "opencode")
+
+
+def bot_new(parser, rest):
+    """0.12.66: create a bot (POST /v1/agent/bots); Claude or OpenCode only."""
+    parser.add_argument("name")
+    parser.add_argument("--engine", default="claude", choices=BOT_ENGINES)
+    parser.add_argument("--model")
+    parser.add_argument("--effort")
+    parser.add_argument("--description")
+    text = parser.add_mutually_exclusive_group()
+    text.add_argument("--instructions-file")
+    text.add_argument("--instructions")
+    parser.add_argument("--section")
+    parser.add_argument("--chat-only", action="store_true")
+    args = parser.parse_args(rest)
+    instructions = args.instructions or ""
+    if args.instructions_file:
+        if args.instructions_file == "-":
+            instructions = sys.stdin.read()
+        else:
+            with open(args.instructions_file, encoding="utf-8") as stream:
+                instructions = stream.read()
+    body = {"name": args.name, "engine": args.engine, "instructions": instructions, "chat_only": args.chat_only}
+    for key in ("model", "effort", "description"):
+        if getattr(args, key) is not None:
+            body[key] = getattr(args, key)
+    if args.section:
+        body["group"] = args.section
+    bot = call("POST", "/v1/agent/bots", body)
+    print(f"created {bot['name']} ({bot['id']}), engine {bot['default_provider']}")
     return 0
 
 

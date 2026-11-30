@@ -180,6 +180,8 @@ class Bot(BaseModel):
     cli_access: CliAccess = "full"
     approval_mode: Literal["normal", "yolo"] = "normal"
     reason: str | None = None
+    # 0.12.66: the bot that created this bot (bot-task bot-new); None when the owner created it
+    created_by_bot: UUID | None = None
     created_at: datetime
     updated_at: datetime
     activity: Literal["queued", "running"] | None = None

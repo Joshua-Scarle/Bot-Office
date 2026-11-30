@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import re
 import secrets
 import time
@@ -519,6 +520,18 @@ EVENT_POLL_SECONDS = 0.2
 EVENT_KEEPALIVE_SECONDS = 15.0
 EVENT_GRACE_SECONDS = 3.0
 SNAPSHOT_LIMIT = 2000
+# 0.12.66: engines a bot may give a bot it creates (Joshua, Nov 30: Claude and OpenCode only)
+BOT_CREATED_ENGINES = ("claude", "opencode")
+
+
+def _bot_creates_per_day() -> int:
+    """0.12.66: bots one bot may create per UTC day (BOT_OFFICE_BOT_CREATES_PER_DAY, default 10)."""
+    try:
+        return max(0, int(os.environ.get("BOT_OFFICE_BOT_CREATES_PER_DAY", "10")))
+    except ValueError:
+        return 10
+
+
 EDIT_CANCEL_WAIT_SECONDS = 15.0
 EDIT_CANCEL_REASON = "cancelled to edit your message"
 STT_MAX_BYTES = 4 * 1024 * 1024  # ~125 s of 16 kHz 16-bit mono
@@ -1187,7 +1200,7 @@ def create_app(
         if error := model_error(engine, model):
             raise HTTPException(status_code=400, detail=error)
 
-    def _make_bot(body: BotCreate, creator_bot_id=None) -> Bot:
+    def _make_bot(body: BotCreate, creator_bot_id=None, *, made_by_bot: bool = False) -> Bot:
         _check_model(body.default_provider, body.model)
         _check_effort(body.default_provider, body.effort)
         try:
@@ -1201,6 +1214,7 @@ def create_app(
                 description=(body.description or "").strip(),
                 effort=body.effort,
                 cli_access=body.cli_access,
+                created_by_bot=creator_bot_id if made_by_bot else None,
             )
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -2213,8 +2227,29 @@ def create_app(
 
     @app.post("/v1/agent/bots", response_model=Bot, status_code=201)
     async def agent_create_bot(body: BotCreate, job: Job = Depends(agent_scope)) -> Bot:  # noqa: B008
-        """0.12.20: a running bot creates a bot; it lands in the creator's group unless a group is given."""
-        return _make_bot(body, creator_bot_id=job.bot_id)
+        """0.12.20: a running bot creates a bot; it lands in the creator's group unless a group is given.
+        0.12.66 (bot-task bot-new): Claude or OpenCode only (default Claude); BotCreate has no admin, sudo,
+        visibility, scheduled-run or budget fields, so the new bot gets the defaults; at most
+        BOT_OFFICE_BOT_CREATES_PER_DAY (10) per creator bot per UTC day; the creator is recorded."""
+        if "default_provider" not in body.model_fields_set:
+            body.default_provider = "claude"
+        if body.default_provider not in BOT_CREATED_ENGINES:
+            raise HTTPException(status_code=400, detail="a bot may create only claude or opencode bots "
+                                f"(not {body.default_provider})")
+        limit = _bot_creates_per_day()
+        day_start = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+        if store.count_bots_created_by(job.bot_id, day_start) >= limit:
+            raise HTTPException(status_code=429, detail=f"this bot already created {limit} bots today "
+                                "(the daily limit); ask the owner, or try again tomorrow (UTC)")
+        creator = store.get_bot(job.bot_id)
+        creator_name = creator.name if creator else str(job.bot_id)
+        if not body.reason:
+            body.reason = f"created by bot {creator_name}"
+        bot = _make_bot(body, creator_bot_id=job.bot_id, made_by_bot=True)
+        store.policy_audit_event(bot_id=str(job.bot_id), job_id=str(job.id), source=job.source or "",
+                                 tool="bot create", summary=f"{creator_name} created bot {bot.name} ({bot.id}, "
+                                 f"{bot.default_provider})", policy="bot-task bot-new")
+        return bot
 
     @app.post("/v1/agent/ask", status_code=201)
     async def agent_ask(request: Request, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008

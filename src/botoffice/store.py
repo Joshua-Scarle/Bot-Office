@@ -865,6 +865,8 @@ class JobStore:
                 # 0.12.28: this bot's sudo commands go to the auto-review (sudo_review.py) instead of a
                 # card; on for every bot (the owner's choice, 2026-11-22). Off: sudo asks for a card as before
                 ("sudo_review", "INTEGER NOT NULL DEFAULT 1"),
+                # 0.12.66: id of the bot that created this bot through the agent API (NULL: the owner)
+                ("created_by_bot", "TEXT"),
             ))
             db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             team.init_schema(db)
@@ -2171,6 +2173,7 @@ class JobStore:
         description: str = "",
         effort: str | None = None,
         cli_access: str | None = None,
+        created_by_bot: UUID | str | None = None,
     ) -> Bot:
         stamp = now()
         bot_id = uuid4()
@@ -2188,6 +2191,7 @@ class JobStore:
             description=description,
             avatar_seed=avatars.default_character(bot_id, used),
             reason=reason,
+            created_by_bot=created_by_bot,
             created_at=stamp,
             updated_at=stamp,
         )
@@ -2195,8 +2199,8 @@ class JobStore:
             with closing(self._connect()) as db:
                 db.execute(
                     "INSERT INTO bots (id,name,instructions,default_provider,reason,created_at,"
-                    "updated_at,model,icon,description,effort,cli_access,avatar_seed,auto_start_tasks) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1)",
+                    "updated_at,model,icon,description,effort,cli_access,avatar_seed,created_by_bot,"
+                    "auto_start_tasks) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)",
                     (
                         str(bot.id),
                         name,
@@ -2211,11 +2215,18 @@ class JobStore:
                         bot.effort,
                         bot.cli_access,
                         bot.avatar_seed,
+                        str(created_by_bot) if created_by_bot else None,
                     ),
                 )
         except sqlite3.IntegrityError as exc:
             raise ValueError("bot name already exists") from exc
         return bot
+
+    def count_bots_created_by(self, bot_id: UUID | str, since: datetime) -> int:
+        """0.12.66: bots the given bot created through the agent API since ``since``."""
+        with closing(self._connect()) as db:
+            return db.execute("SELECT COUNT(*) FROM bots WHERE created_by_bot=? AND created_at>=?",
+                              (str(bot_id), since.isoformat())).fetchone()[0]
 
     def get_bot(self, bot_id: UUID | str) -> Bot | None:
         with closing(self._connect()) as db:
