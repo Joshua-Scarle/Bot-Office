@@ -103,8 +103,9 @@ def test_bot_created_path_inherits_the_creators_group(client):
     r = client.post("/v1/agent/bots", headers=ah, json={"name": "MS Worker"})
     assert r.status_code == 201, r.text
     assert group_of(client, r.json()["id"]) == "X"
+    # 0.12.66 review fix: a requested group is ignored on the agent route; it stays with its creator
     r = client.post("/v1/agent/bots", headers=ah, json={"name": "Elsewhere", "group": "MS"})
-    assert group_of(client, r.json()["id"]) == "MS"
+    assert group_of(client, r.json()["id"]) == "X"
     assert client.post("/v1/agent/bots", headers=H, json={"name": "nope"}).status_code == 401
 
 

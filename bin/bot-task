@@ -30,9 +30,9 @@ HELP = """bot-task: your assignments, wake-ups and routines (works only inside a
   bot-task create --title T [--goal G] [--done-when D] [--for BOT --parent <id>|current] [--no-start]
 
   bot-task bot-new NAME [--engine claude|opencode] [--model M] [--effort E] [--description D]
-        [--instructions-file PATH | --instructions TEXT] [--section S] [--chat-only]
-        create a bot (default engine claude; it joins your section unless --section is given);
-        at most 10 a day; it never gets admin, sudo or private visibility. Then give it tasks with --for
+        [--instructions-file PATH | --instructions TEXT] [--chat-only]
+        create a bot (default engine claude; it joins your section); at most 10 a day; it never gets
+        admin, sudo or private visibility, and cannot create bots itself. Then give it tasks with --for
 
   bot-task approvals [N ...]                      live status of approval cards: yours (no N), or cards #N
         check this before saying a card is pending, approved or gone; never trust a remembered status
@@ -353,7 +353,6 @@ def bot_new(parser, rest):
     text = parser.add_mutually_exclusive_group()
     text.add_argument("--instructions-file")
     text.add_argument("--instructions")
-    parser.add_argument("--section")
     parser.add_argument("--chat-only", action="store_true")
     args = parser.parse_args(rest)
     instructions = args.instructions or ""
@@ -367,8 +366,6 @@ def bot_new(parser, rest):
     for key in ("model", "effort", "description"):
         if getattr(args, key) is not None:
             body[key] = getattr(args, key)
-    if args.section:
-        body["group"] = args.section
     bot = call("POST", "/v1/agent/bots", body)
     print(f"created {bot['name']} ({bot['id']}), engine {bot['default_provider']}")
     return 0

@@ -59,7 +59,7 @@ def test_privileged_fields_are_ignored_on_the_agent_route(rig):
     assert r.status_code == 201, r.text
     bot = client.get(f"/v1/bots/{r.json()['id']}", headers=H).json()
     assert bot["app_admin"] is False and bot["allow_sudo"] is False and bot["team_private"] is False
-    assert bot["team_read"] == "section" and bot["scheduled_runs"] == "full" and bot["sudo_review"] is True
+    assert bot["team_read"] == "section" and bot["scheduled_runs"] == "gated" and bot["sudo_review"] is True
     assert bot["created_by_bot"] == str(lead.id)  # the token's bot, never a body field
     with closing(store._connect()) as db:
         row = db.execute("SELECT daily_budget_json, budget_extra_json FROM bots WHERE id=?",
@@ -158,12 +158,13 @@ class _CliServer:
 
 def test_cli_bot_new(rig, tmp_path):
     client, store, lead, token = rig
-    client.post("/v1/sections", headers=H, json={"name": "Research"})
+    research = client.post("/v1/sections", headers=H, json={"name": "Research"}).json()
+    store.sections.move_bot(str(lead.id), research["id"], 0)
     brief = tmp_path / "brief.md"
     brief.write_text("Watch the nightly build and report failures.", encoding="utf-8")
     with _CliServer(client, token) as cli:
         out = cli.run("bot-new", "Build Watcher", "--description", "watches builds",
-                      "--instructions-file", str(brief), "--section", "Research", "--chat-only")
+                      "--instructions-file", str(brief), "--chat-only")
         assert out.returncode == 0, out.stderr
         bot = store.find_bot("Build Watcher")
         assert f"created Build Watcher ({bot.id})" in out.stdout and "engine claude" in out.stdout
@@ -181,6 +182,7 @@ def test_cli_bot_new(rig, tmp_path):
         assert store.find_bot("Codex Bot") is None
         both = cli.run("bot-new", "Both", "--instructions", "x", "--instructions-file", str(brief))
         assert both.returncode == 2
+        assert cli.run("bot-new", "Placed", "--section", "Other").returncode == 2  # no --section any more
 
         dup = cli.run("bot-new", "Oc Helper")
         assert dup.returncode != 0 and "409" in dup.stderr
@@ -189,3 +191,103 @@ def test_cli_bot_new(rig, tmp_path):
 def test_help_lists_bot_new():
     out = subprocess.run([sys.executable, "-I", str(HELPER), "help"], capture_output=True, text=True, check=True)
     assert "bot-task bot-new NAME" in out.stdout and "--engine claude|opencode" in out.stdout
+
+
+# ---- 0.12.66 review fixes -------------------------------------------------------------------------------
+
+
+def _end_running_jobs(store):
+    with closing(store._connect()) as db, db:
+        db.execute("UPDATE jobs SET status='succeeded' WHERE status='running'")
+
+
+def test_a_bot_made_bot_cannot_create_bots(rig):
+    """Review fix 1: the per-creator cap would compound across generations, so only owner-made bots create."""
+    client, store, _lead, token = rig
+    child = store.find_bot(new(client, token, name="Child").json()["id"])
+    _end_running_jobs(store)
+    _job, child_token = running_token(store, child)
+    r = new(client, child_token, name="Grandchild")
+    assert r.status_code == 403 and "cannot create bots" in r.json()["detail"]
+    assert store.find_bot("Grandchild") is None
+    with closing(store._connect()) as db:
+        assert db.execute("SELECT COUNT(*) FROM policy_audit WHERE tool='bot create'").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("group", ["Hidden", "hidden", "Other Team", "Ungrouped", "Brand New"])
+def test_a_requested_group_is_ignored(rig, group):
+    """Review fix 2: a bot-made bot always joins its creator's section, never Hidden or another team's."""
+    client, store, lead, token = rig
+    mine = client.post("/v1/sections", headers=H, json={"name": "Mine"}).json()
+    client.post("/v1/sections", headers=H, json={"name": "Other Team"})
+    store.sections.move_bot(str(lead.id), mine["id"], 0)
+    r = new(client, token, name="Placed", group=group)
+    assert r.status_code == 201, r.text
+    layout = store.sections.layout()
+    homes = [s["name"] for s in layout["sections"] if r.json()["id"] in s["bot_ids"]]
+    assert homes == ["Mine"]
+    assert r.json()["id"] not in layout["hidden"].get("bot_ids", [])
+    assert all(s["name"] != "Brand New" for s in layout["sections"])
+
+
+def test_an_ungrouped_creator_does_not_let_the_new_bot_hide(rig):
+    client, store, _lead, token = rig
+    r = new(client, token, name="Loose", group="Hidden")
+    assert r.status_code == 201, r.text
+    layout = store.sections.layout()
+    assert r.json()["id"] not in layout["hidden"].get("bot_ids", [])
+
+
+@pytest.mark.parametrize("name", ["lead", "LEAD", "  Lead  ", "lead  bot", "old lead", "<lead id>"])
+def test_names_may_not_shadow_another_bot(rig, name):
+    """Review fix 3: no case-variant of a name, no alias, no id (find_bot/bot-msg would route wrongly)."""
+    client, store, lead, token = rig
+    store.create_bot("Lead Bot", "", "codex", None)
+    with closing(store._connect()) as db, db:
+        db.execute("INSERT INTO bot_aliases (alias, bot_id) VALUES (?,?)", ("Old Lead", str(lead.id)))
+    r = new(client, token, name=str(lead.id) if name == "<lead id>" else name)
+    assert r.status_code == 409, r.text
+    assert "name, id or alias" in r.json()["detail"]
+
+
+def test_scheduled_runs_is_gated_for_bot_made_bots_only(rig):
+    """Review fix 4: matches the README (a bot-made bot never gets the full scheduled-run profile)."""
+    client, store, _lead, token = rig
+    made = new(client, token, name="Gated").json()
+    assert made["scheduled_runs"] == "gated" and store.get_bot(made["id"]).scheduled_runs == "gated"
+    owner_made = client.post("/v1/bots", headers=H, json={"name": "Owner Full"}).json()
+    assert owner_made["scheduled_runs"] == "full"
+
+
+def test_the_cap_count_and_insert_are_atomic(tmp_path):
+    """Review fix 5: many workers creating at once never overshoot the cap (one BEGIN IMMEDIATE txn)."""
+    from datetime import UTC, datetime
+
+    from botoffice.store import BotCreateLimit, JobStore
+
+    path = tmp_path / "race.db"
+    first = JobStore(path)
+    creator = first.create_bot("Root", "", "codex", None)
+    since = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    made, refused, errors = [], [], []
+    barrier = threading.Barrier(12)
+
+    def worker(n):
+        store = JobStore(path)  # its own connections, like a second worker process
+        barrier.wait()
+        try:
+            store.create_bot(f"Racer {n}", "", "claude", None, created_by_bot=creator.id,
+                             creator_limit=(3, since))
+            made.append(n)
+        except BotCreateLimit:
+            refused.append(n)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors and len(made) == 3 and len(refused) == 9
+    assert first.count_bots_created_by(creator.id, since) == 3

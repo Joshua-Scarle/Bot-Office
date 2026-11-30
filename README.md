@@ -147,8 +147,8 @@ In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS u
 
 **Bots can create bots from the CLI.**
 
-- **`bot-task bot-new NAME`** creates a bot from inside a turn (`--engine claude|opencode`, default Claude; `--model`, `--effort`, `--description`, `--instructions-file PATH` or `--instructions TEXT`, `--section`, `--chat-only`) and prints its name and id. It lands in the creator's section unless `--section` is given. The system prompt tells bots to do this when no existing bot fits recurring work, then hand it tasks.
-- **Limits.** `POST /v1/agent/bots` accepts only Claude or OpenCode (no engine given means Claude; Codex is refused). A bot-made bot never gets app admin, sudo, private visibility, a scheduled-run profile or a budget override; those fields are ignored. Each bot may create at most 10 bots per UTC day (429 after that; `BOT_OFFICE_BOT_CREATES_PER_DAY` changes it). Names stay unique (409).
+- **`bot-task bot-new NAME`** creates a bot from inside a turn (`--engine claude|opencode`, default Claude; `--model`, `--effort`, `--description`, `--instructions-file PATH` or `--instructions TEXT`, `--chat-only`) and prints its name and id. It always lands in the creator's section (a requested group is ignored, and never Hidden). The system prompt tells bots to do this when no existing bot fits recurring work, then hand it tasks.
+- **Limits.** `POST /v1/agent/bots` accepts only Claude or OpenCode (no engine given means Claude; Codex is refused). A bot-made bot never gets app admin, sudo, private visibility or a budget override (those fields are ignored), its scheduled runs are `gated`, and it cannot create bots itself (403): only bots the owner made may. Each of those may create at most 10 bots per UTC day (429 after that; `BOT_OFFICE_BOT_CREATES_PER_DAY` changes it; the count and the insert are one transaction). A new name must not match any bot's name, id or alias, ignoring case (409).
 - **Recorded.** The new bot stores `created_by_bot` (the creator's id), its reason defaults to "created by bot NAME", and each creation adds a "bot create" row to the policy audit.
 
 ## What changed in 0.12.65

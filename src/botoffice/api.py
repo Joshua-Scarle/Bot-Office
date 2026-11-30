@@ -117,7 +117,7 @@ from .providers.cursor import CursorAdapter
 from .providers.grok import GrokAdapter
 from .providers.opencode import OpenCodeAdapter
 from .scheduler import Scheduler, on_terminate
-from .store import EditError, JobStore
+from .store import BotCreateLimit, EditError, JobStore
 from .turns import TurnError
 from .watchers import BODY_LIMIT as WATCHER_BODY_LIMIT
 from .watchers import WatcherError
@@ -1200,7 +1200,8 @@ def create_app(
         if error := model_error(engine, model):
             raise HTTPException(status_code=400, detail=error)
 
-    def _make_bot(body: BotCreate, creator_bot_id=None, *, made_by_bot: bool = False) -> Bot:
+    def _make_bot(body: BotCreate, creator_bot_id=None, *, made_by_bot: bool = False,
+                  creator_limit: tuple[int, datetime] | None = None) -> Bot:
         _check_model(body.default_provider, body.model)
         _check_effort(body.default_provider, body.effort)
         try:
@@ -1215,7 +1216,11 @@ def create_app(
                 effort=body.effort,
                 cli_access=body.cli_access,
                 created_by_bot=creator_bot_id if made_by_bot else None,
+                creator_limit=creator_limit,
             )
+        except BotCreateLimit as exc:
+            raise HTTPException(status_code=429, detail=f"this bot already created {exc.limit} bots today "
+                                "(the daily limit); ask the owner, or try again tomorrow (UTC)") from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         if body.chat_only:
@@ -1224,7 +1229,8 @@ def create_app(
         if creator_bot_id is None and body.created_by:
             creator = store.find_bot(body.created_by)
             creator_bot_id = creator.id if creator else None
-        grouping.place_new_bot(store, bot, body.group, creator_bot_id)
+        # 0.12.66 review fix: a bot-made bot always joins its creator's section; a requested group is ignored
+        grouping.place_new_bot(store, bot, None if made_by_bot else body.group, creator_bot_id)
         return _with_steering([bot])[0]
 
     @app.post("/v1/bots", response_model=Bot, status_code=201, dependencies=[Depends(auth)])
@@ -2227,25 +2233,28 @@ def create_app(
 
     @app.post("/v1/agent/bots", response_model=Bot, status_code=201)
     async def agent_create_bot(body: BotCreate, job: Job = Depends(agent_scope)) -> Bot:  # noqa: B008
-        """0.12.20: a running bot creates a bot; it lands in the creator's group unless a group is given.
+        """0.12.20: a running bot creates a bot.
         0.12.66 (bot-task bot-new): Claude or OpenCode only (default Claude); BotCreate has no admin, sudo,
-        visibility, scheduled-run or budget fields, so the new bot gets the defaults; at most
-        BOT_OFFICE_BOT_CREATES_PER_DAY (10) per creator bot per UTC day; the creator is recorded."""
+        visibility or budget fields, so the new bot gets the defaults, and scheduled_runs is "gated"; at most
+        BOT_OFFICE_BOT_CREATES_PER_DAY (10) per creator bot per UTC day (checked atomically with the insert);
+        the creator is recorded. Review fixes: only an owner-made bot may create bots (no second generation);
+        the new bot always lands in the creator's section (a requested group is ignored); its name must not
+        match any bot's name, id or alias ignoring case."""
+        creator = store.get_bot(job.bot_id)
+        if creator is not None and creator.created_by_bot is not None:
+            raise HTTPException(status_code=403, detail="a bot made by a bot cannot create bots; "
+                                "ask the bot that created you, or the owner")
         if "default_provider" not in body.model_fields_set:
             body.default_provider = "claude"
         if body.default_provider not in BOT_CREATED_ENGINES:
             raise HTTPException(status_code=400, detail="a bot may create only claude or opencode bots "
                                 f"(not {body.default_provider})")
-        limit = _bot_creates_per_day()
         day_start = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
-        if store.count_bots_created_by(job.bot_id, day_start) >= limit:
-            raise HTTPException(status_code=429, detail=f"this bot already created {limit} bots today "
-                                "(the daily limit); ask the owner, or try again tomorrow (UTC)")
-        creator = store.get_bot(job.bot_id)
         creator_name = creator.name if creator else str(job.bot_id)
         if not body.reason:
             body.reason = f"created by bot {creator_name}"
-        bot = _make_bot(body, creator_bot_id=job.bot_id, made_by_bot=True)
+        bot = _make_bot(body, creator_bot_id=job.bot_id, made_by_bot=True,
+                        creator_limit=(_bot_creates_per_day(), day_start))
         store.policy_audit_event(bot_id=str(job.bot_id), job_id=str(job.id), source=job.source or "",
                                  tool="bot create", summary=f"{creator_name} created bot {bot.name} ({bot.id}, "
                                  f"{bot.default_provider})", policy="bot-task bot-new")

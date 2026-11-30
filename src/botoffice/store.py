@@ -120,6 +120,14 @@ URGENT_PRIORITY = -1
 URGENT_HOURLY = 10
 
 
+class BotCreateLimit(Exception):
+    """0.12.66: a bot already created its daily number of bots (POST /v1/agent/bots answers 429)."""
+
+    def __init__(self, limit: int):
+        super().__init__(f"this bot already created {limit} bots today")
+        self.limit = limit
+
+
 class InboxLimit(ValueError):
     """An inbox or bot-to-bot turn over its hourly cap (per sender or for everyone)."""
 
@@ -2174,7 +2182,12 @@ class JobStore:
         effort: str | None = None,
         cli_access: str | None = None,
         created_by_bot: UUID | str | None = None,
+        creator_limit: tuple[int, datetime] | None = None,
     ) -> Bot:
+        """``created_by_bot`` (0.12.66 review fixes): a bot-made bot gets scheduled_runs "gated", and its name
+        must not match any bot's name, id or alias ignoring case and runs of spaces. ``creator_limit``
+        ``(limit, since)``: refuse (BotCreateLimit) once the creator made ``limit`` bots since ``since``. The
+        checks and the insert run in one BEGIN IMMEDIATE transaction, so concurrent workers cannot overshoot."""
         stamp = now()
         bot_id = uuid4()
         with closing(self._connect()) as db:
@@ -2192,35 +2205,67 @@ class JobStore:
             avatar_seed=avatars.default_character(bot_id, used),
             reason=reason,
             created_by_bot=created_by_bot,
+            scheduled_runs="gated" if created_by_bot else "full",
             created_at=stamp,
             updated_at=stamp,
         )
         try:
             with closing(self._connect()) as db:
-                db.execute(
-                    "INSERT INTO bots (id,name,instructions,default_provider,reason,created_at,"
-                    "updated_at,model,icon,description,effort,cli_access,avatar_seed,created_by_bot,"
-                    "auto_start_tasks) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)",
-                    (
-                        str(bot.id),
-                        name,
-                        instructions,
-                        default_provider,
-                        reason,
-                        stamp.isoformat(),
-                        stamp.isoformat(),
-                        bot.model,
-                        bot.icon,
-                        description,
-                        bot.effort,
-                        bot.cli_access,
-                        bot.avatar_seed,
-                        str(created_by_bot) if created_by_bot else None,
-                    ),
-                )
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    if created_by_bot:
+                        self._check_bot_made_name(db, name)
+                    if creator_limit is not None:
+                        limit, since = creator_limit
+                        made = db.execute("SELECT COUNT(*) FROM bots WHERE created_by_bot=? AND created_at>=?",
+                                          (str(created_by_bot), since.isoformat())).fetchone()[0]
+                        if made >= limit:
+                            raise BotCreateLimit(limit)
+                    self._insert_bot(db, bot, name, instructions, default_provider, reason, stamp, description,
+                                     created_by_bot)
+                    db.commit()
+                except BaseException:
+                    db.rollback()
+                    raise
         except sqlite3.IntegrityError as exc:
             raise ValueError("bot name already exists") from exc
         return bot
+
+    @staticmethod
+    def _check_bot_made_name(db: sqlite3.Connection, name: str) -> None:
+        def norm(value) -> str:
+            return " ".join(str(value or "").split()).casefold()
+        want = norm(name)
+        taken = {norm(r[0]) for r in db.execute("SELECT name FROM bots UNION ALL SELECT id FROM bots "
+                                                "UNION ALL SELECT alias FROM bot_aliases")}
+        if want in taken:
+            raise ValueError("bot name already exists (matches a bot's name, id or alias, ignoring case)")
+
+    @staticmethod
+    def _insert_bot(db, bot, name, instructions, default_provider, reason, stamp, description,
+                    created_by_bot) -> None:
+        db.execute(
+            "INSERT INTO bots (id,name,instructions,default_provider,reason,created_at,"
+            "updated_at,model,icon,description,effort,cli_access,avatar_seed,created_by_bot,"
+            "scheduled_runs,auto_start_tasks) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)",
+            (
+                str(bot.id),
+                name,
+                instructions,
+                default_provider,
+                reason,
+                stamp.isoformat(),
+                stamp.isoformat(),
+                bot.model,
+                bot.icon,
+                description,
+                bot.effort,
+                bot.cli_access,
+                bot.avatar_seed,
+                str(created_by_bot) if created_by_bot else None,
+                bot.scheduled_runs,
+            ),
+        )
 
     def count_bots_created_by(self, bot_id: UUID | str, since: datetime) -> int:
         """0.12.66: bots the given bot created through the agent API since ``since``."""
