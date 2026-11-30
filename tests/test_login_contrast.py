@@ -52,12 +52,14 @@ def test_dark_theme_overrides_every_background():
         assert dark[name] != light[name], name
 
 
-def test_no_hardcoded_text_colours_outside_tokens():
-    rules = CSS.split("@media", 1)[1].split("}\n}", 1)[1]
-    assert not re.findall(r"(?<![-\w])color:\s*#", rules), "use the --tokens so the contrast test covers it"
+def test_no_hardcoded_colours_outside_tokens():
+    # everything except the two `:root { ... }` token blocks
+    rules = re.sub(r":root\s*\{[^}]*\}", "", CSS)
+    assert "--card:" not in rules and "--text:" not in rules, "token blocks not stripped"
+    assert not re.findall(r"(?<![-\w])color\s*:\s*#", rules), "use the --tokens so the contrast test covers it"
     # pre-0.12.57 bug: a later hardcoded `.card { background: #fff }` beat the dark-mode override, leaving
     # near-white dark-theme text on a white card (1.1:1)
-    assert not re.findall(r"background(?:-color)?:\s*#", rules), "backgrounds must come from the theme tokens too"
+    assert not re.findall(r"background(?:-color)?\s*:\s*#", rules), "backgrounds must come from the theme tokens too"
 
 
 def test_disabled_buttons_use_tokens_not_opacity():
