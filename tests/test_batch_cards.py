@@ -244,7 +244,7 @@ def test_reask_expired_card_brings_it_to_the_top_with_the_note_once_an_hour(tmp_
     later = running(store, bot)
     item = approval_batch.reask(rules, later, a, note="needed for the release")
     assert item["status"] == "pending" and item["reask_note"] == "needed for the release" and item["reasks"] == 1
-    assert item["job_id"] == str(later.id)                                 # it follows the turn that asked again
+    assert item["job_id"] == str(_job.id)               # 0.12.72 review: it stays with the turn that first asked
     first = needs_you.needs_you(store)[0]
     assert first["kind"] == "approval" and first["approval_id"] == a and first["reasked"]
     assert "needed for the release" in first["ask"] and first["id"].endswith(":r1")
@@ -255,7 +255,7 @@ def test_reask_expired_card_brings_it_to_the_top_with_the_note_once_an_hour(tmp_
     with closing(store._connect()) as db:
         db.execute("UPDATE approvals SET reasked_at=? WHERE id=?", ((now() - timedelta(hours=2)).isoformat(), a))
     assert approval_batch.reask(rules, later, a)["reasks"] == 2
-    # a still-pending card can be re-asked too; approving it resumes the turn that asked
+    # a still-pending card can be re-asked too; approving it resumes the turn that first asked
     assert approval_batch.reask(rules, later, b)["status"] == "pending"
 
 
@@ -327,3 +327,251 @@ def test_bot_task_batch_and_reask_commands(monkeypatch, capsys):
 def test_system_prompt_tells_bots_to_batch_and_reask():
     system = _read_default("system.md")
     assert "bot-task approvals batch" in system and "bot-task approvals reask" in system
+
+
+# --- 0.12.72 review fixes ---
+
+def _expire(store, *ids, status=None):
+    with closing(store._connect()) as db:
+        for approval in ids:
+            db.execute("UPDATE approvals SET expires_at=? WHERE id=?",
+                       ((now() - timedelta(minutes=1)).isoformat(), approval))
+            if status:
+                db.execute("UPDATE approvals SET status=? WHERE id=?", (status, approval))
+
+
+def _batched(store, *ids):
+    with closing(store._connect()) as db:
+        return [db.execute("SELECT batch_id FROM approvals WHERE id=?", (a,)).fetchone()[0] for a in ids]
+
+
+def test_batch_approve_skips_a_card_that_timed_out_and_shows_it_for_rerun(tmp_path):
+    store, bot, rules = setup(tmp_path)
+    job, (a, b, c) = cards_in(store, rules, bot, ASKS, ASKS_B, ASKS_C)
+    batch = approval_batch.create(rules, job, ids=[a, b, c])
+    _expire(store, c)                                   # timed out since the batch was shown (not yet swept)
+    item = next(i for i in needs_you.needs_you(store) if i["kind"] == "approval_batch")
+    assert [x["approval_id"] for x in item["commands"]] == [a, b]
+    store.finish(job.id, JobStatus.INCOMPLETE, outcome="waiting_on_user: batch")
+    approved = approval_batch.approve(rules, batch["id"], seen=0)
+    assert approved["granted"] == [a, b] and approved["needs_rerun"] == [c]
+    card = rules.get(c)
+    assert card["status"] == "pending" and card["resume_job_id"] is None and card["decisions"] == 0
+    assert card["grant_expires_at"] is None
+    rules.expire()
+    singles = {i["approval_id"]: i for i in needs_you.needs_you(store) if i["kind"] == "approval"}
+    assert singles[c]["actions"] == ["rerun", "deny"]   # shown on its own, needing a Re-run
+    resume = start(store, approved["resume_job_id"])
+    blocked = rules.decide(resume, bash(ASKS_C))
+    assert blocked.decision == "deny" and blocked.effect == "ask"      # no grant for the expired card
+
+
+def test_batch_with_only_expired_cards_grants_nothing_and_closes(tmp_path):
+    store, bot, rules = setup(tmp_path)
+    job, (a, b) = cards_in(store, rules, bot, ASKS, ASKS_B)
+    batch = approval_batch.create(rules, job, ids=[a, b])
+    _expire(store, a, b)
+    rules.expire()
+    assert not [i for i in needs_you.needs_you(store) if i["kind"] == "approval_batch"]
+    out = approval_batch.approve(rules, batch["id"], seen=0)
+    assert out["status"] == "expired" and out["granted"] == [] and sorted(out["needs_rerun"]) == [a, b]
+    assert all(rules.get(x)["status"] == "expired" and rules.get(x)["decisions"] == 0 for x in (a, b))
+    assert count(store, "SELECT COUNT(*) FROM jobs WHERE prompt LIKE 'Approval batch #%granted%'") == 0
+
+
+def test_reopened_previously_approved_card_is_not_granted_twice_by_the_batch(tmp_path):
+    store, bot, rules = setup(tmp_path)
+    job, (a, b) = cards_in(store, rules, bot, ASKS, ASKS_B)
+    batch = approval_batch.create(rules, job, ids=[a, b])
+    store.finish(job.id, JobStatus.INCOMPLETE, outcome="waiting_on_user: batch")
+    first = rules.approve(a, seen=0)                     # approved on its own
+    assert first["status"] == "approved" and first["decisions"] == 1
+    with closing(store._connect()) as db:                # its grant lapsed unused: re-opened as expired
+        db.execute("UPDATE approvals SET grant_expires_at=? WHERE id=?", ((now() - timedelta(minutes=1)).isoformat(), a))
+    rules.expire()
+    assert rules.get(a)["status"] == "expired" and rules.get(a)["resume_job_id"] is None
+    approved = approval_batch.approve(rules, batch["id"], seen=0)
+    assert approved["granted"] == [b] and approved["needs_rerun"] == [a]
+    assert rules.get(a)["decisions"] == 1 and rules.get(a)["status"] == "expired"
+    # the same even if it is pending again (re-opened): decisions > 0 is never granted from a batch
+    job2, (c, d) = cards_in(store, rules, bot, ASKS_C, "curl -sS -m 3 -X POST http://192.0.2.1:9/e2e-d")
+    batch2 = approval_batch.create(rules, job2, ids=[c, d])
+    with closing(store._connect()) as db:
+        db.execute("UPDATE approvals SET decisions=1 WHERE id=?", (c,))
+    assert approval_batch.approve(rules, batch2["id"], seen=0)["granted"] == [d]
+    assert rules.get(c)["status"] == "pending" and rules.get(c)["decisions"] == 1
+    # and a card decided once cannot be batched at all
+    job3, (e,) = cards_in(store, rules, bot, "curl -sS -m 3 -X POST http://192.0.2.1:9/e2e-e")
+    with pytest.raises(BatchError, match="decided once"):
+        approval_batch.create(rules, job3, ids=[a, e])
+
+
+def _refused_whole(store, rules, job, ids, match):
+    before = count(store, "SELECT COUNT(*) FROM approvals")
+    states = {a: dict(rules.get(a)) for a in ids}
+    with pytest.raises(BatchError, match=match):
+        approval_batch.create(rules, job, ids=ids)
+    assert count(store, "SELECT COUNT(*) FROM approval_batches") == 0
+    assert count(store, "SELECT COUNT(*) FROM approvals") == before
+    for a, was in states.items():                       # no card raised or changed
+        assert dict(rules.get(a)) == was
+
+
+def test_batch_of_ids_refuses_sudo_and_git_guard_cards(tmp_path):
+    store, bot, rules = setup(tmp_path)
+    job, (a, sudo, push) = cards_in(store, rules, bot, ASKS, "sudo tee /etc/cron.d/job", "git push origin main")
+    assert rules.get(sudo)["preset"] == "system" and rules.get(push)["preset"] == "git-guard"
+    _refused_whole(store, rules, job, [a, sudo], "sudo or protected git")
+    _refused_whole(store, rules, job, [a, push], "sudo or protected git")
+
+
+def test_batch_of_ids_refuses_non_shell_tools_and_push_plans(tmp_path):
+    store, bot, rules = setup(tmp_path)
+    job, (a, b, c) = cards_in(store, rules, bot, ASKS, ASKS_B, ASKS_C)
+    with closing(store._connect()) as db:
+        db.execute("UPDATE approvals SET tool='Write', summary='Write: /tmp/x' WHERE id=?", (b,))
+        db.execute("UPDATE approvals SET push_plan='[{}]' WHERE id=?", (c,))
+    _refused_whole(store, rules, job, [a, b], "not a shell command")
+    _refused_whole(store, rules, job, [a, c], "not a shell command")
+
+
+@pytest.mark.parametrize("effect", ["review", "auto-merge", "never"])
+def test_batch_of_ids_refuses_cards_now_reviewed_merged_or_never(tmp_path, monkeypatch, effect):
+    store, bot, rules = setup(tmp_path)
+    job, (a, b) = cards_in(store, rules, bot, ASKS, ASKS_B)
+    real = rules.evaluate
+
+    def evaluate(job, action):
+        if "e2e-b" in (action.command or "") and action.cwd is None:   # only the card's full (unsplit) reading
+            return effect, None, "judged now"
+        return real(job, action)
+
+    monkeypatch.setattr(rules, "evaluate", evaluate)
+    _refused_whole(store, rules, job, [a, b], "own review|never allowed")
+
+
+def test_batch_of_ids_refuses_a_card_hit_by_a_new_never_rule(tmp_path):
+    store, bot, rules = setup(tmp_path)
+    job, (a, b) = cards_in(store, rules, bot, ASKS, ASKS_B)
+    rules.add_rule(bot_id=None, effect="never", kind="shell", pattern="e2e-b")
+    _refused_whole(store, rules, job, [a, b], "never allowed")
+
+
+def test_batch_of_commands_refuses_sudo_and_protected_git_steps(tmp_path):
+    store, bot, rules = setup(tmp_path)
+    job = running(store, bot)
+    for step in ("sudo tee /etc/cron.d/job", "git push origin main"):
+        with pytest.raises(BatchError):
+            approval_batch.create(rules, job, commands=[ASKS, step], cwd=WORK)
+    assert count(store, "SELECT COUNT(*) FROM approvals") == 0
+
+
+def test_reask_keeps_the_card_with_its_own_job_assignment_source_and_task(tmp_path):
+    store, bot, rules = setup(tmp_path)
+    job, (a,) = cards_in(store, rules, bot, ASKS)
+    before = rules.get(a)
+    other = store.create("work", "claude", bot_id=bot.id, source="routine")
+    with closing(store._connect()) as db:
+        db.execute("UPDATE jobs SET status='running' WHERE id=?", (str(other.id),))
+    item = approval_batch.reask(rules, store.get(other.id), a, note="still needed")
+    for key in ("job_id", "assignment_id", "source", "task_key", "input_hash"):
+        assert item[key] == before[key], key
+    assert item["reask_note"] == "still needed" and item["reasks"] == 1
+    store.finish(job.id, JobStatus.INCOMPLETE, outcome="waiting_on_user: x")
+    approved = rules.approve(a, seen=0)
+    assert store.get(approved["resume_job_id"]).origin_job_id == job.id
+
+
+def test_batch_reuse_of_a_timed_out_card_respects_the_hourly_reask_limit(tmp_path):
+    store, bot, rules = setup(tmp_path)
+    job, (a, b) = cards_in(store, rules, bot, ASKS, ASKS_B)
+    _expire(store, a)
+    rules.expire()
+    approval_batch.reask(rules, job, a)                 # re-asked just now
+    _expire(store, a)
+    rules.expire()
+    with pytest.raises(BatchError) as nag:
+        approval_batch.create(rules, job, ids=[a, b])
+    assert nag.value.status == 429
+    assert count(store, "SELECT COUNT(*) FROM approval_batches") == 0 and _batched(store, a, b) == [None, None]
+    # once the hour passed it can be batched, and that counts as its re-ask for the next hour
+    with closing(store._connect()) as db:
+        db.execute("UPDATE approvals SET reasked_at=? WHERE id=?", ((now() - timedelta(hours=2)).isoformat(), a))
+    batch = approval_batch.create(rules, job, ids=[a, b])
+    assert rules.get(a)["status"] == "pending" and rules.get(a)["batch_id"] == batch["id"]
+    with pytest.raises(BatchError) as again:
+        approval_batch.reask(rules, job, a)
+    assert again.value.status == 429
+
+
+def test_batch_reaches_the_email_digest_and_routing(tmp_path):
+    from botoffice import email_policy, notify
+    assert email_policy.NOUNS[("approval_batch", "pending")] == ("approval_batch", "approval_batches")
+    store, bot, rules = setup(tmp_path)
+    job, (a, b) = cards_in(store, rules, bot, ASKS, ASKS_B)
+    batch = approval_batch.create(rules, job, ids=[a, b])
+    prefs = notify.get_prefs(store)
+    email_policy.route_all(store, prefs)
+    key = f"pb:{batch['id']}:pending"
+    routed = {row[0]: row[1] for row in _rows(store, "SELECT key, route FROM notify_events")}
+    assert routed[key] == "digest"
+    item = next(i for i in needs_you.needs_you(store) if i["kind"] == "approval_batch")
+    assert item["id"] == key                             # the needs-you item is the routed event
+    with closing(store._connect()) as db:
+        assert email_policy.event_task(db, key, str(job.id)) == rules.get(a)["task_key"]
+    lines = email_policy.digest_lines(store, prefs, now() - timedelta(days=1))
+    assert any(line["kind"] == "one_approval_batch" and line["bot_id"] == str(bot.id) for line in lines), lines
+    assert email_policy.item_base(f"{key}:r2") == f"pb:{batch['id']}"
+
+
+def _rows(store, sql):
+    with closing(store._connect()) as db:
+        return db.execute(sql).fetchall()
+
+
+# --- tri-state per-bot Permissions ---
+
+def test_per_bot_permissions_inherit_normal_yolo(tmp_path):
+    store, bot, rules = setup(tmp_path, mode=None)
+    assert bot.approval_mode == "inherit" and yolo.enabled(store, bot.id)          # office YOLO (default)
+    store.update_bot(bot.id, approval_mode="normal")                                # explicit normal wins
+    assert not yolo.enabled(store, bot.id)
+    assert rules.decide(running(store, bot), bash(ASKS)).effect == "ask"
+    store.set_meta("approval_mode", "normal")
+    store.update_bot(bot.id, approval_mode="yolo")                                  # explicit yolo wins
+    assert yolo.enabled(store, bot.id)
+    store.update_bot(bot.id, approval_mode="inherit")
+    assert not yolo.enabled(store, bot.id)
+    store.set_meta("approval_mode", "yolo")
+    assert yolo.enabled(store, bot.id)
+
+
+def test_stored_normal_was_the_old_default_and_becomes_inherit_once(tmp_path):
+    from botoffice.store import PERMISSION_MIGRATION
+    store, ada, _ = setup(tmp_path, mode=None)
+    bo = store.create_bot("Bo", "", "claude", None)
+    cy = store.create_bot("Cy", "", "claude", None)
+    with closing(store._connect()) as db:             # as stored by 0.12.71: normal (the default) and yolo
+        db.execute("UPDATE bots SET approval_mode='normal' WHERE id IN (?,?)", (str(ada.id), str(bo.id)))
+        db.execute("UPDATE bots SET approval_mode='yolo' WHERE id=?", (str(cy.id),))
+        db.execute("DELETE FROM meta WHERE key=?", (PERMISSION_MIGRATION,))
+    store = JobStore(tmp_path / "db.sqlite3")
+    assert [store.get_bot(b.id).approval_mode for b in (ada, bo, cy)] == ["inherit", "inherit", "yolo"]
+    store.update_bot(bo.id, approval_mode="normal")     # an explicit choice after the upgrade stays
+    store = JobStore(tmp_path / "db.sqlite3")
+    assert store.get_bot(bo.id).approval_mode == "normal" and not yolo.enabled(store, bo.id)
+    assert yolo.enabled(store, ada.id)
+
+
+def test_bot_permissions_api_and_ui_offer_same_as_office(settings):
+    with Desk(settings) as d:
+        bot = d.bot("A")
+        assert d.client.get(f"/v1/bots/{bot.id}", headers=MASTER).json()["approval_mode"] == "inherit"
+        for mode in ("normal", "yolo", "inherit"):
+            out = d.client.patch(f"/v1/bots/{bot.id}", headers=MASTER, json={"approval_mode": mode})
+            assert out.status_code == 200 and out.json()["approval_mode"] == mode
+        assert d.client.patch(f"/v1/bots/{bot.id}", headers=MASTER, json={"approval_mode": "x"}).status_code == 422
+    page = (ROOT / "src/botoffice/static/bot-office.html").read_text()
+    assert ('<option value="inherit">Same as office</option><option value="normal">Ask me to approve commands'
+            '</option><option value="yolo">YOLO — don\'t ask me to approve commands</option>') in page
+    assert 'bot.approval_mode || "inherit"' in page and "function botYolo(bot)" in page

@@ -452,7 +452,7 @@ def condition_met(store: JobStore, job, pref_id: object) -> dict:
 # ---- routing ------------------------------------------------------------------------------------------
 
 def event_task(db: sqlite3.Connection, key: str, ref: str | None) -> str | None:
-    """The task (rules.task_key) an event belongs to, from its key: q:, p:, a:, j:/d:/u: and c: events."""
+    """The task (rules.task_key) an event belongs to, from its key: q:, p:, pb:, a:, j:/d:/u: and c: events."""
     parts = key.split(":")
     try:
         if parts[0] == "q":
@@ -463,6 +463,9 @@ def event_task(db: sqlite3.Connection, key: str, ref: str | None) -> str | None:
         if parts[0] == "p":
             row = db.execute("SELECT task_key, job_id FROM approvals WHERE id=?", (parts[1],)).fetchone()
             return (row[0] or job_task(db, row[1])) if row else None
+        if parts[0] == "pb":  # 0.12.72: an approval batch belongs to the task of the turn that asked
+            row = db.execute("SELECT job_id FROM approval_batches WHERE id=?", (parts[1],)).fetchone()
+            return job_task(db, row[0]) if row else None
         if parts[0] == "a":
             return f"assignment:{parts[1]}"
         if parts[0] in ("j", "d", "u", "c", "g", "h"):
@@ -477,7 +480,7 @@ def item_base(key: str) -> str:
     parts = key.split(":")
     if parts[0] == "c":  # a condition report: the same preference and bot, whenever reported
         return ":".join(parts[:3])
-    return ":".join(parts[:2]) if parts[0] in ("j", "d", "u", "q", "p", "a") else key
+    return ":".join(parts[:2]) if parts[0] in ("j", "d", "u", "q", "p", "pb", "a") else key
 
 
 def _defaults(settings: dict) -> dict[str, str]:
@@ -665,6 +668,7 @@ NOUNS = {  # needs-you item (kind, state) -> (singular, plural); at most 19 char
     ("question", "open"): ("open_question", "open_questions"),
     ("approval", "pending"): ("approval_waiting", "approvals_waiting"),
     ("approval", "expired"): ("expired_approval", "expired_approvals"),
+    ("approval_batch", "pending"): ("approval_batch", "approval_batches"),  # 0.12.72: one item per batch
     ("assignment", "waiting_on_user"): ("task_waiting_on_you", "tasks_waiting_on_you"),
     ("assignment", "waiting_on_bot"): ("task_on_another_bot", "tasks_on_other_bots"),
     ("assignment", "blocked"): ("blocked_task", "blocked_tasks"),

@@ -17,14 +17,25 @@ def office_mode(store) -> str:
     return value if value in ("normal", "yolo") else DEFAULT_MODE
 
 
+def bot_mode(store, bot_id) -> str:
+    """A bot's own Permissions: "inherit" (the office setting, the default), "normal" or "yolo"."""
+    bot = store.get_bot(bot_id)
+    mode = getattr(bot, "approval_mode", None) if bot is not None else None
+    return mode if mode in ("normal", "yolo") else "inherit"
+
+
 def enabled(store, bot_id=None):
-    """YOLO applies only to a bot's job: a job with no bot cannot be YOLO even when the office-wide mode is on."""
+    """YOLO applies only to a bot's job: a job with no bot cannot be YOLO even when the office-wide mode is on.
+    0.12.72: a bot's explicit choice wins over the office setting either way (normal: its commands still ask,
+    even with the office in YOLO; yolo: even with the office normal); "inherit" follows the office."""
     if not bot_id:
         return False
-    if office_mode(store) == "yolo":
-        return True
-    bot = store.get_bot(bot_id)
-    return bool(bot and bot.approval_mode == "yolo")
+    if store.get_bot(bot_id) is None:
+        return False
+    mode = bot_mode(store, bot_id)
+    if mode != "inherit":
+        return mode == "yolo"
+    return office_mode(store) == "yolo"
 
 
 _QUOTED = r"(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+)"

@@ -314,8 +314,12 @@ def _approvals(db, bots: dict, items: list[dict], store: JobStore | None = None)
     batches = approval_batch.needs_you_items(db, bots, store)
     for row in db.execute("SELECT a.* FROM approvals a LEFT JOIN approval_batches b ON b.id=a.batch_id WHERE "
                           "(a.status='pending' OR (a.status='expired' AND a.resume_job_id IS NULL AND "
-                          "COALESCE(a.reasked_at, a.created_at)>=?)) AND (b.id IS NULL OR b.status<>'pending') "
-                          "ORDER BY COALESCE(a.reasked_at, a.created_at) DESC, a.id DESC LIMIT 50", (since,)):
+                          "COALESCE(a.reasked_at, a.created_at)>=?)) AND (b.id IS NULL OR b.status<>'pending' OR "
+                          # a card its open batch cannot grant (timed out, decided once) shows on its own: Re-run
+                          "a.status<>'pending' OR a.decisions>0 OR a.job_id<>b.job_id OR "
+                          "(a.expires_at IS NOT NULL AND a.expires_at<=?)) "
+                          "ORDER BY COALESCE(a.reasked_at, a.created_at) DESC, a.id DESC LIMIT 50",
+                          (since, now().isoformat())):
         bot = bots.get(row["bot_id"])
         if bot is None:
             continue

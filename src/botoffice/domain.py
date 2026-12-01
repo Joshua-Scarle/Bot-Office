@@ -178,7 +178,8 @@ class Bot(BaseModel):
     model: str | None = None
     effort: str | None = None
     cli_access: CliAccess = "full"
-    approval_mode: Literal["normal", "yolo"] = "normal"
+    # 0.12.72: inherit (the office Permissions setting) | normal (always ask) | yolo (never ask)
+    approval_mode: Literal["inherit", "normal", "yolo"] = "inherit"
     reason: str | None = None
     # 0.12.66: the bot that created this bot (bot-task bot-new); None when the owner created it
     created_by_bot: UUID | None = None
@@ -301,7 +302,7 @@ class BotUpdate(_BotFields):
     team_read: Literal["section", "all", "none"] | None = None
     team_private: bool | None = None
     app_admin: bool | None = None  # master token only (this model is never used by an agent route)
-    approval_mode: Literal["normal", "yolo"] | None = None  # owner only
+    approval_mode: Literal["inherit", "normal", "yolo"] | None = None  # owner only
     sudo_review: bool | None = None  # master token only
 
 

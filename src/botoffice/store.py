@@ -58,6 +58,9 @@ BOT_FIELDS = {
     "sudo_review",
 }
 IDENTITY_MIGRATION = "crewdeck-identity-v1"
+# 0.12.72 review: a bot's Permissions is inherit (the office setting) | normal | yolo. "normal" was the stored
+# default before, not a choice: it becomes inherit once (an explicit yolo stays)
+PERMISSION_MIGRATION = "bots.approval_mode_inherit_v1"
 EFFORT_MIGRATION = "crewdeck-effort-v1"
 READS_MIGRATION = "reads-seeded-v1"
 AVATARS_MIGRATION = "avatars.default_assigned"
@@ -849,7 +852,8 @@ class JobStore:
                 ("description", "TEXT NOT NULL DEFAULT ''"),
                 ("effort", "TEXT"),
                 ("cli_access", "TEXT NOT NULL DEFAULT 'full'"),
-                ("approval_mode", "TEXT NOT NULL DEFAULT 'normal'"),
+                # 0.12.72: inherit (the office Permissions) | normal | yolo; PERMISSION_MIGRATION
+                ("approval_mode", "TEXT NOT NULL DEFAULT 'inherit'"),
                 # id of the replacement message of an edit whose provider-session reset
                 # (saved <engine>-session pointers) is not yet reconciled; NULL when nothing is pending
                 ("session_reset", "INTEGER"),
@@ -1120,6 +1124,11 @@ class JobStore:
                             strftime('%Y-%m-%dT%H:%M:%SZ','now')); END""")
             _init_control_tables(db)
             _init_notify_triggers(db)
+            if db.execute("SELECT 1 FROM meta WHERE key=?", (PERMISSION_MIGRATION,)).fetchone() is None:
+                db.execute("UPDATE bots SET approval_mode='inherit' WHERE approval_mode IS NULL OR "
+                           "approval_mode NOT IN ('yolo','inherit')")
+                db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?,?)",
+                           (PERMISSION_MIGRATION, now().isoformat()))
             from . import email_policy  # late: it imports this module
 
             fresh_routes = "route" not in {row[1] for row in db.execute("PRAGMA table_info(notify_events)")}
@@ -2264,7 +2273,7 @@ class JobStore:
         db.execute(
             "INSERT INTO bots (id,name,instructions,default_provider,reason,created_at,"
             "updated_at,model,icon,description,effort,cli_access,avatar_seed,created_by_bot,"
-            "scheduled_runs,auto_start_tasks) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)",
+            "scheduled_runs,auto_start_tasks,approval_mode) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,'inherit')",
             (
                 str(bot.id),
                 name,

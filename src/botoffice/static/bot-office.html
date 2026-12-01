@@ -788,7 +788,7 @@ dialog textarea { min-height: 90px; resize: vertical; }
       <button type="button" id="context-compact" class="ghost" hidden>Compact now</button></div>
     <div id="session-zone" hidden><button type="button" id="session-reset">Reset session</button>
     <p class="hint">Starts a new provider session on the next turn (cheaper context; chat history, memory and WORKING.md are kept).</p></div>
-    <label id="f-approval-mode-row">Permissions<select id="f-approval-mode"><option value="normal">Ask me to approve commands</option><option value="yolo">YOLO — don't ask me to approve commands</option></select></label>
+    <label id="f-approval-mode-row">Permissions<select id="f-approval-mode"><option value="inherit">Same as office</option><option value="normal">Ask me to approve commands</option><option value="yolo">YOLO — don't ask me to approve commands</option></select></label>
     <label>Command-line access<select id="f-cli-access"><option value="full">Full (shell, files, network, no prompts)</option><option value="restricted">Restricted (edits only, sandboxed)</option></select></label>
     <p class="hint">Full lets the bot run any command as the server user. Applies from the next turn.</p>
     <label class="check"><input id="f-auto-start-tasks" type="checkbox"> Automatically start tasks when idle</label>
@@ -985,6 +985,11 @@ function friendlyError(err) {
 }
 
 function setStatus(text) { $("status").textContent = text || ""; $("status").classList.remove("bad"); }
+
+// 0.12.72: a bot's Permissions is inherit (the office setting) | normal | yolo; its own choice wins either way
+function botYolo(bot) {
+  return bot.approval_mode === "yolo" || (bot.approval_mode !== "normal" && Boolean(state.officeYolo));
+}
 
 function el(tag, cls, text) {
   const node = document.createElement(tag);
@@ -1573,7 +1578,7 @@ function botRow(lay, sec, bot, filtering) {
   setDot(dot, bot);
   wrap.append(avatar, dot);
   const meta = el("span", "meta");
-  meta.append(el("div", "name", bot.name + ((bot.approval_mode === "yolo" || state.officeYolo) ? " · YOLO" : "")), el("div", "sub", modelLabel(bot.engine, bot.model) + " · " + (bot.capability_tier || "")), el("div", "sub counts", countsText));
+  meta.append(el("div", "name", bot.name + (botYolo(bot) ? " · YOLO" : "")), el("div", "sub", modelLabel(bot.engine, bot.model) + " · " + (bot.capability_tier || "")), el("div", "sub counts", countsText));
   const badge = unreadBadge(bot);
   if (badge) item.classList.add("has-unread");
   item.append(wrap, meta, badge || el("span"));
@@ -1895,7 +1900,7 @@ function renderHeader() {
   fillAvatar($("head-icon"), bot);
   paintOwnerBubbles($("thread"), bot);
   setDot($("head-dot"), bot);
-  $("head-name").textContent = bot.name + ((bot.approval_mode === "yolo" || state.officeYolo) ? " · YOLO" : "");
+  $("head-name").textContent = bot.name + (botYolo(bot) ? " · YOLO" : "");
   $("head-desc").textContent = bot.description || "";
   $("head-model").textContent = modelLabel(bot.engine, bot.model);
   const shownEffort = modelCarriesEffort(bot.engine, bot.model) ? "" : bot.effort;
@@ -4599,7 +4604,7 @@ async function openDialog(bot) {
     }
   } : null;
   $("f-approval-mode-row").hidden = !bot;
-  $("f-approval-mode").value = bot ? bot.approval_mode || "normal" : "normal";
+  $("f-approval-mode").value = bot ? bot.approval_mode || "inherit" : "inherit";  // 0.12.72: inherit | normal | yolo
   $("f-cli-access").value = bot && bot.cli_access === "restricted" ? "restricted" : "full";
   $("delete-zone").hidden = !bot;
   $("loop-zone").hidden = !bot;
@@ -4722,7 +4727,7 @@ $("bot-form").onsubmit = async (event) => {
   if (bot && $("f-auto-start-tasks").checked !== (bot.auto_start_tasks !== false)) body.auto_start_tasks = $("f-auto-start-tasks").checked;
   if ($("f-chat-only").checked !== Boolean(bot && bot.chat_only)) body.chat_only = $("f-chat-only").checked;
   if (bot) {
-    if ($("f-approval-mode").value !== (bot.approval_mode || "normal")) body.approval_mode = $("f-approval-mode").value;
+    if ($("f-approval-mode").value !== (bot.approval_mode || "inherit")) body.approval_mode = $("f-approval-mode").value;
     const timeout = $("f-timeout").value ? Math.round(Number($("f-timeout").value) * 60) : null;
     if (timeout !== (bot.job_timeout || null)) body.job_timeout = timeout;
     if ($("f-notify").checked !== (bot.notify !== false)) body.notify = $("f-notify").checked;
@@ -5486,6 +5491,7 @@ async function needsAction(item, action) {
       const done = await api("/v1/approval-batches/" + item.batch_id + "/" + (action === "deny_batch" ? "deny" : "approve"),
         {method: "POST", body: JSON.stringify({seen: item.decisions || 0})});
       if (done && done.already_decided) setStatus("Approval batch #" + item.batch_id + " was already decided; nothing more was done.");
+      else if (done && done.needs_rerun && done.needs_rerun.length) setStatus("Not granted (timed out or decided before; Re-run each on its own): #" + done.needs_rerun.join(", #"));
     } else if (action === "settings") {
       $("office-settings").click();
       return;
@@ -5509,7 +5515,7 @@ async function needsAction(item, action) {
 }
 async function loadNeedsYou() {
   const [items, , settings] = await Promise.all([api("/v1/needs-you"), loadTaskCounts(), api("/v1/settings")]);
-  const yoloActive = settings.approval_mode === "yolo" || state.bots.some((bot) => bot.approval_mode === "yolo");
+  const yoloActive = state.bots.some((bot) => bot.approval_mode === "yolo" || (settings.approval_mode === "yolo" && bot.approval_mode !== "normal"));
   $("needs-yolo").hidden = !yoloActive;
   $("needs-yolo").textContent = "YOLO actions audited: " + settings.yolo_audit_count;
   const labels = {reply: "Reply", start: "Continue", done: "Done", retry: "Retry", dismiss: "Dismiss",
