@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .. import attachments, failures, isolation, procs, safefs
+from .. import attachments, failures, isolation, priority, procs, safefs
 from ..catalog import (
     STATIC_MODELS,
     default_effort,
@@ -515,6 +515,7 @@ class CliAdapter:
                 env=env,
                 cwd=str(cwd) if cwd is not None and isolation.active() is None else None,
                 start_new_session=True,
+                preexec_fn=priority.job_preexec(),
                 **({"stdin": asyncio.subprocess.PIPE} if header else {"stdin": asyncio.subprocess.DEVNULL}),
             )
             communicate = proc.communicate(header) if header else proc.communicate()
@@ -638,6 +639,7 @@ class CliAdapter:
             stderr=asyncio.subprocess.PIPE,
             stdin=asyncio.subprocess.PIPE,
             start_new_session=True,
+            preexec_fn=priority.job_preexec(),  # 0.12.79: the bot and all it runs yield CPU/I/O to the controller
             limit=STREAM_LINE_LIMIT,
         )
         self._process = proc

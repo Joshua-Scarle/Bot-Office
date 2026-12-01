@@ -18,7 +18,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from . import git_guard
+from . import git_guard, priority
 from .store import JobStore
 
 KEY = "approval_classes"
@@ -33,6 +33,8 @@ CUSTOM_KINDS = ("shell", "tool")
 # command is taken as in the class (it asks), so padding cannot push the matching part out of reach
 CUSTOM_MATCH_CHARS = 4096
 SELF_TEST_SECONDS = 2.0
+# 0.12.79: hard CPU cap for the self-test child (wall-clock timeout above is the usual stop)
+SELF_TEST_CPU_SECONDS = 5
 # run on save in a child process: a pattern that backtracks badly on these long inputs is refused
 _SELF_TEST = """
 import re, sys
@@ -196,8 +198,10 @@ def _self_test(pattern: str, flags: int) -> None:
     """ApprovalClassError if *pattern* takes over SELF_TEST_SECONDS on long, repetitive inputs
     (catastrophic backtracking such as ``(a+)+$``): every tool call would pay that in the gate."""
     try:
-        subprocess.run([sys.executable, "-I", "-c", _SELF_TEST, pattern, str(int(flags))], check=True,
-                       timeout=SELF_TEST_SECONDS, capture_output=True)
+        # 0.12.79: own session, job nice, RLIMIT_CPU and death with the parent; a timeout kills
+        # the whole group (an orphaned child once ran ^(\s*)*$ at 100% CPU for 9 days)
+        priority.run_bounded([sys.executable, "-I", "-c", _SELF_TEST, pattern, str(int(flags))], check=True,
+                             timeout=SELF_TEST_SECONDS, cpu_seconds=SELF_TEST_CPU_SECONDS)
     except subprocess.TimeoutExpired as exc:
         raise ApprovalClassError("this pattern is too slow on long commands (it backtracks); "
                                  "simplify it, e.g. avoid nested repeats like (a+)+") from exc

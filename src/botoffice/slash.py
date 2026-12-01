@@ -44,6 +44,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from . import priority
 from .catalog import ENGINE_LABELS, ENGINES
 
 CATALOG_VERSION = 3  # bump to drop every cached list (3: Codex /compact runs, 0.12.54)
@@ -575,6 +576,7 @@ async def probe_opencode(adapter, cwd: Path) -> list[dict[str, Any]] | None:
     proc = await asyncio.create_subprocess_exec(
         *argv, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, env=env,
         cwd=str(cwd) if cwd.is_dir() and not header else None, start_new_session=True,
+        preexec_fn=priority.job_preexec(),
         **({"stdin": asyncio.subprocess.PIPE} if header else {"stdin": asyncio.subprocess.DEVNULL}))
     try:
         if header and proc.stdin is not None:

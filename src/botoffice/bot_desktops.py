@@ -19,7 +19,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import isolation
+from . import isolation, priority
 from .config import Settings
 
 log = logging.getLogger("botoffice.desktops")
@@ -161,6 +161,7 @@ async def _podman_once(argv: list[str], timeout: float, scoped: bool) -> tuple[i
             *([*scope, shutil.which("podman") or "podman", *argv] if scope else
               isolation.wrap(["podman", *argv], env_stdin=True, runtime_dir=True)),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            preexec_fn=priority.job_preexec(),
             **({"stdin": asyncio.subprocess.DEVNULL} | options),
         )
     except OSError:

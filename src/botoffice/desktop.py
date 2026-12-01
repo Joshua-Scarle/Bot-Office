@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 
-from . import isolation
+from . import isolation, priority
 
 async def run_desktop_command(
     slot: str, command: list[str], timeout: int = 60
@@ -15,6 +15,7 @@ async def run_desktop_command(
         *isolation.wrap(["podman", "exec", slot, *command], env_stdin=True, runtime_dir=True),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        preexec_fn=priority.job_preexec(),
         **options,
     )
     try:

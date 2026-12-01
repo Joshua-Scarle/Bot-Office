@@ -30,7 +30,7 @@ import sys
 from . import attachments
 from uuid import uuid4
 
-from . import isolation, procs
+from . import isolation, priority, procs
 from .assignments import AssignmentError, now
 
 MAX_AUTO = 10  # pending auto watches per bot (one per turn)
@@ -38,6 +38,7 @@ MAX_MANUAL = 10  # pending manual watches per bot
 READ_CAP = 4 * 1024 * 1024  # bytes of new log text matched per poll; further behind skips to the tail
 LINE_CAP = 65536  # characters of one line given to the regex
 REGEX_SECONDS = 5.0
+REGEX_CPU_SECONDS = 10  # 0.12.79: hard CPU cap for the matcher child
 
 # runs in a child process (python -I -S): a catastrophic regex is killed by the timeout
 _MATCHER = (
@@ -199,8 +200,8 @@ def _open_file(assignments, row, name):
 def _regex_matches(pattern, data):
     """True/False, or None when the regex ran out of time (killed with its child process)."""
     try:
-        done = subprocess.run([sys.executable, '-I', '-S', '-c', _MATCHER, pattern, str(LINE_CAP)],
-                              input=data, capture_output=True, timeout=REGEX_SECONDS, check=False)
+        done = priority.run_bounded([sys.executable, '-I', '-S', '-c', _MATCHER, pattern, str(LINE_CAP)],
+                                    input=data, timeout=REGEX_SECONDS, cpu_seconds=REGEX_CPU_SECONDS)
     except subprocess.TimeoutExpired:
         return None
     return b'match' in done.stdout

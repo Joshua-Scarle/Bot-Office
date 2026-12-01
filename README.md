@@ -78,6 +78,8 @@ Bot-Office hosts **dedicated, persistent bots**. Each bot has its own name, icon
 
 Under the hood it queues jobs for those official CLIs and runs up to three at once (`BOT_OFFICE_RUN_LANES`); each running job is leased a free desktop (`desktop-1`, `desktop-2`; `BOT_OFFICE_DESKTOPS`) or runs without one when both are in use. It keeps state in SQLite, gives each job a private workspace, and can run an argv command inside either desktop container. It also supports routines and bot-to-bot messages. Grok is a disabled stub.
 
+Every job CLI (and everything the bot runs from it) starts `BOT_OFFICE_JOB_NICE` nice steps below the controller (default 10, range 0-19, capped at nice 19; anything else falls back to 10) with best-effort lowest I/O priority, so busy bot work cannot starve the API and the permission gate. No root is needed; a step the kernel refuses is skipped.
+
 The API listens on `127.0.0.1:8787`. It requires a bearer token from `BOT_OFFICE_TOKEN` or `BOT_OFFICE_TOKEN_FILE` (the older `AGENTDESK_TOKEN` and `AGENTDESK_TOKEN_FILE` names are still accepted). The install script creates the token file with mode `0600` and never prints its contents. Jobs do not receive a Docker socket.
 
 This is for a single-user trusted host. Codex jobs use `HOME=<workspace>` and `CODEX_HOME`; Claude and Cursor keep the real `HOME` so the existing sign-in works. The API should be reached only on loopback through an SSH tunnel. Run one controller instance per data directory.
@@ -142,6 +144,10 @@ Restricted-mode command lines:
 **Claude use log:** Claude needs no reason (0.11.8). Every Claude turn appends one line (timestamp, job id, reason) to `data/claude-use-log.tsv` (mode 0600); the reason column holds the optional `reason` from the request or the bot's stored one, and is empty when there is none. Prompts and tokens are never written there.
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
+
+## What changed in 0.12.79
+
+**Bot jobs run at lower CPU priority than the controller; self-test children are bounded.** Dec 1, ~22:50-23:27Z: `/healthz` and the permission gate (`POST /v1/agent/gate`, which every bot tool call waits on) timed out for ~36 minutes. The controller was starved of CPU at load 15-17 on 6 cores by bot work (a pytest on ~4 cores, two training scripts), ~165 browser polls a minute, and an orphaned approval-class regex self-test child (`^(\s*)*$`) that had spun at 100% CPU for 9 days after its parent died. Bot jobs share the controller's systemd cgroup, so a unit `CPUWeight` cannot separate them; the fix is in the code. Every provider CLI (job turns, model/slash probes, the OpenCode command probe) and podman desktop commands now start `BOT_OFFICE_JOB_NICE` (default 10) nice steps below the controller with I/O priority best-effort 7, inherited by everything they run. The approval-class and run-watch regex children run in their own session at that nice, with a hard `RLIMIT_CPU` (5 s and 10 s) and `PR_SET_PDEATHSIG`, and a timeout kills their whole process group, so they can neither outlive the controller nor burn CPU for days. The controller keeps its own priority. New setting: `BOT_OFFICE_JOB_NICE` (10).
 
 ## What changed in 0.12.77
 

@@ -21,6 +21,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from .. import priority
 from ..config import Settings
 from .engine import VoiceBusy, VoiceError, VoiceFailed, VoiceTimeout, WorkerEngine
 from .wav import STT_RATE, write_pcm16_mono
@@ -156,7 +157,7 @@ class VoiceService:
         try:
             out = subprocess.run(
                 [str(python), "-I", str(WORKER), "--probe"], capture_output=True, timeout=PROBE_TIMEOUT,
-                cwd="/", env={"PATH": "/usr/bin:/bin"}, check=False,
+                cwd="/", env={"PATH": "/usr/bin:/bin"}, check=False, preexec_fn=priority.job_preexec(),
             )
             return json.loads(out.stdout) if out.returncode == 0 else {"error": "voice environment probe failed"}
         except (OSError, ValueError, subprocess.TimeoutExpired):
