@@ -143,6 +143,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 0.12.71
+
+**YOLO is a Permissions setting.** Settings > Permissions and each bot's Permissions choose between "Ask me to approve commands" and "YOLO — don't ask me to approve commands". YOLO only removes command approval cards (never-rules still apply); bots in YOLO are told to keep asking the owner for direction, judgement and executive calls, such as whether to pursue a research lead.
+
 ## What changed in 0.12.70
 
 **The version badge shows on the public hostname too.** The public `/healthz` deliberately returns only `{"ok": ...}`, so the 0.12.68 badge stayed hidden there. `/v1/settings` (owner only) now includes `version`, and the page fills the badge from it when the bot list loads.

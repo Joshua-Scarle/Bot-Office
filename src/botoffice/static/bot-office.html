@@ -505,7 +505,7 @@ dialog textarea { min-height: 90px; resize: vertical; }
 <div id="app" class="app" hidden>
   <aside class="sidebar" aria-label="Bots">
     <div class="brand"><span>Bot-Office</span></div>
-    <div id="yolo-banner" role="status" hidden>YOLO: approvals off for all bots</div>
+    <div id="yolo-banner" role="status" hidden>YOLO: no command approvals for any bot (bots still ask you for decisions)</div>
     <button id="new-bot" class="new-bot" title="New bot">+ <span>New bot</span></button>
     <button id="board-open" type="button">Board</button>
     <input id="bot-search" class="bot-search" type="search" placeholder="Search bots ( / )" aria-label="Search bots by name, description or model" autocomplete="off" spellcheck="false">
@@ -675,10 +675,10 @@ dialog textarea { min-height: 90px; resize: vertical; }
       <div class="tools-bar"><button id="notify-save" type="button" class="primary">Save</button><button id="notify-digest-now" type="button">Send digest now</button><span id="notify-state" class="muted" role="status"></span></div>
     </section>
     <section class="settings-section" id="set-approvals" aria-labelledby="set-approvals-title">
-      <h3 id="set-approvals-title">Approvals</h3>
+      <h3 id="set-approvals-title">Permissions</h3>
       <p class="muted">Bots work on their own and rarely ask. Turn on the kinds of action you want done, but not without your yes. When Bot-Office recognises one, the bot pauses at that step and its chat shows an Approve / Deny card.</p>
       <p class="muted">This is defense in depth, not an inescapable boundary. A bot with full CLI access runs as the same Unix user as these checks, so it can get around them if it sets out to, and some actions will not be caught. Use GitHub rulesets and account permissions for what must never happen.</p>
-      <label>Office approval mode <select id="office-approval-mode"><option value="normal">Normal</option><option value="yolo">YOLO — approvals off</option></select></label>
+      <label>Permissions (all bots) <select id="office-approval-mode"><option value="normal">Ask me to approve commands</option><option value="yolo">YOLO — don't ask me to approve commands</option></select></label>
       <p id="yolo-count" class="muted"></p>
       <div id="approval-classes"></div>
       <details id="approval-add">
@@ -788,7 +788,7 @@ dialog textarea { min-height: 90px; resize: vertical; }
       <button type="button" id="context-compact" class="ghost" hidden>Compact now</button></div>
     <div id="session-zone" hidden><button type="button" id="session-reset">Reset session</button>
     <p class="hint">Starts a new provider session on the next turn (cheaper context; chat history, memory and WORKING.md are kept).</p></div>
-    <label id="f-approval-mode-row">Approval mode<select id="f-approval-mode"><option value="normal">Normal</option><option value="yolo">YOLO — approvals off</option></select></label>
+    <label id="f-approval-mode-row">Permissions<select id="f-approval-mode"><option value="normal">Ask me to approve commands</option><option value="yolo">YOLO — don't ask me to approve commands</option></select></label>
     <label>Command-line access<select id="f-cli-access"><option value="full">Full (shell, files, network, no prompts)</option><option value="restricted">Restricted (edits only, sandboxed)</option></select></label>
     <p class="hint">Full lets the bot run any command as the server user. Applies from the next turn.</p>
     <label class="check"><input id="f-auto-start-tasks" type="checkbox"> Automatically start tasks when idle</label>
@@ -5215,7 +5215,7 @@ $("office-approval-mode").onchange = async () => {
     const data = await api("/v1/settings", {method: "PUT", body: JSON.stringify({approval_mode: $("office-approval-mode").value})});
     $("yolo-banner").hidden = data.approval_mode !== "yolo";
     await loadBots();
-    $("approvals-state").textContent = "Approval mode saved.";
+    $("approvals-state").textContent = "Permissions saved.";
   } catch (e) { $("approvals-state").textContent = e.message; }
 };
 $("approvals-save").onclick = () => {

@@ -856,7 +856,7 @@ def self_extra(store: JobStore, bot: Bot, job: Job, working: str, moment: dateti
              + f"- Your tasks: {counts}\n" + _list_lines('Last job directories', dirs, budget=350))
     from . import approval_classes
     from . import yolo
-    approvals = ("\n- YOLO approval mode is on: approval prompts are off; never rules still apply.\n"
+    approvals = ("\n- YOLO permissions are on: commands run without approval cards; never rules still apply. Still ask the owner (question card) for direction, judgement or executive calls, e.g. whether to pursue a research lead.\n"
                  if yolo.enabled(store, bot.id) else
                  approval_classes.self_note(store, job.provider or bot.default_provider, bot.cli_access))
     extra += approvals
