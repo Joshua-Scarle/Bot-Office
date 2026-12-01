@@ -2430,6 +2430,14 @@ def create_app(
         return {key: item.get(key) for key in ("id", "status", "expires_at", "reasked_at", "reask_note", "reasks",
                                                "batch_id")}
 
+    @app.post("/v1/agent/approvals/{approval_id}/skip")
+    async def agent_approval_skip(approval_id: int, body: AgentReask | None = None,
+                                  job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        """0.12.73: the resume turn declines its approved step; the card closes for good (approval_batch.skip)."""
+        item = await asyncio.to_thread(_batch_call, approval_batch.skip, scheduler.rules, job, approval_id,
+                                       body.note if body else None)
+        return {key: item.get(key) for key in ("id", "status", "skipped_at", "skip_note")}
+
     @app.get("/v1/agent/assignments")
     async def agent_list_assignments(job: Job = Depends(agent_scope)) -> list[Assignment]:  # noqa: B008
         return assignments.visible_to(job.bot_id)

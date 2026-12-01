@@ -121,10 +121,10 @@ def test_resume_turn_that_skips_the_step_is_reported(tmp_path):
     store.finish(resume.id, JobStatus.SUCCEEDED, outcome="done")
     assert rules.resume_ended(store.get(resume.id)) == [approval]
     texts = [m.text for m in store.list_messages(bot.id)]
-    # 0.12.73: the resume turn answered without using the grant: the card closes for good (one grant, one turn)
-    assert any(t.startswith(f"Approval #{approval} closed: the resume turn did not run") for t in texts)
+    # 0.12.73 review: only an explicit `bot-task approvals skip` closes it; a turn that just ends leaves a Re-run
+    assert any(t.startswith(f"Approval #{approval}: the resume turn ended without running") for t in texts)
     rules.expire()
-    assert rules.get(approval)["status"] == "settled"
+    assert rules.get(approval)["status"] == "expired"
     assert any(row["tool"] == "approval unused" for row in audit(store))
 
 

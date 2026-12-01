@@ -323,7 +323,10 @@ def _approvals(db, bots: dict, items: list[dict], store: JobStore | None = None)
         bot = bots.get(row["bot_id"])
         if bot is None:
             continue
+        # 0.12.73: a card decided once and asked again (pending, decisions > 0) is granted only by an explicit
+        # Re-run (approve with rerun + seen); a plain Approve would be a no-op and leave the bot parked
         expired = row["status"] == "expired"
+        rerun = expired or int(row["decisions"] or 0) > 0
         reasks = int(row["reasks"] or 0)
         items.append({
             "id": f"p:{row['id']}:{row['status']}" + (f":r{reasks}" if reasks else ""), "kind": "approval",
@@ -336,10 +339,11 @@ def _approvals(db, bots: dict, items: list[dict], store: JobStore | None = None)
                     + (f" — {row['reask_note']}" if reasks and row["reask_note"] else "")
                     + f": {_preview(row['summary'])} "
                     f"({len(row['summary'])} characters, fingerprint {row['input_hash'][:12]}; the whole command is below)"
-                    + _push_update(row) + (" — expired; Re-run approves it now" if expired else "")),
+                    + _push_update(row) + (" — expired; Re-run approves it now" if expired else
+                                           " — approved once before; Re-run approves it now" if rerun else "")),
             # the whole action as approved (Sec 5): the grant covers exactly this text
             "command": row["summary"], "fingerprint": row["input_hash"], "length": len(row["summary"]),
-            "at": row["reasked_at"] or row["created_at"], "actions": ["rerun", "deny"] if expired else ["approve", "deny"],
+            "at": row["reasked_at"] or row["created_at"], "actions": ["rerun", "deny"] if rerun else ["approve", "deny"],
         })
     cards = items[first:] + batches
     cards.sort(key=lambda item: item["at"] or "", reverse=True)

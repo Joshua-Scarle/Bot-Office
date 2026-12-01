@@ -319,6 +319,62 @@ def reask(rules, job, approval_id: int, note: str | None = None) -> dict:
     return {**(rules.get(approval_id) or item), "batch_id": batched}
 
 
+SKIP_EVERY = timedelta(hours=1)
+
+
+def skip(rules, job, approval_id: int, note: str | None = None) -> dict:
+    """0.12.73: one grant, one resume turn. The resume turn holding approval #N's grant declines the step
+    (``bot-task approvals skip N --note WHY``): the card closes for good ('settled', skipped_at set) and is
+    never offered to the owner again. Only an explicit skip closes it: a resume turn that just ends without the
+    step (out of turns, blocked on something else, an empty reply) leaves the card for the owner's Re-run, so an
+    approved step is never lost silently. At most one skip of the same step (bot, fingerprint, task) per
+    SKIP_EVERY: a second one within the hour is refused (429) and the card goes back to the owner instead, so a
+    bot cannot loop ask, approve, skip, ask."""
+    store, bot = rules.store, str(job.bot_id)
+    item = rules.get(approval_id)
+    if item is None or item["bot_id"] != bot:
+        raise BatchError(f"approval #{approval_id} is not one of your cards", 404)
+    if item["status"] != "approved" or item["resume_job_id"] != str(job.id):
+        state = "already ran" if item["status"] == "consumed" else item["status"]
+        raise BatchError(f"approval #{approval_id} is {state}; only the approved card whose grant this resume turn "
+                         "holds can be skipped")
+    note = _note(note)
+    stamp = now()
+    at = stamp.isoformat()
+    with closing(store._connect()) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            earlier = db.execute("SELECT id, skipped_at FROM approvals WHERE bot_id=? AND input_hash=? AND "
+                                 "COALESCE(task_key,'')=? AND skipped_at IS NOT NULL AND skipped_at>? AND id<>? "
+                                 "ORDER BY skipped_at DESC LIMIT 1",
+                                 (bot, item["input_hash"], item.get("task_key") or "",
+                                  (stamp - SKIP_EVERY).isoformat(), approval_id)).fetchone()
+            if earlier is not None:
+                raise BatchError(f"you skipped approval #{earlier['id']} for this exact step at "
+                                 f"{earlier['skipped_at'][:16]} UTC and asked for it again since; a step can be "
+                                 "skipped once an hour. Run it now if it is needed; if not, say why in your reply "
+                                 f"and end the turn: approval #{approval_id} then goes back to the owner.", 429)
+            if not db.execute("UPDATE approvals SET status='settled', decided_at=?, grant_expires_at=NULL, "
+                              "skipped_at=?, skip_note=? WHERE id=? AND bot_id=? AND status='approved' AND "
+                              "resume_job_id=?", (at, at, note, approval_id, bot, str(job.id))).rowcount:
+                raise BatchError(f"approval #{approval_id} changed meanwhile; check it with bot-task approvals "
+                                 f"{approval_id}")
+            db.execute("INSERT INTO messages (bot_id,role,source,text,created_at,approval_id) VALUES (?,?,?,?,?,?)",
+                       (bot, "system", "chat", f"Approval #{approval_id} closed: the bot skipped the approved step "
+                        f"({_short(item['summary'])})" + (f": {note}" if note else "; its reply says why")
+                        + ". Not run. If it is needed later, the bot asks again.", at, approval_id))
+            store.policy_audit_insert(db, bot_id=bot, job_id=str(job.id), source="resume", tool="approval skipped",
+                                      summary=f"#{approval_id} {item['summary']}",
+                                      policy="approved, but the resume turn declined it; card closed (one grant, "
+                                             "one resume turn)" + (f": {note}" if note else ""),
+                                      legacy=item.get("preset") or "")
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+    return rules.get(approval_id) or item
+
+
 # ---- the owner decides ----
 
 def batch_resume_prompt(batch_id: int, cards: list[dict], workspace: str | None) -> str:
@@ -326,7 +382,9 @@ def batch_resume_prompt(batch_id: int, cards: list[dict], workspace: str | None)
     return (f"Approval batch #{batch_id} granted by the owner. Bot-Office resumed your task so the approved steps run "
             f"now: {lines} First check each is still needed (it may have been done another way since, or the state "
             "may have changed); run each one still needed exactly as written, once, as its own command (each grant "
-            "covers only that command, once, within 24 hours). "
+            "covers only that command, once, within 24 hours). For each one no longer needed, do not run it: run "
+            "`bot-task approvals skip N --note WHY` with its approval number and say why (its card then closes and is "
+            "not offered to the owner again). "
             f"{resume_where(workspace, ' '.join(c['summary'] for c in cards))} Then carry the task forward to the end.")
 
 

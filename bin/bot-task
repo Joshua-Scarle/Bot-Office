@@ -42,6 +42,8 @@ HELP = """bot-task: your assignments, wake-ups and routines (works only inside a
         approved: one resume turn runs each command once. Run --command from the directory it runs in.
   bot-task approvals reask N [--note TEXT]        raise your own pending or timed-out card again (once an hour);
         a denied card is final
+  bot-task approvals skip N [--note WHY]          in the resume turn an approval woke: the approved step is no
+        longer needed, so do not run it; closes the card for good (once an hour per step)
 
   bot-task wake <id>|current|- (--at ISO | --in 2h | --on-change <id>) [--note TEXT]
         wake yourself later (5 min .. 30 days ahead; at most 5 pending, 24 a day); "-" = no assignment
@@ -255,6 +257,16 @@ def main(argv):
         item = call("POST", f"/v1/agent/approvals/{number}/reask", {"note": args.note})
         print(f"#{item['id']} asked again ({item['status']}"
               + (f", in batch #{item['batch_id']}" if item.get("batch_id") else "") + ")")
+    elif command == "approvals" and rest[:1] == ["skip"]:
+        parser.prog = "bot-task approvals skip"
+        parser.add_argument("id")
+        parser.add_argument("--note")
+        args = parser.parse_args(rest[1:])
+        number = args.id.lstrip("#")
+        if not number.isdigit():
+            raise SystemExit(f"bot-task: not an approval number: {args.id}")
+        item = call("POST", f"/v1/agent/approvals/{number}/skip", {"note": args.note})
+        print(f"#{item['id']} skipped: closed, not run, not offered to the owner again")
     elif command == "approvals":
         parser.add_argument("ids", nargs="*")
         args = parser.parse_args(rest)

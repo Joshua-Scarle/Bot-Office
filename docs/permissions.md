@@ -60,9 +60,10 @@ prompt and RULES-FOR-ALL-BOTS (defaults for every install):
   one-time grant for exactly that command; the resume prompt says: check it is still needed, run it, carry
   the task forward. A retry while the grant waits for its resume turn is not carded twice; a resume turn
   that skips the step leaves a chat line and an audit row ("approval unused"). 0.12.73: one grant, one resume
-  turn. A resume turn that answered without using the grant closes the card for good (it is not offered as
-  Re-run again; the bot asks with a new card if the step is needed later). Only a resume turn that never
-  answered (failed, cancelled) leaves the card for a Re-run.
+  turn. A step no longer needed is declined with `bot-task approvals skip N --note WHY`, which closes the card
+  for good (not offered as Re-run again; the bot asks with a new card if the step is needed later; one skip per
+  step an hour). A resume turn that ends without a skip leaves the card for a Re-run; one that ends not_done
+  and auto-continues hands the grant to the continuation.
 - **Meanwhile, another allowed way.** The bot finishes the rest of the task and uses any other action its
   permissions allow that reaches the same goal; it never repackages the refused action.
 - **Only then, say so plainly**: which command, why it needs approval, that it runs once approved.

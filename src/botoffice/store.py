@@ -285,6 +285,8 @@ def _init_control_tables(db: sqlite3.Connection) -> None:
     add_columns(db, "approvals", (("batch_id", "INTEGER"), ("reask_note", "TEXT"), ("reasked_at", "TEXT"),
                                   ("reasks", "INTEGER NOT NULL DEFAULT 0")))
     db.execute("CREATE INDEX IF NOT EXISTS approvals_batch ON approvals(batch_id)")
+    # 0.12.73: the resume turn declined the step (bot-task approvals skip N): closed for good, with the bot's reason
+    add_columns(db, "approvals", (("skipped_at", "TEXT"), ("skip_note", "TEXT")))
     db.execute(
         """CREATE TABLE IF NOT EXISTS gate_log (
             id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT, job_id TEXT, provider TEXT, decision TEXT NOT NULL,
@@ -718,7 +720,8 @@ def approval_card(store: JobStore, item: dict) -> dict:
     return {"id": item["id"], "status": item["status"], "label": label, "summary": item["summary"],
             "tool": item["tool"], "scope": item["scope"], "expires_at": item["expires_at"],
             "decided_at": item["decided_at"], "resumed": bool(item["resume_job_id"]),
-            "decisions": int(item.get("decisions") or 0)}
+            "decisions": int(item.get("decisions") or 0), "skipped": bool(item.get("skipped_at")),
+            "skip_note": item.get("skip_note")}
 
 
 def _model(cls, row: sqlite3.Row | None, dates: tuple[str, ...]):

@@ -1240,6 +1240,13 @@ class Scheduler:
             # 0.12.24: the not_done turn's reply is a step of the work, not a message to the owner: it
             # stays on the job (Activity), and the turn that finishes reports the whole task
             autocontinue.interim_reply(db, str(job.id))
+            # 0.12.73 (review): a resume turn that ended not_done before it reached its approved step hands the
+            # still-valid grant to the continuation, which is the same task in the same session: the step runs
+            # there, not lost and not carded again. The continuation becomes a resume turn of the same origin.
+            if job.origin_job_id and db.execute(
+                    "UPDATE approvals SET resume_job_id=? WHERE resume_job_id=? AND status='approved' AND "
+                    "grant_expires_at>?", (str(new_job.id), str(job.id), now().isoformat())).rowcount:
+                db.execute("UPDATE jobs SET origin_job_id=? WHERE id=?", (str(job.origin_job_id), str(new_job.id)))
 
         try:
             self.turns.post_message(bot, text, source=job.source, sender="Bot-Office",
