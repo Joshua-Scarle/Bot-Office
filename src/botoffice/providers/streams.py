@@ -82,9 +82,15 @@ class StreamParser:
         self.context_tokens: int | None = None
         self.context_window: int | None = None
         self.compactions: list[dict[str, Any]] = []
+        # 0.12.76: the engine reported the end of its turn (its result), so :attr:`final_text` is a
+        # finished reply, not a step that an interrupt cut off
+        self.completed = False
 
     def record(self, kind: str, data: dict[str, Any]) -> None:
         """Remember a normalized event for :attr:`progress` (text is merged into one narration line)."""
+        if kind == "final":
+            self.completed = True  # a final reported while the stream runs is the engine's result
+            return
         if kind == "text":
             text = str(data.get("text") or "")
             self._said = text if data.get("replace") else self._said + text
@@ -355,6 +361,7 @@ class CodexParser(StreamParser):
             return [("tool", {"name": "file_change", "summary": _clip(paths)})]
         if etype == "turn.completed":
             _usage(self, obj.get("usage"))
+            self.completed = self.final_text is not None
             self.error_text = None  # an earlier stream error (e.g. a reconnect) was recovered from
         if etype in ("error", "turn.failed"):
             error = obj.get("error") if isinstance(obj.get("error"), dict) else {}

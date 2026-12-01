@@ -74,6 +74,10 @@ CLAUDE_UNPARSED_GRACE = 5.0  # an unparsed line followed by this much silence ma
 STEER_CONTINUE_PROMPT = ("The previous step was interrupted by Bot-Office; the steering message it was "
                          "interrupted for is no longer pending. Continue the current task from where it "
                          "stopped (re-check anything that step was doing) and reply as usual when finished.")
+# 0.12.76: the resume prompt when the interrupted invocation had already finished its turn; its reply was
+# posted to the chat just before (EventSink.commit_reply), so the user has seen it
+STEER_AFTER_REPLY_PROMPT = ("Your previous reply was shown to the user. This message arrived as you were "
+                            "finishing; answer it.")
 INTERNAL_ENV_PREFIXES = ("BOT_OFFICE_", "AGENTDESK_")
 
 
@@ -174,6 +178,15 @@ def _agy_tool_done(obj: dict) -> bool:
     step = obj.get("step_update")
     return (obj.get("event") == "step_update" and isinstance(step, dict)
             and step.get("step_type") == "tool" and step.get("state") == "DONE")
+
+
+def _settle_reply(sink, parser: StreamParser) -> bool:
+    """0.12.76: before a steering resume or restart: an invocation that had finished its turn (its
+    result came before the interrupt) gave a reply the user has not seen yet; it is posted now. A cut-off
+    step's text is narration and is dropped as before. Returns True if a reply was posted."""
+    posted = bool(parser.completed and sink.final_text is not None and sink.commit_reply())
+    sink.final_text = None
+    return posted
 
 
 def _delivered(message_id: int) -> None:
@@ -983,7 +996,7 @@ class CliAdapter:
                     state.resume_messages = messages
                     logs.append(b"\n--- Bot-Office: restarting after steering ---\n")
                     if sink:
-                        sink.final_text = None
+                        _settle_reply(sink, parser)
                         sink.emit("text", text="", replace=True)
                     continue
                 if not self._valid_session(session):
@@ -991,16 +1004,19 @@ class CliAdapter:
                     log_path.write_bytes(b"".join(logs))
                     return RunResult("succeeded", exit_code=0, final_text=parser.final_text,
                                      usage=self._job_usage(workspace, job, segments))
+                # 0.12.76: a steer that lands as the turn is ending can stop a turn that had already
+                # given its reply: that reply is posted now (never dropped), and the bot is told so
+                posted = _settle_reply(sink, parser) if sink else False
                 if messages:
-                    prompt = ("The previous step was interrupted for this message; re-check anything it was doing.\n"
-                              + "\n\n".join(_steer_prompt(m, workspace) for m in messages))
+                    prompt = ((STEER_AFTER_REPLY_PROMPT if posted else
+                               "The previous step was interrupted for this message; re-check anything it was doing.")
+                              + "\n" + "\n\n".join(_steer_prompt(m, workspace) for m in messages))
                 else:  # e.g. the steer was archived by a rewind meanwhile: just carry on
                     prompt = STEER_CONTINUE_PROMPT
                 steer_turn = job.model_copy(update={"prompt": prompt, "resume_prompt": None, "attachment_paths": []})
                 state.resume_messages = messages
                 logs.append(b"\n--- Bot-Office: resuming after steering ---\n")
                 if sink:
-                    sink.final_text = None
                     sink.emit("text", text="", replace=True)
                 continue
             was_steer = steer_turn is not None

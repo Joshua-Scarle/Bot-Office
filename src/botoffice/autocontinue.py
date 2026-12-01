@@ -107,9 +107,13 @@ def interim_reply(db, job_id: str) -> list[int]:
     full = db.execute("SELECT reply_text FROM jobs WHERE id=?", (job_id,)).fetchone()
     if full and "?" in prose(full[0] or ""):  # the whole reply, also past the chat copy's cut
         return []
+    # 0.12.76: only the reply posted at the turn's end; one posted while the turn still ran answered the owner
+    # before a steer of theirs (scheduler._post_steered_reply) and stays
     ids = [row[0] for row in db.execute(
-        "SELECT id, text FROM messages WHERE job_id=? AND role='assistant' AND kind='message' AND hidden=0"
-        " AND (source IS NULL OR source!='inbox') AND (attachments IS NULL OR attachments IN ('', '[]'))",
+        "SELECT m.id, m.text FROM messages m JOIN jobs j ON j.id=m.job_id WHERE m.job_id=? AND m.role='assistant'"
+        " AND m.kind='message' AND m.hidden=0 AND (m.source IS NULL OR m.source!='inbox')"
+        " AND (m.attachments IS NULL OR m.attachments IN ('', '[]'))"
+        " AND (j.finished_at IS NULL OR m.created_at>=j.finished_at)",
         (job_id,)).fetchall() if "?" not in prose(row[1] or "")]
     for message_id in ids:
         db.execute("UPDATE messages SET hidden=1 WHERE id=?", (message_id,))

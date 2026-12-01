@@ -64,6 +64,15 @@ ROUTINE_ON_TIME = timedelta(minutes=2)
 log = logging.getLogger("botoffice.scheduler")
 
 
+def _file_mark(path: Path) -> tuple[int, int] | None:
+    """(mtime_ns, size) of a regular file (never through a link), else None: tells a rewrite apart."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return (info.st_mtime_ns, info.st_size) if stat.S_ISREG(info.st_mode) else None
+
+
 def _mark_handoff_pending(bot_dir: Path) -> None:
     """Durable marker in the bot's state dir (private when isolated), never through a link."""
     directory = isolation.state_dir(bot_dir)
@@ -112,6 +121,7 @@ class Scheduler:
         self.watchers = Watchers(store, settings, self.turns, self.rules)
         self._snapshots: dict[str, tuple[str, str]] = {}
         self._prepared: dict[str, list[tuple[Path, str, str, tuple[str, Merge] | None]]] = {}
+        self._reply_marks: dict[str, tuple[int, int]] = {}  # 0.12.76: reply.txt as last posted mid-turn
         self._sinks: dict[str, EventSink] = {}
         self._steer_deferrals: dict[str, int] = {}
         self._compact_lines: dict[str, str] = {}  # 0.12.54: a compaction turn's chat line, by job id
@@ -640,6 +650,9 @@ class Scheduler:
         sink = EventSink(self.store, job.id, self.settings.data_dir / "logs" / f"{job.id}.events.jsonl",
                          attempt=job.execution)
         self._sinks[str(job.id)] = sink
+        if job.bot_id:
+            # 0.12.76: a reply a steer supersedes inside this turn is posted at once (see _post_steered_reply)
+            sink.on_reply = lambda text: self._post_steered_reply(job, workspace, text)
         token = sink.install()
         seed_generation: int | None = None
         turn_slash = slash_mod.decode_slash(job.slash)
@@ -849,6 +862,7 @@ class Scheduler:
                 self._record_refusals(job)
             self._snapshots.pop(str(job.id), None)
             self._prepared.pop(str(job.id), None)
+            self._reply_marks.pop(str(job.id), None)
             sink.close()
             self._sinks.pop(str(job.id), None)
             sink.uninstall(token)
@@ -1030,8 +1044,12 @@ class Scheduler:
         if sink is not None:
             with contextlib.suppress(Exception):
                 sink.flush()  # before a re-queue clears the draft
-        # full audit copy: the model's reply.txt, else the assembled stream text
-        audit = self._read_text(reply, 10**9).strip() if job.bot_id and not (result and result.reply_file_stale) else ""
+        # full audit copy: the model's reply.txt, else the assembled stream text. A reply.txt already posted
+        # with a reply a steer superseded (0.12.76) and not written since is not this reply
+        posted_mark = self._reply_marks.get(str(job.id))
+        stale = bool(result and result.reply_file_stale) or (
+            posted_mark is not None and _file_mark(reply) == posted_mark)
+        audit = self._read_text(reply, 10**9).strip() if job.bot_id and not stale else ""
         if not audit and sink is not None:
             audit = sink.assembled
         compact_line = self._compact_lines.get(str(job.id)) if status == JobStatus.SUCCEEDED else None
@@ -1270,6 +1288,52 @@ class Scheduler:
             summary += f", and {count - len(events)} more"
         self.memory.append_worklog(job.bot_id, f"{moment} · {status.value} · {job.source} · {asked} → {answered}"
                                    + (f" · tasks: {summary}" if summary else ""))
+
+    def _post_steered_reply(self, job: Job, workspace: Path, text: str) -> None:
+        """0.12.76: post a reply the turn had finished when a steer reached it. Claude runs a steer that
+        lands after its result as a further turn of the same process, and other engines resume or restart
+        after one; either way only the turn's last reply used to be posted, so the earlier one (which the
+        bot then refers to) never reached the chat. Posted as an ordinary reply of this job: in the chat,
+        in history.md, never hidden as an interim step. Raises if it could not be posted (the reply then
+        stays the turn's final text)."""
+        assert job.bot_id
+        key = str(job.id)
+        reply = workspace / "reply.txt"
+        mark = _file_mark(reply)
+        if mark is not None and mark != self._reply_marks.get(key):
+            written = self._read_text(reply, 10**9).strip()  # the bot wrote the reply it wanted shown
+            if written:
+                text = written
+        if mark is not None:
+            self._reply_marks[key] = mark
+        audit = failures.split_status(text)[0].strip()
+        if not audit:
+            return  # only a status line: nothing for the owner to read
+        cut = max(0, len(audit) - REPLY_LIMIT)
+        shown = audit[:REPLY_LIMIT].strip()
+        ids: list[str] = []
+        try:
+            shown, ids = attachments.collect_outgoing(
+                self.settings.data_dir, job.bot_id, workspace, audit, shown,
+                self.store.attachment_references(), private_dir=self.settings.private_dir,
+            )
+        except Exception:
+            log.exception("Could not collect outgoing images for job %s", job.id)
+        from . import questions
+        shown, cards = questions.extract(shown)
+        shown = house_style.tidy_reply(shown)
+        with self.store.chat_lock:
+            if self.store.publish_outcome(job.bot_id, job.id, "assistant", shown, source=job.source,
+                                          attachments=ids, cut_chars=cut) is None:
+                return  # the turn was archived by an edit
+            for card in cards[-1:]:
+                questions.create(self.store, job.bot_id, job.id, card)
+        if ids:
+            with contextlib.suppress(Exception):
+                bot = self.store.get_bot(job.bot_id)
+                if bot:
+                    _image_index(self.store, bot)
+        log.info("posted the reply of job %s that a steer superseded", job.id)
 
     @staticmethod
     def _read_text(path: Path, limit: int) -> str:

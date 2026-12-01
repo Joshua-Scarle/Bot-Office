@@ -15,7 +15,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
+from collections.abc import Callable
 from contextvars import ContextVar, Token
 from pathlib import Path
 from typing import Any
@@ -26,6 +28,8 @@ from .store import JobStore, now
 FLUSH_SECONDS = 0.2
 MAX_EVENT_TEXT = 100_000
 DELTA_KINDS = ("text", "thinking")
+
+log = logging.getLogger(__name__)
 
 _current: ContextVar[EventSink | None] = ContextVar("agentdesk_event_sink", default=None)
 
@@ -47,6 +51,12 @@ class EventSink:
         self._tool_last = False  # a tool call came after the last text
         self.streamed = False  # the engine streamed text or steps: its raw log is not a reply
         self.final_text: str | None = None
+        # 0.12.76: a finished reply that a steer then superseded inside the same turn (Claude keeps its
+        # stdin open and runs a steer that lands after its result as a further turn of the same process;
+        # other engines resume or restart after one). The scheduler installs *on_reply* to post such a
+        # reply to the chat at once, so the next reply never silently replaces it.
+        self.on_reply: Callable[[str], None] | None = None
+        self.replies_posted = 0
         self._pending: tuple[str, str] | None = None
         self._timer: asyncio.TimerHandle | None = None
         self._fd: int | None = None
@@ -67,8 +77,33 @@ class EventSink:
             return self.final_text.strip()
         return "" if self._tool_last else self.segment.strip()
 
+    def commit_reply(self) -> bool:
+        """0.12.76: post the finished reply now (a steer is about to start more work in this turn), and
+        start the next reply afresh. Returns True if a reply was handed to :attr:`on_reply`."""
+        text = (self.final_text or "").strip()
+        if not text or self.on_reply is None:
+            return False
+        self.flush()
+        try:
+            self.on_reply(text)
+        except Exception:
+            # the reply stays as the turn's final text: the turn's end posts it then
+            log.exception("could not post the reply of job %s that a steer superseded", self.job_id)
+            return False
+        self.replies_posted += 1
+        self.final_text = None
+        self.draft = self.segment = ""
+        self._boundary = self._tool_last = False
+        with contextlib.suppress(Exception):
+            self.store.set_draft(self.job_id, "")
+        return True
+
     # --- emitting ---
     def emit(self, kind: str, **data: Any) -> None:
+        if kind == "steer" and data.get("status") == "delivered" and self.final_text is not None:
+            # the turn had already given its reply when this steer reached it: that reply is complete
+            # and must reach the chat before the work the steer starts replaces it
+            self.commit_reply()
         if kind in ("text", "thinking", "tool"):
             self.streamed = True
         if kind in DELTA_KINDS and not data.get("replace"):
