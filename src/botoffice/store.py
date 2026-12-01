@@ -1115,6 +1115,7 @@ class JobStore:
             _init_assignment_tables(db)
             from . import run_watch
             run_watch.init(db)
+            msg_guard.init(db)  # 0.12.77: bot-message hold/warning state per exchange
             db.execute("CREATE TABLE IF NOT EXISTS questions (id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, "
                        "job_id TEXT, assignment_id TEXT, message_id INTEGER NOT NULL, payload TEXT NOT NULL, "
                        "status TEXT NOT NULL, answer TEXT, blocking INTEGER NOT NULL, created_at TEXT NOT NULL, "
@@ -2632,9 +2633,10 @@ class JobStore:
                                  key=lambda r: r["hop"], default=None)
                     hop = parent["hop"] + 1 if parent else 1
                     thread, reply_to = (parent["thread_id"] if parent else None), None
-                if db.execute("SELECT 1 FROM agent_messages WHERE from_bot=? AND to_bot=? AND created_at>?", (str(sender.id), str(target.id), since)).fetchone():
-                    raise ValueError("message rate limit reached")
-                verdict = msg_guard.check(db, str(sender.id), str(target.id), text, now(), limits)
+                if db.execute("SELECT 1 FROM agent_messages WHERE from_bot=? AND to_bot=? AND created_at>?", (str(sender.id), str(target.id), since)).fetchone() \
+                        or msg_guard.held_recently(db, str(sender.id), str(target.id), since):
+                    raise ValueError("message rate limit reached")  # 0.12.77: a held attempt counts too
+                verdict = msg_guard.check(db, str(sender.id), str(target.id), text, now(), limits, hop)
                 if verdict.held:
                     msg_guard.record(db, str(sender.id), str(target.id), verdict, now(), limits)
                     db.commit()  # the hold (and its Needs-you item) stays; nothing is delivered
@@ -2699,6 +2701,26 @@ class JobStore:
             done = msg_guard.allow(db, pair, now(), limits)
             db.commit()
         return done
+
+    def dismiss_message_exchange(self, pair: str) -> bool:
+        """0.12.77 the owner's Dismiss on a held/warned exchange: hides the item, lifts nothing."""
+        with closing(self._connect()) as db:
+            done = msg_guard.dismiss(db, pair)
+            db.commit()
+        return done
+
+    def add_send_refusal(self, sender_id: UUID | str, target_name: str, reason: str) -> bool:
+        """0.12.77: the "Message to <target> not sent: ..." line in the sender's chat, at most once a minute
+        per pair (a bot retrying a held message does not fill its chat). False when skipped."""
+        head = f"Message to {target_name} not sent:"
+        since = (now() - timedelta(seconds=msg_guard.NOTICE_SECONDS)).isoformat()
+        with closing(self._connect()) as db:
+            if db.execute("SELECT 1 FROM messages WHERE bot_id=? AND role='system' AND source='inbox' AND "
+                          "created_at>? AND substr(text,1,?)=? LIMIT 1",
+                          (str(sender_id), since, len(head), head)).fetchone():
+                return False
+        self.add_message(sender_id, "system", f"{head} {reason}.", source="inbox")
+        return True
 
     def create_agent_message(self, from_bot: UUID, to_bot: UUID, body: str, job_id: UUID,
                              thread_id: str, hop: int) -> dict:

@@ -37,7 +37,7 @@ from . import rules as action_rules
 from . import usage as budgets
 from . import passkey, remote_access
 from . import rules_sync, smart_compact, stall_sweep
-from .auth import auth_dependency, bearer
+from .auth import auth_dependency, bearer, require_owner_role
 from .catalog import (
     ENGINE_LABELS,
     ENGINES,
@@ -2674,10 +2674,10 @@ def create_app(
                 can_steer=lambda job: blocked(job) is None)
         except TurnError as exc:
             status = 429 if isinstance(exc, MessageHeldError) or "limit" in str(exc) else 400
-            # 0.12.39: a refused send stays visible in the sender's chat after its turn ends
+            # 0.12.39: a refused send stays visible in the sender's chat after its turn ends (0.12.77: at most
+            # one such line a minute per pair, so retrying a held message does not fill the chat)
             with contextlib.suppress(Exception):
-                store.add_message(sender.id, "system", f"Message to {target.name} not sent: {str(exc)[:200]}.",
-                                  source="inbox")
+                store.add_send_refusal(sender.id, target.name, str(exc)[:200])
             raise HTTPException(status_code=status, detail=str(exc)) from exc
         if item.get("warning"):
             # 0.12.77: the soft usage line: delivered, with the warning in the reply (and once in the chat)
@@ -2711,19 +2711,28 @@ def create_app(
             item["note"] = ((item["note"] + " ") if item.get("note") else "") + item["warning"].capitalize() + "."
         return item
 
-    @app.post("/v1/message-holds/{pair}/allow", dependencies=[Depends(auth)])
-    async def allow_message_exchange(pair: str) -> dict:
-        """0.12.77 "Allow this exchange": clear a held (or warned) bot pair and lift its message safeguards for
-        a while. Owner only: the master token or the owner's own remote session; a bot's job token is refused
-        by ``auth`` and a remote client (a relay) by its route allowlist and again here."""
-        identity = remote_access.current_remote_identity.get()
-        if identity is not None and identity.role != remote_access.ROLE_OWNER:
-            raise HTTPException(status_code=403, detail="only the owner can allow a held exchange")
+    def _pair(pair: str) -> str:
         if not re.fullmatch(r"[0-9a-f-]{36}:[0-9a-f-]{36}", pair):
             raise HTTPException(status_code=400, detail="pair must be two bot ids joined by a colon")
-        if not store.allow_message_exchange(pair, settings.msg_limits):
+        return pair
+
+    # 0.12.77 owner only: the same ``auth`` as the approval routes (a bot's job token gets 401), plus the owner
+    # role for remote sessions (a remote client / relay gets 403 here as well as at its route allowlist)
+    @app.post("/v1/message-holds/{pair}/allow", dependencies=[Depends(auth), Depends(require_owner_role)])
+    async def allow_message_exchange(pair: str) -> dict:
+        """"Allow this exchange": clear a held (or warned) bot pair; for allow_hours its loop holds are skipped
+        and its hard lines are allow_factor times higher (warnings are still recorded)."""
+        if not store.allow_message_exchange(_pair(pair), settings.msg_limits):
             raise HTTPException(status_code=404, detail="no held exchange for that pair")
-        return {"allowed": pair, "hours": settings.msg_limits.allow_hours}
+        return {"allowed": pair, "hours": settings.msg_limits.allow_hours,
+                "hard_lines_times": settings.msg_limits.allow_factor}
+
+    @app.post("/v1/message-holds/{pair}/dismiss", dependencies=[Depends(auth), Depends(require_owner_role)])
+    async def dismiss_message_exchange(pair: str) -> dict:
+        """Dismiss the exchange's Needs-you item without allowing anything (it shows again if it gets worse)."""
+        if not store.dismiss_message_exchange(_pair(pair)):
+            raise HTTPException(status_code=404, detail="no held or warned exchange for that pair")
+        return {"dismissed": pair}
 
     @app.post("/v1/bridge/grok/send")
     async def bridge_grok_send(body: BridgeSend, binding: Job | None = Depends(agent_auth)) -> dict:  # noqa: B008

@@ -5499,6 +5499,9 @@ async function needsAction(item, action) {
     } else if (action === "allow_exchange") {
       // 0.12.77: owner only; lifts the bot-message safeguards for this pair for a while
       await api("/v1/message-holds/" + item.pair + "/allow", {method: "POST"});
+    } else if (action === "dismiss_exchange") {
+      // 0.12.77: hides the item; nothing is lifted (it shows again if the exchange gets worse)
+      await api("/v1/message-holds/" + item.pair + "/dismiss", {method: "POST"});
     } else if (action === "allow") {
       await api("/v1/bots/" + item.bot_id + "/budget/allow", {method: "POST", body: JSON.stringify({turns: 10, minutes: 30})});
     } else if (item.kind === "usage_limit" && action.startsWith("switch:")) {
@@ -5523,7 +5526,7 @@ async function loadNeedsYou() {
   $("needs-yolo").hidden = !yoloActive;
   $("needs-yolo").textContent = "YOLO actions audited: " + settings.yolo_audit_count;
   const labels = {reply: "Reply", start: "Continue", done: "Done", retry: "Retry", dismiss: "Dismiss",
-    approve: "Approve once", deny: "Deny", rerun: "Re-run", approve_batch: "Approve all once", deny_batch: "Deny all", resume: "Resume", allow: "Allow +10 today", allow_exchange: "Allow this exchange",
+    approve: "Approve once", deny: "Deny", rerun: "Re-run", approve_batch: "Approve all once", deny_batch: "Deny all", resume: "Resume", allow: "Allow +10 today", allow_exchange: "Allow this exchange", dismiss_exchange: "Dismiss",
     answer: "Answer", skip: "Skip", keep: "Keep waiting", settings: "Open Settings", clear: "Clear"};
   $("needs-list").replaceChildren(...items.map((item) => {
     const row = el("div", "needs-item");

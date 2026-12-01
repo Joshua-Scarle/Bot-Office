@@ -199,6 +199,11 @@ def test_message_safeguards_not_a_hop_cap_apply_to_team_messages(settings):
         h = {"Authorization": "Bearer " + d.store.issue_agent_token(job)}
         loop = d.client.post("/v1/agent/team/message", headers=h, json={"to": "Target", "body": "Please check the export."})
         assert loop.status_code == 429 and "message loop" in loop.json()["detail"]
+        # a held attempt counts in the 10 s pair spacing (0.12.77 review fix)
+        spaced = d.client.post("/v1/agent/team/message", headers=h, json={"to": "Target", "body": "Export checked: 3 rows bad."})
+        assert spaced.status_code == 429 and "rate limit" in spaced.json()["detail"]
+        with d.store._connect() as db:
+            db.execute("UPDATE message_holds SET held_at='2000-01-01T00:00:00+00:00'")
         response = d.client.post("/v1/agent/team/message", headers=h, json={"to": "Target", "body": "Export checked: 3 rows bad."})
         assert response.status_code == 200 and response.json()["hop"] == 4
 

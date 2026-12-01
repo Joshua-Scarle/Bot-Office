@@ -138,12 +138,14 @@ class Settings:
             raise ValueError("BOT_OFFICE_INBOX_PER_SENDER_HOURLY and BOT_OFFICE_INBOX_HOURLY must be at least 1")
         limits = self.msg_limits
         if not (limits.window_minutes >= 1 and limits.allow_hours > 0 and 0 < limits.similarity <= 1
-                and limits.repeats >= 1 and limits.loop_minutes >= 1
+                and min(limits.repeats, limits.same_repeats, limits.circulate, limits.allow_factor) >= 1
+                and limits.loop_minutes >= 1
                 and all(1 <= soft <= hard for soft, hard in ((limits.pair_soft, limits.pair_hard),
                         (limits.sender_soft, limits.sender_hard), (limits.turns_soft, limits.turns_hard),
-                        (limits.tokens_soft, limits.tokens_hard)))):
+                        (limits.tokens_soft, limits.tokens_hard), (limits.thread_soft, limits.thread_hard)))):
             raise ValueError("BOT_OFFICE_MSG_* safeguards: each soft line must be at least 1 and at most its hard "
-                             "line; the window, loop minutes, repeats and allow hours must be positive")
+                             "line; the window, loop minutes, repeat counts, allow hours and allow factor must be "
+                             "positive")
         if not 0 <= self.stall_sweep_hours <= 24 * 30:
             raise ValueError("BOT_OFFICE_STALL_SWEEP_HOURS must be between 0 and 720")
         if not 1 <= self.stall_sweep_per_hour <= 100:

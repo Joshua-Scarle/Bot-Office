@@ -37,3 +37,12 @@ def auth_dependency(settings: Settings) -> Callable[..., None]:
             )
 
     return require_token
+
+
+async def require_owner_role() -> None:
+    """0.12.77: on top of ``auth`` (the dependency the approval routes use), refuse a remote identity that is
+    not the owner (a remote client / relay), whatever route allowlist it is on. A bot's job token never passes
+    ``auth`` itself."""
+    identity = remote_access.current_remote_identity.get()
+    if identity is not None and identity.role != remote_access.ROLE_OWNER:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="only the owner can do this")

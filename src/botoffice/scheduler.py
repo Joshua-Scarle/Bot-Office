@@ -591,8 +591,7 @@ class Scheduler:
             except (InboxLimitError, MessageHeldError) as exc:
                 log.warning("inbox file from bot %s dropped: %s", sender.id, exc)
                 # 0.12.39: a refused send is visible to its sender (a flood only fills the sender's own chat)
-                self.store.add_message(sender.id, "system", f"Message to {target.name} not sent: {exc}.",
-                                       source="inbox")
+                self.store.add_send_refusal(sender.id, target.name, str(exc))
             except TurnError as exc:
                 self.store.add_message(sender.id, "system", f"Could not send message: {exc}", source="inbox")
         # Claimed bot senders require a valid bot and job binding.
