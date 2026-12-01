@@ -1782,6 +1782,7 @@ try {
 async function loadBots() {
   const [bots, , settings] = await Promise.all([api("/v1/bots"), loadSections(), api("/v1/settings")]);
   $("yolo-banner").hidden = settings.approval_mode !== "yolo";
+  showVersionBadge(settings.version);
   state.officeYolo = settings.approval_mode === "yolo";
   noteStatuses(state.bots, bots);
   state.bots = bots;
@@ -5679,16 +5680,18 @@ async function signOut() {
   location.assign("/auth/login");
 }
 
+function showVersionBadge(version) {
+  // 0.12.68/0.12.70: the running version, bottom right. From /v1/settings (owner, works on the public host too) or /healthz on loopback
+  if (typeof version !== "string" || !/^[0-9A-Za-z.+-]{1,32}$/.test(version)) return;
+  const badge = $("version-badge");
+  badge.textContent = "v" + version; badge.title = "Bot-Office " + version; badge.hidden = false;
+}
 (async function showVersion() {
-  // 0.12.68: the running version for the bottom-right badge, from /healthz (no auth, nothing beyond what it already returns)
   try {
     const response = await fetch("/healthz", { cache: "no-store", credentials: "omit" });
     const body = await response.json();
-    if (body && typeof body.version === "string" && /^[0-9A-Za-z.+-]{1,32}$/.test(body.version)) {
-      const badge = $("version-badge");
-      badge.textContent = "v" + body.version; badge.title = "Bot-Office " + body.version; badge.hidden = false;
-    }
-  } catch (_) { /* no badge when the version cannot be read */ }
+    if (body) showVersionBadge(body.version);
+  } catch (_) { /* the settings load fills it in */ }
 })();
 (async function boot() {
   // 0.12.23: through Cloudflare Access as the owner there is no token to ask for

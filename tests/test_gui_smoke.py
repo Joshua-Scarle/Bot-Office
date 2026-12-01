@@ -436,7 +436,9 @@ def test_version_badge_element_and_fill(settings):
         page = client.get("/").text
         assert re.search(r'<div id="version-badge" class="version-badge" hidden></div>', page)
         assert ".version-badge" in page and "pointer-events: none" in page
-        assert 'fetch("/healthz"' in page and '"v" + body.version' in page
+        assert 'fetch("/healthz"' in page and '"v" + version' in page and "showVersionBadge(settings.version)" in page
         assert "style=" not in re.search(r'<div id="version-badge"[^>]*>', page).group(0)
         # the badge text comes from the same field /healthz serves
         assert client.get("/healthz").json()["version"] == __version__
+        # 0.12.70: the public host's /healthz has no version, so the settings load fills the badge
+        assert client.get("/v1/settings", headers={"Authorization": "Bearer test-token"}).json()["version"] == __version__

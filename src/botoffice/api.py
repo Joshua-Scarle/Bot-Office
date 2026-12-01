@@ -1857,7 +1857,9 @@ def create_app(
         """Settings for all bots (0.11.10). The two layers have their own routes (large texts)."""
         gates = {name: action_rules.gate_state(settings.control_dir, name) for name in action_rules.WIRED}
         auto = baseline.auto_continue(store)
+        from . import __version__ as running_version
         return {"approval_mode": store.get_meta("approval_mode") or "normal",
+                "version": running_version,  # 0.12.70: the bottom-right badge (public /healthz has no version)
                 "yolo_audit_count": yolo.count(store),
                 "auto_continue": auto,
                 "auto_continue_max_limit": baseline.AUTO_CONTINUE_MAX,

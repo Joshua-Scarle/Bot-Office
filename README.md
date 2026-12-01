@@ -143,6 +143,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 0.12.70
+
+**The version badge shows on the public hostname too.** The public `/healthz` deliberately returns only `{"ok": ...}`, so the 0.12.68 badge stayed hidden there. `/v1/settings` (owner only) now includes `version`, and the page fills the badge from it when the bot list loads.
+
 ## What changed in 0.12.69
 
 **Delegation note: Claude Code and OpenCode only.** The CLI delegation section every bot's CLAUDE.md/AGENTS.md gets now lists only Claude Code and OpenCode and says Codex is retired (owner rule, 30 November 2026); Cursor and Antigravity lines are gone, and a reviewer uses a different model from the producer.
