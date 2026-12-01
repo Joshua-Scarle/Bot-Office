@@ -213,7 +213,8 @@ def test_agent_start_refuses_started_chat_only_and_retired(tmp_path):
 
 
 def test_auto_start_waits_while_a_task_is_in_progress(tmp_path):
-    """review 1130c #4: between turns or waiting on another bot, the bot is not idle."""
+    """review 1130c #4: between turns the bot is not idle. (Waiting on another bot kept it busy too until
+    0.12.74; now the next task starts beside it: tests/test_stall_fixes.py.)"""
     store = JobStore(tmp_path / 'db.sqlite')
     bot = store.create_bot('Ada', '', 'codex', None)
     tasks = Assignments(store)
@@ -221,10 +222,6 @@ def test_auto_start_waits_while_a_task_is_in_progress(tmp_path):
     second = tasks.create(bot.id, {'title': 'second'})
     tasks.auto_start()
     _settle(store, first.id)  # active, no job: between turns
-    tasks.auto_start()
-    assert tasks.get(second.id).status == 'open'
-    with closing(store._connect()) as db:
-        db.execute("UPDATE assignments SET status='waiting_on_bot' WHERE id=?", (str(first.id),))
     tasks.auto_start()
     assert tasks.get(second.id).status == 'open'
     with closing(store._connect()) as db:

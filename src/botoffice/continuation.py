@@ -165,7 +165,7 @@ class Turn:
 class Decision:
     go: bool
     code: str  # continue | chat_only | off | status | budget | question | approval | owner | needs_user |
-    #            no_progress | chain_max | consecutive
+    #            no_progress | chain_max | consecutive | external (0.12.74: the task waits on a job or bot)
     why: str = ""
 
 
@@ -194,10 +194,20 @@ def decide(settings: dict[str, object], turn: Turn) -> Decision:
         return stop("owner", "your new message comes first")
     if turn.kind == "continue" and turn.run:
         reply, reason = turn.run[-1]
-        if phrase := autocontinue.needs_user_phrase(reply, reason):
+        task = turn.path == "task"
+        # 0.12.74 (task loop): a wait on an external job or another bot is not the owner's to resume
+        waits = autocontinue.external_wait(reason, reply) if task else None
+        if phrase := autocontinue.needs_user_phrase(reply, reason, owner_only=task):
+            return stop("needs_user", f'the reply says it is blocked or needs you ("{phrase}")')
+        if phrase := autocontinue.blocked_phrase(reply, reason):
+            if waits:  # blocked on a job or bot: its watch, a wake-up or the reply resumes it
+                return stop("external", f'it waits on an external job or another bot ("{waits}")')
             return stop("needs_user", f'the reply says it is blocked or needs you ("{phrase}")')
         stalled = autocontinue.no_progress_run(turn.run)
         if stalled >= int(settings["no_progress"]):
+            if waits:
+                return stop("external", f'{stalled} turns in a row with no progress while it waits on an external '
+                                        f'job or another bot ("{waits}")')
             return stop("no_progress", f"{stalled} turns in a row with no progress")
     number = turn.automatic + 1
     if turn.path == "chat" and number > int(settings["max"]):

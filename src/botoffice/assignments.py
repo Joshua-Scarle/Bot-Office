@@ -659,23 +659,25 @@ class Assignments:
         with closing(self.store._connect()) as conn:
             conn.execute("UPDATE bots SET auto_start_after=? WHERE id=?", (now().isoformat(), str(bot_id)))
 
+    MAX_AUTO_ACTIVE = 2  # 0.12.74: tasks in progress per bot when auto-start adds one beside a waiting task
+
     def auto_start(self) -> None:
-        """Atomically start at most one never-started task for each idle, eligible bot. A bot is
-        idle with no queued or running job and no task in progress (active, between turns, or
-        waiting on another bot); waiting on the owner or blocked does not keep it busy."""
+        """Atomically start at most one never-started task for each eligible bot with no queued or running
+        job. A bot with no task in progress (active, between turns, or waiting on another bot) gets one;
+        waiting on the owner or blocked does not keep it busy. 0.12.74: a bot whose tasks in progress all
+        wait on another bot or an external job (waiting_on_bot, or active with a pending watch) gets one
+        too, up to ``MAX_AUTO_ACTIVE`` in progress, and never while any of its tasks waits on the owner."""
         from . import usage
         with closing(self._tx()) as db:
             try:
                 bots = db.execute("SELECT b.id, b.auto_start_after FROM bots b WHERE b.auto_start_tasks=1 "
                     "AND b.chat_only=0 AND NOT " + self.RETIRED_SQL.format("b.id") + " "
                     "AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.bot_id=b.id AND j.status IN ('queued','running')) "
-                    "AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.bot_id=b.id "
-                    "AND a.status IN ('active','waiting_on_bot')) "
                     "AND NOT EXISTS (SELECT 1 FROM jobs j JOIN assignments a ON a.id=j.assignment_id "
                     "WHERE j.bot_id=b.id AND a.status='active' AND j.assignment_settled=0)").fetchall()
                 for bot in bots:
                     bot_id = bot["id"]
-                    if usage.over_budget(db, bot_id, now()):
+                    if not self._may_auto_start(db, bot_id) or usage.over_budget(db, bot_id, now()):
                         continue
                     for row in db.execute("SELECT * FROM assignments WHERE bot_id=? AND status='open' AND next_turn=0 "
                             "AND turns_used < budget_turns AND minutes_used < budget_minutes AND created_at > ? "
@@ -689,6 +691,25 @@ class Assignments:
             except BaseException:
                 db.rollback()
                 raise
+
+    def _may_auto_start(self, db: sqlite3.Connection, bot_id: str) -> bool:
+        """Whether auto-start may start another task for *bot_id* (no job queued or running: the caller)."""
+        busy = db.execute("SELECT id, status FROM assignments WHERE bot_id=? AND status IN ('active','waiting_on_bot')",
+                          (bot_id,)).fetchall()
+        if not busy:
+            return True  # idle (a task waiting on the owner or blocked does not keep it busy)
+        if len(busy) >= self.MAX_AUTO_ACTIVE:
+            return False
+        if db.execute("SELECT 1 FROM assignments WHERE bot_id=? AND status='waiting_on_user' LIMIT 1",
+                      (bot_id,)).fetchone():
+            return False  # the owner has something open with this bot: nothing new starts beside it
+        for task in busy:
+            if task["status"] == "waiting_on_bot":
+                continue
+            if not db.execute("SELECT 1 FROM run_watches WHERE assignment_id=? AND status='pending' LIMIT 1",
+                              (task["id"],)).fetchone():
+                return False  # active and not waiting on a watched job: it is being worked on
+        return True
 
     def _stop_tree(self, db: sqlite3.Connection, row: sqlite3.Row, note: str, *, actor: str) -> list[str]:
         """Pause *row* and its open descendants; cancel their queued turns and pending wake-ups.
@@ -1324,6 +1345,11 @@ class Assignments:
         # the bot's own status line (or report) decides as the bot; a failure, cancel or a missing line as the system
         actor = ("system" if state == "missing" or job["status"] in ("cancelled", "failed", "needs_login")
                  else actor_of(job["bot_id"]))
+        if state == "blocked" and actor != "system" and (waits := autocontinue.external_wait(reason)):
+            # 0.12.74: blocked on an external job or another bot (Railway, CI, a review, a watch) waits on
+            # that, not on the owner: its watch, a wake-up or the bot's reply resumes it
+            state = "waiting_on_bot"
+            self._event(db, row["id"], "guard", f'blocked on an external job or bot, so waiting on it ("{waits}")', job_id)
         if state == "missing":
             if row["missing_status"]:
                 state, reason = "blocked", "no BOT-OFFICE-STATUS line in two turns in a row"
@@ -1417,6 +1443,10 @@ class Assignments:
         if decision.go:
             return decision
         self._event(db, row["id"], "guard", decision.why, job["id"])
+        if decision.code == "external":
+            # 0.12.74: waiting on a job or bot, not paused: its watch, wake-ups and the stall sweep resume it
+            self._set_status(db, row, "waiting_on_bot", decision.why, actor="system", job_id=job["id"])
+            return decision
         if decision.code == "budget":
             self._set_status(db, row, "blocked", decision.why, actor="system", job_id=job["id"])
         else:

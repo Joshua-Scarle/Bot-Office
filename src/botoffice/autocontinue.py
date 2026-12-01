@@ -16,11 +16,15 @@ MAX_CONSECUTIVE_CONTINUES = 10
 # Consecutive "continue" turns that made no progress (see ``made_progress``).
 NO_PROGRESS_LIMIT = 3
 
-_NEEDS_INPUT = [
+# 0.12.74: phrases that only say the bot is stuck (on what, the sentence says) ...
+_BLOCKED = [
     r"\b(?:i am|i'm|is|are|remains?|remained|still|currently) blocked\b",
     r"\bblocked (?:on|by|until|waiting)\b",
     r"\bcan(?:not|'t) (?:verify|confirm|proceed|continue|tell|determine|check)\b",
     r"\b(?:unable|not able) to (?:verify|confirm|proceed|continue|determine)\b",
+]
+# ... and phrases that ask the owner for something (a real owner question)
+_ASKS_OWNER = [
     (r"\bneeds? (?:you|your|a|an|the|some|more|another)?\s*(?:\w+\s){0,3}?"
      r"(?:photos?|pictures?|images?|screenshots?|measurements?|decision|confirmation|approval|input|permission|credentials?)\b"),
     r"\bneed you to\b",
@@ -30,7 +34,20 @@ _NEEDS_INPUT = [
     r"\b(?:would|do|should) you (?:like|prefer|want|rather)\b",
     r"\bwhich (?:one )?(?:do|would|should) you\b",
 ]
-_NEEDS_INPUT_RE = [re.compile(p, re.IGNORECASE) for p in _NEEDS_INPUT]
+_BLOCKED_RE = [re.compile(p, re.IGNORECASE) for p in _BLOCKED]
+_ASKS_OWNER_RE = [re.compile(p, re.IGNORECASE) for p in _ASKS_OWNER]
+_NEEDS_INPUT_RE = _BLOCKED_RE + _ASKS_OWNER_RE
+
+# 0.12.74: a wait on an external job or another bot (Railway, CI, a build/review/deploy, a watch, a bot's
+# reply). A sentence counts when it has a wait word and a job word and does not name the owner.
+_WAIT_WORDS = re.compile(r"\b(?:wait\w*|await\w*|pending|until|in progress|still running|queued|"
+                         r"to (?:finish|complete|land|return|come back)|(?:finishes|completes|lands)|blocked (?:on|by))\b",
+                         re.IGNORECASE)
+_JOB_WORDS = re.compile(r"\b(?:railway|ci|github actions?|workflows?|pipelines?|builds?|deploy\w*|reviews?|reviewer|"
+                        r"watch(?:es|ed|ing)?|jobs?|training|experiments?|another bot|other bot|bot-msg|bots?|"
+                        r"\w+ lead|dpe)\b", re.IGNORECASE)
+OWNER_WORDS = re.compile(r"\?|\b(?:you|your|owner|user|joshua|approv\w*|permission\w*|credential\w*|decid\w*|"
+                         r"decision|confirm\w*|log ?in|sign ?in|password|token)\b", re.IGNORECASE)
 
 # Weak signals that the work is stuck on something unresolved: not a stop on their own, but a turn that
 # carries one and brings nothing new is not progress.
@@ -99,16 +116,40 @@ def interim_reply(db, job_id: str) -> list[int]:
     return ids
 
 
-def needs_user_phrase(reply: str, reason: str = "") -> str | None:
+def needs_user_phrase(reply: str, reason: str = "", *, owner_only: bool = False) -> str | None:
     """The phrase that says the bot is blocked or needs the user, else None (reply body and status reason).
-    Code, quotes and quoted strings in the reply do not count: they are not the bot asking."""
+    Code, quotes and quoted strings in the reply do not count: they are not the bot asking. With
+    *owner_only* (0.12.74) only a phrase that asks the owner for something counts, not "still blocked"."""
     text = _clean(f"{prose(reply)}\n{reason}")
-    for pattern in _NEEDS_INPUT_RE:
+    for pattern in (_ASKS_OWNER_RE if owner_only else _NEEDS_INPUT_RE):
         if match := pattern.search(text):
             return match.group(0).strip()
     last = next((line.strip() for line in reversed(text.splitlines()) if line.strip()), "")
     if last.endswith("?") and re.search(r"\b(?:you|your)\b", last, re.IGNORECASE):
         return last[-80:]  # the reply ends by asking the user something
+    return None
+
+
+def blocked_phrase(reply: str, reason: str = "") -> str | None:
+    """0.12.74: the "blocked / can't proceed" phrase of *reply* or *reason* (it asks the owner nothing)."""
+    text = _clean(f"{prose(reply)}\n{reason}")
+    for pattern in _BLOCKED_RE:
+        if match := pattern.search(text):
+            return match.group(0).strip()
+    return None
+
+
+def external_wait(reason: str, reply: str = "") -> str | None:
+    """0.12.74: the sentence that says the bot waits on an external job or another bot (Railway, CI, a
+    build, review or deploy, a watch, a bot's reply), else None. A *reason* that names the owner (or asks
+    anything) is never one; in the *reply* a sentence that names the owner does not count."""
+    reason = _clean(reason)
+    if OWNER_WORDS.search(reason):
+        return None
+    for text in (reason, prose(reply)):
+        for sentence in re.split(r"(?<=[.!?;])\s+|\n+", _clean(text)):
+            if _WAIT_WORDS.search(sentence) and _JOB_WORDS.search(sentence) and not OWNER_WORDS.search(sentence):
+                return sentence.strip()[:200]
     return None
 
 
