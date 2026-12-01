@@ -28,7 +28,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from . import approval_classes, attachments, auto_merge, avatars, baseline, continuation, duet_bridge, git_guard, github_access, grok_bridge, health
+from . import approval_batch, approval_classes, attachments, auto_merge, avatars, baseline, continuation, duet_bridge, git_guard, github_access, grok_bridge, health
 from . import bot_desktops, email_policy, failures, grouping, isolation, needs_you, notify, recall, safefs, team, vnc, yolo
 from . import policy as policy_mod
 from . import sections as sections_mod
@@ -617,6 +617,18 @@ class ApprovalApprove(BaseModel):
     seen: int | None = Field(default=None, ge=0)
     # 0.12.65 review: a card already decided once is granted again only by an explicit Re-run (rerun + seen)
     rerun: bool = False
+
+
+class AgentApprovalBatch(BaseModel):
+    """0.12.72: POST /v1/agent/approvals/batch: the bot's own cards (ids) and/or shell commands, one batch card."""
+    ids: list[int] = Field(default_factory=list, max_length=12)
+    commands: list[str] = Field(default_factory=list, max_length=12)
+    cwd: str | None = Field(default=None, max_length=1000)
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class AgentReask(BaseModel):
+    note: str | None = Field(default=None, max_length=1000)
 
 
 class RemoteApprove(BaseModel):
@@ -1858,7 +1870,7 @@ def create_app(
         gates = {name: action_rules.gate_state(settings.control_dir, name) for name in action_rules.WIRED}
         auto = baseline.auto_continue(store)
         from . import __version__ as running_version
-        return {"approval_mode": store.get_meta("approval_mode") or "normal",
+        return {"approval_mode": yolo.office_mode(store),  # 0.12.72: YOLO until set
                 "version": running_version,  # 0.12.70: the bottom-right badge (public /healthz has no version)
                 "yolo_audit_count": yolo.count(store),
                 "auto_continue": auto,
@@ -2364,7 +2376,8 @@ def create_app(
                 status = "approved, grant expired"
             if str(item.get("bot_id")) != str(job.bot_id):
                 return {"id": item["id"], "status": status}
-            out = {key: item.get(key) for key in ("id", "created_at", "decided_at", "expires_at")}
+            out = {key: item.get(key) for key in ("id", "created_at", "decided_at", "expires_at", "batch_id",
+                                                  "reasked_at")}
             return {**out, "status": status, "mine": True, "summary": failures.clip(item.get("summary") or "", 200)}
         with closing(store._connect()) as db:
             if ids.strip():
@@ -2389,6 +2402,33 @@ def create_app(
             rows = db.execute("SELECT * FROM approvals WHERE bot_id=? ORDER BY id DESC LIMIT 20",
                               (str(job.bot_id),)).fetchall()
         return [shape(dict(row)) for row in rows]
+
+    def _batch_call(fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except approval_batch.BatchError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (action_rules.RuleError, AssignmentError) as exc:
+            raise HTTPException(status_code=409, detail=getattr(exc, "detail", str(exc))) from exc
+
+    @app.post("/v1/agent/approvals/batch", status_code=201)
+    async def agent_approval_batch(body: AgentApprovalBatch, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        """0.12.72: one batch card for several of the bot's own cards or commands (approval_batch.create)."""
+        scheduler.rules.expire()
+        return await asyncio.to_thread(_batch_call, approval_batch.create, scheduler.rules, job, body.ids,
+                                       body.commands, body.cwd, body.note)
+
+    @app.post("/v1/agent/approvals/{approval_id}/reask")
+    async def agent_approval_reask(approval_id: int, body: AgentReask | None = None,
+                                   job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        """0.12.72: raise the bot's own pending or timed-out card again (denied: 409, final; at most hourly: 429)."""
+        scheduler.rules.expire()
+        item = await asyncio.to_thread(_batch_call, approval_batch.reask, scheduler.rules, job, approval_id,
+                                       body.note if body else None)
+        return {key: item.get(key) for key in ("id", "status", "expires_at", "reasked_at", "reask_note", "reasks",
+                                               "batch_id")}
 
     @app.get("/v1/agent/assignments")
     async def agent_list_assignments(job: Job = Depends(agent_scope)) -> list[Assignment]:  # noqa: B008
@@ -3632,6 +3672,25 @@ def create_app(
         when its task is still open, unless follow_up is false). Recorded in policy_audit."""
         body = body or ApprovalDeny()
         return _approval_call(rules.deny, approval_id, assignments, body.note, body.follow_up, body.seen)
+
+    @app.get("/v1/approval-batches/{batch_id}", dependencies=[Depends(auth)])
+    async def get_approval_batch(batch_id: int) -> dict:
+        item = approval_batch.get(store, batch_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="approval batch not found")
+        return item
+
+    @app.post("/v1/approval-batches/{batch_id}/approve", dependencies=[Depends(auth)])
+    async def approve_batch(batch_id: int, body: ApprovalApprove | None = None) -> dict:
+        """0.12.72: approve each open card of the batch once (one resume turn); a decided batch: already_decided."""
+        rules.expire()
+        body = body or ApprovalApprove()
+        return _batch_call(approval_batch.approve, rules, batch_id, assignments, body.seen)
+
+    @app.post("/v1/approval-batches/{batch_id}/deny", dependencies=[Depends(auth)])
+    async def deny_batch(batch_id: int, body: ApprovalDeny | None = None) -> dict:
+        body = body or ApprovalDeny()
+        return _batch_call(approval_batch.deny, rules, batch_id, assignments, body.note, body.follow_up, body.seen)
 
     @app.post("/v1/gate-alerts/{alert_id}/dismiss", status_code=204, dependencies=[Depends(auth)])
     async def dismiss_alert(alert_id: int) -> None:

@@ -30,6 +30,22 @@ def _done_without_evidence(request, monkeypatch):
 
 
 @pytest.fixture
+def normal_permissions(monkeypatch):
+    """0.12.72: the office Permissions setting is YOLO until the owner sets it. Tests of approval cards set it
+    to "normal" explicitly, as the owner does in Settings: every store they open gets approval_mode=normal
+    when it has none (use with pytestmark = pytest.mark.usefixtures("normal_permissions"))."""
+    from botoffice.store import JobStore
+    original = JobStore._init_db
+
+    def init_db(self):
+        original(self)
+        if self.get_meta("approval_mode") is None:
+            self.set_meta("approval_mode", "normal")
+
+    monkeypatch.setattr(JobStore, "_init_db", init_db)
+
+
+@pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     return Settings(data_dir=tmp_path / "data", token="test-token", job_timeout=2)
 

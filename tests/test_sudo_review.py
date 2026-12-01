@@ -146,6 +146,7 @@ def test_external_actions_stay_blocked_or_carded(tmp_path, command):
     assert log_lines(store)[-1]["command"] == command
 
 
+@pytest.mark.usefixtures("normal_permissions")  # 0.12.72: the old card is Permissions "normal" behaviour
 def test_trigger_runs_and_review_off_keep_the_old_card(tmp_path):
     gate, _store, job, fake = setup(tmp_path, source="trigger")
     assert gate.decide(job, bash("sudo -n true")).effect == "ask" and fake.prompts == []

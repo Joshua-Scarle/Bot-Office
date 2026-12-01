@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("github_private")  # named GitHub merges reach their card
+pytestmark = pytest.mark.usefixtures("github_private", "normal_permissions")  # named GitHub merges reach their card; 0.12.72: Permissions "normal"
 
 from botoffice import slash as slash_mod
 from botoffice.domain import JobStatus

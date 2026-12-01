@@ -143,6 +143,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 0.12.72
+
+**YOLO by default; batch and re-ask approval cards.** The office Permissions setting is YOLO until you set it (this install and new ones); an explicit "Ask me to approve commands" stays as set, and a bot still inherits the office mode unless set. Never-rules, the secrets tripwire, sudo-review stops and repo deletion stay refused. In normal mode a bot can ask once for several carded steps with `bot-task approvals batch N N ... [--command CMD ...] [--note TEXT]`: Needs you shows one item listing each command, and "Approve all once" grants each command once (the same one-time grant and decisions counter as a single card, one resume turn) while "Deny all" denies each. Never-ruled commands can't be batched. `bot-task approvals reask N [--note TEXT]` raises the bot's own pending or timed-out card again at the top of Needs you with the note; a denied card is final (409) and a card can be re-asked once an hour (429).
+
 ## What changed in 0.12.71
 
 **YOLO is a Permissions setting.** Settings > Permissions and each bot's Permissions choose between "Ask me to approve commands" and "YOLO — don't ask me to approve commands". YOLO only removes command approval cards (never-rules still apply); bots in YOLO are told to keep asking the owner for direction, judgement and executive calls, such as whether to pursue a research lead.

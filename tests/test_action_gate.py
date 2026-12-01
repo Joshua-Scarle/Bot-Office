@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("github_private")  # named GitHub merges reach their card
+pytestmark = pytest.mark.usefixtures("github_private", "normal_permissions")  # named GitHub merges reach their card; 0.12.72: Permissions "normal"
 from fastapi.testclient import TestClient
 from guard_repo import clone_workspace
 

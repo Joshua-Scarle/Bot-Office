@@ -15,6 +15,8 @@ from botoffice.domain import JobStatus
 from botoffice.rules import Rules, ask_reason, deny_prompt, resume_prompt
 from botoffice.store import JobStore
 
+pytestmark = pytest.mark.usefixtures("normal_permissions")  # 0.12.72: these tests assume Permissions "normal"
+
 WORK = "/tmp"
 
 

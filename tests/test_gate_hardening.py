@@ -15,6 +15,8 @@ from botoffice.providers.fake import FakeAdapter
 from botoffice.rules import Rules, parse_event, presets_hit, secret_hit
 from botoffice.store import JobStore
 
+pytestmark = pytest.mark.usefixtures("normal_permissions")  # 0.12.72: these tests assume Permissions "normal"
+
 H = {"Authorization": "Bearer test-token"}
 GATE = runpy.run_path(str(Path(__file__).resolve().parents[1] / "bin" / "bot-office-gate"))
 

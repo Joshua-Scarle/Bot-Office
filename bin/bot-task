@@ -36,6 +36,12 @@ HELP = """bot-task: your assignments, wake-ups and routines (works only inside a
 
   bot-task approvals [N ...]                      live status of approval cards: yours (no N), or cards #N
         check this before saying a card is pending, approved or gone; never trust a remembered status
+  bot-task approvals batch [N ...] [--command CMD ...] [--cwd DIR] [--note TEXT]
+        ask once for several carded steps (2-12): your pending or timed-out cards #N and/or shell commands
+        (judged now; never rules refused, allowed ones left out). The owner approves or denies all in one click;
+        approved: one resume turn runs each command once. Run --command from the directory it runs in.
+  bot-task approvals reask N [--note TEXT]        raise your own pending or timed-out card again (once an hour);
+        a denied card is final
 
   bot-task wake <id>|current|- (--at ISO | --in 2h | --on-change <id>) [--note TEXT]
         wake yourself later (5 min .. 30 days ahead; at most 5 pending, 24 a day); "-" = no assignment
@@ -216,6 +222,39 @@ def main(argv):
             print(f"More changes: bot-task changes --since {result['last_event']}")
     elif command == "bot-new":
         return bot_new(parser, rest)
+    elif command == "approvals" and rest[:1] == ["batch"]:
+        parser.prog = "bot-task approvals batch"
+        parser.add_argument("ids", nargs="*")
+        parser.add_argument("--command", dest="commands", action="append", default=[])
+        parser.add_argument("--cwd")
+        parser.add_argument("--note")
+        args = parser.parse_args(rest[1:])
+        ids = []
+        for part in args.ids:
+            number = part.lstrip("#")
+            if not number.isdigit():
+                raise SystemExit(f"bot-task: not an approval number: {part}")
+            ids.append(int(number))
+        body = {"ids": ids, "commands": args.commands, "note": args.note}
+        if args.commands:
+            body["cwd"] = args.cwd or os.getcwd()
+        batch = call("POST", "/v1/agent/approvals/batch", body)
+        print(f"batch #{batch['id']} asked: " + ", ".join(f"#{n}" for n in batch["approvals"])
+              + " (the owner approves or denies them together; end the turn with "
+              f"BOT-OFFICE-STATUS: waiting_on_user — approval batch #{batch['id']})")
+        for allowed in batch.get("allowed") or []:
+            print(f"  allowed now, not carded (run it directly): {allowed}")
+    elif command == "approvals" and rest[:1] == ["reask"]:
+        parser.prog = "bot-task approvals reask"
+        parser.add_argument("id")
+        parser.add_argument("--note")
+        args = parser.parse_args(rest[1:])
+        number = args.id.lstrip("#")
+        if not number.isdigit():
+            raise SystemExit(f"bot-task: not an approval number: {args.id}")
+        item = call("POST", f"/v1/agent/approvals/{number}/reask", {"note": args.note})
+        print(f"#{item['id']} asked again ({item['status']}"
+              + (f", in batch #{item['batch_id']}" if item.get("batch_id") else "") + ")")
     elif command == "approvals":
         parser.add_argument("ids", nargs="*")
         args = parser.parse_args(rest)
@@ -228,6 +267,8 @@ def main(argv):
             line += "  (yours)" if item.get("mine") else "  (another bot's)" if item["status"] != "not_found" else ""
             if item.get("created_at"):
                 line += f"  raised {item['created_at'][:16].replace('T', ' ')} UTC"
+            if item.get("batch_id"):
+                line += f"  batch #{item['batch_id']}"
             if item.get("decided_at"):
                 line += f"  decided {item['decided_at'][:16].replace('T', ' ')} UTC"
             if item.get("summary"):

@@ -15,6 +15,8 @@ from botoffice.providers.cli import REPO_BIN
 from botoffice.rules import Rules, parse_event, presets_hit
 from botoffice.store import JobStore, approval_card, now
 
+pytestmark = pytest.mark.usefixtures("normal_permissions")  # 0.12.72: these tests assume Permissions "normal"
+
 WORK = clone_workspace()
 NESTED = nested_agents.PRESET
 

@@ -43,6 +43,7 @@ def update(ref, old, new, fast_forward=True):
 
 def setup(tmp_path):
     store = JobStore(tmp_path / "db.sqlite3")
+    store.set_meta("approval_mode", "normal")   # 0.12.72: YOLO is the default; these tests turn it on themselves
     bot = store.create_bot("Ada", "", "claude", None)
     return store, bot, Rules(store), running(store, bot)
 

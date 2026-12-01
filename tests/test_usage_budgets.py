@@ -3,6 +3,7 @@ import json
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from fastapi.testclient import TestClient
 
 from botoffice import needs_you
@@ -12,6 +13,8 @@ from botoffice.domain import JobStatus
 from botoffice.providers.fake import FakeAdapter
 from botoffice.scheduler import Scheduler
 from botoffice.store import JobStore, now
+
+pytestmark = pytest.mark.usefixtures("normal_permissions")  # 0.12.72: these tests assume Permissions "normal"
 
 H = {"Authorization": "Bearer test-token"}
 

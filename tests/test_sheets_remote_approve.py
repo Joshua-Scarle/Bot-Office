@@ -14,6 +14,8 @@ from botoffice.providers.fake import FakeAdapter
 from botoffice.rules import RuleError, Rules
 from botoffice.store import JobStore, now
 
+pytestmark = pytest.mark.usefixtures("normal_permissions")  # 0.12.72: these tests assume Permissions "normal"
+
 H = {"Authorization": "Bearer test-token"}
 WORK = "/tmp"
 SAFE = "curl -sS -m 3 -X POST http://192.0.2.1:9/e2e"   # http-write: carded, remote-approvable

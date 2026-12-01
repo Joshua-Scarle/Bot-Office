@@ -270,6 +270,18 @@ def _init_control_tables(db: sqlite3.Connection) -> None:
                 assignment_id=row[2] or root.get("assignment_id"), source=row[3] or root.get("source"),
                 routine_id=root.get("routine_id"), watcher_id=root.get("watcher_id"))), row[0]))
     db.execute("CREATE INDEX IF NOT EXISTS approvals_task ON approvals(bot_id, input_hash, task_key, status)")
+    # 0.12.72: batch approval cards (approval_batch.py) and a bot re-asking its own card
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS approval_batches (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT NOT NULL, job_id TEXT NOT NULL, note TEXT,
+            status TEXT NOT NULL DEFAULT 'pending', decisions INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
+            decided_at TEXT, resume_job_id TEXT, owner_note TEXT, reasked_at TEXT, reask_note TEXT,
+            reasks INTEGER NOT NULL DEFAULT 0
+        )"""
+    )
+    add_columns(db, "approvals", (("batch_id", "INTEGER"), ("reask_note", "TEXT"), ("reasked_at", "TEXT"),
+                                  ("reasks", "INTEGER NOT NULL DEFAULT 0")))
+    db.execute("CREATE INDEX IF NOT EXISTS approvals_batch ON approvals(batch_id)")
     db.execute(
         """CREATE TABLE IF NOT EXISTS gate_log (
             id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT, job_id TEXT, provider TEXT, decision TEXT NOT NULL,
@@ -351,6 +363,11 @@ def _init_notify_triggers(db: sqlite3.Connection) -> None:
     db.execute(
         f"""CREATE TRIGGER IF NOT EXISTS notify_approval_new AFTER INSERT ON approvals WHEN NEW.status='pending'
             BEGIN {insert} VALUES ('p:' || NEW.id || ':pending', 'needs_you', NEW.bot_id, NEW.job_id,
+                                   'approval_pending', {stamp}); END""")
+    db.execute(
+        f"""CREATE TRIGGER IF NOT EXISTS notify_approval_batch_new AFTER INSERT ON approval_batches
+            WHEN NEW.status='pending'
+            BEGIN {insert} VALUES ('pb:' || NEW.id || ':pending', 'needs_you', NEW.bot_id, NEW.job_id,
                                    'approval_pending', {stamp}); END""")
     db.execute(
         f"""CREATE TRIGGER IF NOT EXISTS notify_approval_expired AFTER UPDATE OF status ON approvals

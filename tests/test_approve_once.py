@@ -5,11 +5,14 @@ since the click was shown (seen), is a no-op that says already_decided."""
 import threading
 from contextlib import closing
 
+import pytest
 from teamkit import MASTER, Desk, run_job
 from test_policy_2_0_12_47 import ASKS, audit, bash, running, setup, start
 
 from botoffice import questions
 from botoffice.domain import JobStatus
+
+pytestmark = pytest.mark.usefixtures("normal_permissions")  # 0.12.72: these tests assume Permissions "normal"
 
 
 def resumes(store, approval):

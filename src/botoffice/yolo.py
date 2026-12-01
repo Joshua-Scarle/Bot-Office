@@ -6,12 +6,22 @@ from pathlib import Path
 from . import failures, git_guard
 from .store import now
 
+# 0.12.72 (owner, Nov 30): the office Permissions setting is YOLO until the owner sets it; an explicit
+# "normal" stays normal. Never rules, the secrets tripwire, sudo-review stops and hard stops still apply.
+DEFAULT_MODE = "yolo"
+
+
+def office_mode(store) -> str:
+    """The office-wide Permissions setting (meta approval_mode): "normal" or "yolo" (DEFAULT_MODE if never set)."""
+    value = store.get_meta("approval_mode")
+    return value if value in ("normal", "yolo") else DEFAULT_MODE
+
 
 def enabled(store, bot_id=None):
     """YOLO applies only to a bot's job: a job with no bot cannot be YOLO even when the office-wide mode is on."""
     if not bot_id:
         return False
-    if store.get_meta("approval_mode") == "yolo":
+    if office_mode(store) == "yolo":
         return True
     bot = store.get_bot(bot_id)
     return bool(bot and bot.approval_mode == "yolo")

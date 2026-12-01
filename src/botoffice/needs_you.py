@@ -12,7 +12,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
 
-from . import continuation, git_guard
+from . import approval_batch, continuation, git_guard
 from .assignments import utc_time
 from .catalog import ENGINE_LABELS
 from .cron import to_cron_time
@@ -200,7 +200,7 @@ def needs_you(store: JobStore, *, with_cleared: bool = False) -> list[dict]:
 
 
 def clearable(item: dict) -> bool:
-    return not (item["kind"] == "question" or (item["kind"] == "approval" and item["state"] == "pending"))
+    return not (item["kind"] in ("question", "approval_batch") or (item["kind"] == "approval" and item["state"] == "pending"))
 
 
 def _cleared_table(db: sqlite3.Connection) -> None:
@@ -308,25 +308,40 @@ def _push_update(row) -> str:
 def _approvals(db, bots: dict, items: list[dict], store: JobStore | None = None) -> None:
     """0.11.0: approval cards (Approve once / Deny; Re-run once expired) and tripwire alerts."""
     since = (now() - FAILED_WINDOW).isoformat()
-    for row in db.execute("SELECT * FROM approvals WHERE status='pending' OR (status='expired' AND "
-                          "resume_job_id IS NULL AND created_at>=?) ORDER BY id DESC LIMIT 50", (since,)):
+    first = len(items)
+    # 0.12.72: a batch is one item listing its cards (approval_batch); a card the bot re-asked comes first, with
+    # its note, and its id changes so it notifies again
+    batches = approval_batch.needs_you_items(db, bots, store)
+    for row in db.execute("SELECT a.* FROM approvals a LEFT JOIN approval_batches b ON b.id=a.batch_id WHERE "
+                          "(a.status='pending' OR (a.status='expired' AND a.resume_job_id IS NULL AND "
+                          "COALESCE(a.reasked_at, a.created_at)>=?)) AND (b.id IS NULL OR b.status<>'pending') "
+                          "ORDER BY COALESCE(a.reasked_at, a.created_at) DESC, a.id DESC LIMIT 50", (since,)):
         bot = bots.get(row["bot_id"])
         if bot is None:
             continue
         expired = row["status"] == "expired"
+        reasks = int(row["reasks"] or 0)
         items.append({
-            "id": f"p:{row['id']}:{row['status']}", "kind": "approval", "state": row["status"],
+            "id": f"p:{row['id']}:{row['status']}" + (f":r{reasks}" if reasks else ""), "kind": "approval",
+            "state": row["status"], "reasked": bool(reasks), "note": row["reask_note"],
             "bot_id": row["bot_id"], "bot_name": bot["name"], "notify": bool(bot["notify"]),
             "approval_id": row["id"], "decisions": int(row["decisions"] or 0), "job_id": row["job_id"],
             "title": f"Approval #{row['id']}",
             "class": (approval_card(store, dict(row))["label"] if store is not None else row["preset"]),
-            "ask": (f"{bot['name']} asks to run ({row['source']}, {row['preset'] or 'rule'}): {_preview(row['summary'])} "
+            "ask": (f"{bot['name']} asks{' again' if reasks else ''} to run ({row['source']}, {row['preset'] or 'rule'})"
+                    + (f" — {row['reask_note']}" if reasks and row["reask_note"] else "")
+                    + f": {_preview(row['summary'])} "
                     f"({len(row['summary'])} characters, fingerprint {row['input_hash'][:12]}; the whole command is below)"
                     + _push_update(row) + (" — expired; Re-run approves it now" if expired else "")),
             # the whole action as approved (Sec 5): the grant covers exactly this text
             "command": row["summary"], "fingerprint": row["input_hash"], "length": len(row["summary"]),
-            "at": row["created_at"], "actions": ["rerun", "deny"] if expired else ["approve", "deny"],
+            "at": row["reasked_at"] or row["created_at"], "actions": ["rerun", "deny"] if expired else ["approve", "deny"],
         })
+    cards = items[first:] + batches
+    cards.sort(key=lambda item: item["at"] or "", reverse=True)
+    # re-asked cards and batches lead the whole list (the bot asked again, with a reason)
+    items[first:] = [item for item in cards if not item.get("reasked")]
+    items[0:0] = [item for item in cards if item.get("reasked")]
     _approval_digest(db, bots, items)
     for row in db.execute("SELECT * FROM gate_log WHERE preset='secrets' AND effect='never' AND dismissed_at IS NULL "
                           "AND created_at>=? ORDER BY id DESC LIMIT 20", (since,)):

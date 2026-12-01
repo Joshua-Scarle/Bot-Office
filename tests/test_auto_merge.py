@@ -8,6 +8,8 @@ from botoffice import auto_merge
 from botoffice.rules import Rules
 from botoffice.store import JobStore
 
+pytestmark = pytest.mark.usefixtures("normal_permissions")  # 0.12.72: these tests assume Permissions "normal"
+
 MERGE = " ".join(["gh", "pr", "merge"])
 HEAD = "a" * 40
 PIN = f"--match-head-commit {HEAD}"

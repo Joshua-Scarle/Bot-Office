@@ -120,6 +120,15 @@ def resume_prompt(approval: int, summary: str, workspace: str | None = None) -> 
     *workspace*: the asking turn's job workspace; the card names it, but this turn runs in a new one that
     the grant matches to it, so the bot is told to run the command as written from where it is (live e2e:
     a `cd <old workspace> &&` prefix made it a different command and raised a second card)."""
+    return (f"Approval #{approval} granted by the owner. Bot-Office resumed your task so the approved step runs now: "
+            f"{summary}. First check it is still needed (it may have been done another way since, or the state "
+            "may have changed); if it is, run exactly that command now, once (the grant "
+            f"covers only that command, within 24 hours). {resume_where(workspace, summary)} Then carry the task "
+            "forward to the end.")
+
+
+def resume_where(workspace: str | None, summary: str) -> str:
+    """Where a resume turn runs the approved command(s) (resume_prompt; 0.12.72 batch resume too)."""
     if workspace and workspace in summary:
         where = (f"{workspace} on the card was the asking turn's workspace; this turn runs in a new one (your "
                  "starting directory: `pwd`), which the grant treats as the same. Wherever the card shows the old path "
@@ -129,10 +138,7 @@ def resume_prompt(approval: int, summary: str, workspace: str | None = None) -> 
         where = ("If you are not already in the directory the card names, change to it first as a separate step "
                  "(a `cd` on its own, or the tool's working-directory option), then run the command as written "
                  "(never as `cd ... && command`).")
-    return (f"Approval #{approval} granted by the owner. Bot-Office resumed your task so the approved step runs now: "
-            f"{summary}. First check it is still needed (it may have been done another way since, or the state "
-            "may have changed); if it is, run exactly that command now, once (the grant "
-            f"covers only that command, within 24 hours). {where} Then carry the task forward to the end.")
+    return where
 
 
 def deny_prompt(approval: int, summary: str, note: str | None) -> str:
@@ -1135,9 +1141,15 @@ class Rules:
                 self._sudo_log(job, action, "review-failed", "auto-review", verdict, reason)
                 effect, preset, why = "ask", "system", "sudo (the auto-review could not answer) waits for your approval"
                 reviewed_out = True
+        if effect == "ask" and not reviewed_out and _is_shell(action) and sudo_review.is_sudo(action.command) and \
+                policy.runs_sudo(action.command) and sudo_review.hard_stop(action.command, action.cwd):
+            # 0.12.72 (YOLO is the default): a sudo hard stop (a root shell, cron, systemd units ...) keeps the
+            # owner's card in YOLO, like a stop from the auto-review itself
+            reviewed_out = True
         if effect == "auto-merge":
             effect, why = self._auto_merge(job, provider, action, preset)
-        if yolo.enabled(self.store, job.bot_id):
+        # a never rule keeps its own refusal (and its own words) in YOLO too (0.12.72: YOLO is the default)
+        if effect != "never" and yolo.enabled(self.store, job.bot_id):
             forbidden = yolo.hard_stop(action)
             if forbidden:
                 return Decision("deny", "never", f"Blocked by Bot-Office: {forbidden}", preset)

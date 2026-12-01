@@ -17,6 +17,8 @@ from botoffice import approval_classes, git_guard, needs_you, policy
 from botoffice.rules import Action, Rules
 from botoffice.store import JobStore, now
 
+pytestmark = pytest.mark.usefixtures("normal_permissions")  # 0.12.72: these tests assume Permissions "normal"
+
 HOME = os.path.expanduser("~")
 OWN = "acme"
 

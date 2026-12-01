@@ -5085,7 +5085,7 @@ async function loadSettings() {
   const [rules, system, settings, engines] = await Promise.all([
     api("/v1/rules-for-all-bots"), api("/v1/system-prompt"), api("/v1/settings"),
     api("/v1/providers").catch(() => [])]);
-  $("office-approval-mode").value = settings.approval_mode || "normal";
+  $("office-approval-mode").value = settings.approval_mode || "yolo";  // 0.12.72: YOLO until set
   $("yolo-count").textContent = "YOLO actions audited: " + settings.yolo_audit_count;
   showLayer("rules", rules); showLayer("system", system); showBehavior(settings); showNotify(settings); showApprovals(settings.approvals);
   showEngines(engines);
@@ -5481,6 +5481,11 @@ async function needsAction(item, action) {
       const done = await api("/v1/approvals/" + item.approval_id + "/" + (action === "deny" ? "deny" : "approve"),
         {method: "POST", body: JSON.stringify({seen: item.decisions || 0, rerun: action === "rerun"})});
       if (done && done.already_decided) setStatus("Approval #" + item.approval_id + " was already decided; nothing more was done.");
+    } else if (action === "approve_batch" || action === "deny_batch") {
+      // 0.12.72: one click approves (or denies) every command of the batch, each once
+      const done = await api("/v1/approval-batches/" + item.batch_id + "/" + (action === "deny_batch" ? "deny" : "approve"),
+        {method: "POST", body: JSON.stringify({seen: item.decisions || 0})});
+      if (done && done.already_decided) setStatus("Approval batch #" + item.batch_id + " was already decided; nothing more was done.");
     } else if (action === "settings") {
       $("office-settings").click();
       return;
@@ -5508,7 +5513,7 @@ async function loadNeedsYou() {
   $("needs-yolo").hidden = !yoloActive;
   $("needs-yolo").textContent = "YOLO actions audited: " + settings.yolo_audit_count;
   const labels = {reply: "Reply", start: "Continue", done: "Done", retry: "Retry", dismiss: "Dismiss",
-    approve: "Approve once", deny: "Deny", rerun: "Re-run", resume: "Resume", allow: "Allow +10 today",
+    approve: "Approve once", deny: "Deny", rerun: "Re-run", approve_batch: "Approve all once", deny_batch: "Deny all", resume: "Resume", allow: "Allow +10 today",
     answer: "Answer", skip: "Skip", keep: "Keep waiting", settings: "Open Settings", clear: "Clear"};
   $("needs-list").replaceChildren(...items.map((item) => {
     const row = el("div", "needs-item");
@@ -5527,7 +5532,11 @@ async function loadNeedsYou() {
       button.onclick = () => needsAction(item, action);
       bar.append(button);
     }
-    if (item.command) row.append(ask, el("pre", "needs-command", item.command), bar);  // the whole command (Sec 5)
+    if (item.commands) {  // 0.12.72: a batch lists each whole command (Sec 5)
+      const list = el("ol", "needs-batch");
+      for (const c of item.commands) { const li = el("li", "", "#" + c.approval_id + " (" + (c.class || "rule") + ")"); li.append(el("pre", "needs-command", c.command)); list.append(li); }
+      row.append(ask, list, bar);
+    } else if (item.command) row.append(ask, el("pre", "needs-command", item.command), bar);  // the whole command (Sec 5)
     else row.append(ask, bar);
     return row;
   }));
