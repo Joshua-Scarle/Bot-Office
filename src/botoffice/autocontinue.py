@@ -139,6 +139,23 @@ def blocked_phrase(reply: str, reason: str = "") -> str | None:
     return None
 
 
+def _sentences(text: str) -> list[str]:
+    return [s for s in re.split(r"(?<=[.!?;])\s+|\n+", _clean(text)) if s.strip()]
+
+
+def _is_wait_sentence(sentence: str) -> bool:
+    return bool(_WAIT_WORDS.search(sentence) and _JOB_WORDS.search(sentence) and not OWNER_WORDS.search(sentence))
+
+
+def blocked_only_on_external(reply: str, reason: str = "") -> bool:
+    """0.12.74 review: every sentence (reason and reply prose) that says the bot is blocked or cannot go on
+    itself names the external job or bot it waits on (and not the owner). "I'm blocked until the owner
+    sends the credentials. The build is pending." is not: its blocked sentence is about the owner. True
+    when no sentence says blocked."""
+    blocked = [s for s in _sentences(reason) + _sentences(prose(reply)) if any(p.search(s) for p in _BLOCKED_RE)]
+    return all(_is_wait_sentence(s) for s in blocked)
+
+
 def external_wait(reason: str, reply: str = "") -> str | None:
     """0.12.74: the sentence that says the bot waits on an external job or another bot (Railway, CI, a
     build, review or deploy, a watch, a bot's reply), else None. A *reason* that names the owner (or asks
@@ -147,8 +164,8 @@ def external_wait(reason: str, reply: str = "") -> str | None:
     if OWNER_WORDS.search(reason):
         return None
     for text in (reason, prose(reply)):
-        for sentence in re.split(r"(?<=[.!?;])\s+|\n+", _clean(text)):
-            if _WAIT_WORDS.search(sentence) and _JOB_WORDS.search(sentence) and not OWNER_WORDS.search(sentence):
+        for sentence in _sentences(text):
+            if _is_wait_sentence(sentence):
                 return sentence.strip()[:200]
     return None
 

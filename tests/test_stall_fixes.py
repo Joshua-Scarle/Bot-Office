@@ -49,14 +49,15 @@ def test_owner_or_plain_reasons_are_not_external(reason):
 
 
 def test_decide_external_wait_is_not_needs_user():
-    turn = continuation.Turn(path="task", run=[("Still blocked: the Railway job is still running.",
-                                                "waiting for Railway job abc to finish")])
+    turn = continuation.Turn(path="task", wait_evidence=True,
+                             run=[("Still blocked: the Railway job is still running.",
+                                   "waiting for Railway job abc to finish")])
     decision = continuation.decide(continuation.defaults(), turn)
     assert not decision.go and decision.code == "external"
 
 
 def test_decide_real_owner_question_still_parks_on_owner():
-    turn = continuation.Turn(path="task", run=[("Still blocked on the Railway job. Would you like me to cancel it?",
+    turn = continuation.Turn(path="task", wait_evidence=True, run=[("Still blocked on the Railway job. Would you like me to cancel it?",
                                                 "waiting for Railway job abc")])
     decision = continuation.decide(continuation.defaults(), turn)
     assert decision.code == "needs_user"
@@ -70,11 +71,24 @@ def test_decide_chat_path_unchanged():
 
 # --- (c) end to end through the task loop ---
 
+def _pending_wakeup(store, bot, item):
+    """Evidence that something resumes the task without the owner (0.12.74 review P2)."""
+    with closing(store._connect()) as db:
+        db.execute("INSERT INTO wakeups (id,bot_id,assignment_id,due_at,note,status,created_at) "
+                   "VALUES (?,?,?,?,?,'pending',?)", (str(uuid4()), str(bot.id), str(item.id),
+                   "2099-01-01T00:00:00+00:00", "check the job", now().isoformat()))
+
+
+def _queued_job(store, item):
+    with closing(store._connect()) as db:
+        return db.execute("SELECT id FROM jobs WHERE assignment_id=? AND status='queued'", (str(item.id),)).fetchone()[0]
+
 def test_continue_still_blocked_on_railway_job_waits_on_the_job(settings):
     """The a2c9b40d case: a continue turn whose reply says "still blocked" while a Railway job runs."""
     store, scheduler, _, _bot, item = task_setup(
         settings, "Submitted the sweep. Still blocked: Railway job r-17 is still running.\n"
                   "BOT-OFFICE-STATUS: continue — waiting for Railway job r-17 to finish")
+    _pending_wakeup(store, _bot, item)
     assert len(run_all(store, scheduler)) == 1
     after = scheduler.assignments.get(item.id)
     assert after.status == "waiting_on_bot" and "external job" in after.status_note
@@ -83,6 +97,7 @@ def test_continue_still_blocked_on_railway_job_waits_on_the_job(settings):
 def test_blocked_status_with_external_reason_waits_on_the_job(settings):
     store, scheduler, _, _bot, item = task_setup(
         settings, "Kicked off the build.\nBOT-OFFICE-STATUS: blocked — waiting on the CI build to finish")
+    _pending_wakeup(store, _bot, item)
     run_all(store, scheduler)
     after = scheduler.assignments.get(item.id)
     assert after.status == "waiting_on_bot"
@@ -115,6 +130,7 @@ def test_external_wait_keeps_its_wakeups_and_a_watch_resumes_it(settings):
         settings, "Still blocked: Railway job r-17 is still running.\n"
                   "BOT-OFFICE-STATUS: continue — waiting for Railway job r-17 to finish",
         "Railway job r-17 finished; results saved.\nBOT-OFFICE-STATUS: continue — next")
+    _pending_wakeup(store, bot, item)
     run_all(store, scheduler, limit=1)
     tasks = scheduler.assignments
     assert tasks.get(item.id).status == "waiting_on_bot"
@@ -126,6 +142,84 @@ def test_external_wait_keeps_its_wakeups_and_a_watch_resumes_it(settings):
         assert tasks._fire(db, row) == 1  # a waiting_on_user task would be skipped here
         db.commit()
     assert tasks.get(item.id).status == "active"
+
+
+# --- review fixes (0.12.74 review) ---
+
+def test_decide_blocked_on_the_owner_beside_a_pending_build_is_needs_user():
+    """P1: the wait came from another sentence than the blocked one, which is about the owner."""
+    turn = continuation.Turn(path="task", wait_evidence=True, run=[(
+        "I'm blocked until the owner gives me the credentials. The build is pending.", "")])
+    assert continuation.decide(continuation.defaults(), turn).code == "needs_user"
+
+
+def test_decide_external_wait_without_evidence_pauses_on_the_owner():
+    """P2: a claimed wait that nothing (watch, wake-up, bot reply) will resume stays the owner's."""
+    run = [("Still blocked: the Railway job is still running.", "waiting for Railway job abc to finish")]
+    decision = continuation.decide(continuation.defaults(), continuation.Turn(path="task", run=run))
+    assert decision.code == "needs_user" and "no watch" in decision.why
+
+
+def test_decide_no_progress_wait_needs_evidence():
+    """P2: "still waiting on CI" turns with no progress only wait on the job when something resumes them."""
+    run = [("Still waiting on the CI build.", "waiting on the CI build")] * 4
+    plain = continuation.decide(continuation.defaults(), continuation.Turn(path="task", run=run))
+    assert plain.code == "no_progress"
+    backed = continuation.decide(continuation.defaults(), continuation.Turn(path="task", run=run, wait_evidence=True))
+    assert backed.code == "external"
+
+
+def test_blocked_status_with_a_pending_approval_stays_blocked(settings):
+    """P1: a gated step awaits the owner's approval: "blocked — waiting for the deploy" stays with the owner."""
+    store, scheduler, _, bot, item = task_setup(
+        settings, "Deploy step is gated.\nBOT-OFFICE-STATUS: blocked — waiting for the deploy to finish")
+    _pending_wakeup(store, bot, item)
+    job_id = _queued_job(store, item)
+    with closing(store._connect()) as db:
+        db.execute("INSERT INTO approvals (bot_id,job_id,assignment_id,tool,summary,input_hash,scope,source,created_at) "
+                   "VALUES (?,?,?,'Bash','deploy','h','once','cli',?)",
+                   (str(bot.id), job_id, str(item.id), now().isoformat()))
+    run_all(store, scheduler)
+    assert scheduler.assignments.get(item.id).status == "blocked"
+
+
+def test_blocked_status_with_an_open_question_stays_blocked(settings):
+    """P1: an open question card to the owner keeps a "blocked — waiting on the build" task theirs."""
+    store, scheduler, _, bot, item = task_setup(
+        settings, "Asked which config to use.\nBOT-OFFICE-STATUS: blocked — waiting on the CI build to finish")
+    _pending_wakeup(store, bot, item)
+    with closing(store._connect()) as db:
+        db.execute("INSERT INTO questions (id,bot_id,job_id,assignment_id,message_id,payload,status,blocking,created_at) "
+                   "VALUES (?,?,?,?,0,'{}','open',1,?)",
+                   (str(uuid4()), str(bot.id), _queued_job(store, item), str(item.id), now().isoformat()))
+    run_all(store, scheduler)
+    assert scheduler.assignments.get(item.id).status == "blocked"
+
+
+def test_blocked_status_with_an_ask_block_stays_blocked(settings):
+    store, scheduler, _, bot, item = task_setup(
+        settings, "```ask\n{\"prompt\": \"Which config?\"}\n```\n"
+                  "BOT-OFFICE-STATUS: blocked — waiting on the CI build to finish")
+    _pending_wakeup(store, bot, item)
+    run_all(store, scheduler)
+    assert scheduler.assignments.get(item.id).status == "blocked"
+
+
+def test_blocked_status_with_an_owner_blocked_sentence_stays_blocked(settings):
+    store, scheduler, _, bot, item = task_setup(
+        settings, "I'm blocked until the owner gives me the credentials.\n"
+                  "BOT-OFFICE-STATUS: blocked — waiting on the CI build to finish")
+    _pending_wakeup(store, bot, item)
+    run_all(store, scheduler)
+    assert scheduler.assignments.get(item.id).status == "blocked"
+
+
+def test_blocked_status_with_nothing_to_resume_it_stays_blocked(settings):
+    """P2: no watch, wake-up or bot message: waiting_on_bot would sit until the stall sweep."""
+    store, scheduler, _, _bot, item = task_setup(
+        settings, "Kicked off the build.\nBOT-OFFICE-STATUS: blocked — waiting on the CI build to finish")
+    run_all(store, scheduler)
+    assert scheduler.assignments.get(item.id).status == "blocked"
 
 
 # --- (d) auto-start beside a task that waits on a bot or job ---

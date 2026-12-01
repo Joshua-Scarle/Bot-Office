@@ -693,7 +693,10 @@ class Assignments:
                 raise
 
     def _may_auto_start(self, db: sqlite3.Connection, bot_id: str) -> bool:
-        """Whether auto-start may start another task for *bot_id* (no job queued or running: the caller)."""
+        """Whether auto-start may start another task for *bot_id* (no job queued or running: the caller).
+        A task waiting on the owner blocks only a start *beside* a task in progress; a bot with nothing in
+        progress still takes its next task (as before 0.12.74, review 1130c), so one open owner question
+        never parks the bot's whole queue."""
         busy = db.execute("SELECT id, status FROM assignments WHERE bot_id=? AND status IN ('active','waiting_on_bot')",
                           (bot_id,)).fetchall()
         if not busy:
@@ -1345,7 +1348,8 @@ class Assignments:
         # the bot's own status line (or report) decides as the bot; a failure, cancel or a missing line as the system
         actor = ("system" if state == "missing" or job["status"] in ("cancelled", "failed", "needs_login")
                  else actor_of(job["bot_id"]))
-        if state == "blocked" and actor != "system" and (waits := autocontinue.external_wait(reason)):
+        if state == "blocked" and actor != "system" and (waits := autocontinue.external_wait(reason)) \
+                and not self._owner_has_something(db, row, job, reason) and self._wait_evidence(db, row, job):
             # 0.12.74: blocked on an external job or another bot (Railway, CI, a review, a watch) waits on
             # that, not on the owner: its watch, a wake-up or the bot's reply resumes it
             state = "waiting_on_bot"
@@ -1458,6 +1462,30 @@ class Assignments:
                               "Reply to resume.", job["id"])
         return decision
 
+    @staticmethod
+    def _owner_has_something(db: sqlite3.Connection, row: sqlite3.Row, job: sqlite3.Row, reason: str) -> bool:
+        """0.12.74 review: the turn left the owner something to act on (a pending approval, an open
+        question card or ```ask block, or a phrase asking them), so a "blocked" status stays theirs."""
+        reply = job["reply_text"] or ""
+        return bool(
+            db.execute("SELECT 1 FROM approvals WHERE job_id=? AND status='pending' LIMIT 1", (job["id"],)).fetchone()
+            or db.execute("SELECT 1 FROM questions WHERE (job_id=? OR bot_id=?) AND status='open' AND blocking=1 "
+                          "LIMIT 1", (job["id"], row["bot_id"])).fetchone()
+            or "```ask" in reply
+            or autocontinue.needs_user_phrase(reply, reason, owner_only=True)
+            or not autocontinue.blocked_only_on_external(reply, reason))
+
+    def _wait_evidence(self, db: sqlite3.Connection, row: sqlite3.Row, job: sqlite3.Row) -> bool:
+        """0.12.74 review: something will resume *row* without the owner: a pending run watch or wake-up of
+        the task (or the watch of this turn), or another bot's reply to a message *job* sent."""
+        if db.execute("SELECT 1 FROM run_watches WHERE (assignment_id=? OR job_id=?) AND status='pending' LIMIT 1",
+                      (row["id"], job["id"])).fetchone():
+            return True
+        if db.execute("SELECT 1 FROM wakeups WHERE assignment_id=? AND status='pending' LIMIT 1",
+                      (row["id"],)).fetchone():
+            return True
+        return bool(self.store.outstanding_bot_replies(job["id"]))
+
     def _turn(self, db: sqlite3.Connection, row: sqlite3.Row, job: sqlite3.Row, kind: str,
               settled: tuple[str, str] | None = None) -> continuation.Turn:
         """The finished turn *job* of *row* for ``continuation.decide``; for *job* itself the reason is the
@@ -1500,6 +1528,7 @@ class Assignments:
                                           "LIMIT 1", (row["bot_id"],)).fetchone()),
             approval_pending=bool(db.execute("SELECT 1 FROM approvals WHERE job_id=? AND status='pending' LIMIT 1",
                                              (job["id"],)).fetchone()),
+            wait_evidence=self._wait_evidence(db, row, job),
             owner_waiting=bool(db.execute("SELECT 1 FROM jobs WHERE bot_id=? AND status='queued' AND source IN "
                                           "('chat','api') AND auto_kind IS NULL LIMIT 1", (row["bot_id"],)).fetchone()),
             budget_used=None if self._budget_left(row) else

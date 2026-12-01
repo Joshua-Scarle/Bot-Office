@@ -159,6 +159,9 @@ class Turn:
     approval_pending: bool = False
     owner_waiting: bool = False
     budget_used: str | None = None  # task: why its own turn/minute budget is used up
+    # 0.12.74 review: something will resume the task without the owner (a pending run watch or wake-up of
+    # the task, or another bot's reply to a message this turn sent); a claimed external wait needs it
+    wait_evidence: bool = False
 
 
 @dataclass(frozen=True)
@@ -199,16 +202,21 @@ def decide(settings: dict[str, object], turn: Turn) -> Decision:
         waits = autocontinue.external_wait(reason, reply) if task else None
         if phrase := autocontinue.needs_user_phrase(reply, reason, owner_only=task):
             return stop("needs_user", f'the reply says it is blocked or needs you ("{phrase}")')
+        # 0.12.74 review: only a wait something will resume (a watch, a wake-up, a bot's reply) leaves the
+        # owner out; a claimed wait with nothing behind it still pauses on the owner, saying so
+        unbacked = (f'; it says it waits on an external job or another bot ("{waits}") but set no watch, '
+                    "wake-up or bot message that would resume it") if waits and not turn.wait_evidence else ""
         if phrase := autocontinue.blocked_phrase(reply, reason):
-            if waits:  # blocked on a job or bot: its watch, a wake-up or the reply resumes it
+            if waits and turn.wait_evidence and autocontinue.blocked_only_on_external(reply, reason):
+                # blocked on a job or bot: its watch, a wake-up or the reply resumes it
                 return stop("external", f'it waits on an external job or another bot ("{waits}")')
-            return stop("needs_user", f'the reply says it is blocked or needs you ("{phrase}")')
+            return stop("needs_user", f'the reply says it is blocked or needs you ("{phrase}"){unbacked}')
         stalled = autocontinue.no_progress_run(turn.run)
         if stalled >= int(settings["no_progress"]):
-            if waits:
+            if waits and turn.wait_evidence:
                 return stop("external", f'{stalled} turns in a row with no progress while it waits on an external '
                                         f'job or another bot ("{waits}")')
-            return stop("no_progress", f"{stalled} turns in a row with no progress")
+            return stop("no_progress", f"{stalled} turns in a row with no progress{unbacked}")
     number = turn.automatic + 1
     if turn.path == "chat" and number > int(settings["max"]):
         return stop("chain_max", f"{settings['max']} continuations in a row (the chat limit)")
