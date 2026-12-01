@@ -139,7 +139,7 @@ def _steer_prompt(message, workspace: Path) -> str:
             "continue in this same task and reply as usual when finished.")
 
 
-def _restart_suffix(history: list[str], messages: list, workspace: Path, base: str) -> str:
+def _restart_suffix(history: list[str], messages: list, workspace: Path, base: str, posted: bool = False) -> str:
     """What a restarted invocation (a new CLI process of the same job, no session resume) is told after
     the job's own prompt: what the interrupted one had done so far, then the steering messages. Kept so
     that *base* + this stays under RESTART_PROMPT_LIMIT bytes (the oldest progress lines go first)."""
@@ -148,6 +148,8 @@ def _restart_suffix(history: list[str], messages: list, workspace: Path, base: s
             "you, and it is running again in the same workspace. Files and anything else already done are "
             "kept, but you do not remember the earlier run beyond this list of its steps (the last one may "
             "have been cut off: re-check it before relying on it):\n")
+    if posted and messages:  # 0.12.76: the run had finished and its reply was posted (_settle_reply)
+        steer = STEER_AFTER_REPLY_PROMPT + "\n" + steer
     room = RESTART_PROMPT_LIMIT - len(base.encode()) - len(head.encode()) - len(steer.encode()) - 64
     lines, used = [], 0
     for line in reversed(history[-RESTART_PROGRESS_LINES:]):
@@ -183,10 +185,12 @@ def _agy_tool_done(obj: dict) -> bool:
 def _settle_reply(sink, parser: StreamParser) -> bool:
     """0.12.76: before a steering resume or restart: an invocation that had finished its turn (its
     result came before the interrupt) gave a reply the user has not seen yet; it is posted now. A cut-off
-    step's text is narration and is dropped as before. Returns True if a reply was posted."""
-    posted = bool(parser.completed and sink.final_text is not None and sink.commit_reply())
-    sink.final_text = None
-    return posted
+    step's text is narration and is dropped as before. A finished reply that could not be posted stays
+    the turn's final text (the turn's end posts it). Returns True if a reply was shown."""
+    if not parser.completed:
+        sink.final_text = None
+        return False
+    return sink.final_text is not None and sink.commit_reply()
 
 
 def _delivered(message_id: int) -> None:
@@ -988,7 +992,8 @@ class CliAdapter:
                     # interrupted invocation had done and what the user wrote (the same access flags)
                     parser.flush_said()
                     state.history.extend(parser.progress)
-                    restart_suffix = _restart_suffix(state.history, messages, workspace, job.prompt)
+                    posted = _settle_reply(sink, parser) if sink else False
+                    restart_suffix = _restart_suffix(state.history, messages, workspace, job.prompt, posted)
                     steer_turn = job.model_copy(update={"prompt": job.prompt + restart_suffix, "resume_prompt": None})
                     state.history.extend((f"the bot {_bot_sender(m)} sent (bot-written, not the user's): "
                                           if _bot_sender(m) is not None
@@ -996,7 +1001,6 @@ class CliAdapter:
                     state.resume_messages = messages
                     logs.append(b"\n--- Bot-Office: restarting after steering ---\n")
                     if sink:
-                        _settle_reply(sink, parser)
                         sink.emit("text", text="", replace=True)
                     continue
                 if not self._valid_session(session):

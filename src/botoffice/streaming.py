@@ -54,9 +54,12 @@ class EventSink:
         # 0.12.76: a finished reply that a steer then superseded inside the same turn (Claude keeps its
         # stdin open and runs a steer that lands after its result as a further turn of the same process;
         # other engines resume or restart after one). The scheduler installs *on_reply* to post such a
-        # reply to the chat at once, so the next reply never silently replaces it.
-        self.on_reply: Callable[[str], None] | None = None
+        # reply to the chat at once, so the next reply never silently replaces it. It returns whether
+        # anything was shown (a status line alone is not); it raises if the reply could not be posted.
+        self.on_reply: Callable[[str], bool] | None = None
         self.replies_posted = 0
+        self.posted_texts: list[str] = []  # the final texts shown that way: never posted again
+        self._steered = False  # a steer reached this job (delivered): a further final is a further turn
         self._pending: tuple[str, str] | None = None
         self._timer: asyncio.TimerHandle | None = None
         self._fd: int | None = None
@@ -79,31 +82,49 @@ class EventSink:
 
     def commit_reply(self) -> bool:
         """0.12.76: post the finished reply now (a steer is about to start more work in this turn), and
-        start the next reply afresh. Returns True if a reply was handed to :attr:`on_reply`."""
+        start the next reply afresh. Returns True if a reply was shown. A reply that could not be posted
+        (on_reply raised, or no on_reply) stays the turn's final text; one with nothing to show (a status
+        line alone) is settled without being shown."""
         text = (self.final_text or "").strip()
         if not text or self.on_reply is None:
             return False
         self.flush()
         try:
-            self.on_reply(text)
+            shown = bool(self.on_reply(text))
         except Exception:
             # the reply stays as the turn's final text: the turn's end posts it then
             log.exception("could not post the reply of job %s that a steer superseded", self.job_id)
             return False
-        self.replies_posted += 1
+        if shown:
+            self.replies_posted += 1
+            self.posted_texts.append(text)
         self.final_text = None
         self.draft = self.segment = ""
         self._boundary = self._tool_last = False
         with contextlib.suppress(Exception):
             self.store.set_draft(self.job_id, "")
-        return True
+        return shown
+
+    def was_posted(self, text: str | None) -> bool:
+        """The reply *text* was already shown mid-turn (commit_reply): it is not the turn's final reply."""
+        return bool(text and text.strip() and text.strip() in self.posted_texts)
 
     # --- emitting ---
     def emit(self, kind: str, **data: Any) -> None:
-        if kind == "steer" and data.get("status") == "delivered" and self.final_text is not None:
-            # the turn had already given its reply when this steer reached it: that reply is complete
-            # and must reach the chat before the work the steer starts replaces it
+        if kind == "steer" and data.get("status") == "delivered":
+            self._steered = True
+            if self.final_text is not None:
+                # the turn had already given its reply when this steer reached it: that reply is complete
+                # and must reach the chat before the work the steer starts replaces it
+                self.commit_reply()
+        if (kind == "final" and self._steered and self.on_reply is not None and self.final_text
+                and self.final_text.strip() and self.final_text.strip() != str(data.get("text") or "").strip()):
+            # a second reply in a steered turn: the earlier one is complete whatever order the steer's
+            # echo came in (before the first result, or consumed unmatched); it is posted, never replaced
+            earlier = self.final_text
             self.commit_reply()
+            if self.final_text is not None:  # could not be posted: kept ahead of the new reply
+                data = {**data, "text": earlier.rstrip() + "\n\n" + str(data.get("text") or "")}
         if kind in ("text", "thinking", "tool"):
             self.streamed = True
         if kind in DELTA_KINDS and not data.get("replace"):

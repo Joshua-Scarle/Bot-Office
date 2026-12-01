@@ -122,6 +122,7 @@ class Scheduler:
         self._snapshots: dict[str, tuple[str, str]] = {}
         self._prepared: dict[str, list[tuple[Path, str, str, tuple[str, Merge] | None]]] = {}
         self._reply_marks: dict[str, tuple[int, int]] = {}  # 0.12.76: reply.txt as last posted mid-turn
+        self._early_replies: dict[str, list[str]] = {}  # 0.12.76: replies posted mid-turn, by job id
         self._sinks: dict[str, EventSink] = {}
         self._steer_deferrals: dict[str, int] = {}
         self._compact_lines: dict[str, str] = {}  # 0.12.54: a compaction turn's chat line, by job id
@@ -784,7 +785,8 @@ class Scheduler:
                 if line and status == JobStatus.SUCCEEDED:
                     self._compact_lines[str(job.id)] = line
                     result.final_text = sink.final_text = line
-            if result.final_text and sink.final_text is None:
+            if result.final_text and sink.final_text is None and not sink.was_posted(result.final_text):
+                # 0.12.76: a reply already posted mid-turn (a steer superseded it) is never posted again
                 sink.final_text = result.final_text
             if bot and status == JobStatus.SUCCEEDED:
                 # A failed snapshot write must leave the handoff pending for the next turn.
@@ -863,6 +865,7 @@ class Scheduler:
             self._snapshots.pop(str(job.id), None)
             self._prepared.pop(str(job.id), None)
             self._reply_marks.pop(str(job.id), None)
+            self._early_replies.pop(str(job.id), None)
             sink.close()
             self._sinks.pop(str(job.id), None)
             sink.uninstall(token)
@@ -1071,12 +1074,16 @@ class Scheduler:
             if state in failures.NOT_DONE_LABELS:
                 status, kind = JobStatus.INCOMPLETE, failures.INCOMPLETE
                 error = f"{failures.NOT_DONE_LABELS[state]}: {reason or 'no reason given'}"
+        # 0.12.76: the audit copy and another bot's inbox copy hold every reply of the turn, also those
+        # posted mid-turn (a steer superseded them); the turn's status is the last reply's own
+        early = self._early_replies.get(str(job.id), [])
+        full = "\n\n".join([*early, audit] if audit else early)
         next_try = failures.retry_at(kind, job.attempts, reset, now()) if status == JobStatus.FAILED and kind and retryable else None
         if sink is not None:
             self._queue_pending_steers(job.id, sink)  # before the terminal state a client may poll
         if next_try is not None:
             # the re-queue and its retry event commit together (store.requeue)
-            if self.store.requeue(job.id, next_try, kind, error=error, reply_text=audit or None,
+            if self.store.requeue(job.id, next_try, kind, error=error, reply_text=full or None,
                                   max_per_hour=self.settings.max_retries_per_hour,
                                   event_error=failures.clip(error), usage=result.usage if result else None):
                 if sink is not None:
@@ -1096,7 +1103,7 @@ class Scheduler:
             log_path=str(log_path),
             error=error,
             reply_path=str(reply) if job.bot_id and reply.is_file() else None,
-            reply_text=audit or None,
+            reply_text=full or None,
             failure_kind=kind,
             usage=result.usage if result else None,
             outcome=outcome, verified=verified, evidence=evidence,
@@ -1119,9 +1126,9 @@ class Scheduler:
             target = self.store.get_bot(agent_message["to_bot"])
             if sender and target:
                 if status == JobStatus.SUCCEEDED:
-                    text = audit
+                    text = full
                 elif status == JobStatus.INCOMPLETE:
-                    text = f"Message {error[0].lower()}{error[1:]}" + (f"\n\n{audit}" if audit else "")
+                    text = f"Message {error[0].lower()}{error[1:]}" + (f"\n\n{full}" if full else "")
                 else:
                     # only the kind: the target's error text stays out of another bot's context
                     text = f"Message failed ({failures.KIND_LABELS.get(kind or '', kind or status.value)})."
@@ -1131,7 +1138,7 @@ class Scheduler:
                     # (same limits and validation as a normal reply); attached markup is removed
                     try:
                         text, ids = attachments.collect_outgoing(
-                            self.settings.data_dir, sender.id, workspace, audit, text,
+                            self.settings.data_dir, sender.id, workspace, full, text,
                             self.store.attachment_references(), source_bot_id=target.id,
                             private_dir=self.settings.private_dir)
                     except Exception:
@@ -1169,6 +1176,7 @@ class Scheduler:
             except Exception:
                 log.exception("could not decide an early compaction after job %s", job.id)
         if sink is not None:
+            sink.on_reply = None  # the turn is over: its closing final is a record, never a reply to post
             with contextlib.suppress(Exception):
                 sink.emit("final", text=audit)
                 sink.emit("done", status=status.value, exit_code=exit_code, error=error)
@@ -1289,13 +1297,13 @@ class Scheduler:
         self.memory.append_worklog(job.bot_id, f"{moment} · {status.value} · {job.source} · {asked} → {answered}"
                                    + (f" · tasks: {summary}" if summary else ""))
 
-    def _post_steered_reply(self, job: Job, workspace: Path, text: str) -> None:
+    def _post_steered_reply(self, job: Job, workspace: Path, text: str) -> bool:
         """0.12.76: post a reply the turn had finished when a steer reached it. Claude runs a steer that
         lands after its result as a further turn of the same process, and other engines resume or restart
         after one; either way only the turn's last reply used to be posted, so the earlier one (which the
         bot then refers to) never reached the chat. Posted as an ordinary reply of this job: in the chat,
         in history.md, never hidden as an interim step. Raises if it could not be posted (the reply then
-        stays the turn's final text)."""
+        stays the turn's final text). Returns whether anything was shown (a status line alone is not)."""
         assert job.bot_id
         key = str(job.id)
         reply = workspace / "reply.txt"
@@ -1308,7 +1316,7 @@ class Scheduler:
             self._reply_marks[key] = mark
         audit = failures.split_status(text)[0].strip()
         if not audit:
-            return  # only a status line: nothing for the owner to read
+            return False  # only a status line: nothing for the owner to read
         cut = max(0, len(audit) - REPLY_LIMIT)
         shown = audit[:REPLY_LIMIT].strip()
         ids: list[str] = []
@@ -1325,7 +1333,7 @@ class Scheduler:
         with self.store.chat_lock:
             if self.store.publish_outcome(job.bot_id, job.id, "assistant", shown, source=job.source,
                                           attachments=ids, cut_chars=cut) is None:
-                return  # the turn was archived by an edit
+                return False  # the turn was archived by an edit
             for card in cards[-1:]:
                 questions.create(self.store, job.bot_id, job.id, card)
         if ids:
@@ -1333,7 +1341,9 @@ class Scheduler:
                 bot = self.store.get_bot(job.bot_id)
                 if bot:
                     _image_index(self.store, bot)
+        self._early_replies.setdefault(key, []).append(audit)
         log.info("posted the reply of job %s that a steer superseded", job.id)
+        return True
 
     @staticmethod
     def _read_text(path: Path, limit: int) -> str:
