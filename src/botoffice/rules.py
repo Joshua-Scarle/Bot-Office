@@ -115,6 +115,10 @@ def ask_reason(approval: int, summary: str) -> str:
             + WAIT_LINE.format(n=approval))
 
 
+# 0.12.73: a resume turn in one of these job states ran and answered (it saw its grant); unused, its card closes
+ANSWERED = ("succeeded", "incomplete")
+
+
 def resume_prompt(approval: int, summary: str, workspace: str | None = None) -> str:
     """The (hidden) prompt of the turn an approval wakes: re-run the approved step, idempotently, then go on.
     *workspace*: the asking turn's job workspace; the card names it, but this turn runs in a new one that
@@ -123,7 +127,9 @@ def resume_prompt(approval: int, summary: str, workspace: str | None = None) -> 
     return (f"Approval #{approval} granted by the owner. Bot-Office resumed your task so the approved step runs now: "
             f"{summary}. First check it is still needed (it may have been done another way since, or the state "
             "may have changed); if it is, run exactly that command now, once (the grant "
-            f"covers only that command, within 24 hours). {resume_where(workspace, summary)} Then carry the task "
+            f"covers only that command, within 24 hours). If it is no longer needed, skip it and say why: the card "
+            "then closes (one grant, one resume turn; it is not offered to the owner again), and if the step is "
+            f"needed later you ask again with a new card. {resume_where(workspace, summary)} Then carry the task "
             "forward to the end.")
 
 
@@ -1688,16 +1694,23 @@ class Rules:
     def _reconcile_ended(self) -> int:
         """0.12.47 backstop: a resume turn that ended without using its grant by any route (cancelled before it
         started, e.g. an assignment out of budget; failed; or finished without resume_ended) leaves the card
-        approvable again with a chat line, and a deny follow-up turn that was cancelled is reported once."""
+        approvable again with a chat line (0.12.73: one that finished and answered closes it, as resume_ended
+        does), and a deny follow-up turn that was cancelled is reported once."""
         stranded: list[sqlite3.Row] = []
+        closed: list[sqlite3.Row] = []
         lost: list[sqlite3.Row] = []
         with closing(self.store._connect()) as db:
             for row in db.execute("SELECT a.id, a.bot_id, a.summary, a.resume_job_id, j.status js FROM approvals a "
                                   "JOIN jobs j ON j.id=a.resume_job_id WHERE a.status='approved' AND j.status IN "
                                   "('cancelled','failed','succeeded','incomplete')").fetchall():
-                if db.execute("UPDATE approvals SET status='expired', decided_at=?, grant_expires_at=NULL, "
-                              "resume_job_id=NULL WHERE id=? AND status='approved' AND resume_job_id=?",
-                              (now().isoformat(), row["id"], row["resume_job_id"])).rowcount:
+                if row["js"] in ANSWERED:
+                    # 0.12.73: the resume turn ran and answered without using the grant (resume_ended missed it):
+                    # closed for good, like resume_ended, never re-offered to the owner
+                    if self._close_unused(db, row["id"], row["resume_job_id"]):
+                        closed.append(row)
+                elif db.execute("UPDATE approvals SET status='expired', decided_at=?, grant_expires_at=NULL, "
+                                "resume_job_id=NULL WHERE id=? AND status='approved' AND resume_job_id=?",
+                                (now().isoformat(), row["id"], row["resume_job_id"])).rowcount:
                     stranded.append(row)
             for row in db.execute("SELECT a.id, a.bot_id, a.summary, a.followup_job_id FROM approvals a JOIN jobs j "
                                   "ON j.id=a.followup_job_id WHERE a.status='denied' AND j.status='cancelled'").fetchall():
@@ -1711,11 +1724,13 @@ class Rules:
             self.store.policy_audit_event(bot_id=row["bot_id"], job_id=row["resume_job_id"], source="resume",
                                           tool="approval unused", summary=f"#{row['id']} {row['summary']}",
                                           policy=f"approved, but the resume turn was {row['js']}")
+        for row in closed:
+            self._report_unused(row, row["resume_job_id"])
         for row in lost:
             self.store.add_message(row["bot_id"], "system", (
                 f"Approval #{row['id']} was denied, but the turn that would carry the task on without it was "
                 "cancelled. Reply in the chat (or give the task more budget) to continue."), source="chat")
-        return len(stranded)
+        return len(stranded) + len(closed)
 
     def get(self, approval_id: int) -> dict | None:
         with closing(self.store._connect()) as db:
@@ -1848,21 +1863,37 @@ class Rules:
     def resume_ended(self, job: Job) -> list[int]:
         """0.12.47: the resume turn of an approval ended without running the approved step (its grant is
         bound to that turn, so it can no longer be used): one chat line and an audit row, so an approval
-        never silently goes nowhere. Returns the approval ids."""
+        never silently goes nowhere. Returns the approval ids.
+
+        0.12.73 (live #285, #340, #363): one grant, one resume turn. A resume turn that ran and answered
+        (succeeded, or ended with a status line) saw the grant and chose not to use it, usually because the step
+        was obsolete, as the resume prompt invites. Its card is closed for good ('settled'). Before, it went back
+        to 'expired': Needs you offered it again as Re-run and notified the owner, and each Re-run woke the bot
+        with the same grant prompt for a step it had already declined. If the step is needed later, the bot
+        asks again with a new card. A resume turn that never answered (failed, cancelled, needs login) leaves
+        the card approvable again (Re-run), as before."""
         with closing(self.store._connect()) as db:
+            row = db.execute("SELECT status FROM jobs WHERE id=?", (str(job.id),)).fetchone()
+            answered = row is not None and row["status"] in ANSWERED
             rows = db.execute("SELECT id, bot_id, job_id, summary FROM approvals WHERE resume_job_id=? AND "
                               "status='approved'", (str(job.id),)).fetchall()
             changed = []
             for row in rows:
-                # the grant lapses with its turn; the card reads expired and can be approved again ("Approve and
-                # run": a fresh grant and a new resume turn), never reused by the old one. Only while it is still
-                # bound to this turn (a fresh approval meanwhile is left alone).
-                if db.execute("UPDATE approvals SET status='expired', decided_at=?, grant_expires_at=NULL, "
-                              "resume_job_id=NULL WHERE id=? AND status='approved' AND resume_job_id=?",
-                              (now().isoformat(), row["id"], str(job.id))).rowcount:
+                # only while it is still bound to this turn (a fresh approval meanwhile is left alone)
+                if answered:
+                    if self._close_unused(db, row["id"], str(job.id)):
+                        changed.append(row)
+                elif db.execute("UPDATE approvals SET status='expired', decided_at=?, grant_expires_at=NULL, "
+                                "resume_job_id=NULL WHERE id=? AND status='approved' AND resume_job_id=?",
+                                (now().isoformat(), row["id"], str(job.id))).rowcount:
+                    # the turn never answered: the card reads expired and can be approved again ("Approve and
+                    # run": a fresh grant and a new resume turn), never reused by the old one
                     changed.append(row)
             rows = changed
         for row in rows:
+            if answered:
+                self._report_unused(row, str(job.id))
+                continue
             self.store.add_message(row["bot_id"], "system", (
                 f"Approval #{row['id']}: the resume turn ended without running the approved step "
                 f"({_short(row['summary'])}); the bot's reply says why. Not run; approve the card again to run it."), source="chat")
@@ -1870,6 +1901,24 @@ class Rules:
                                           tool="approval unused", summary=f"#{row['id']} {row['summary']}",
                                           policy="approved, but the resume turn did not run it")
         return [int(row["id"]) for row in rows]
+
+    @staticmethod
+    def _close_unused(db: sqlite3.Connection, approval_id: int, resume_job_id: str) -> bool:
+        """0.12.73: close a card whose resume turn answered without using its grant: final ('settled'), still
+        naming that turn, so no approve, batch or Needs you item grants it again (caller's transaction)."""
+        return bool(db.execute("UPDATE approvals SET status='settled', decided_at=?, grant_expires_at=NULL "
+                               "WHERE id=? AND status='approved' AND resume_job_id=?",
+                               (now().isoformat(), approval_id, resume_job_id)).rowcount)
+
+    def _report_unused(self, row, resume_job_id: str) -> None:
+        self.store.add_message(row["bot_id"], "system", (
+            f"Approval #{row['id']} closed: the resume turn did not run the approved step "
+            f"({_short(row['summary'])}); the bot's reply says why. Not run. If it is still needed, the bot asks "
+            "again with a new card."), source="chat")
+        self.store.policy_audit_event(bot_id=row["bot_id"], job_id=resume_job_id, source="resume",
+                                      tool="approval unused", summary=f"#{row['id']} {row['summary']}",
+                                      policy="approved, but the resume turn did not run it; card closed "
+                                             "(one grant, one resume turn)")
 
     def mark_approved(self, approval_id: int) -> dict:
         """Pending (or expired: Re-run) → approved with a 24 h grant; the caller queues the resume turn."""

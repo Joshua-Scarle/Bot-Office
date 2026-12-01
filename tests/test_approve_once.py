@@ -97,9 +97,10 @@ def test_deny_after_approve_is_a_no_op(tmp_path):
 def test_expired_card_reruns_once_and_a_second_click_is_a_no_op(tmp_path):
     store, bot, rules = setup(tmp_path)
     approval = card(store, bot)
-    # the live case: approve, the resume turn ends unused (card re-opens as expired), the second click lands
+    # the live case: approve, the resume turn ends unused (card re-opens as expired), the second click lands.
+    # 0.12.73: only a resume turn that never answered (here: failed) re-opens it; one that answered closes it
     resume = start(store, rules.approve(approval, seen=0)["resume_job_id"])
-    store.finish(resume.id, JobStatus.SUCCEEDED, outcome="done")
+    store.finish(resume.id, JobStatus.FAILED, error="provider error")
     assert rules.resume_ended(store.get(resume.id)) == [approval]
     item = rules.get(approval)
     assert item["status"] == "expired" and item["decisions"] == 1
@@ -184,7 +185,7 @@ def test_bare_approve_after_reopen_does_not_grant_again(tmp_path):
     store, bot, rules = setup(tmp_path)
     approval = card(store, bot)
     resume = start(store, rules.approve(approval)["resume_job_id"])     # first approve, no seen either
-    store.finish(resume.id, JobStatus.SUCCEEDED, outcome="done")
+    store.finish(resume.id, JobStatus.FAILED, error="provider error")  # 0.12.73: never answered, so re-opened
     rules.resume_ended(store.get(resume.id))
     item = rules.get(approval)
     assert item["status"] == "expired" and item["resume_job_id"] is None and item["decisions"] == 1
@@ -204,7 +205,7 @@ def test_every_reopen_path_needs_an_explicit_rerun(tmp_path):
         resume = rules.approve(approval, seen=0)["resume_job_id"]
         if how == "ended":
             job = start(store, resume)
-            store.finish(job.id, JobStatus.SUCCEEDED, outcome="done")
+            store.finish(job.id, JobStatus.FAILED, error="provider error")   # 0.12.73: answered ones close
             rules.resume_ended(store.get(job.id))
         elif how == "cancelled":
             with closing(store._connect()) as db:

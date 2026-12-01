@@ -121,9 +121,10 @@ def test_resume_turn_that_skips_the_step_is_reported(tmp_path):
     store.finish(resume.id, JobStatus.SUCCEEDED, outcome="done")
     assert rules.resume_ended(store.get(resume.id)) == [approval]
     texts = [m.text for m in store.list_messages(bot.id)]
-    assert any(t.startswith(f"Approval #{approval}: the resume turn ended without running") for t in texts)
+    # 0.12.73: the resume turn answered without using the grant: the card closes for good (one grant, one turn)
+    assert any(t.startswith(f"Approval #{approval} closed: the resume turn did not run") for t in texts)
     rules.expire()
-    assert rules.get(approval)["status"] == "expired"
+    assert rules.get(approval)["status"] == "settled"
     assert any(row["tool"] == "approval unused" for row in audit(store))
 
 
@@ -489,7 +490,7 @@ def test_unused_resume_card_can_be_approved_again(tmp_path):
     approval = rules.decide(origin, bash(ASKS)).approval_id
     store.finish(origin.id, JobStatus.INCOMPLETE, outcome="waiting_on_user: x")
     first = start(store, rules.approve(approval)["resume_job_id"])
-    store.finish(first.id, JobStatus.SUCCEEDED, outcome="done")
+    store.finish(first.id, JobStatus.FAILED, error="provider error")   # 0.12.73: never answered, so re-opened
     rules.resume_ended(store.get(first.id))
     assert rules.get(approval)["status"] == "expired"
     again = rules.approve(approval, seen=1, rerun=True)
