@@ -17,7 +17,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from . import attachments as attachment_files
-from . import avatars, continuation, failures, sections, team
+from . import avatars, continuation, failures, msg_guard, sections, team
 from . import history as chat_history
 from . import usage as budgets
 from .catalog import DEFAULT_ICON, DEFAULT_ICONS, default_effort, default_model
@@ -2587,7 +2587,8 @@ class JobStore:
 
     def enqueue_agent_message(self, sender: Bot, target: Bot, text: str, origin_id: str | None, since: str,
                               inbox_caps: tuple[int, int] | None = None, *, mode: str = "steer",
-                              can_steer: Callable[[Job], bool] | None = None) -> tuple[Message, Job, dict]:
+                              can_steer: Callable[[Job], bool] | None = None,
+                              limits: msg_guard.Limits = msg_guard.DEFAULT) -> tuple[Message, Job, dict]:
         """Send *text* from *sender* to *target* (bot-msg, desk message, the message-agent API).
 
         *mode* "steer" (the default, 0.11.10): when *target* is running a turn its engine can take a
@@ -2601,10 +2602,12 @@ class JobStore:
         *mode* "queue", the message is a new queued inbox turn whose reply is copied back to *sender*.
 
         Hops: a message sent from a job continues the exchange that reached that job as a queued inbox turn,
-        or, to the bot that steered into that job, that pair's exchange; at most 3 deep. The first message back to the bot whose steer
-        reached the job is that steer's answer and takes the steer's hop (a queued turn's reply is free in
-        the same way), so ask, answer, follow-up, answer... allows three asks. The item returned carries
-        ``delivery``: "steer", "start" (the receiver was idle) or "queue" (behind its other work)."""
+        or, to the bot that steered into that job, that pair's exchange. The first message back to the bot whose
+        steer reached the job is that steer's answer and takes the steer's hop (a queued turn's reply is free in
+        the same way). 0.12.77: the hop is telemetry only (no depth cap); msg_guard holds loops, acknowledgement
+        ping-pong and runaway usage instead (MessageHeld, recorded before it is raised) and puts a soft
+        ``warning`` on the item. The item returned carries ``delivery``: "steer", "start" (the receiver was idle)
+        or "queue" (behind its other work)."""
         job_id, message_id, stamp = str(uuid4()), str(uuid4()), now().isoformat()
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -2629,13 +2632,17 @@ class JobStore:
                                  key=lambda r: r["hop"], default=None)
                     hop = parent["hop"] + 1 if parent else 1
                     thread, reply_to = (parent["thread_id"] if parent else None), None
-                if hop > 3:
-                    raise ValueError("maximum message hop depth reached: three messages back and forth "
-                                     "in one exchange; carry on with what you have")
                 if db.execute("SELECT 1 FROM agent_messages WHERE from_bot=? AND to_bot=? AND created_at>?", (str(sender.id), str(target.id), since)).fetchone():
                     raise ValueError("message rate limit reached")
+                verdict = msg_guard.check(db, str(sender.id), str(target.id), text, now(), limits)
+                if verdict.held:
+                    msg_guard.record(db, str(sender.id), str(target.id), verdict, now(), limits)
+                    db.commit()  # the hold (and its Needs-you item) stays; nothing is delivered
+                    raise msg_guard.MessageHeld(verdict.held)
                 if inbox_caps:
-                    _inbox_limit(db, inbox_caps, from_bot=str(sender.id))
+                    # 0.12.77: a bot's own hourly count is msg_guard's sender budget; the all-senders cap stays
+                    _inbox_limit(db, (10**9, inbox_caps[1]), from_bot=str(sender.id))
+                msg_guard.record(db, str(sender.id), str(target.id), verdict, now(), limits)
                 running = None
                 if mode == "steer" and getattr(target, "bot_steer", True):
                     row = db.execute(
@@ -2682,7 +2689,16 @@ class JobStore:
                 raise
         item = self.get_agent_message(message_id)
         item["delivery"] = delivery
+        if verdict.warning:
+            item["warning"] = verdict.warning
         return _model(Message, row, ("created_at",)), self._job(job), item
+
+    def allow_message_exchange(self, pair: str, limits: msg_guard.Limits = msg_guard.DEFAULT) -> bool:
+        """0.12.77 the owner's "allow this exchange" (API: owner only)."""
+        with closing(self._connect()) as db:
+            done = msg_guard.allow(db, pair, now(), limits)
+            db.commit()
+        return done
 
     def create_agent_message(self, from_bot: UUID, to_bot: UUID, body: str, job_id: UUID,
                              thread_id: str, hop: int) -> dict:

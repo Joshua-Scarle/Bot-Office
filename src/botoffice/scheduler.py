@@ -34,7 +34,7 @@ from .providers.cli import REPO_BIN, SESSION_ENGINES, CliAdapter, archive_sessio
 from .rules import Rules, gate_state, github_token, github_token_path, helpers_reachable, is_unattended
 from .store import JobStore, RoutineChanged, now
 from .streaming import EventSink
-from .turns import InboxLimitError, TurnError, Turns
+from .turns import InboxLimitError, MessageHeldError, TurnError, Turns
 from .watchers import Watchers
 from .workspace import (
     JOB_ATTACHMENTS_DIR,
@@ -584,8 +584,11 @@ class Scheduler:
                 job_id, token = data.get("job_id"), data.pop("agent_token", None)
                 if not isinstance(job_id, str) or not isinstance(token, str) or not self.store.valid_desk_agent_token(job_id, sender.id, token):
                     raise TurnError("invalid originating job token")
-                self.turns.post_agent_message(sender, target, text, data["job_id"])
-            except InboxLimitError as exc:
+                _, _, item = self.turns.post_agent_message(sender, target, text, data["job_id"])
+                if item.get("warning"):
+                    self.store.add_message(sender.id, "system", f"Message to {target.name} sent, but: "
+                                           f"{item['warning']}.", source="inbox")
+            except (InboxLimitError, MessageHeldError) as exc:
                 log.warning("inbox file from bot %s dropped: %s", sender.id, exc)
                 # 0.12.39: a refused send is visible to its sender (a flood only fills the sender's own chat)
                 self.store.add_message(sender.id, "system", f"Message to {target.name} not sent: {exc}.",

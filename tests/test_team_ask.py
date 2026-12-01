@@ -185,16 +185,22 @@ def test_limits_still_apply_and_slot_is_released_on_error(settings):
         assert d.client.post("/v1/agent/team/message", headers=MASTER, json={"to": "Target", "body": "x"}).status_code == 401
 
 
-def test_hop_cap_applies_to_team_messages(settings):
+def test_message_safeguards_not_a_hop_cap_apply_to_team_messages(settings):
+    """0.12.77: no hop cap (hop 4 goes through, counted); the loop safeguard holds a repeat."""
     from botoffice.domain import Slot
     with Desk(settings) as d:
         sender, target = d.bot("Sender"), d.bot("Target")
+        earlier = d.store.create("earlier", "codex", bot_id=sender.id, source="inbox")
+        d.store.cancel(earlier.id)
         job = d.store.create("parent", "codex", bot_id=sender.id, source="inbox")
-        d.store.create_agent_message(target.id, sender.id, "parent", job.id, "thread", 3)
+        d.store.create_agent_message(target.id, sender.id, "please check the export", earlier.id, "thread", 2)
+        d.store.create_agent_message(target.id, sender.id, "please check the export", job.id, "thread", 3)
         assert d.store.claim(Slot.DESKTOP_1, {"codex"}).id == job.id
         h = {"Authorization": "Bearer " + d.store.issue_agent_token(job)}
-        response = d.client.post("/v1/agent/team/message", headers=h, json={"to": "Target", "body": "next"})
-        assert response.status_code == 429 and "hop" in response.json()["detail"]
+        loop = d.client.post("/v1/agent/team/message", headers=h, json={"to": "Target", "body": "Please check the export."})
+        assert loop.status_code == 429 and "message loop" in loop.json()["detail"]
+        response = d.client.post("/v1/agent/team/message", headers=h, json={"to": "Target", "body": "Export checked: 3 rows bad."})
+        assert response.status_code == 200 and response.json()["hop"] == 4
 
 
 def test_wait_ends_when_the_asking_turn_ends(settings):

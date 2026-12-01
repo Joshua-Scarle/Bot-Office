@@ -12,7 +12,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
 
-from . import approval_batch, continuation, git_guard
+from . import approval_batch, continuation, git_guard, msg_guard
 from .assignments import utc_time
 from .catalog import ENGINE_LABELS
 from .cron import to_cron_time
@@ -178,6 +178,8 @@ def needs_you(store: JobStore, *, with_cleared: bool = False) -> list[dict]:
                        "You can raise the cap in Settings (Auto-continue), or reply to it.",
                 "at": row["at"], "actions": ["settings"],
             })
+        # 0.12.77: one item per bot exchange held or past the usage warning line, until the owner allows it
+        items.extend(msg_guard.items(db, bots, stamp))
         for row in db.execute("SELECT * FROM watchers WHERE enabled=0 AND paused_reason IS NOT NULL"):
             bot = bots.get(row["bot_id"])
             if bot is None:

@@ -35,17 +35,18 @@ def test_inbox_turns_are_capped_per_sender_and_overall(settings):
     turns.post_message(bot, "hi", source="inbox", sender="CoS")
 
 
-def test_bot_to_bot_messages_share_the_caps(settings):
-    settings, store, turns = _setup(settings, per_sender=1, overall=10)
+def test_bot_to_bot_messages_share_the_overall_cap(settings):
+    # 0.12.77: a bot's own hourly count is the message safeguards' sender budget (tests/test_msg_safeguards.py),
+    # not the per-sender inbox cap; the all-senders cap still counts bot messages
+    settings, store, turns = _setup(settings, per_sender=1, overall=2)
     a = store.create_bot("A", "", "codex", None)
     b = store.create_bot("B", "", "codex", None)
     c = store.create_bot("C", "", "codex", None)
     turns.post_agent_message(a, b, "one")
-    # another target: not the 10 s pair limit but A's hourly cap
-    with pytest.raises(InboxLimitError, match="from this sender"):
-        turns.post_agent_message(a, c, "two")
+    turns.post_agent_message(a, c, "two")  # over per_sender=1: not applied to bots any more
+    with pytest.raises(InboxLimitError, match="2 turns per hour"):
+        turns.post_agent_message(b, c, "three")
     assert isinstance(InboxLimitError("x"), TurnError)
-    turns.post_agent_message(b, c, "three")
 
 
 def test_unattributed_inbox_files_are_capped_without_flooding_the_chat(settings):

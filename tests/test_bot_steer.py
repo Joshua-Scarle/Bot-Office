@@ -100,19 +100,22 @@ def test_unread_steer_becomes_inbox_turn_with_reply_back(settings):
     assert store.get_message(message.id).steer_status == "queued"
 
 
-def test_answer_hops_allow_three_rounds(settings):
+def test_answer_hops_are_counted_not_capped(settings):
+    """0.12.77: the hop is telemetry; a fourth (and fifth) round goes through."""
     _, store = _store(settings)
     a, b = store.create_bot("A", "", "codex", None), store.create_bot("B", "", "codex", None)
     ja, jb = _running(store, a), _running(store, b, slot=Slot.DESKTOP_2)
     hops = []
-    for _ in range(3):
-        _, _, ask = _send(store, a, b, "ask", ja)
-        _, _, answer = _send(store, b, a, "answer", jb)
+    questions = ["Which branch holds the fix?", "Did CI pass on build 412?", "Who reviews the migration?",
+                 "Can you deploy to staging now?", "What is the error rate after deploy?"]
+    answers = ["feat/x has it.", "Yes, 412 is green.", "Engineering Lead reviews it.", "Deployed at 14:05.",
+               "0.2% over 10 minutes."]
+    for question, reply in zip(questions, answers, strict=True):
+        _, _, ask = _send(store, a, b, question, ja)
+        _, _, answer = _send(store, b, a, reply, jb)
         assert answer["reply_to"] == ask["id"] and answer["delivery"] == "steer"
         hops.append((ask["hop"], answer["hop"]))
-    assert hops == [(1, 1), (2, 2), (3, 3)]
-    with pytest.raises(ValueError, match="hop"):
-        _send(store, a, b, "fourth ask", ja)
+    assert hops == [(1, 1), (2, 2), (3, 3), (4, 4), (5, 5)]
     # a third bot is not part of that exchange
     c = store.create_bot("C", "", "codex", None)
     assert _send(store, a, c, "other", ja)[2]["hop"] == 1

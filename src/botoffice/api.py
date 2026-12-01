@@ -118,7 +118,7 @@ from .providers.grok import GrokAdapter
 from .providers.opencode import OpenCodeAdapter
 from .scheduler import Scheduler, on_terminate
 from .store import BotCreateLimit, EditError, JobStore
-from .turns import TurnError
+from .turns import MessageHeldError, TurnError
 from .watchers import BODY_LIMIT as WATCHER_BODY_LIMIT
 from .watchers import WatcherError
 from .voice import SpeakableRequest, SpeakRequest, VoiceError, VoicePrefs, VoiceService
@@ -2673,16 +2673,21 @@ def create_app(
                 sender, target, body.body, str(binding.id) if binding else None, mode=body.mode,
                 can_steer=lambda job: blocked(job) is None)
         except TurnError as exc:
-            status = 429 if "limit" in str(exc) or "hop" in str(exc) else 400
+            status = 429 if isinstance(exc, MessageHeldError) or "limit" in str(exc) else 400
             # 0.12.39: a refused send stays visible in the sender's chat after its turn ends
             with contextlib.suppress(Exception):
                 store.add_message(sender.id, "system", f"Message to {target.name} not sent: {str(exc)[:200]}.",
                                   source="inbox")
             raise HTTPException(status_code=status, detail=str(exc)) from exc
+        if item.get("warning"):
+            # 0.12.77: the soft usage line: delivered, with the warning in the reply (and once in the chat)
+            with contextlib.suppress(Exception):
+                store.add_message(sender.id, "system", f"Message to {target.name} sent, but: {item['warning']}.",
+                                  source="inbox")
         if item.get("delivery") == "steer":
             item["note"] = (f"Delivered to {target.name} while it works; it reads it within its current task and "
                             "answers with a message to you if you asked something (it appears in your chat).")
-            return item
+            return _warned(item)
         if body.mode == "steer" and not target.bot_steer:
             item["note"] = f"{target.name} takes messages from bots as turns of their own, so yours was queued."
         if body.wait and binding:
@@ -2690,13 +2695,35 @@ def create_app(
             item["note"] = prefix + ("Queued asynchronously: agent turns cannot wait for another worker; "
                                      "the reply will appear in chat and wake you. Waiting for it is not a blocker: finish "
                                      "your turn (BOT-OFFICE-STATUS: done, or waiting_on_bot on a task).")
-            return item
+            return _warned(item)
         if body.wait:
+            warning = item.get("warning")
             deadline = asyncio.get_running_loop().time() + body.timeout
             while item["status"] in ("queued", "running") and asyncio.get_running_loop().time() < deadline:
                 await asyncio.sleep(min(0.1, max(0, deadline - asyncio.get_running_loop().time())))
                 item = store.get_agent_message(item["id"])
+            if warning:
+                item["warning"] = warning
+        return _warned(item)
+
+    def _warned(item: dict) -> dict:
+        if item.get("warning"):
+            item["note"] = ((item["note"] + " ") if item.get("note") else "") + item["warning"].capitalize() + "."
         return item
+
+    @app.post("/v1/message-holds/{pair}/allow", dependencies=[Depends(auth)])
+    async def allow_message_exchange(pair: str) -> dict:
+        """0.12.77 "Allow this exchange": clear a held (or warned) bot pair and lift its message safeguards for
+        a while. Owner only: the master token or the owner's own remote session; a bot's job token is refused
+        by ``auth`` and a remote client (a relay) by its route allowlist and again here."""
+        identity = remote_access.current_remote_identity.get()
+        if identity is not None and identity.role != remote_access.ROLE_OWNER:
+            raise HTTPException(status_code=403, detail="only the owner can allow a held exchange")
+        if not re.fullmatch(r"[0-9a-f-]{36}:[0-9a-f-]{36}", pair):
+            raise HTTPException(status_code=400, detail="pair must be two bot ids joined by a colon")
+        if not store.allow_message_exchange(pair, settings.msg_limits):
+            raise HTTPException(status_code=404, detail="no held exchange for that pair")
+        return {"allowed": pair, "hours": settings.msg_limits.allow_hours}
 
     @app.post("/v1/bridge/grok/send")
     async def bridge_grok_send(body: BridgeSend, binding: Job | None = Depends(agent_auth)) -> dict:  # noqa: B008

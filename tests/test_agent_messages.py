@@ -31,7 +31,7 @@ def test_agent_message_round_trip_and_guards(settings):
         assert job.prompt == "(from bot Alpha) hello"
 
 
-def test_hop_guard_uses_running_parent(settings):
+def test_hop_counts_from_running_parent_without_a_cap(settings):
     from botoffice.domain import Slot
 
     app = create_app(settings, {"codex": FakeAdapter()})
@@ -46,7 +46,8 @@ def test_hop_guard_uses_running_parent(settings):
     client = TestClient(app)
     response = client.post(f"/v1/bots/{sender.id}/message-agent", headers={"Authorization": "Bearer " + store.issue_agent_token(job)},
                            json={"to": "Target", "body": "next"})
-    assert response.status_code == 429 and "hop" in response.json()["detail"]
+    # 0.12.77: hop 4 is telemetry, not a refusal
+    assert response.status_code == 200 and response.json()["hop"] == 4
 
 
 def test_wait_and_poll_return_reply_and_turn_environment(settings, tmp_path, monkeypatch):

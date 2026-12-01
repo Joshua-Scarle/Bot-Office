@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from .catalog import default_effort, effective_effort, valid_effort
+from . import msg_guard
 from .config import Settings
 from .domain import Bot, Job, Message, Routine
 from .providers.base import ProviderAdapter
@@ -19,6 +20,10 @@ class TurnError(Exception):
 
 class InboxLimitError(TurnError):
     """An inbox or bot-to-bot turn over its hourly cap (Settings.inbox_*_hourly)."""
+
+
+class MessageHeldError(TurnError):
+    """0.12.77: msg_guard held a bot-to-bot message (loop, acknowledgement ping-pong, runaway usage)."""
 
 
 class Turns:
@@ -101,9 +106,12 @@ class Turns:
         since = (datetime.now(UTC) - timedelta(seconds=10)).isoformat()
         try:
             result = self.store.enqueue_agent_message(sender, target, text, origin_id, since, self._inbox_caps(),
-                                                      mode=mode, can_steer=can_steer)
+                                                      mode=mode, can_steer=can_steer,
+                                                      limits=self.settings.msg_limits)
         except InboxLimit as exc:
             raise InboxLimitError(str(exc)) from exc
+        except msg_guard.MessageHeld as exc:
+            raise MessageHeldError(str(exc)) from exc
         except ValueError as exc:
             raise TurnError(str(exc)) from exc
         if target.default_provider == "claude" and result[2].get("delivery") != "steer":

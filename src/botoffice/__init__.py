@@ -1,3 +1,3 @@
 """Bot-Office: persistent, provider-agnostic agent employees on a machine you host."""
 
-__version__ = "0.12.76"
+__version__ = "0.12.77"

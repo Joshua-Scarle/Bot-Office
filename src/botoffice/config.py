@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import isolation
+from . import isolation, msg_guard
 
 
 def first_env(*names: str, default: str | None = None) -> str | None:
@@ -49,6 +49,8 @@ class Settings:
     # inbox and bot-to-bot turns per rolling hour: per sender, and for all senders together
     inbox_per_sender_hourly: int = 20
     inbox_global_hourly: int = 60
+    # 0.12.77 bot-to-bot safeguards (replace the 3-hop cap): loop/ack holds and the rolling usage budget
+    msg_limits: msg_guard.Limits = field(default_factory=msg_guard.Limits)
     # how far back missed routine runs are looked for (startup and stalled ticks)
     catchup_hours: int = 24
     # jobs that may run at once (one per bot); desktops are leased to them while free
@@ -134,6 +136,14 @@ class Settings:
             raise ValueError("BOT_OFFICE_MAX_RETRIES_PER_HOUR must not be negative")
         if self.inbox_per_sender_hourly < 1 or self.inbox_global_hourly < 1:
             raise ValueError("BOT_OFFICE_INBOX_PER_SENDER_HOURLY and BOT_OFFICE_INBOX_HOURLY must be at least 1")
+        limits = self.msg_limits
+        if not (limits.window_minutes >= 1 and limits.allow_hours > 0 and 0 < limits.similarity <= 1
+                and limits.repeats >= 1 and limits.loop_minutes >= 1
+                and all(1 <= soft <= hard for soft, hard in ((limits.pair_soft, limits.pair_hard),
+                        (limits.sender_soft, limits.sender_hard), (limits.turns_soft, limits.turns_hard),
+                        (limits.tokens_soft, limits.tokens_hard)))):
+            raise ValueError("BOT_OFFICE_MSG_* safeguards: each soft line must be at least 1 and at most its hard "
+                             "line; the window, loop minutes, repeats and allow hours must be positive")
         if not 0 <= self.stall_sweep_hours <= 24 * 30:
             raise ValueError("BOT_OFFICE_STALL_SWEEP_HOURS must be between 0 and 720")
         if not 1 <= self.stall_sweep_per_hour <= 100:
@@ -193,6 +203,7 @@ class Settings:
             max_retries_per_hour=int(os.environ.get("BOT_OFFICE_MAX_RETRIES_PER_HOUR") or "20"),
             inbox_per_sender_hourly=int(os.environ.get("BOT_OFFICE_INBOX_PER_SENDER_HOURLY") or "20"),
             inbox_global_hourly=int(os.environ.get("BOT_OFFICE_INBOX_HOURLY") or "60"),
+            msg_limits=_msg_limits(),
             catchup_hours=int(os.environ.get("BOT_OFFICE_CATCHUP_HOURS") or "24"),
             run_lanes=int(os.environ.get("BOT_OFFICE_RUN_LANES") or "3"),
             stall_hours=float(os.environ.get("BOT_OFFICE_STALL_HOURS") or "6"),
@@ -264,3 +275,14 @@ class Settings:
         if mode != 0o600:
             raise RuntimeError("BOT_OFFICE_TOKEN_FILE (or AGENTDESK_TOKEN_FILE) must have mode 0600")
         return self.token_file.read_text(encoding="utf-8").strip() or None
+
+
+def _msg_limits() -> msg_guard.Limits:
+    """BOT_OFFICE_MSG_<FIELD> overrides one msg_guard.Limits default (e.g. BOT_OFFICE_MSG_PAIR_HARD=120)."""
+    base = msg_guard.Limits()
+    values = {}
+    for name in base.__dataclass_fields__:
+        raw = os.environ.get("BOT_OFFICE_MSG_" + name.upper())
+        if raw:
+            values[name] = type(getattr(base, name))(raw)
+    return msg_guard.Limits(**{**base.__dict__, **values})
