@@ -1092,7 +1092,8 @@ class Scheduler:
                     sink.seq = self.store.last_event_seq(job.id)
                     self._queue_pending_steers(job.id, sink)
                 # same row, same job_id: the chat placeholder stays; the stream switches attempts
-                if job.bot_id:
+                # (1.0.2: a quiet retry, e.g. an unanswered login probe, posts no failure line)
+                if job.bot_id and not (result and result.quiet_retry):
                     with contextlib.suppress(Exception):
                         self._record_outcome(job, workspace, status, log_path, error, audit,
                                              kind=kind, reset=reset, next_try=next_try, stated=stated)

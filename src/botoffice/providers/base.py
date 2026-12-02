@@ -24,6 +24,9 @@ class RunResult:
     # 0.12.54: what the CLI reported about its context: {"tokens", "window", "session", "compactions":
     # [{"trigger", "before", "after", "duration_ms"}]} (smart_compact); None if the engine says nothing
     context: dict | None = None
+    # 1.0.2: a failure that is retried without a chat line (the login probe got no answer); if the
+    # retry cannot be scheduled the failure is reported as usual
+    quiet_retry: bool = False
 
 
 class ProviderAdapter(Protocol):

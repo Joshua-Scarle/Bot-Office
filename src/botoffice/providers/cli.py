@@ -57,6 +57,12 @@ MODEL_FAIL_BACKOFF = 60  # seconds before a failed model listing is tried again
 STREAM_LINE_LIMIT = 16 * 1024 * 1024
 STDERR_LIMIT = 1024 * 1024
 EXIT_TIMEOUT = 124
+# 1.0.2: the login-status probe before each job (Dec 1 2026: at load ~17 on 6 cores the node CLI did not
+# answer `auth status` within 15 s and jobs failed for good with "login status: error")
+LOGIN_OK_SECONDS = 300.0       # a good answer is reused this long; a needs_login or an auth failure ends it
+LOGIN_PROBE_TIMEOUT = 15.0     # the first ask
+LOGIN_RETRY_TIMEOUT = 45.0     # one more ask, longer, when the first got no answer (within the job's deadline)
+LOGIN_NO_ANSWER = "no_answer"  # internal: the status command timed out or could not run
 EXIT_IDLE = 125  # killed by the no-output guard (CliAdapter.idle_timeout)
 # 0.11.7: a steering message interrupts the CLI almost at once. Only a tool step that is known to be
 # running (a command, an MCP call) is given STEER_BOUNDARY_TIMEOUT seconds to finish first, so that a
@@ -249,6 +255,7 @@ class CliAdapter:
         self._models_cache: tuple[float, list[tuple[str, str]]] | None = None
         self._models_failed_at: float | None = None
         self._models_lock = asyncio.Lock()  # one `models` CLI run at a time
+        self._login_ok_at: float | None = None  # monotonic time of the last "ok" login status (1.0.2)
 
     @property
     def executable(self) -> str | None:
@@ -491,18 +498,20 @@ class CliAdapter:
             return "ok"
         return "error"
 
-    async def _capture(self, args: tuple[str, ...], timeout: float = 15) -> tuple[int, str] | None:
+    async def _capture(self, args: tuple[str, ...], timeout: float = 15, job_priority: bool = True,
+                       ) -> tuple[int, str] | None:
         """Run a short, non-chat CLI command and return (returncode, lowercased output)."""
-        got = await self.capture_bytes(args, timeout=timeout)
+        got = await self.capture_bytes(args, timeout=timeout, job_priority=job_priority)
         if got is None:
             return None
         code, stdout, stderr = got
         return code, (stdout + b"\n" + stderr).decode(errors="replace")
 
     async def capture_bytes(self, args: tuple[str, ...], timeout: float = 15, cwd: Path | None = None,
-                            ) -> tuple[int, bytes, bytes] | None:
+                            job_priority: bool = True) -> tuple[int, bytes, bytes] | None:
         """Run a short CLI command (service-user environment, no job) and return (returncode, stdout, stderr);
-        None if it could not start or timed out. Used for model lists and slash command lists."""
+        None if it could not start or timed out. Used for model lists and slash command lists.
+        ``job_priority=False`` keeps the controller's priority (the login probe, see _probe_login)."""
         if not self.executable:
             return None
         proc = None
@@ -515,7 +524,7 @@ class CliAdapter:
                 env=env,
                 cwd=str(cwd) if cwd is not None and isolation.active() is None else None,
                 start_new_session=True,
-                preexec_fn=priority.job_preexec(),
+                preexec_fn=priority.job_preexec() if job_priority else None,
                 **({"stdin": asyncio.subprocess.PIPE} if header else {"stdin": asyncio.subprocess.DEVNULL}),
             )
             communicate = proc.communicate(header) if header else proc.communicate()
@@ -538,18 +547,59 @@ class CliAdapter:
             self._models_cache = (time.monotonic(), models)
 
     async def login_status(self) -> str:
+        status = await self._probe_login(LOGIN_PROBE_TIMEOUT)
+        return "error" if status == LOGIN_NO_ANSWER else status
+
+    async def _probe_login(self, timeout: float) -> str:
+        """Ask the CLI's status command: "ok", "needs_login", "error" (an answer that says neither),
+        "disabled", or LOGIN_NO_ANSWER (timed out or could not run). An "ok" is remembered for
+        LOGIN_OK_SECONDS; a needs_login forgets it.
+
+        1.0.2: the probe runs at the controller's priority, not the job nice (priority.job_preexec).
+        It is the one CLI call the controller waits on before a job can start, it is bounded (timeout,
+        own process group killed on expiry), and when the host is loaded the load is mostly bot jobs
+        that already run at the job nice: a probe at the same nice competes with them on equal terms
+        (nice 10 has about a tenth of the CPU weight of nice 0), which is how it missed 15 s on Dec 1."""
         if not self.enabled:
             return "disabled"
         if not self.executable:
             return "error"
-        captured = await self._capture(self.status_args)
+        captured = await self._capture(self.status_args, timeout=timeout, job_priority=False)
         if captured is None:
-            return "error"
+            return LOGIN_NO_ANSWER
         code, raw = captured
         status = self._status_from_output(raw.lower(), code)
         if status == "ok" and code == 0 and self.status_args == self.list_models_args:
             self._remember_models(raw)
+        if status == "ok":
+            self._login_ok_at = time.monotonic()
+        elif status == "needs_login":
+            self._login_ok_at = None
         return status
+
+    def forget_login(self) -> None:
+        """Drop the remembered "ok" (a run reported an auth failure)."""
+        self._login_ok_at = None
+
+    def _login_cached(self) -> bool:
+        at = self._login_ok_at
+        return at is not None and time.monotonic() - at < LOGIN_OK_SECONDS
+
+    async def _job_login_status(self, deadline: float) -> tuple[str, int]:
+        """(status, probes spawned) before a job. A recent "ok" is reused without a probe; a probe
+        that gets no answer is asked once more with a longer timeout, both inside the job's deadline
+        (asyncio.wait_for in _run). An adapter whose login_status is its own (OpenCode, a test double)
+        is asked as before."""
+        if "login_status" in vars(self) or type(self).login_status is not CliAdapter.login_status:
+            return await self.login_status(), 0
+        if self._login_cached():
+            return "ok", 0
+        status = await self._probe_login(min(LOGIN_PROBE_TIMEOUT, max(0.0, deadline - time.monotonic())))
+        if status != LOGIN_NO_ANSWER:
+            return status, 1
+        log.warning("%s login status did not answer within %g s; asking once more", self.label, LOGIN_PROBE_TIMEOUT)
+        status = await self._probe_login(min(LOGIN_RETRY_TIMEOUT, max(0.0, deadline - time.monotonic())))
+        return status, 2
 
     async def list_models(self, refresh: bool = False) -> list[tuple[str, str]]:
         """Models offered for this engine. Never starts a chat run.
@@ -909,6 +959,8 @@ class CliAdapter:
         token = _steering.set(state)
         try:
             result = await self._run(job, workspace, log_path, timeout, state)
+            if result.status == "needs_login" or result.failure_kind == failures.AUTH:
+                self.forget_login()  # the account is not fine after all: the next job asks again
             try:
                 result.context = self._job_context(workspace, job, state)
             except Exception:  # noqa: BLE001 - the meter never fails a turn
@@ -931,13 +983,26 @@ class CliAdapter:
     async def _run(self, job: Job, workspace: Path, log_path: Path, timeout: int, state: SteeringRun) -> RunResult:
         deadline = time.monotonic() + timeout
         try:
-            status = await asyncio.wait_for(self.login_status(), timeout=max(0, deadline - time.monotonic()))
+            status, probes = await asyncio.wait_for(self._job_login_status(deadline),
+                                                    timeout=max(0, deadline - time.monotonic()))
         except TimeoutError:
             log_path.write_text("Bot-Office: job timed out\n", encoding="utf-8")
             return RunResult("failed", exit_code=EXIT_TIMEOUT, error="job timed out", failure_kind=failures.TIMEOUT)
         if status == "needs_login":
             log_path.write_text(f"{self.label} login required\n", encoding="utf-8")
             return RunResult("needs_login", error=f"{self.label} login required")
+        if status == LOGIN_NO_ANSWER:
+            # 1.0.2: nothing came back (a busy host), which says nothing about the login: the job is
+            # re-queued quietly with the provider-error backoff; past the retry limit it fails, saying why
+            tries = job.attempts + 1
+            last = failures.retry_at(failures.PROVIDER_ERROR, job.attempts, None, datetime.now(UTC)) is None
+            error = (f"{self.label} login status could not be read: the status command did not answer "
+                     f"({probes} tries, up to {LOGIN_RETRY_TIMEOUT:g} s)")
+            if last:
+                error += (f"; gave up after {tries} attempts of this job (the host may be overloaded). "
+                          f"The login itself was not reported as signed out; retry the job when the host is less busy")
+            log_path.write_text(f"Bot-Office: {error}\n", encoding="utf-8")
+            return RunResult("failed", error=error, failure_kind=failures.PROVIDER_ERROR, quiet_retry=not last)
         if status != "ok":
             log_path.write_text(f"{self.label} login status could not be verified\n", encoding="utf-8")
             return RunResult("failed", error=f"{self.label} login status: {status}")
