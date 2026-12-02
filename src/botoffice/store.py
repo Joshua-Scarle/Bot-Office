@@ -1074,6 +1074,7 @@ class JobStore:
             self._migrate_avatars(db)
             self._migrate_avatar_characters(db)
             self._migrate_retired_shapes(db)
+            continuation.migrate_cap_raise(db)  # 1.0.4, one time
             chat_history.ensure_fts(db, lambda d, key: d.execute(
                 "INSERT OR IGNORE INTO meta (key, value) VALUES (?,?)", (key, now().isoformat())))
 

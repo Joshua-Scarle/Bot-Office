@@ -31,8 +31,8 @@ Each finished job is decided once. Chat uses `jobs.auto_decision`, set with a co
 Automatic turns are jobs with `jobs.auto_kind` set: `chat` (chat continuation), `loop` (task continue, or a bot's own `continue` report), `verify`, `evidence`, `wakeup`. Owner chat, owner Start/Reply and routines are not automatic.
 
 The caps are checked when a job is claimed (`continuation.cap_gate` in `store.claim`, in the claim transaction):
-- `per_bot_day`: 20 per bot in a rolling 24 h.
-- `per_hour`: 20 for all bots in a rolling hour.
+- `per_bot_day`: 80 per bot in a rolling 24 h.
+- `per_hour`: 80 for all bots in a rolling hour.
 
 Either can be `null`, meaning unlimited. While auto-continue is off (or the bot is chat-only), no queued automatic job runs: claim cancels it with the line "An automatic turn was not run: auto-continue is now off. Reply to keep it going.", and its task waits for the owner. A held job was decided before it waited, so when its hold ends it is checked again: if auto-continue was switched off, the bot was made chat-only, the owner has written to the bot since it was held ("your message comes first"), its task is no longer active, or it was held longer than `hold_hours` (default 12), it is cancelled with the chat line "A held automatic turn was not run: <why>. Reply to keep it going." and its task waits for the owner ("paused, not blocked"). A job over a cap is **deferred, not dropped**: `not_before` is set to when the window slides, `failure_kind='auto_cap'`. The job's own `failure_kind` (a retried run's, say) is kept in `held_kind` and put back when it runs; a hold is not a run and counts no attempt or retry. One chat line names the cap and says it can be raised in Settings. A Needs-you item (`kind: auto_cap`) stays while turns are held. Saving the settings releases held turns for a re-check. An owner chat message cancels the bot's queued chat continuations. It is never steered into an automatic turn (queued or held): it becomes a turn of its own.
 
@@ -71,8 +71,8 @@ All of these are in `GET/PUT /v1/settings` under `auto_continue`. A value saved 
 | max | 10 (1..50) | - |
 | no_progress | 3 | BOT_OFFICE_AUTO_NO_PROGRESS |
 | consecutive | 10 | BOT_OFFICE_AUTO_CONSECUTIVE |
-| per_bot_day | 20 (or null = unlimited) | BOT_OFFICE_AUTO_TURNS_PER_BOT_DAY |
-| per_hour | 20 (or null = unlimited) | BOT_OFFICE_AUTO_TURNS_PER_HOUR |
+| per_bot_day | 80 (or null = unlimited) | BOT_OFFICE_AUTO_TURNS_PER_BOT_DAY |
+| per_hour | 80 (or null = unlimited) | BOT_OFFICE_AUTO_TURNS_PER_HOUR |
 | evidence | true | BOT_OFFICE_DONE_NEEDS_EVIDENCE (on/off) |
 | evidence_min | 12 (1..1000 characters) | BOT_OFFICE_DONE_EVIDENCE_MIN_CHARS |
 | hold_hours | 12 (1..720) | BOT_OFFICE_AUTO_HOLD_HOURS |

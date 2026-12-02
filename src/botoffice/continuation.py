@@ -12,6 +12,7 @@ Text heuristics (blocked / needs-you phrases, no progress) are ``autocontinue``'
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 from contextlib import closing
@@ -22,6 +23,9 @@ from . import autocontinue
 from .cron import to_cron_time
 
 KEY = "auto_continue"
+CAP_RAISE_MIGRATION = "auto_continue.cap-raise-1.0.4"  # meta key: the 1.0.4 cap raise ran
+OLD_CAP, NEW_CAP = 20, 80  # 1.0.4: a cap saved at the old default is raised with it
+log = logging.getLogger("botoffice.continuation")
 CHAIN_MAX_LIMIT = 50
 # jobs.auto_kind: the automatic turns the caps count (owner chat, Start/Reply, routines and bot
 # messages are not automatic)
@@ -34,8 +38,8 @@ DEFAULTS: dict[str, object] = {
     "max": 10,  # chat: continuations in a row (the 0.11.10 setting)
     "no_progress": autocontinue.NO_PROGRESS_LIMIT,
     "consecutive": autocontinue.MAX_CONSECUTIVE_CONTINUES,
-    "per_bot_day": 20,  # probation; to be raised to 40. None = unlimited
-    "per_hour": 20,  # all bots together. None = unlimited
+    "per_bot_day": 80,  # 1.0.4: raised 4x from 20. None = unlimited
+    "per_hour": 80,  # all bots together; 1.0.4: raised 4x from 20. None = unlimited
     "evidence": True,  # a task counts as done only with evidence of how it was verified
     "evidence_min": 12,  # the shortest evidence text (characters) that counts
     "hold_hours": 12,  # an automatic turn a cap held longer than this is dropped with a line, not run late
@@ -361,4 +365,42 @@ def stale_hold(db: sqlite3.Connection, job_id: str, stamp: datetime) -> str | No
 def release_held(store) -> int:
     """Let every held turn be checked again at the next claim (after the owner changed a cap)."""
     with closing(store._connect()) as db:
-        return db.execute("UPDATE jobs SET not_before=NULL WHERE status='queued' AND failure_kind=?", (HELD,)).rowcount
+        return _release_held(db)
+
+
+def _release_held(db: sqlite3.Connection) -> int:
+    return db.execute("UPDATE jobs SET not_before=NULL WHERE status='queued' AND failure_kind=?", (HELD,)).rowcount
+
+
+def migrate_cap_raise(db: sqlite3.Connection) -> None:
+    """1.0.4, one time (CAP_RAISE_MIGRATION): a cap saved at exactly the old default 20 is raised to
+    80 with the default; any other saved value (35, unlimited, ...) is kept. Held turns are then
+    released for a re-check, as ``update`` does."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if db.execute("SELECT 1 FROM meta WHERE key=?", (CAP_RAISE_MIGRATION,)).fetchone():
+            db.rollback()
+            return
+        row = db.execute("SELECT value FROM meta WHERE key=?", (KEY,)).fetchone()
+        try:
+            saved = json.loads(row[0]) if row and row[0] else {}
+        except ValueError:
+            saved = {}
+        raised = []
+        if isinstance(saved, dict):
+            for key in CAPS:
+                value = saved.get(key)
+                if value == OLD_CAP and not isinstance(value, bool):
+                    saved[key] = NEW_CAP
+                    raised.append(key)
+        released = 0
+        if raised:
+            db.execute("UPDATE meta SET value=? WHERE key=?", (json.dumps(saved), KEY))
+            released = _release_held(db)
+        db.execute("INSERT INTO meta (key, value) VALUES (?,?)", (CAP_RAISE_MIGRATION, datetime.now().astimezone().isoformat()))
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    log.info("auto-continue cap raise (1.0.4): defaults per_bot_day/per_hour %d -> %d; saved %s; %d held turn(s) released",
+             OLD_CAP, NEW_CAP, f"{', '.join(raised)} raised {OLD_CAP} -> {NEW_CAP}" if raised else "caps unchanged", released)

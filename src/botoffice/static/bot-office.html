@@ -5055,7 +5055,7 @@ function showBehavior(data) {
 for (const key of ["per-bot-day", "per-hour"]) {
   $("auto-" + key + "-unlimited").onchange = () => {
     $("auto-" + key).disabled = $("auto-" + key + "-unlimited").checked;
-    if (!$("auto-" + key + "-unlimited").checked && !$("auto-" + key).value) $("auto-" + key).value = 20;
+    if (!$("auto-" + key + "-unlimited").checked && !$("auto-" + key).value) $("auto-" + key).value = 80;
   };
 }
 const GATE_WORDS = { enforced: "can pause", advisory: "can pause (not yet proven on this computer)", none: "can't pause" };

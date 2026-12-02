@@ -145,6 +145,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.0.4
+
+**Auto-continue caps raised 4x.** Joshua, Dec 2 2026. The default caps on automatic turns are now 80 a day per bot (`per_bot_day`, was 20) and 80 an hour for all bots together (`per_hour`, was 20; raised too, since at 20 the hourly cap would bind first). A one-time startup migration (meta key `auto_continue.cap-raise-1.0.4`) raises a cap saved in Settings at exactly the old default 20 to 80; any other saved value (for example 35, or unlimited) is kept. If it raised a cap, turns held by the caps are released for a re-check at once, as when the owner edits a cap in Settings. One INFO line in the log says what changed. Environment defaults (`BOT_OFFICE_AUTO_TURNS_PER_BOT_DAY`, `BOT_OFFICE_AUTO_TURNS_PER_HOUR`) still apply when set. Rollback: older code reads the saved 80s as saved values, so to restore 20 set the caps in Settings → Bot behavior.
+
 ## What changed in 1.0.2
 
 **A slow login-status probe under load retries instead of failing the job.** Dec 1 2026 (18:09-18:16 and 22:33-22:38 ET): with the 6-core host at load ~17, bot jobs (MS Lead twice, BT Lead, MPG Worker 1 and others) failed with "provider_error Claude login status: error" although `claude auth status` was fine before and after. Before every job the CLI adapter runs the engine's status command (`claude auth status`, `codex login status`, ...) with a 15 s timeout. Under that load the node CLI did not answer in time, the result was "error", and the job failed with no retry. Now:
@@ -1071,7 +1075,7 @@ Rollback: the database changes are additive (new columns, a side table for bot-m
 
 Each stop leaves a chat line that says why. A stopped assignment shows in Needs you as "paused, not blocked: ...", and your reply resumes it. Each finished turn is decided once.
 
-- **Caps.** Automatic turns are chat continuations, assignment steps and checks, and wake-ups. Your messages, Start, Reply and routines are not counted. A bot may take 20 automatic turns a day, and all bots together 20 an hour. A turn over a cap is not dropped: it waits until the window slides, and the bot's chat and Needs you name the cap and say you can raise it in Settings → Bot behavior. Saving a cap releases waiting turns at once. A turn that waited longer than `hold_hours` (12), or whose task, bot or setting changed meanwhile, is not run late: the chat says so and the assignment waits for you.
+- **Caps.** Automatic turns are chat continuations, assignment steps and checks, and wake-ups. Your messages, Start, Reply and routines are not counted. A bot may take 80 automatic turns a day, and all bots together 80 an hour (1.0.4; was 20 and 20). A turn over a cap is not dropped: it waits until the window slides, and the bot's chat and Needs you name the cap and say you can raise it in Settings → Bot behavior. Saving a cap releases waiting turns at once. A turn that waited longer than `hold_hours` (12), or whose task, bot or setting changed meanwhile, is not run late: the chat says so and the assignment waits for you.
 - **Done needs evidence.** An assignment counts as done only when the bot says how it verified the work: `bot-task done current --evidence "pytest: 14 passed"`. A done without evidence gets one more turn to say so. The second time, the assignment waits for you ("says it is done; no evidence"). Only evidence given since the assignment last started or resumed counts, and it must be at least 12 characters (a setting). The done line shows the evidence, and Needs you shows the last evidence given. Marking it done yourself needs no evidence. Peer review stays opt-in per task.
 - **Chat-only bots.** A checkbox in the bot's dialog (`chat_only` on `POST`/`PATCH /v1/bots`). Such a bot is never continued automatically and gets no assignment steps, checks or wake-ups of its own. Your Start or Reply gives it one turn.
 
@@ -1083,15 +1087,15 @@ Settings (Settings → Bot behavior, or `PUT /v1/settings` with `{"auto_continue
 | `max` | 10 (chat chain, 1 to 50) | |
 | `no_progress` | 3 | `BOT_OFFICE_AUTO_NO_PROGRESS` |
 | `consecutive` | 10 | `BOT_OFFICE_AUTO_CONSECUTIVE` |
-| `per_bot_day` | 20, or `"unlimited"` | `BOT_OFFICE_AUTO_TURNS_PER_BOT_DAY` |
-| `per_hour` | 20 (all bots), or `"unlimited"` | `BOT_OFFICE_AUTO_TURNS_PER_HOUR` |
+| `per_bot_day` | 80, or `"unlimited"` | `BOT_OFFICE_AUTO_TURNS_PER_BOT_DAY` |
+| `per_hour` | 80 (all bots), or `"unlimited"` | `BOT_OFFICE_AUTO_TURNS_PER_HOUR` |
 | `evidence` | true | `BOT_OFFICE_DONE_NEEDS_EVIDENCE` = on/off |
 | `evidence_min` | 12 characters | `BOT_OFFICE_DONE_EVIDENCE_MIN_CHARS` |
 | `hold_hours` | 12 | `BOT_OFFICE_AUTO_HOLD_HOURS` |
 
 `max` cannot be saved above `consecutive`, since the chat stops at whichever comes first; Settings shows the limit that applies.
 
-To raise a cap, edit it in Settings → Bot behavior, or for example `PUT /v1/settings {"auto_continue": {"per_bot_day": 40}}`.
+To raise a cap, edit it in Settings → Bot behavior, or for example `PUT /v1/settings {"auto_continue": {"per_bot_day": 160}}`.
 
 Rollback: the migration is additive (`jobs.auto_kind`, `jobs.auto_decision`, `bots.chat_only`, plus new keys in the existing `auto_continue` setting), and older code ignores it. Before starting 0.11.9 on the migrated database, stop the service with no job running and run:
 

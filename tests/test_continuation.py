@@ -230,7 +230,7 @@ def test_unlimited_caps_through_the_settings_api(settings):
     app = create_app(settings, {"codex": FakeAdapter()})
     with TestClient(app) as client:
         got = client.get("/v1/settings", headers=OWNER).json()["auto_continue"]
-        assert got["per_bot_day"] == 20 and got["per_hour"] == 20 and got["evidence"] is True
+        assert got["per_bot_day"] == 80 and got["per_hour"] == 80 and got["evidence"] is True
         assert got["no_progress"] == 3 and got["consecutive"] == 10
         put = client.put("/v1/settings", headers=OWNER, json={"auto_continue": {"per_bot_day": "unlimited",
                                                                                 "per_hour": None}}).json()
