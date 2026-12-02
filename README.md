@@ -145,6 +145,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 0.12.81
+
+**A turn held by the auto-continue cap says so everywhere.** Dec 1: twice bots looked stuck and leads escalated a "dispatcher bug", because automatic turns (task loop, wake-ups, check/evidence turns, chat continuations) held by the per-bot daily or all-bots hourly cap (`continuation.cap_gate`/`hold`, `failure_kind` `auto_cap`) read "queued" on the board, in `bot-task`, in team status, and "parked" (read as a usage-limit park) in the task API. Wherever a queued job or task is shown, a held one now reads "Held by the auto-continue cap until <time> ET (per-bot daily | all-bots hourly): <the stored reason>", says it is not a usage-limit park or a budget hold, and that only the owner can raise the cap (Settings > Auto-continue) or reply on the task to give it a turn now. Stable fields: tasks (`/v1/tasks`, `/v1/bots/{bot}/tasks`, `/v1/agent/tasks`, `/v1/agent/assignments/{ref}`) get `activity: "held_cap"` (with `parked_until` null) plus `held_until`, `held_reason`, `held_cap` and `held_label`; bots (`/v1/bots`) keep `status: "queued"` and carry the same `held_*` fields when all their queued work is held; team status (`/v1/agent/team/{bot}/status`, MCP `team_status`, `desk team status`) reports `state: "held_cap"`, the job's `status: "held_cap"` and the `held_*` fields, and `team_list` shows the label. The board, the task panel, the bot card (row and dot) and the chat's waiting turn show it; `bot-task tasks`/`board`/`show` print it. The caps themselves are unchanged.
+
 ## What changed in 1.0.0
 
 Bot-Office is 1.0.0 (Joshua, Dec 1 2026). No code changes from 0.12.79: this release marks the version. Everything up to 0.12.79 (relay-safe messages, smarter bot-message safeguards, steer-safe replies, CPU priority for bot work) is in it.

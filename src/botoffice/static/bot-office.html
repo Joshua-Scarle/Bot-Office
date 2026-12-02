@@ -1232,8 +1232,9 @@ function setDot(dot, bot) {
   const status = bot.status || "idle";
   dot.hidden = Boolean(charOf(bot));
   dot.className = "dot " + (status === "working" ? "running" : status);
-  dot.title = status;
-  dot.setAttribute("aria-label", status);
+  const held = status === "queued" && bot.held_label;  // 0.12.81: queued only behind an auto-continue cap
+  dot.title = held ? bot.held_label : status;
+  dot.setAttribute("aria-label", held ? "held by the auto-continue cap" : status);
 }
 
 function fillAvatar(node, bot, override) {
@@ -1562,6 +1563,11 @@ function endDrag() {
 function finishDrop(run) { clearDropMarks(); state.drag = null; run(); }
 document.addEventListener("dragend", endDrag);
 
+// 0.12.81: the short "until" of a turn an auto-continue cap holds (the full text is bot.held_label)
+function heldUntil(iso) {
+  const at = iso ? new Date(iso) : null;
+  return at && !isNaN(at) ? at.toLocaleString([], { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) + " ET" : "its window frees";
+}
 function botRow(lay, sec, bot, filtering) {
   const row = el("div", "bot-row");
   row.dataset.bot = bot.id;
@@ -1579,6 +1585,7 @@ function botRow(lay, sec, bot, filtering) {
   wrap.append(avatar, dot);
   const meta = el("span", "meta");
   meta.append(el("div", "name", bot.name + (botYolo(bot) ? " · YOLO" : "")), el("div", "sub", modelLabel(bot.engine, bot.model) + " · " + (bot.capability_tier || "")), el("div", "sub counts", countsText));
+  if (bot.status === "queued" && bot.held_label) { meta.append(el("div", "sub held", "Held by cap until " + heldUntil(bot.held_until))); item.title += "\n" + bot.held_label; }
   const badge = unreadBadge(bot);
   if (badge) item.classList.add("has-unread");
   item.append(wrap, meta, badge || el("span"));
@@ -2321,6 +2328,8 @@ function describeTool(name, summary) {
 function liveStatus(view, now) {
   const at = typeof now === "number" ? now : Date.now();
   if (view.status === "queued") {
+    const held = currentBot();  // 0.12.81: a cap hold is not a retry
+    if (held && held.status === "queued" && held.held_label) return "Held by the auto-continue cap until " + heldUntil(held.held_until);
     if (view.notBefore && new Date(view.notBefore).getTime() > at)
       return "Waiting to retry at " + new Date(view.notBefore).toLocaleTimeString([], { timeStyle: "short" });
     return "Waiting to start";
@@ -3259,7 +3268,7 @@ async function loadMessages() {
   // a window that is not the end of the chat (after a search jump) never marks anything read
   state.shown = hist.detached ? { bot: null, max: 0, counted: 0 } : { bot: id, max: Math.max(0, ...done.map((m) => m.id)),
     counted: Math.max(0, ...done.filter(countsUnread).map((m) => m.id)) };
-  const sig = messages.map((m) => m.id + (m.pending ? ":" + m.job_id + ":" + m.job_status : "") + (m.archived_at ? "a" : "") + (m.steer_status || "") + (m.steer_delivered_at || "") + (m.steer_note || "") + (m.question ? JSON.stringify(m.question) : "") + (m.notice ? JSON.stringify(m.notice) : "") + (m.approval ? JSON.stringify(m.approval) : "")).join(",") + "|" + (bot.activity || "") + "|" + (state.editingMsg ? state.editingMsg.id : "") + "|" + (hist.hasOlder ? "o" : "") + (hist.detached ? "d" : "");
+  const sig = messages.map((m) => m.id + (m.pending ? ":" + m.job_id + ":" + m.job_status : "") + (m.archived_at ? "a" : "") + (m.steer_status || "") + (m.steer_delivered_at || "") + (m.steer_note || "") + (m.question ? JSON.stringify(m.question) : "") + (m.notice ? JSON.stringify(m.notice) : "") + (m.approval ? JSON.stringify(m.approval) : "")).join(",") + "|" + (bot.activity || "") + (bot.held_until || "") + "|" + (state.editingMsg ? state.editingMsg.id : "") + "|" + (hist.hasOlder ? "o" : "") + (hist.detached ? "d" : "");
   if (sig === state.msgSig) return;
   state.msgSig = sig;
   const box = $("messages");
@@ -3383,7 +3392,8 @@ async function loadMessages() {
   if (bot.activity && !hasPending) {
     const turn = el("div", "msg assistant live turn" + (bot.activity === "running" ? "" : " is-waiting"));
     const row = workingRow();
-    row.status.textContent = bot.activity === "running" ? "Starting up" : "Waiting to start";
+    row.status.textContent = bot.activity === "running" ? "Starting up" : bot.held_label ? "Held by the auto-continue cap until " + heldUntil(bot.held_until) : "Waiting to start";
+    if (bot.activity !== "running" && bot.held_label) row.status.title = bot.held_label;
     turn.append(row.row);
     nodes.push(turn);
   }
@@ -5343,6 +5353,7 @@ async function loadBoard() {
     for (const a of items.filter(a => a.stage === stage)) {
       const row = el("div", "assignment");
       row.append(el("strong", "", a.title), el("div", "muted", (names.get(a.bot_id) || a.bot_id) + " · " + a.status.replaceAll("_", " ") + (a.priority && a.priority !== "normal" ? " · " + a.priority : "")));
+      if (a.activity === "held_cap") row.append(el("div", "muted held", a.held_label));
       col.append(row);
     }
     return col;
@@ -5379,6 +5390,7 @@ async function loadAssignments() {
       if ((a.bot_edited || []).length && a.created_by === "user") box.append(el("div", "muted", "Edited by a bot: " + a.bot_edited.map(f => f.replace("_", "-")).join(", ")));
       const event = a.events[a.events.length - 1];
       if (event) box.append(el("div", "muted", "Last event: " + event.kind + " · " + event.actor + (event.note ? " · " + event.note : "")));
+      if (a.activity === "held_cap") box.append(el("div", "muted held", a.held_label));
       if (a.status_note) box.append(el("div", "muted", a.status_note));
       if (a.status === "done") {
         const proof = [...a.events].reverse().find(e => e.kind === "evidence");

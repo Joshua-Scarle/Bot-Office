@@ -1276,6 +1276,7 @@ def create_app(
                 latest = {bots[0].id: store._job(row)} if row is not None else {}
             else:
                 latest = {job.bot_id: job for job in store.list() if job.bot_id}
+            held = continuation.held_bots(db, bots[0].id if len(bots) == 1 else None)
         waiting = assignments.bot_states()
         _with_steering(bots)
         for bot in bots:
@@ -1284,6 +1285,9 @@ def create_app(
                 bot.status = "offline"
             elif bot.activity:
                 bot.status = "working" if bot.activity == "running" else "queued"
+                if bot.status == "queued" and (view := held.get(str(bot.id))):
+                    for key, value in view.items():  # 0.12.81: queued, but only behind an auto-continue cap
+                        setattr(bot, key, datetime.fromisoformat(value) if key == "held_until" and value else value)
             elif state := waiting.get(str(bot.id)):
                 bot.status = state  # from its assignments: blocked or waiting
             elif str(bot.id) in question_bots:
@@ -2454,7 +2458,9 @@ def create_app(
     @app.get("/v1/agent/assignments/{ref}")
     async def agent_get_assignment(ref: str, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
         item = _assignment_call(assignments.readable_by, _agent_assignment_id(job, ref), job.bot_id)
-        return {**item.model_dump(mode="json"), "events": _marked(assignments.events(item.id, 10))}
+        task = assignments.task(item.id).model_dump(mode="json")  # 0.12.81: what its turn is doing (held_cap ...)
+        extra = {key: task[key] for key in ("activity", "parked_until", "held_until", "held_reason", "held_cap", "held_label")}
+        return {**item.model_dump(mode="json"), **extra, "events": _marked(assignments.events(item.id, 10))}
 
     @app.post("/v1/agent/assignments/{ref}/status", response_model=Assignment)
     async def agent_assignment_status(ref: str, body: AgentStatus, job: Job = Depends(agent_scope)) -> Assignment:  # noqa: B008

@@ -249,7 +249,9 @@ def _parse_task(row: sqlite3.Row, activity: tuple[str, str | None] | None = None
     item["bot_edited"] = sorted(bot_edited(row))
     item.update(stage(row["status"], row["stalled_at"]))
     if activity:
-        item["activity"], item["parked_until"] = activity
+        item["activity"], item["parked_until"] = activity[:2]
+        if len(activity) > 2:
+            item.update(activity[2])
     return Task.model_validate(item)
 
 
@@ -1146,14 +1148,18 @@ class Assignments:
     # --- 0.11.4 task lists: reading for the owner and every bot ---
 
     def _tasks(self, db: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[Task]:
-        activity: dict[str, tuple[str, str | None]] = {}
+        activity: dict[str, tuple] = {}
         ids = [row["id"] for row in rows]
         for start in range(0, len(ids), 500):
             chunk = ids[start:start + 500]
-            for job in db.execute(f"SELECT assignment_id, status, not_before FROM jobs WHERE assignment_id IN "
+            for job in db.execute(f"SELECT assignment_id, status, not_before, failure_kind, error FROM jobs WHERE assignment_id IN "
                                   f"({','.join('?' * len(chunk))}) AND status IN ('queued','running')", chunk):
                 if job["status"] == "running":
                     activity[job["assignment_id"]] = ("working", None)
+                elif job["failure_kind"] == continuation.HELD:  # 0.12.81: a cap hold is not a usage-limit park
+                    if activity.get(job["assignment_id"], ("",))[0] not in ("working", "next_up", "parked"):
+                        activity[job["assignment_id"]] = (continuation.HELD_ACTIVITY, None,
+                                                          continuation.held_view(job["not_before"], job["error"]))
                 elif activity.get(job["assignment_id"], ("",))[0] != "working":
                     activity[job["assignment_id"]] = (("parked", job["not_before"]) if job["not_before"]
                                                       else ("next_up", None))

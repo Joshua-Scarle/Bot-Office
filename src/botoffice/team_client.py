@@ -148,6 +148,8 @@ def _line(entry: dict) -> str:
     else:
         bits.append(f'{entry.get("state", "?")}, {entry.get("open_tasks", 0)} open task(s), '
                     f'last activity {entry.get("last_activity") or "never"}')
+        if entry.get("held_label"):
+            bits.append(entry["held_label"])
     if entry.get("description"):
         bits.append(entry["description"])
     return "- " + "; ".join(bits)

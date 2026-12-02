@@ -267,6 +267,40 @@ def cap_line(why: str, until: datetime) -> str:
             "(Auto-continue), or reply to give it a turn now.")
 
 
+# 0.12.81: how a held turn reads wherever a queued job or task is shown (task API, board, bot card,
+# bot-task, team status): never just "queued", and not a usage-limit park or a budget hold
+HELD_ACTIVITY = "held_cap"
+
+
+def held_view(not_before: str | None, error: str | None) -> dict[str, str | None]:
+    """held_until / held_reason / held_cap / held_label of a job a cap holds (its not_before and the
+    ``held: <why>`` error ``hold`` stored)."""
+    why = (error or "").removeprefix("held: ").strip() or "an auto-continue cap is reached"
+    scope = "all-bots hourly" if "all-bots" in why else "per-bot daily"
+    when = "its window frees"
+    if not_before:
+        try:
+            when = to_cron_time(datetime.fromisoformat(not_before)).strftime("%-d %b %-I:%M %p") + " ET"
+        except ValueError:
+            pass
+    label = (f"Held by the auto-continue cap until {when} ({scope}): {why}. Not a usage-limit park or a budget "
+             "hold: only the owner can raise the cap (Settings > Auto-continue), or reply on the task to give it a turn now.")
+    return {"held_until": not_before, "held_reason": why, "held_cap": scope, "held_label": label}
+
+
+def held_bots(db: sqlite3.Connection, bot_id: str | None = None) -> dict[str, dict[str, str | None]]:
+    """{bot_id: held_view} for the bots whose queued work is all held by a cap (nothing running,
+    no other queued turn): the earliest-freed held job speaks for the bot."""
+    scope, args = ("AND bot_id=?", (str(bot_id),)) if bot_id else ("", ())
+    out: dict[str, dict[str, str | None]] = {}
+    for row in db.execute(f"SELECT bot_id, not_before, error FROM jobs j WHERE status='queued' AND failure_kind=? {scope} "
+                          "AND bot_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM jobs o WHERE o.bot_id=j.bot_id AND "
+                          "(o.status='running' OR (o.status='queued' AND COALESCE(o.failure_kind,'')!=?))) "
+                          "ORDER BY COALESCE(not_before,''), created_at", (HELD, *args, HELD)):
+        out.setdefault(row["bot_id"], held_view(row["not_before"], row["error"]))
+    return out
+
+
 def hold(db: sqlite3.Connection, job_id: str, why: str, until: datetime, stamp: datetime) -> None:
     """Defer the job to *until* (claim skips it till then) with one chat line per held job. The job's
     own failure_kind is kept in ``held_kind`` (``unhold`` puts it back) and no attempt or retry is

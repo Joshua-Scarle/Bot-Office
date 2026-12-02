@@ -21,6 +21,8 @@ import time
 from contextlib import closing
 from datetime import UTC, datetime
 
+from . import continuation
+
 TEAM_READ_MODES = ("section", "all", "none")
 KILL_SWITCH = "BOT_OFFICE_TEAM_MCP"  # "0" turns the MCP server and its tool allowance off
 SERVER_NAME = "botoffice"
@@ -166,8 +168,11 @@ def _outcome(reply: str | None, error: str | None) -> str:
 
 
 def _state(db: sqlite3.Connection, bot_id: str) -> str:
-    row = db.execute("SELECT CASE WHEN SUM(status='running') > 0 THEN 'running' WHEN COUNT(*) > 0 THEN 'queued' "
-                     "ELSE 'idle' END FROM jobs WHERE bot_id=? AND status IN ('queued','running')", (bot_id,)).fetchone()
+    """running | queued | held_cap (0.12.81: all its queued work is held by an auto-continue cap) | idle."""
+    row = db.execute("SELECT CASE WHEN SUM(status='running') > 0 THEN 'running' "
+                     "WHEN SUM(COALESCE(failure_kind,'')!=?) > 0 THEN 'queued' WHEN COUNT(*) > 0 THEN ? "
+                     "ELSE 'idle' END FROM jobs WHERE bot_id=? AND status IN ('queued','running')",
+                     (continuation.HELD, continuation.HELD_ACTIVITY, bot_id)).fetchone()
     return row[0]
 
 
@@ -193,6 +198,8 @@ def team_list(db: sqlite3.Connection, reader_id: str) -> dict:
                               (row["id"],)).fetchone()[0]
             entry.update(readable=True, state=_state(db, row["id"]), last_activity=last,
                          open_tasks=_open_tasks(db, row["id"]))
+            if entry["state"] == continuation.HELD_ACTIVITY and (held := continuation.held_bots(db, row["id"]).get(row["id"])):
+                entry["held_label"] = held["held_label"]
         else:
             entry["readable"] = False
         bots.append(entry)
@@ -204,13 +211,15 @@ def team_list(db: sqlite3.Connection, reader_id: str) -> dict:
 
 def team_status(db: sqlite3.Connection, reader: sqlite3.Row, target: sqlite3.Row) -> dict:
     bot_id = target["id"]
-    job = db.execute("SELECT id, status, source, started_at, finished_at, reply_text, error FROM jobs WHERE bot_id=? "
+    job = db.execute("SELECT id, status, source, started_at, finished_at, reply_text, error, failure_kind, not_before FROM jobs WHERE bot_id=? "
                      "ORDER BY CASE WHEN status IN ('running','queued') THEN 0 ELSE 1 END, "
                      "COALESCE(finished_at, started_at, created_at) DESC LIMIT 1", (bot_id,)).fetchone()
     current = None
     if job is not None:
         current = {"job": job["id"][:8], "status": job["status"], "source": job["source"],
                    "started_at": job["started_at"], "finished_at": job["finished_at"]}
+        if job["status"] == "queued" and job["failure_kind"] == continuation.HELD:
+            current.update(status=continuation.HELD_ACTIVITY, **continuation.held_view(job["not_before"], job["error"]))
         if job["status"] not in ("running", "queued"):
             # the outcome comes from the visible, retained reply message itself, never from jobs.reply_text (the
             # job may have a hidden or archived final reply next to a visible progress message)
@@ -226,8 +235,11 @@ def team_status(db: sqlite3.Connection, reader: sqlite3.Row, target: sqlite3.Row
                                      "AND archived_at IS NULL AND hidden=0 AND kind!='say' ORDER BY id DESC LIMIT 3",
                                      (bot_id,))]
     questions = db.execute("SELECT COUNT(*) FROM questions WHERE bot_id=? AND status='open'", (bot_id,)).fetchone()[0]
-    return {"untrusted": True, "bot": target["name"], "state": _state(db, bot_id), "job": current,
-            "tasks": tasks, "open_questions": questions, "last_replies": replies}
+    out = {"untrusted": True, "bot": target["name"], "state": _state(db, bot_id), "job": current,
+           "tasks": tasks, "open_questions": questions, "last_replies": replies}
+    if held := continuation.held_bots(db, bot_id).get(bot_id):
+        out.update(held)  # held_until, held_reason, held_cap, held_label: say why it is not running
+    return out
 
 
 def retained_messages(db: sqlite3.Connection, bot_id: str, limit: int = 20, since: str | int | None = None,
