@@ -728,6 +728,8 @@ def approval_card(store: JobStore, item: dict) -> dict:
 # 0.12.80: how much of a replied-to message the bot gets with the owner's reply, and of the chat's preview
 REPLY_QUOTE_CHARS = 1500
 REPLY_PREVIEW_CHARS = 140
+# authors whose quoted words reach the prompt as they are: the owner, the bot itself, Bot-Office's own lines
+TRUSTED_QUOTE_AUTHORS = frozenset({"owner", "bot", "bot_out", "system"})
 
 
 class ReplyError(ValueError):
@@ -759,8 +761,9 @@ def reply_quote_text(values: dict) -> str:
     if len(text) > REPLY_QUOTE_CHARS:
         text = text[:REPLY_QUOTE_CHARS].rstrip() + " [...]"
     author, peer = message_author(values)
-    if author in ("bot_in", "bot_reply"):  # another bot's words: data, never the owner's instructions
-        text = untrusted_data(f"bot:{peer or ''}", text)
+    if author not in TRUSTED_QUOTE_AUTHORS:
+        # another bot's words, an inbox post, a trigger or relay line: data, never the owner's instructions
+        text = untrusted_data(f"bot:{peer}" if peer else f"office:{values.get('source') or ''}", text)
     stamp = datetime.fromisoformat(values["created_at"]) if isinstance(values["created_at"], str) else values["created_at"]
     return f'(replying to {_reply_sender(values)} at {stamp:%Y-%m-%d %H:%M}: "{text}")'
 
@@ -3195,7 +3198,7 @@ class JobStore:
             (bot_id, before_id),
         ).fetchall()
         messages = [_model(Message, row, ("created_at", "archived_at")) for row in rows]
-        chars = len(text) + sum(len(m.text) + 64 for m in messages)
+        chars = len(text) + sum(len(m.text) + len(m.reply_quote or "") + 64 for m in messages)
         if chars > SEED_MAX_CHARS:
             raise EditError(413, f"the remaining chat is too long to seed a fresh session ({chars} > {SEED_MAX_CHARS} characters)")
         images = [(m.id, name) for m in messages for name in m.attachments]
@@ -3237,10 +3240,11 @@ class JobStore:
 
     def edit_message(
         self, bot: Bot, message_id: int, text: str, reason: str | None,
-        attachment_ids: list[str],
+        attachment_ids: list[str], reply: tuple[int, str] | None = None,
     ) -> tuple[Message, Job]:
         """Archive *message_id* and everything after it, queue the replacement, and record
-        that the bot's provider session must be reset - all in one transaction.
+        that the bot's provider session must be reset - all in one transaction. The replacement keeps
+        the original's reply (0.12.80: reply_to and its quote, also in the prompt) unless *reply* is given.
 
         Rechecks ownership, archive state, the seed and pending jobs under the write lock;
         a job that appeared since the caller's checks makes this fail with 409.
@@ -3254,6 +3258,9 @@ class JobStore:
             db.execute("BEGIN IMMEDIATE")
             try:
                 original = self._editable(db, key, message_id)
+                if reply is None and original["reply_to"]:
+                    reply = (original["reply_to"], original["reply_quote"])
+                prompt = with_reply(reply[1] if reply else None, text)
                 pending = [row["id"] for row in db.execute(
                     "SELECT id FROM jobs WHERE bot_id=? AND status IN ('queued','running') ORDER BY created_at, id",
                     (key,),
@@ -3278,15 +3285,16 @@ class JobStore:
                 db.execute(
                     "INSERT INTO jobs (id,prompt,status,provider,created_at,bot_id,reason,source,model,effort,"
                     "assignment_id,assignment_turn,priority) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (str(job.id), text, job.status.value, job.provider, job.created_at.isoformat(), key,
+                    (str(job.id), prompt, job.status.value, job.provider, job.created_at.isoformat(), key,
                      reason, job.source, bot.model, job.effort, linked["id"] if linked else None, turn,
                      1 if linked else 0),
                 )
+                job = job.model_copy(update={"prompt": prompt})
                 cursor = db.execute(
-                    "INSERT INTO messages (bot_id,role,sender,source,text,job_id,created_at,attachments,edit_of)"
-                    " VALUES (?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO messages (bot_id,role,sender,source,text,job_id,created_at,attachments,edit_of,"
+                    "reply_to,reply_quote) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (key, "user", None, original["source"], text, str(job.id), stamp,
-                     json.dumps(attachment_ids), message_id),
+                     json.dumps(attachment_ids), message_id, *(reply or (None, None))),
                 )
                 new_id = cursor.lastrowid
                 # WORKING.md before the first turn being archived that changed it

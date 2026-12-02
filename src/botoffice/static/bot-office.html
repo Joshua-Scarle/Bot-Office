@@ -229,16 +229,25 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .msg.flash .body { animation: msgflash 1.8s ease-out; }
 @keyframes msgflash { 0%, 40% { box-shadow: 0 0 0 3px var(--accent); } 100% { box-shadow: 0 0 0 3px transparent; } }
 /* 0.12.80: reply to a message (like iMessage): a Reply button on each bubble (on hover with a mouse, always
-   shown on touch screens; also long-press or swipe right), a quote chip above the composer, and a quoted preview
-   on the reply's bubble that jumps to the original */
+   shown on touch screens, the main touch path; also a swipe right), a quote chip above the composer, and a quoted
+   preview on the reply's bubble that jumps to the original. No long-press: it is the native text selection.
+   pan-y: a sideways move on a bubble is the swipe, not a page pan (a wide table or code block inside still
+   scrolls itself, and pinch-zoom stays) */
 .msg .who button.mini.msg-reply-btn { font-size: 13px; }
 @media (hover: hover) and (pointer: fine) {
   .msg .who button.mini.msg-reply-btn { opacity: 0; transition: opacity .12s; }
   .msg:hover .who button.mini.msg-reply-btn, .msg:focus-within .who button.mini.msg-reply-btn { opacity: 1; }
 }
 .msg.replying .body { box-shadow: 0 0 0 2px var(--accent); }
+.msg { touch-action: pan-y pinch-zoom; }
 .msg.swiping { transition: none; }
-.msg-quote { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; max-width: 100%; margin: 0 0 3px; padding: 4px 10px;
+/* the quote never widens the message: its row has no width of its own (contain), so it is as wide as the bubble
+   below it, and the quote sits in that row on the bubble's side (right for the owner, as on desktop) */
+.msg-replied { display: flex; flex-direction: column; max-width: 100%; min-width: 0; }
+.msg-quote-row { display: flex; contain: inline-size; min-width: 0; }
+.msg.user .msg-replied { align-items: flex-end; }
+.msg.user .msg-quote-row { justify-content: flex-end; align-self: stretch; }
+.msg-quote { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; max-width: 100%; min-width: 0; margin: 0 0 3px; padding: 4px 10px;
   border: 0; border-left: 3px solid var(--accent); border-radius: 8px; background: rgba(127,127,127,.12); color: var(--muted);
   font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
 .msg-quote:hover, .msg-quote:focus-visible { color: var(--text); background: rgba(127,127,127,.2); }
@@ -3400,8 +3409,13 @@ async function loadMessages() {
     const body = el("div", "body");
     fillBody(body, m, m.text);
     wrap.append(whoLine);
-    if (m.reply_to) wrap.append(replyQuote(m, bot));
-    wrap.append(body);
+    if (m.reply_to) {
+      const row = el("div", "msg-quote-row");
+      row.append(replyQuote(m, bot));
+      const replied = el("div", "msg-replied");
+      replied.append(row, body);
+      wrap.append(replied);
+    } else wrap.append(body);
     if (wrap.classList.contains("office") && (m.text.length > 280 || m.text.split("\n").length > 4)) {
       // long Bot-Office notes (a routine's prompt, an assignment start) start folded
       body.classList.add("folded");
@@ -3662,7 +3676,11 @@ function startReply(bot, m) {
   for (const node of $("thread").querySelectorAll(".msg.replying")) node.classList.remove("replying");
   const shown = $("thread").querySelector('[data-mid="' + m.id + '"]');
   if (shown) shown.classList.add("replying");
-  $("text").focus();
+  if (!textSelected()) $("text").focus();  // focusing now would drop a selection (and pop the keyboard over it)
+}
+function textSelected() {
+  const sel = window.getSelection ? window.getSelection() : null;
+  return !!(sel && !sel.isCollapsed && String(sel).trim());
 }
 function cancelReply(focus = true) {
   if (!state.reply) return;
@@ -3700,27 +3718,36 @@ async function showOriginal(botId, p) {
   if (node) { flashMessage(node); return; }
   await jumpToMessage(botId, p.id);   // not loaded: open the part of the chat around it ("Jump to latest" goes back)
 }
-/* touch: a long press (0.5 s, finger still) or a swipe to the right on a bubble starts a reply */
+/* touch: a swipe to the right on a bubble starts a reply (the ↩ button is the main path). Not from the left
+   screen edge (the system's back swipe), not inside anything that scrolls sideways (a wide table or code block),
+   not while text is selected; no long-press, which belongs to the native text selection. */
+const SWIPE_EDGE_PX = 24;
+function scrollsSideways(node, stop) {
+  for (let n = node; n && n !== stop && n.nodeType === 1; n = n.parentElement) {
+    if (n.scrollWidth > n.clientWidth + 1 && /(auto|scroll)/.test(getComputedStyle(n).overflowX)) return true;
+  }
+  return false;
+}
 function replyGestures(wrap, bot, m) {
-  let start = null, timer = null;
-  const reset = () => { clearTimeout(timer); timer = null; if (start) { wrap.style.transform = ""; wrap.classList.remove("swiping"); } start = null; };
+  let start = null;
+  const reset = () => { if (start) { wrap.style.transform = ""; wrap.classList.remove("swiping"); } start = null; };
   wrap.addEventListener("touchstart", (event) => {
+    start = null;
     if (event.touches.length !== 1 || event.target.closest("button, a, input, textarea, select, img, video, pre, table, .md-table")) return;
     const t = event.touches[0];
+    if (t.clientX < SWIPE_EDGE_PX || scrollsSideways(event.target, wrap) || textSelected()) return;
     start = { x: t.clientX, y: t.clientY, dx: 0, horizontal: null };
-    timer = setTimeout(() => { if (start && Math.abs(start.dx) < 8) { reset(); if (navigator.vibrate) navigator.vibrate(10); startReply(bot, m); } }, 500);
   }, { passive: true });
   wrap.addEventListener("touchmove", (event) => {
     if (!start) return;
     const t = event.touches[0], dx = t.clientX - start.x, dy = t.clientY - start.y;
-    if (Math.abs(dx) > 8 || Math.abs(dy) > 8) { clearTimeout(timer); timer = null; }
     if (start.horizontal === null && (Math.abs(dx) > 10 || Math.abs(dy) > 10)) start.horizontal = Math.abs(dx) > Math.abs(dy) * 1.5 && dx > 0;
     if (!start.horizontal) return;
     start.dx = Math.max(0, Math.min(dx, 80));
     wrap.classList.add("swiping");
     wrap.style.transform = "translateX(" + start.dx + "px)";
   }, { passive: true });
-  wrap.addEventListener("touchend", () => { const swiped = start && start.horizontal && start.dx >= 60; reset(); if (swiped) startReply(bot, m); });
+  wrap.addEventListener("touchend", () => { const swiped = start && start.horizontal && start.dx >= 60 && !textSelected(); reset(); if (swiped) startReply(bot, m); });
   wrap.addEventListener("touchcancel", reset);
 }
 $("replyChipCancel").onclick = () => cancelReply();
@@ -3745,7 +3772,7 @@ $("composer").onsubmit = async (event) => {
     submitting = true;
     let handled;
     try { handled = await trySlash(bot, text); } finally { submitting = false; }
-    if (handled) return;
+    if (handled) { if (state.reply) cancelReply(false); return; }  // a command is not a reply: the chip goes
   }
   if (sendingImages) { setStatus("Still sending the previous message… it gives up after " + Math.round(API_TIMEOUT_MS / 1000) + " s."); return; }
   if (pendingImages.some((item) => !item.id || item.bot !== bot.id)) { setStatus("Waiting for the image upload to finish."); return; }

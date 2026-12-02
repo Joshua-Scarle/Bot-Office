@@ -3109,6 +3109,8 @@ def create_app(
                 return _edit_failed(EditError(exc.status_code, str(exc.detail)), cancelled)
             with contextlib.suppress(OSError):
                 scheduler.reconcile_session(bot_id)  # otherwise done before the bot's next job
+            if message.reply_to:  # 0.12.80: an edited reply keeps its quote
+                message = message.model_copy(update={"reply_preview": store.reply_preview(bot_id, message.reply_to)})
             return MessagePosted(message=message, job=job)
 
     @app.get("/v1/bots/{bot_id}/messages", response_model=list[Message], dependencies=[Depends(auth)])

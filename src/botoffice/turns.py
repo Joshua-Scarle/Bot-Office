@@ -156,11 +156,12 @@ class Turns:
 
     def edit_message(
         self, bot: Bot, message_id: int, text: str, *, reason: str | None = None,
-        attachments: list[str] | None = None,
+        attachments: list[str] | None = None, reply: tuple[int, str] | None = None,
     ) -> tuple[Message, Job]:
-        """Rewind the chat to *message_id* and queue *text* in its place (see JobStore.edit_message)."""
+        """Rewind the chat to *message_id* and queue *text* in its place (see JobStore.edit_message);
+        the replacement keeps the original's reply unless *reply* is given (0.12.80)."""
         provider, reason = self._validate(bot.default_provider, reason, bot)
-        message, job = self.store.edit_message(bot, message_id, text, reason, attachments or [])
+        message, job = self.store.edit_message(bot, message_id, text, reason, attachments or [], reply=reply)
         if provider == "claude":
             self._log_claude_use(job)
         return message, job
