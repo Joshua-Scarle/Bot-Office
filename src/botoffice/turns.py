@@ -159,7 +159,7 @@ class Turns:
         attachments: list[str] | None = None, reply: tuple[int, str] | None = None,
     ) -> tuple[Message, Job]:
         """Rewind the chat to *message_id* and queue *text* in its place (see JobStore.edit_message);
-        the replacement keeps the original's reply unless *reply* is given (0.12.80)."""
+        the replacement keeps the original's reply unless *reply* is given (1.0.3)."""
         provider, reason = self._validate(bot.default_provider, reason, bot)
         message, job = self.store.edit_message(bot, message_id, text, reason, attachments or [], reply=reply)
         if provider == "claude":

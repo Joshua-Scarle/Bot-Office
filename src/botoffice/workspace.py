@@ -648,7 +648,7 @@ def _bot_written(message) -> bool:
 
 
 def _history_line(message, images: list[str] | None = None, quote: bool = False) -> str:
-    """*quote* (a steer's line, a rewind seed): an owner reply carries the message it replies to (0.12.80)."""
+    """*quote* (a steer's line, a rewind seed): an owner reply carries the message it replies to (1.0.3)."""
     m = message
     text = m.text
     if _bot_written(m):
@@ -950,7 +950,7 @@ def prepare_bot_workspace(
         for (message_id, _), path in zip(seed.images, image_paths, strict=True):
             by_message.setdefault(message_id, []).append(path)
         messages = [*seed.messages, current]
-        # a fresh session: earlier replies keep their quotes (0.12.80); the current one is in the task
+        # a fresh session: earlier replies keep their quotes (1.0.3); the current one is in the task
         history = "\n\n".join(_history_line(m, by_message.get(m.id, []), quote=m is not current)
                                 for m in messages)
     else:
