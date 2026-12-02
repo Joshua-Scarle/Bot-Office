@@ -145,6 +145,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.0.0
+
+Bot-Office is 1.0.0 (Joshua, Dec 1 2026). No code changes from 0.12.79: this release marks the version. Everything up to 0.12.79 (relay-safe messages, smarter bot-message safeguards, steer-safe replies, CPU priority for bot work) is in it.
+
 ## What changed in 0.12.79
 
 **Bot jobs run at lower CPU priority than the controller; self-test children are bounded.** Dec 1, ~22:50-23:27Z: `/healthz` and the permission gate (`POST /v1/agent/gate`, which every bot tool call waits on) timed out for ~36 minutes. The controller was starved of CPU at load 15-17 on 6 cores by bot work (a pytest on ~4 cores, two training scripts), ~165 browser polls a minute, and an orphaned approval-class regex self-test child (`^(\s*)*$`) that had spun at 100% CPU for 9 days after its parent died. Bot jobs share the controller's systemd cgroup, so a unit `CPUWeight` cannot separate them; the fix is in the code. Every provider CLI (job turns, model/slash probes, the OpenCode command probe) and podman desktop commands now start `BOT_OFFICE_JOB_NICE` (default 10) nice steps below the controller with I/O priority best-effort 7, inherited by everything they run. The approval-class and run-watch regex children run in their own session at that nice, with a hard `RLIMIT_CPU` (5 s and 10 s) and `PR_SET_PDEATHSIG`, and a timeout kills their whole process group, so they can neither outlive the controller nor burn CPU for days. The controller keeps its own priority. New setting: `BOT_OFFICE_JOB_NICE` (10).
