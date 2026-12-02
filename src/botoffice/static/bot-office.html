@@ -228,6 +228,31 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .agent-chat-foot { display: flex; justify-content: center; padding: 10px; }
 .msg.flash .body { animation: msgflash 1.8s ease-out; }
 @keyframes msgflash { 0%, 40% { box-shadow: 0 0 0 3px var(--accent); } 100% { box-shadow: 0 0 0 3px transparent; } }
+/* 0.12.80: reply to a message (like iMessage): a Reply button on each bubble (on hover with a mouse, always
+   shown on touch screens; also long-press or swipe right), a quote chip above the composer, and a quoted preview
+   on the reply's bubble that jumps to the original */
+.msg .who button.mini.msg-reply-btn { font-size: 13px; }
+@media (hover: hover) and (pointer: fine) {
+  .msg .who button.mini.msg-reply-btn { opacity: 0; transition: opacity .12s; }
+  .msg:hover .who button.mini.msg-reply-btn, .msg:focus-within .who button.mini.msg-reply-btn { opacity: 1; }
+}
+.msg.replying .body { box-shadow: 0 0 0 2px var(--accent); }
+.msg.swiping { transition: none; }
+.msg-quote { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; max-width: 100%; margin: 0 0 3px; padding: 4px 10px;
+  border: 0; border-left: 3px solid var(--accent); border-radius: 8px; background: rgba(127,127,127,.12); color: var(--muted);
+  font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
+.msg-quote:hover, .msg-quote:focus-visible { color: var(--text); background: rgba(127,127,127,.2); }
+.msg-quote strong { font-weight: 600; color: var(--text); }
+.msg-quote span, .reply-chip-line { display: block; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.msg-quote.gone { cursor: default; font-style: italic; }
+.reply-chip { display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 10px; border-left: 3px solid var(--accent);
+  border-radius: 8px; background: rgba(127,127,127,.12); font-size: 13px; min-width: 0; }
+.reply-chip[hidden] { display: none; }
+.reply-chip-text { flex: 1; min-width: 0; cursor: pointer; }
+.reply-chip-who { font-size: 12px; color: var(--muted); }
+.reply-chip-who strong { color: var(--text); }
+.reply-chip button { flex: none; background: transparent; border-color: transparent; color: var(--muted); font-size: 16px; line-height: 1; padding: 4px 8px; }
+.reply-chip button:hover, .reply-chip button:focus-visible { color: var(--text); border-color: var(--line); }
 .load-older { align-self: center; font-size: 13px; padding: 4px 14px; border-radius: 999px; background: transparent; color: var(--muted); border: 1px solid var(--line); }
 .load-older:hover, .load-older:focus-visible { color: var(--text); }
 .jump-latest { display: flex; align-items: center; justify-content: center; gap: 12px; padding: 6px 12px; font-size: 13px; color: var(--muted); border-top: 1px solid var(--line); background: var(--panel); }
@@ -560,6 +585,10 @@ dialog textarea { min-height: 90px; resize: vertical; }
     </div>
     <form id="composer" class="composer" hidden>
       <div class="composer-inner">
+        <div id="replyChip" class="reply-chip" hidden>
+          <div id="replyChipText" class="reply-chip-text" title="Show the message you are replying to"><div class="reply-chip-who">Replying to <strong id="replyChipWho"></strong></div><span id="replyChipLine" class="reply-chip-line"></span></div>
+          <button id="replyChipCancel" type="button" title="Cancel reply (Esc)" aria-label="Cancel reply">×</button>
+        </div>
         <div id="attachment-list" class="attachment-list"></div>
         <label id="queue-option" hidden><input id="queue-next" type="checkbox"> Send after this turn instead of steering</label>
         <input id="image-file" type="file" multiple hidden>
@@ -1958,7 +1987,7 @@ async function selectBot(id, jump) {
   const clicked = state.bots.find((b) => b.id === id);
   const click = { revision: clicked ? clicked.read_revision || 0 : 0,
                   synced: api("/v1/bots/" + id).catch(() => null) };
-  if (state.selected !== id) { saveDraft(state.selected, $("text").value); $("text").value = loadDraft(id); autoGrow(); closeSlash(); draftRevision++; clearImages(); clearImageCache(); state.editingMsg = null; $("queue-next").checked = false; stopDictation(); stopPlayback(); }
+  if (state.selected !== id) { saveDraft(state.selected, $("text").value); $("text").value = loadDraft(id); autoGrow(); closeSlash(); draftRevision++; clearImages(); clearImageCache(); state.editingMsg = null; $("queue-next").checked = false; cancelReply(false); stopDictation(); stopPlayback(); }
   state.selected = id;
   state.hist = newHist(jump);
   rememberBot(id);
@@ -3346,6 +3375,16 @@ async function loadMessages() {
       whoLine.append(assign);
     }
     if (canPlay(m)) whoLine.append(playButton(m));
+    if (canReply(m)) {
+      const reply = el("button", "mini msg-reply-btn", "↩");
+      reply.type = "button";
+      reply.title = "Reply to this message";
+      reply.setAttribute("aria-label", "Reply");
+      reply.onclick = () => startReply(bot, m);
+      whoLine.append(reply);
+      replyGestures(wrap, bot, m);
+      if (state.reply && state.reply.id === m.id) wrap.classList.add("replying");
+    }
     if (canRetry(m, messages)) {
       const retry = el("button", "mini", "Retry");
       retry.type = "button";
@@ -3360,7 +3399,9 @@ async function loadMessages() {
     if (m.approval) { wrap.append(whoLine, renderApproval(m.approval, bot)); return wrap; }
     const body = el("div", "body");
     fillBody(body, m, m.text);
-    wrap.append(whoLine, body);
+    wrap.append(whoLine);
+    if (m.reply_to) wrap.append(replyQuote(m, bot));
+    wrap.append(body);
     if (wrap.classList.contains("office") && (m.text.length > 280 || m.text.split("\n").length > 4)) {
       // long Bot-Office notes (a routine's prompt, an assignment start) start folded
       body.classList.add("folded");
@@ -3605,6 +3646,92 @@ function echoStillNeeded(echo, messages, botId) {
   return !!echo && echo.bot === botId && messages.filter((m) => m.id > echo.baseId && isOwnerMessage(m)).length < echo.need;
 }
 
+/* ---- 0.12.80: reply to a message. state.reply = {bot, id, who, line} while the chip shows; the post sends
+   reply_to: its id and the server checks it is a message of this bot's chat. ---- */
+function firstLine(text) {
+  const line = String(text || "").split("\n").map((part) => part.trim()).find(Boolean) || "";
+  return line.length > 140 ? line.slice(0, 140).trimEnd() + "…" : (line || "(no text)");
+}
+function canReply(m) { return m.id > 0 && !m.pending && !m.archived_at && !m.hidden && !m.approval && !isAgentRow(m); }
+function startReply(bot, m) {
+  if (!bot || !canReply(m)) return;
+  state.reply = { bot: bot.id, id: m.id, who: senderLabel(m, bot), line: firstLine(m.text) };
+  $("replyChipWho").textContent = state.reply.who;
+  $("replyChipLine").textContent = state.reply.line;
+  $("replyChip").hidden = false;
+  for (const node of $("thread").querySelectorAll(".msg.replying")) node.classList.remove("replying");
+  const shown = $("thread").querySelector('[data-mid="' + m.id + '"]');
+  if (shown) shown.classList.add("replying");
+  $("text").focus();
+}
+function cancelReply(focus = true) {
+  if (!state.reply) return;
+  state.reply = null;
+  $("replyChip").hidden = true;
+  for (const node of $("thread").querySelectorAll(".msg.replying")) node.classList.remove("replying");
+  if (focus) $("text").focus();
+}
+/* the quoted preview on a reply's bubble: sender and the first line; a click shows the original */
+function replyQuote(m, bot) {
+  const p = m.reply_preview || { id: m.reply_to, missing: true };
+  const quote = el("button", "msg-quote" + (p.missing ? " gone" : ""));
+  quote.type = "button";
+  if (p.missing) quote.append(el("span", "", "Replying to a message that is no longer in this chat"));
+  else {
+    quote.append(el("strong", "", p.sender || "Message"), el("span", "", p.text || ""));
+    quote.title = p.archived ? "The original was archived (edit or rewind)" : "Show the original message";
+  }
+  quote.setAttribute("aria-label", p.missing ? "Replying to a deleted message" : "Replying to " + (p.sender || "a message") + ": " + (p.text || ""));
+  quote.onclick = () => showOriginal(bot.id, p);
+  return quote;
+}
+function flashMessage(node) {
+  const box = $("messages"), at = node.getBoundingClientRect(), view = box.getBoundingClientRect();
+  box.scrollTop += at.top - view.top - Math.max(0, (box.clientHeight - at.height) / 2);
+  node.classList.remove("flash"); void node.offsetWidth; node.classList.add("flash");
+  setTimeout(() => node.classList.remove("flash"), 2000);
+}
+async function showOriginal(botId, p) {
+  if (p.missing || (p.archived && !state.showArchived)) {
+    setStatus(p.missing ? "That message is no longer in this chat." : "That message was archived by an edit or rewind (Show archived to see it).");
+    return;
+  }
+  const node = $("thread").querySelector('[data-mid="' + p.id + '"]');
+  if (node) { flashMessage(node); return; }
+  await jumpToMessage(botId, p.id);   // not loaded: open the part of the chat around it ("Jump to latest" goes back)
+}
+/* touch: a long press (0.5 s, finger still) or a swipe to the right on a bubble starts a reply */
+function replyGestures(wrap, bot, m) {
+  let start = null, timer = null;
+  const reset = () => { clearTimeout(timer); timer = null; if (start) { wrap.style.transform = ""; wrap.classList.remove("swiping"); } start = null; };
+  wrap.addEventListener("touchstart", (event) => {
+    if (event.touches.length !== 1 || event.target.closest("button, a, input, textarea, select, img, video, pre, table, .md-table")) return;
+    const t = event.touches[0];
+    start = { x: t.clientX, y: t.clientY, dx: 0, horizontal: null };
+    timer = setTimeout(() => { if (start && Math.abs(start.dx) < 8) { reset(); if (navigator.vibrate) navigator.vibrate(10); startReply(bot, m); } }, 500);
+  }, { passive: true });
+  wrap.addEventListener("touchmove", (event) => {
+    if (!start) return;
+    const t = event.touches[0], dx = t.clientX - start.x, dy = t.clientY - start.y;
+    if (Math.abs(dx) > 8 || Math.abs(dy) > 8) { clearTimeout(timer); timer = null; }
+    if (start.horizontal === null && (Math.abs(dx) > 10 || Math.abs(dy) > 10)) start.horizontal = Math.abs(dx) > Math.abs(dy) * 1.5 && dx > 0;
+    if (!start.horizontal) return;
+    start.dx = Math.max(0, Math.min(dx, 80));
+    wrap.classList.add("swiping");
+    wrap.style.transform = "translateX(" + start.dx + "px)";
+  }, { passive: true });
+  wrap.addEventListener("touchend", () => { const swiped = start && start.horizontal && start.dx >= 60; reset(); if (swiped) startReply(bot, m); });
+  wrap.addEventListener("touchcancel", reset);
+}
+$("replyChipCancel").onclick = () => cancelReply();
+$("replyChipText").onclick = () => { if (state.reply) showOriginal(state.reply.bot, { id: state.reply.id }); };
+$("text").addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && state.reply && !event.isComposing) { event.preventDefault(); cancelReply(); }
+});
+document.addEventListener("keydown", (event) => {  // Esc anywhere in the chat, unless a dialog or menu took it
+  if (event.key === "Escape" && state.reply && !event.defaultPrevented && !document.querySelector("dialog[open]")) { event.preventDefault(); cancelReply(); }
+});
+
 let submitting = false;
 $("composer").onsubmit = async (event) => {
   event.preventDefault();
@@ -3625,6 +3752,8 @@ $("composer").onsubmit = async (event) => {
   const sentImages = [...pendingImages];
   const body = { text: text || (sentImages.every((item) => item.file) ? "Please see the attached files." : sentImages.some((item) => item.file) ? "Please see the attachments." : "Please see attached images."), attachments: sentImages.map((item) => item.id) };
   if (bot.activity === "running" || bot.activity === "queued") body.mode = $("queue-next").checked ? "queue" : "steer";
+  const replying = state.reply && state.reply.bot === bot.id ? state.reply : null;
+  if (replying) body.reply_to = replying.id;
   sendingImages = true; for (const item of sentImages) item.sending = true; updateImages();
   if (state.hist && state.hist.detached) { state.hist = newHist(null); state.stickBottom = true; state.msgSig = ""; await loadMessages().catch(() => {}); }  // the echo needs the newest id (shown.max)
   const echo = showEcho(bot, text, sentImages.length);
@@ -3635,6 +3764,7 @@ $("composer").onsubmit = async (event) => {
     if (state.selected === bot.id) saveDraft(bot.id, $("text").value);
     else if (loadDraft(bot.id) === draft) saveDraft(bot.id, "");
     $("queue-next").checked = false;  // one-shot: the next message steers again
+    if (replying && state.reply === replying) cancelReply(false);  // sent: the chip goes (kept if the send fails)
     renderHeader();
     for (const item of sentImages) { item.idSent = true; if (!item.removed) removeImage(item, true); }
     updateImages();

@@ -725,6 +725,46 @@ def approval_card(store: JobStore, item: dict) -> dict:
             "skip_note": item.get("skip_note")}
 
 
+# 0.12.80: how much of a replied-to message the bot gets with the owner's reply, and of the chat's preview
+REPLY_QUOTE_CHARS = 1500
+REPLY_PREVIEW_CHARS = 140
+
+
+class ReplyError(ValueError):
+    """The message replied to is not an existing, visible message of this bot's chat."""
+
+
+def with_reply(quote: str | None, text: str) -> str:
+    """The prompt of an owner message that replies to an earlier one: the quote, then the text."""
+    return f"{quote}\n{text}" if quote else text
+
+
+def _reply_sender(values: dict) -> str:
+    """Who wrote the replied-to message, as the bot reads it."""
+    author, peer = message_author(values)
+    return {"owner": "the user", "bot": "you", "bot_out": "you", "system": "Bot-Office",
+            "office": "Bot-Office"}.get(author, f"the bot {peer}" if peer else "another sender")
+
+
+def _reply_label(values: dict) -> str:
+    """Who wrote the replied-to message, as the owner reads it in the chat."""
+    author, peer = message_author(values)
+    return {"owner": "You", "system": "Bot-Office", "office": "Bot-Office"}.get(author, peer or "")
+
+
+def reply_quote_text(values: dict) -> str:
+    """The "(replying to ... at ...: "...")" line put before the owner's text in the bot's prompt."""
+    from .rules import untrusted as untrusted_data  # lazy, as elsewhere for rules
+    text = values["text"] or ""
+    if len(text) > REPLY_QUOTE_CHARS:
+        text = text[:REPLY_QUOTE_CHARS].rstrip() + " [...]"
+    author, peer = message_author(values)
+    if author in ("bot_in", "bot_reply"):  # another bot's words: data, never the owner's instructions
+        text = untrusted_data(f"bot:{peer or ''}", text)
+    stamp = datetime.fromisoformat(values["created_at"]) if isinstance(values["created_at"], str) else values["created_at"]
+    return f'(replying to {_reply_sender(values)} at {stamp:%Y-%m-%d %H:%M}: "{text}")'
+
+
 def _model(cls, row: sqlite3.Row | None, dates: tuple[str, ...]):
     if row is None:
         return None
@@ -976,6 +1016,10 @@ class JobStore:
                 ("cut_chars", "INTEGER NOT NULL DEFAULT 0"),
                 # 0.11.10: the chat line that carries an approval's Approve / Deny card
                 ("approval_id", "INTEGER"),
+                # 0.12.80: the owner's reply to an earlier message of this chat (its id), and the quote the
+                # bot got with it, as sent (so a later edit or rewind of the original does not change it)
+                ("reply_to", "INTEGER"),
+                ("reply_quote", "TEXT"),
             ))
             db.execute("CREATE INDEX IF NOT EXISTS messages_bot ON messages (bot_id, id)")
             # 1.0.5: every running turn polls its pending steers every 50 ms on the event loop; without this
@@ -1507,7 +1551,7 @@ class JobStore:
     def post_steer_explained(
         self, bot_id: UUID | str, text: str, attachments: list[str], reason: str | None = None,
         job_id: UUID | str | None = None, *, unsteerable: Callable[[Job], str | None] | None = None,
-        hook: Callable[[sqlite3.Connection], None] | None = None,
+        hook: Callable[[sqlite3.Connection], None] | None = None, reply: tuple[int, str] | None = None,
     ) -> tuple[tuple[Message, Job] | None, str | None]:
         """Attach an owner message to the bot's current turn atomically with checking its state.
 
@@ -1558,8 +1602,9 @@ class JobStore:
                 db.rollback()
                 return None, None
             cur = db.execute("INSERT INTO messages (bot_id,role,source,text,created_at,attachments,steer_job_id,"
-                             "steer_status,steer_reason) VALUES (?,'user','chat',?,?,?,?,'pending',?)",
-                             (str(bot_id), text, now().isoformat(), json.dumps(attachments), row['id'], reason))
+                             "steer_status,steer_reason,reply_to,reply_quote) VALUES (?,'user','chat',?,?,?,?,'pending',?,?,?)",
+                             (str(bot_id), text, now().isoformat(), json.dumps(attachments), row['id'], reason,
+                              *(reply or (None, None))))
             if unsteerable is not None and row['status'] == JobStatus.RUNNING.value:
                 note = unsteerable(self._job(row))
                 if note:
@@ -1770,7 +1815,7 @@ class JobStore:
             created = (datetime.fromisoformat(row['steered_at']) + timedelta(milliseconds=index)
                        if row['steered_at'] else now())
             effort = row['turn_effort'] or (None if row['steered'] else default_effort(row['provider']))
-            source, prompt = 'chat', row['text']
+            source, prompt = 'chat', with_reply(row['reply_quote'], row['text'])
             if row['source'] == 'inbox':
                 # 0.11.10: another bot's steer becomes an inbox turn of its own: its reply goes back to
                 # that bot, and its text stays marked as a bot's (never an owner's chat turn)
@@ -2899,7 +2944,8 @@ class JobStore:
                         bridge_hop: tuple[str, int] | None = None,
                         inbox_caps: tuple[int, int] | None = None,
                         priority: int | None = None,
-                        hook: Callable[[sqlite3.Connection, Job], None] | None = None) -> tuple[Message, Job]:
+                        hook: Callable[[sqlite3.Connection, Job], None] | None = None,
+                        reply: tuple[int, str] | None = None) -> tuple[Message, Job]:
         """Queue a turn. *routine_scan* = (routine as scanned, new scan cursor, fired minute)
         advances the routine and clears its owed catch-up in the same transaction (RoutineChanged
         if the routine changed since the scan), and *notice* adds a system line before the turn.
@@ -2938,8 +2984,10 @@ class JobStore:
                                (str(bot.id), "system", source, notice, now().isoformat()))
                 db.execute("INSERT INTO jobs (id,prompt,status,provider,created_at,bot_id,reason,source,routine_id,model,effort,priority) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                            (str(job.id), prompt, job.status.value, job.provider, job.created_at.isoformat(), str(bot.id), reason, source, str(routine_id) if routine_id else None, bot.model, job.effort, _priority(source) if priority is None else priority))
-                cursor = db.execute("INSERT INTO messages (bot_id,role,sender,source,text,job_id,created_at,attachments) VALUES (?,?,?,?,?,?,?,?)",
-                                    (str(bot.id), "user", sender, source, text, str(job.id), now().isoformat(), json.dumps(attachment_ids or [])))
+                cursor = db.execute("INSERT INTO messages (bot_id,role,sender,source,text,job_id,created_at,attachments,"
+                                    "reply_to,reply_quote) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                    (str(bot.id), "user", sender, source, text, str(job.id), now().isoformat(),
+                                     json.dumps(attachment_ids or []), *(reply or (None, None))))
                 if sender is None and source in ("chat", "api"):
                     # 0.11.10: the owner's message supersedes a queued (or cap-held) chat continuation
                     db.execute("UPDATE jobs SET status='cancelled', finished_at=?, error='superseded by your message' "
@@ -2995,6 +3043,43 @@ class JobStore:
             (*args, limit),
         ).fetchall()
 
+    @staticmethod
+    def _reply_previews(db: sqlite3.Connection, bot_id: UUID | str, rows: list) -> dict[int, dict]:
+        """0.12.80: id -> {id, sender, text (first line, clipped), created_at, archived} of the messages
+        these rows reply to (same bot only)."""
+        wanted = sorted({row["reply_to"] for row in rows if row["reply_to"]})
+        if not wanted:
+            return {}
+        found = db.execute(f"SELECT id, bot_id, role, sender, source, text, created_at, archived_at, hidden FROM messages "
+                           f"WHERE bot_id=? AND id IN ({','.join('?' * len(wanted))})", (str(bot_id), *wanted)).fetchall()
+        name = db.execute("SELECT name FROM bots WHERE id=?", (str(bot_id),)).fetchone()
+        out = {}
+        for item in found:
+            values = dict(item)
+            line = next((part.strip() for part in (values["text"] or "").splitlines() if part.strip()), "")
+            if len(line) > REPLY_PREVIEW_CHARS:
+                line = line[:REPLY_PREVIEW_CHARS].rstrip() + "…"
+            out[values["id"]] = {"id": values["id"], "sender": _reply_label(values) or (name["name"] if name else "Bot"),
+                                 "author": message_author(values)[0], "text": line or "(no text)",
+                                 "created_at": values["created_at"],
+                                 "archived": bool(values["archived_at"] or values["hidden"])}
+        return out
+
+    def reply_preview(self, bot_id: UUID | str, message_id: int) -> dict:
+        with closing(self._connect()) as db:
+            return (self._reply_previews(db, bot_id, [{"reply_to": message_id}]).get(message_id)
+                    or {"id": message_id, "missing": True})
+
+    def reply_target(self, bot_id: UUID | str, message_id: int) -> tuple[int, str]:
+        """0.12.80: (id, prompt quote) of the message the owner replies to; ReplyError unless it is an
+        existing message of this bot's chat that the chat shows (not archived, not hidden)."""
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT * FROM messages WHERE id=? AND bot_id=? AND archived_at IS NULL AND hidden=0",
+                             (int(message_id), str(bot_id))).fetchone()
+        if row is None:
+            raise ReplyError("reply_to: no such message in this bot's chat")
+        return row["id"], reply_quote_text(dict(row))
+
     def _hydrate(self, db: sqlite3.Connection, bot_id: UUID | str, rows: list[sqlite3.Row]) -> list[Message]:
         """Rows to Messages with their question, usage notice and approval cards."""
         from .questions import unpack
@@ -3008,8 +3093,11 @@ class JobStore:
         approvals = {row["id"]: dict(row) for row in db.execute(
             f"SELECT * FROM approvals WHERE id IN ({','.join('?' * len(approval_ids))})",
             approval_ids)} if approval_ids else {}
+        previews = self._reply_previews(db, bot_id, rows)
         out = []
         for row in rows:
+            if row["reply_to"]:
+                row = {**dict(row), "reply_preview": previews.get(row["reply_to"]) or {"id": row["reply_to"], "missing": True}}
             approval = approvals.get(row["approval_id"]) if row["approval_id"] else None
             card = approval_card(self, approval) if approval else None
             if card is not None:
