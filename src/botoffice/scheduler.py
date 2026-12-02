@@ -819,6 +819,10 @@ class Scheduler:
                     self.on_needs_login()
             elif status == JobStatus.FAILED and not result.failure_kind:
                 result.failure_kind = failures.classify(result.error, result.exit_code)
+            if status == JobStatus.FAILED and result.failure_kind == failures.AUTH and self.on_needs_login is not None:
+                # 1.0.2: a run that fails signed out (e.g. inside the adapter's reused-"ok" window) gets
+                # the same sign-in handling as a probe that says needs_login
+                self.on_needs_login()
             self._finish(
                 job, workspace, status, exit_code=result.exit_code, log_path=log_path, error=result.error,
                 result=result, retryable=retryable,
@@ -1080,13 +1084,19 @@ class Scheduler:
         # posted mid-turn (a steer superseded them); the turn's status is the last reply's own
         early = self._early_replies.get(str(job.id), [])
         full = "\n\n".join([*early, audit] if audit else early)
-        next_try = failures.retry_at(kind, job.attempts, reset, now()) if status == JobStatus.FAILED and kind and retryable else None
+        probe = bool(result and result.login_probe) and status == JobStatus.FAILED
+        if probe:  # 1.0.2: an unanswered login probe has its own budget, never a provider-error retry
+            next_try = failures.login_probe_retry_at(job.probe_attempts, now())
+            cap = failures.LOGIN_PROBE_MAX_PER_HOUR
+        else:
+            next_try = failures.retry_at(kind, job.attempts, reset, now()) if status == JobStatus.FAILED and kind and retryable else None
+            cap = self.settings.max_retries_per_hour
         if sink is not None:
             self._queue_pending_steers(job.id, sink)  # before the terminal state a client may poll
         if next_try is not None:
             # the re-queue and its retry event commit together (store.requeue)
             if self.store.requeue(job.id, next_try, kind, error=error, reply_text=full or None,
-                                  max_per_hour=self.settings.max_retries_per_hour,
+                                  max_per_hour=cap, login_probe=probe,
                                   event_error=failures.clip(error), usage=result.usage if result else None):
                 if sink is not None:
                     sink.seq = self.store.last_event_seq(job.id)
@@ -1098,7 +1108,11 @@ class Scheduler:
                         self._record_outcome(job, workspace, status, log_path, error, audit,
                                              kind=kind, reset=reset, next_try=next_try, stated=stated)
                 return
-            error = f"{error or kind} (not retried: limit of {self.settings.max_retries_per_hour} automatic retries per hour reached)"
+            if probe:  # worded like the last attempt (cli._run), then why it stopped early
+                error = (f"{error}{failures.login_probe_gave_up(job.execution + 1)} (not retried: limit of {cap} "
+                         "login-status re-queues per hour reached)")
+            else:
+                error = f"{error or kind} (not retried: limit of {cap} automatic retries per hour reached)"
         self.store.finish(
             job.id,
             status,

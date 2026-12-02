@@ -50,6 +50,12 @@ USAGE_MAX_RETRIES = 2
 USAGE_FALLBACK = timedelta(minutes=30)
 USAGE_GRACE = timedelta(minutes=2)
 USAGE_MAX_WAIT = timedelta(days=7)
+# 1.0.2: a job whose login-status probe got no answer (a busy host) is re-queued on its own budget:
+# job_attempts rows with kind LOGIN_PROBE and jobs.probe_attempts, not jobs.attempts (usage-limit parking
+# and provider-error retries) and not the shared hourly automatic-retry cap (max_retries_per_hour)
+LOGIN_PROBE = "login_probe"
+LOGIN_PROBE_DELAYS = (timedelta(minutes=2), timedelta(minutes=5), timedelta(minutes=10))
+LOGIN_PROBE_MAX_PER_HOUR = 30  # all jobs together
 NEVER_RETRIED = (AUTH, "needs_login", TOOL_DENIED, LAUNCH, INCOMPLETE, "cancelled", INTERRUPTED, GATE, BUDGET)
 
 
@@ -252,11 +258,23 @@ def retry_at(kind: str, retries_done: int, reset: datetime | None, now: datetime
     return None
 
 
+def login_probe_retry_at(probes_done: int, now: datetime) -> datetime | None:
+    """When to re-queue a job whose login probe got no answer; None past LOGIN_PROBE_DELAYS."""
+    return now + LOGIN_PROBE_DELAYS[probes_done] if probes_done < len(LOGIN_PROBE_DELAYS) else None
+
+
+def login_probe_gave_up(tries: int) -> str:
+    """The ending of a job that stops re-queuing for an unanswered login probe."""
+    return (f"; gave up after {tries} attempt{'s' if tries != 1 else ''} of this job (the host may be overloaded). "
+            "The login itself was not reported as signed out; retry the job when the host is less busy")
+
+
 KIND_LABELS = {
     USAGE_LIMIT: "usage limit",
     AUTH: "sign-in problem",
     TIMEOUT: "timed out",
     PROVIDER_ERROR: "provider error",
+    LOGIN_PROBE: "login status not read",
     TOOL_DENIED: "tool denied",
     INTERRUPTED: "interrupted",
     LAUNCH: "could not start",

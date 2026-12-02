@@ -87,6 +87,8 @@ class Job(BaseModel):
     attempts: int = 0
     not_before: datetime | None = None
     restart_attempts: int = 0
+    # 1.0.2: re-queues because the login-status probe got no answer (failures.LOGIN_PROBE), apart from attempts
+    probe_attempts: int = 0
     # 0.10.0: the assignment this turn advances, and its turn number there
     assignment_id: UUID | None = None
     assignment_turn: int | None = None
@@ -123,7 +125,7 @@ class Job(BaseModel):
     @property
     def execution(self) -> int:
         """Execution number of the current run (retries and restart replays each start a new one)."""
-        return self.attempts + self.restart_attempts
+        return self.attempts + self.restart_attempts + self.probe_attempts
 
 
 def _check_model(value: str | None) -> str | None:

@@ -256,6 +256,9 @@ class CliAdapter:
         self._models_failed_at: float | None = None
         self._models_lock = asyncio.Lock()  # one `models` CLI run at a time
         self._login_ok_at: float | None = None  # monotonic time of the last "ok" login status (1.0.2)
+        self._login_lock = asyncio.Lock()  # one login probe per adapter at a time (1.0.2)
+        self._login_round = 0  # probe rounds finished; a job that waited on the lock reuses the round's answer
+        self._login_last: tuple[str, int] = ("ok", 0)
 
     @property
     def executable(self) -> str | None:
@@ -588,17 +591,37 @@ class CliAdapter:
     async def _job_login_status(self, deadline: float) -> tuple[str, int]:
         """(status, probes spawned) before a job. A recent "ok" is reused without a probe; a probe
         that gets no answer is asked once more with a longer timeout, both inside the job's deadline
-        (asyncio.wait_for in _run). An adapter whose login_status is its own (OpenCode, a test double)
-        is asked as before."""
+        (asyncio.wait_for in _run). One probe round per adapter at a time: jobs that start together
+        wait for the round in progress and take its answer instead of each spawning a CLI. Raises
+        TimeoutError when the deadline leaves no time for the second ask or ran out during it (the job
+        then reports "timed out", not a login problem). An adapter whose login_status is its own
+        (OpenCode, a test double) is asked as before."""
         if "login_status" in vars(self) or type(self).login_status is not CliAdapter.login_status:
             return await self.login_status(), 0
         if self._login_cached():
             return "ok", 0
+        seen = self._login_round
+        async with self._login_lock:
+            if self._login_cached():
+                return "ok", 0
+            if self._login_round != seen:
+                return self._login_last[0], 0  # another job's round finished while this one waited
+            result = await self._login_round_now(deadline)  # a TimeoutError leaves the round open
+            self._login_last = result
+            self._login_round += 1
+            return result
+
+    async def _login_round_now(self, deadline: float) -> tuple[str, int]:
         status = await self._probe_login(min(LOGIN_PROBE_TIMEOUT, max(0.0, deadline - time.monotonic())))
         if status != LOGIN_NO_ANSWER:
             return status, 1
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError
         log.warning("%s login status did not answer within %g s; asking once more", self.label, LOGIN_PROBE_TIMEOUT)
-        status = await self._probe_login(min(LOGIN_RETRY_TIMEOUT, max(0.0, deadline - time.monotonic())))
+        status = await self._probe_login(min(LOGIN_RETRY_TIMEOUT, left))
+        if status == LOGIN_NO_ANSWER and time.monotonic() >= deadline:
+            raise TimeoutError
         return status, 2
 
     async def list_models(self, refresh: bool = False) -> list[tuple[str, str]]:
@@ -993,16 +1016,18 @@ class CliAdapter:
             return RunResult("needs_login", error=f"{self.label} login required")
         if status == LOGIN_NO_ANSWER:
             # 1.0.2: nothing came back (a busy host), which says nothing about the login: the job is
-            # re-queued quietly with the provider-error backoff; past the retry limit it fails, saying why
-            tries = job.attempts + 1
-            last = failures.retry_at(failures.PROVIDER_ERROR, job.attempts, None, datetime.now(UTC)) is None
+            # re-queued quietly on its own budget (failures.LOGIN_PROBE_DELAYS, jobs.probe_attempts);
+            # past it the job fails, saying why
+            last = failures.login_probe_retry_at(job.probe_attempts, datetime.now(UTC)) is None
             error = (f"{self.label} login status could not be read: the status command did not answer "
-                     f"({probes} tries, up to {LOGIN_RETRY_TIMEOUT:g} s)")
+                     f"({probes} tries, up to {LOGIN_RETRY_TIMEOUT:g} s)" if probes else
+                     f"{self.label} login status could not be read: the status command did not answer "
+                     f"(a probe for another job just now)")
             if last:
-                error += (f"; gave up after {tries} attempts of this job (the host may be overloaded). "
-                          f"The login itself was not reported as signed out; retry the job when the host is less busy")
+                error += failures.login_probe_gave_up(job.execution + 1)
             log_path.write_text(f"Bot-Office: {error}\n", encoding="utf-8")
-            return RunResult("failed", error=error, failure_kind=failures.PROVIDER_ERROR, quiet_retry=not last)
+            return RunResult("failed", error=error, failure_kind=failures.PROVIDER_ERROR, quiet_retry=not last,
+                             login_probe=True)
         if status != "ok":
             log_path.write_text(f"{self.label} login status could not be verified\n", encoding="utf-8")
             return RunResult("failed", error=f"{self.label} login status: {status}")

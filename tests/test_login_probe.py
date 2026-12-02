@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from botoffice import failures, needs_you, priority
+from botoffice.config import Settings
 from botoffice.domain import Job, JobStatus, Slot
 from botoffice.providers import cli
 from botoffice.providers.claude import ClaudeAdapter
@@ -202,7 +203,7 @@ def test_timed_out_probe_requeues_the_job_as_transient_not_failed(settings):
     _, job = scheduler.turns.post_message(bot, "do it")
     _run_next(store, scheduler)
     queued = store.get(job.id)
-    assert queued.status == JobStatus.QUEUED and queued.attempts == 1
+    assert queued.status == JobStatus.QUEUED and queued.probe_attempts == 1 and queued.attempts == 0
     assert queued.failure_kind == failures.PROVIDER_ERROR
     assert timedelta(minutes=1, seconds=50) < queued.not_before - datetime.now(UTC) <= timedelta(minutes=2)
     assert len(probe.calls) == 2  # asked once more (both capped by the short test job deadline)
@@ -222,7 +223,7 @@ def test_repeated_unanswered_probes_stop_at_the_retry_limit_with_a_clear_failure
     probe, runs = Probe(None), []
     store, scheduler, bot = _scheduler(settings, _adapter(probe, runs))
     _, job = scheduler.turns.post_message(bot, "do it")
-    for _ in range(len(failures.PROVIDER_DELAYS)):
+    for _ in range(len(failures.LOGIN_PROBE_DELAYS)):
         _run_next(store, scheduler)
         assert store.get(job.id).status == JobStatus.QUEUED
         assert _system_lines(store, bot) == [] and _items_for(store, job.id) == []
@@ -230,11 +231,155 @@ def test_repeated_unanswered_probes_stop_at_the_retry_limit_with_a_clear_failure
     _run_next(store, scheduler)
     final = store.get(job.id)
     assert final.status == JobStatus.FAILED and final.failure_kind == failures.PROVIDER_ERROR
-    assert final.attempts == len(failures.PROVIDER_DELAYS) and runs == []
-    attempts = len(failures.PROVIDER_DELAYS) + 1
+    assert final.probe_attempts == len(failures.LOGIN_PROBE_DELAYS) and final.attempts == 0 and runs == []
+    attempts = len(failures.LOGIN_PROBE_DELAYS) + 1
     assert f"gave up after {attempts} attempts" in final.error
     assert "not reported as signed out" in final.error
     lines = _system_lines(store, bot)
     assert len(lines) == 1  # only the final failure is posted
     assert lines[0].startswith("Job failed (provider error): Claude login status could not be read")
     assert "Will retry" not in lines[0]
+
+
+# --- 1.0.2 review fixes ---
+
+def _probe_rows(store, job_id=None):
+    with closing(store._connect()) as db:
+        return db.execute("SELECT kind, automatic FROM job_attempts" + (" WHERE job_id=?" if job_id else ""),
+                          (str(job_id),) if job_id else ()).fetchall()
+
+
+def _fill_attempts(store, count, kind):
+    stamp = datetime.now(UTC).isoformat()
+    with closing(store._connect()) as db:
+        for _ in range(count):
+            db.execute("INSERT INTO job_attempts (job_id,attempt,kind,finished_at,automatic) VALUES (?,0,?,?,1)",
+                       (str(uuid4()), kind, stamp))
+        db.commit()
+
+
+def test_probe_requeues_ignore_an_exhausted_shared_hourly_retry_cap(settings):
+    settings = Settings(data_dir=settings.data_dir, token="t", job_timeout=settings.job_timeout, max_retries_per_hour=1)
+    probe, runs = Probe(None, None, LOGGED_IN), []
+    store, scheduler, bot = _scheduler(settings, _adapter(probe, runs))
+    _fill_attempts(store, 1, failures.PROVIDER_ERROR)  # the shared budget is used up
+    _, job = scheduler.turns.post_message(bot, "do it")
+    _run_next(store, scheduler)
+    queued = store.get(job.id)
+    assert queued.status == JobStatus.QUEUED and queued.probe_attempts == 1 and queued.attempts == 0
+    assert _system_lines(store, bot) == [] and _items_for(store, job.id) == []
+    assert [tuple(r) for r in _probe_rows(store, job.id)] == [(failures.LOGIN_PROBE, 1)]
+    # and the probe re-queue did not use the shared budget: a usage-limit park elsewhere is not blocked
+    # by it (the only shared-cap row is the one filled above)
+    with closing(store._connect()) as db:
+        shared = db.execute("SELECT COUNT(*) FROM job_attempts WHERE automatic=1 AND kind!=?",
+                            (failures.LOGIN_PROBE,)).fetchone()[0]
+    assert shared == 1
+    _make_due(store, job.id)
+    _run_next(store, scheduler)
+    assert store.get(job.id).status == JobStatus.SUCCEEDED and runs == [job.id]
+
+
+def test_probe_cap_blocked_requeue_fails_with_the_last_attempt_wording(settings):
+    probe = Probe(None)
+    store, scheduler, bot = _scheduler(settings, _adapter(probe))
+    _fill_attempts(store, failures.LOGIN_PROBE_MAX_PER_HOUR, failures.LOGIN_PROBE)
+    _, job = scheduler.turns.post_message(bot, "do it")
+    _run_next(store, scheduler)
+    final = store.get(job.id)
+    assert final.status == JobStatus.FAILED and final.probe_attempts == 0
+    assert "gave up after 1 attempt of this job" in final.error and "not reported as signed out" in final.error
+    assert f"limit of {failures.LOGIN_PROBE_MAX_PER_HOUR} login-status re-queues per hour" in final.error
+    assert len(_system_lines(store, bot)) == 1
+
+
+def test_a_job_requeued_for_the_probe_still_parks_on_a_later_usage_limit(settings):
+    answers = [None, None] * len(failures.LOGIN_PROBE_DELAYS) + [LOGGED_IN]
+    probe, runs = Probe(*answers), []
+    adapter = _adapter(probe, runs, run_code=1, run_stderr=b"Error: usage limit reached")
+    store, scheduler, bot = _scheduler(settings, adapter)
+    _, job = scheduler.turns.post_message(bot, "do it")
+    for _ in range(len(failures.LOGIN_PROBE_DELAYS)):
+        _run_next(store, scheduler)
+        assert store.get(job.id).status == JobStatus.QUEUED
+        _make_due(store, job.id)
+    _run_next(store, scheduler)  # the probe answers, the run hits a usage limit
+    parked = store.get(job.id)
+    assert runs == [job.id]
+    assert parked.status == JobStatus.QUEUED and parked.failure_kind == failures.USAGE_LIMIT
+    assert parked.attempts == 1 and parked.probe_attempts == len(failures.LOGIN_PROBE_DELAYS)
+    assert parked.execution == len(failures.LOGIN_PROBE_DELAYS) + 1
+
+
+def test_one_probe_per_adapter_for_a_burst_of_jobs(tmp_path):
+    calls = []
+
+    async def slow(args, timeout=15, cwd=None, job_priority=True):
+        calls.append(timeout)
+        await asyncio.sleep(0.2)
+        return 0, LOGGED_IN, b""
+
+    adapter = ClaudeAdapter(executable="claude")
+    adapter.capture_bytes = slow
+
+    async def burst():
+        deadline = time.monotonic() + 30
+        return await asyncio.gather(*(adapter._job_login_status(deadline) for _ in range(6)))
+
+    got = asyncio.run(burst())
+    assert len(calls) == 1 and all(status == "ok" for status, _ in got)
+    assert sorted(n for _, n in got) == [0, 0, 0, 0, 0, 1]
+
+
+def test_a_burst_shares_an_unanswered_round_instead_of_queuing_probes(tmp_path):
+    calls = []
+
+    async def silent(args, timeout=15, cwd=None, job_priority=True):
+        calls.append(timeout)
+        await asyncio.sleep(0.05)
+        return None
+
+    adapter = ClaudeAdapter(executable="claude")
+    adapter.capture_bytes = silent
+
+    async def burst():
+        deadline = time.monotonic() + 30
+        return await asyncio.gather(*(adapter._job_login_status(deadline) for _ in range(4)))
+
+    got = asyncio.run(burst())
+    assert len(calls) == 2  # one round: the first ask and the longer one
+    assert all(status == cli.LOGIN_NO_ANSWER for status, _ in got)
+
+
+def test_no_time_left_for_the_second_probe_is_a_timeout_not_a_requeue():
+    adapter = ClaudeAdapter(executable="claude")
+    adapter.capture_bytes = Probe(None)
+    try:
+        asyncio.run(adapter._job_login_status(time.monotonic() - 1))
+    except TimeoutError:
+        pass
+    else:
+        raise AssertionError("expected TimeoutError")
+    assert adapter._login_round == 0  # an unfinished round is not shared with other jobs
+
+
+def test_auth_failure_inside_the_ok_window_raises_the_sign_in_handling(settings):
+    probe, runs = Probe(LOGGED_IN), []
+    adapter = _adapter(probe, runs)
+    store, scheduler, bot = _scheduler(settings, adapter)
+    signed_out = []
+    scheduler.on_needs_login = lambda: signed_out.append(1)
+    _, first = scheduler.turns.post_message(bot, "one")
+    _run_next(store, scheduler)
+    assert store.get(first.id).status == JobStatus.SUCCEEDED and adapter._login_cached()
+    # the sign-in lapses inside LOGIN_OK_SECONDS: the next job is not probed and fails signed out
+
+    async def signed_out_run(args, workspace, timeout, job, parser=None):
+        return 1, b"", b"Error: not logged in"
+
+    adapter._exec = signed_out_run
+    _, second = scheduler.turns.post_message(bot, "two")
+    _run_next(store, scheduler)
+    failed = store.get(second.id)
+    assert failed.status == JobStatus.FAILED and failed.failure_kind == failures.AUTH
+    assert len(probe.calls) == 1 and signed_out == [1] and not adapter._login_cached()

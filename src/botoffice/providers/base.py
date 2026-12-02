@@ -27,6 +27,9 @@ class RunResult:
     # 1.0.2: a failure that is retried without a chat line (the login probe got no answer); if the
     # retry cannot be scheduled the failure is reported as usual
     quiet_retry: bool = False
+    # 1.0.2: the failure is an unanswered login probe: retried on its own budget (failures.LOGIN_PROBE_DELAYS,
+    # jobs.probe_attempts, failures.LOGIN_PROBE_MAX_PER_HOUR), never as a provider-error retry
+    login_probe: bool = False
 
 
 class ProviderAdapter(Protocol):

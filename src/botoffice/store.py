@@ -489,7 +489,8 @@ def clip_error(error: str | None) -> str | None:
 def execution(row: Mapping[str, Any]) -> int:
     """Execution number of a job row's current (or next) run: every retry and every restart
     replay is a new execution, so events and attempt history never mix two runs."""
-    return int(row["attempts"] or 0) + int(row["restart_attempts"] or 0)
+    return (int(row["attempts"] or 0) + int(row["restart_attempts"] or 0)
+            + int(row["probe_attempts"] if "probe_attempts" in row.keys() else 0))
 
 
 def _minutes(start: str | None, end: str | None) -> float:
@@ -797,6 +798,8 @@ class JobStore:
                 ("not_before", "TEXT"),
                 # controller restarts that re-queued this job (at most 1), separate from attempts
                 ("restart_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                # 1.0.2: re-queues for an unanswered login-status probe, separate from attempts
+                ("probe_attempts", "INTEGER NOT NULL DEFAULT 0"),
                 # what the bot reported (BOT-OFFICE-STATUS line): done | unverified | not_done: reason …
                 ("outcome", "TEXT"),
                 # 0.12.16: a done turn with evidence of how it was checked: 1 (text in evidence), 0 (a bare
@@ -1965,9 +1968,13 @@ class JobStore:
     def requeue(
         self, job_id: UUID | str, not_before: datetime, kind: str, *, error: str | None,
         reply_text: str | None, max_per_hour: int, event_error: str | None = None,
-        usage: dict | None = None,
+        usage: dict | None = None, login_probe: bool = False,
     ) -> bool:
         """Move a RUNNING job back to QUEUED for an automatic retry at *not_before*.
+
+        1.0.2: ``login_probe`` (the login-status probe got no answer) records the attempt with kind
+        failures.LOGIN_PROBE and counts it in jobs.probe_attempts, not attempts; *max_per_hour* is then
+        the cap on such re-queues, and they never count against the shared automatic-retry cap.
 
         The rolling-hour cap is checked, the attempt recorded and the ``retry`` event written
         in the same transaction, so a crash never leaves a re-queued job without its event.
@@ -1978,21 +1985,23 @@ class JobStore:
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
-                row = db.execute("SELECT attempts, restart_attempts, started_at FROM jobs WHERE id=? AND status=?",
-                                 (str(job_id), JobStatus.RUNNING.value)).fetchone()
-                used = db.execute("SELECT COUNT(*) FROM job_attempts WHERE automatic=1 AND finished_at>?",
-                                  ((stamp - timedelta(hours=1)).isoformat(),)).fetchone()[0]
+                row = db.execute("SELECT attempts, restart_attempts, probe_attempts, started_at FROM jobs "
+                                 "WHERE id=? AND status=?", (str(job_id), JobStatus.RUNNING.value)).fetchone()
+                used = db.execute("SELECT COUNT(*) FROM job_attempts WHERE automatic=1 AND finished_at>? AND "
+                                  f"COALESCE(kind,'') {'=' if login_probe else '!='} ?",
+                                  ((stamp - timedelta(hours=1)).isoformat(), failures.LOGIN_PROBE)).fetchone()[0]
                 if not row or used >= max_per_hour:
                     db.rollback()
                     return False
                 db.execute(
                     "INSERT INTO job_attempts (job_id,attempt,kind,error,reply_text,started_at,finished_at,"
                     "automatic,not_before,usage_json) VALUES (?,?,?,?,?,?,?,1,?,?)",
-                    (str(job_id), execution(row), kind, error, reply_text, row["started_at"],
-                     stamp.isoformat(), not_before.isoformat(), json.dumps(usage) if usage else None),
+                    (str(job_id), execution(row), failures.LOGIN_PROBE if login_probe else kind, error, reply_text,
+                     row["started_at"], stamp.isoformat(), not_before.isoformat(), json.dumps(usage) if usage else None),
                 )
+                counter = "probe_attempts" if login_probe else "attempts"
                 db.execute(
-                    "UPDATE jobs SET status=?, attempts=attempts+1, not_before=?, failure_kind=?, error=?, "
+                    f"UPDATE jobs SET status=?, {counter}={counter}+1, not_before=?, failure_kind=?, error=?, "
                     "slot=NULL, draft_text=NULL, agent_token_hash=NULL WHERE id=?",
                     (JobStatus.QUEUED.value, not_before.isoformat(), kind, error, str(job_id)),
                 )
