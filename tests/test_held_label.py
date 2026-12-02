@@ -1,10 +1,10 @@
-"""0.12.81: a turn held by the auto-continue cap says so on every surface that shows a queued job or
+"""1.0.1: a turn held by the auto-continue cap says so on every surface that shows a queued job or
 task (task API, bot card, board, bot-task, team status), never just "queued" or a usage-limit "parked"."""
 import subprocess
 import sys
 import threading
 from contextlib import closing
-from datetime import timedelta
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -164,3 +164,27 @@ def test_gui_shows_the_hold_on_the_board_card_and_chat(settings):
     assert "bot.held_label" in html and "Held by cap until" in html  # bot card
     assert "Held by the auto-continue cap until" in html  # chat's waiting turn
     assert "function heldUntil(" in html
+
+
+def test_review_fixes_1_0_1(settings):
+    """1.0.1: a released hold (no not_before) says the next claim re-checks it; with several held jobs the
+    earliest-freed speaks for the task; team status keeps a plain queued job status while the bot runs."""
+    assert "until the next claim re-checks the cap" in continuation.held_view(None, "held: " + WHY_DAY)["held_label"]
+    with Desk(settings) as d:
+        ada = d.bot("Ada")
+        item, _, until = held_task(d.store, ada)
+        early = d.store.create("loop2", "codex", bot_id=ada.id, source="assignment")
+        with d.store._connect() as db:
+            db.execute("UPDATE jobs SET assignment_id=?, auto_kind='loop' WHERE id=?", (str(item.id), str(early.id)))
+            continuation.hold(db, str(early.id), WHY_DAY, until - timedelta(hours=2), now())
+        body = d.client.get(f"/v1/tasks/{item.id}", headers=MASTER).json()
+        first = datetime.fromisoformat(body["held_until"].replace("Z", "+00:00"))
+        assert first == until - timedelta(hours=2)
+        card = d.client.get(f"/v1/bots/{ada.id}", headers=MASTER).json()["held_until"]
+        assert datetime.fromisoformat(card.replace("Z", "+00:00")) == first
+        bea = d.bot("Bea")
+        reader_token(d.store, bea)  # Bea's own turn is running
+        held_task(d.store, bea, "Bea's")
+        token = reader_token(d.store, d.bot("Cy"))
+        status = d.client.get("/v1/agent/team/Bea/status", headers=token).json()
+        assert status["state"] == "running" and status["job"]["status"] != "held_cap"

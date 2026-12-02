@@ -267,7 +267,7 @@ def cap_line(why: str, until: datetime) -> str:
             "(Auto-continue), or reply to give it a turn now.")
 
 
-# 0.12.81: how a held turn reads wherever a queued job or task is shown (task API, board, bot card,
+# 1.0.1: how a held turn reads wherever a queued job or task is shown (task API, board, bot card,
 # bot-task, team status): never just "queued", and not a usage-limit park or a budget hold
 HELD_ACTIVITY = "held_cap"
 
@@ -278,7 +278,9 @@ def held_view(not_before: str | None, error: str | None) -> dict[str, str | None
     why = (error or "").removeprefix("held: ").strip() or "an auto-continue cap is reached"
     scope = "all-bots hourly" if "all-bots" in why else "per-bot daily"
     when = "its window frees"
-    if not_before:
+    if not not_before:  # 1.0.1: release_held cleared it; the next claim re-checks the cap
+        when = "the next claim re-checks the cap"
+    else:
         try:
             when = to_cron_time(datetime.fromisoformat(not_before)).strftime("%-d %b %-I:%M %p") + " ET"
         except ValueError:

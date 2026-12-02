@@ -1232,7 +1232,7 @@ function setDot(dot, bot) {
   const status = bot.status || "idle";
   dot.hidden = Boolean(charOf(bot));
   dot.className = "dot " + (status === "working" ? "running" : status);
-  const held = status === "queued" && bot.held_label;  // 0.12.81: queued only behind an auto-continue cap
+  const held = status === "queued" && bot.held_label;  // 1.0.1: queued only behind an auto-continue cap
   dot.title = held ? bot.held_label : status;
   dot.setAttribute("aria-label", held ? "held by the auto-continue cap" : status);
 }
@@ -1563,7 +1563,7 @@ function endDrag() {
 function finishDrop(run) { clearDropMarks(); state.drag = null; run(); }
 document.addEventListener("dragend", endDrag);
 
-// 0.12.81: the short "until" of a turn an auto-continue cap holds (the full text is bot.held_label)
+// 1.0.1: the short "until" of a turn an auto-continue cap holds (the full text is bot.held_label)
 function heldUntil(iso) {
   const at = iso ? new Date(iso) : null;
   return at && !isNaN(at) ? at.toLocaleString([], { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) + " ET" : "its window frees";
@@ -2328,7 +2328,7 @@ function describeTool(name, summary) {
 function liveStatus(view, now) {
   const at = typeof now === "number" ? now : Date.now();
   if (view.status === "queued") {
-    const held = currentBot();  // 0.12.81: a cap hold is not a retry
+    const held = currentBot();  // 1.0.1: a cap hold is not a retry
     if (held && held.status === "queued" && held.held_label) return "Held by the auto-continue cap until " + heldUntil(held.held_until);
     if (view.notBefore && new Date(view.notBefore).getTime() > at)
       return "Waiting to retry at " + new Date(view.notBefore).toLocaleTimeString([], { timeStyle: "short" });

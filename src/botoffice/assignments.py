@@ -1156,8 +1156,11 @@ class Assignments:
                                   f"({','.join('?' * len(chunk))}) AND status IN ('queued','running')", chunk):
                 if job["status"] == "running":
                     activity[job["assignment_id"]] = ("working", None)
-                elif job["failure_kind"] == continuation.HELD:  # 0.12.81: a cap hold is not a usage-limit park
-                    if activity.get(job["assignment_id"], ("",))[0] not in ("working", "next_up", "parked"):
+                elif job["failure_kind"] == continuation.HELD:  # 1.0.1: a cap hold is not a usage-limit park
+                    seen = activity.get(job["assignment_id"], ("",))
+                    if seen[0] == continuation.HELD_ACTIVITY and (seen[2]["held_until"] or "") <= (job["not_before"] or ""):
+                        continue  # 1.0.1: several held jobs: the earliest-freed one speaks for the task
+                    if seen[0] not in ("working", "next_up", "parked"):
                         activity[job["assignment_id"]] = (continuation.HELD_ACTIVITY, None,
                                                           continuation.held_view(job["not_before"], job["error"]))
                 elif activity.get(job["assignment_id"], ("",))[0] != "working":

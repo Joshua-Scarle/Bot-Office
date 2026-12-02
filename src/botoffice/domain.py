@@ -188,7 +188,7 @@ class Bot(BaseModel):
     activity: Literal["queued", "running"] | None = None
     # waiting / blocked come from the bot's assignments (0.10.0)
     status: Literal["idle", "working", "queued", "error", "offline", "waiting", "blocked"] = "idle"
-    # 0.12.81: status "queued" whose queued work is all held by an auto-continue cap (continuation.held_view)
+    # 1.0.1: status "queued" whose queued work is all held by an auto-continue cap (continuation.held_view)
     held_until: datetime | None = None
     held_reason: str | None = None
     held_cap: str | None = None
@@ -544,7 +544,7 @@ class Task(Assignment):
     blocked: bool = False  # blocked, or flagged stalled by the watchdog
     stalled: bool = False
     # working (turn running) | next_up (turn queued) | parked (queued, held until parked_until) | None
-    # | held_cap (0.12.81: queued, held by an auto-continue cap until held_until; held_label says so)
+    # | held_cap (1.0.1: queued, held by an auto-continue cap until held_until; held_label says so)
     activity: str | None = None
     parked_until: datetime | None = None
     held_until: datetime | None = None

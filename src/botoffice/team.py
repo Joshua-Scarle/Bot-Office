@@ -168,7 +168,7 @@ def _outcome(reply: str | None, error: str | None) -> str:
 
 
 def _state(db: sqlite3.Connection, bot_id: str) -> str:
-    """running | queued | held_cap (0.12.81: all its queued work is held by an auto-continue cap) | idle."""
+    """running | queued | held_cap (1.0.1: all its queued work is held by an auto-continue cap) | idle."""
     row = db.execute("SELECT CASE WHEN SUM(status='running') > 0 THEN 'running' "
                      "WHEN SUM(COALESCE(failure_kind,'')!=?) > 0 THEN 'queued' WHEN COUNT(*) > 0 THEN ? "
                      "ELSE 'idle' END FROM jobs WHERE bot_id=? AND status IN ('queued','running')",
@@ -214,11 +214,12 @@ def team_status(db: sqlite3.Connection, reader: sqlite3.Row, target: sqlite3.Row
     job = db.execute("SELECT id, status, source, started_at, finished_at, reply_text, error, failure_kind, not_before FROM jobs WHERE bot_id=? "
                      "ORDER BY CASE WHEN status IN ('running','queued') THEN 0 ELSE 1 END, "
                      "COALESCE(finished_at, started_at, created_at) DESC LIMIT 1", (bot_id,)).fetchone()
-    current = None
+    current, state = None, _state(db, bot_id)
     if job is not None:
         current = {"job": job["id"][:8], "status": job["status"], "source": job["source"],
                    "started_at": job["started_at"], "finished_at": job["finished_at"]}
-        if job["status"] == "queued" and job["failure_kind"] == continuation.HELD:
+        if job["status"] == "queued" and job["failure_kind"] == continuation.HELD and state != "running":
+            # 1.0.1: while the bot runs another turn, a held queued job keeps its plain "queued" status
             current.update(status=continuation.HELD_ACTIVITY, **continuation.held_view(job["not_before"], job["error"]))
         if job["status"] not in ("running", "queued"):
             # the outcome comes from the visible, retained reply message itself, never from jobs.reply_text (the
@@ -235,7 +236,7 @@ def team_status(db: sqlite3.Connection, reader: sqlite3.Row, target: sqlite3.Row
                                      "AND archived_at IS NULL AND hidden=0 AND kind!='say' ORDER BY id DESC LIMIT 3",
                                      (bot_id,))]
     questions = db.execute("SELECT COUNT(*) FROM questions WHERE bot_id=? AND status='open'", (bot_id,)).fetchone()[0]
-    out = {"untrusted": True, "bot": target["name"], "state": _state(db, bot_id), "job": current,
+    out = {"untrusted": True, "bot": target["name"], "state": state, "job": current,
            "tasks": tasks, "open_questions": questions, "last_replies": replies}
     if held := continuation.held_bots(db, bot_id).get(bot_id):
         out.update(held)  # held_until, held_reason, held_cap, held_label: say why it is not running

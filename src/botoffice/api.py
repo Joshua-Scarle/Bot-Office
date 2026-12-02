@@ -1286,7 +1286,7 @@ def create_app(
             elif bot.activity:
                 bot.status = "working" if bot.activity == "running" else "queued"
                 if bot.status == "queued" and (view := held.get(str(bot.id))):
-                    for key, value in view.items():  # 0.12.81: queued, but only behind an auto-continue cap
+                    for key, value in view.items():  # 1.0.1: queued, but only behind an auto-continue cap
                         setattr(bot, key, datetime.fromisoformat(value) if key == "held_until" and value else value)
             elif state := waiting.get(str(bot.id)):
                 bot.status = state  # from its assignments: blocked or waiting
@@ -2458,7 +2458,7 @@ def create_app(
     @app.get("/v1/agent/assignments/{ref}")
     async def agent_get_assignment(ref: str, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
         item = _assignment_call(assignments.readable_by, _agent_assignment_id(job, ref), job.bot_id)
-        task = assignments.task(item.id).model_dump(mode="json")  # 0.12.81: what its turn is doing (held_cap ...)
+        task = assignments.task(item.id).model_dump(mode="json")  # 1.0.1: what its turn is doing (held_cap ...)
         extra = {key: task[key] for key in ("activity", "parked_until", "held_until", "held_reason", "held_cap", "held_label")}
         return {**item.model_dump(mode="json"), **extra, "events": _marked(assignments.events(item.id, 10))}
 
