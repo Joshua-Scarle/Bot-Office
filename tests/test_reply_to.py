@@ -1,4 +1,4 @@
-"""1.0.3: the owner replies to an earlier message of a bot's chat (like iMessage): the post stores reply_to,
+"""1.0.5: the owner replies to an earlier message of a bot's chat (like iMessage): the post stores reply_to,
 the history shows a quoted preview, and the bot gets the quoted message before the owner's text (also in a
 steer). Only the owner's chat post takes reply_to."""
 from pathlib import Path

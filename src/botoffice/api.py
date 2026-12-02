@@ -3007,7 +3007,7 @@ def create_app(
                 _bot(bot_id)
                 ids = list(dict.fromkeys(body.attachments))
                 await _check_attachments(bot_id, ids)
-                # 1.0.3: a reply to an earlier message of this chat (the owner's post only)
+                # 1.0.5: a reply to an earlier message of this chat (the owner's post only)
                 reply = store.reply_target(bot_id, body.reply_to) if body.reply_to else None
                 message, job, delivery, note = _post_owner_message_ex(
                     bot, body.text, reason=body.reason, attachments=ids, queue=body.mode == "queue", reply=reply)
@@ -3109,7 +3109,7 @@ def create_app(
                 return _edit_failed(EditError(exc.status_code, str(exc.detail)), cancelled)
             with contextlib.suppress(OSError):
                 scheduler.reconcile_session(bot_id)  # otherwise done before the bot's next job
-            if message.reply_to:  # 1.0.3: an edited reply keeps its quote
+            if message.reply_to:  # 1.0.5: an edited reply keeps its quote
                 message = message.model_copy(update={"reply_preview": store.reply_preview(bot_id, message.reply_to)})
             return MessagePosted(message=message, job=job)
 

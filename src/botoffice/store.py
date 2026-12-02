@@ -725,7 +725,7 @@ def approval_card(store: JobStore, item: dict) -> dict:
             "skip_note": item.get("skip_note")}
 
 
-# 1.0.3: how much of a replied-to message the bot gets with the owner's reply, and of the chat's preview
+# 1.0.5: how much of a replied-to message the bot gets with the owner's reply, and of the chat's preview
 REPLY_QUOTE_CHARS = 1500
 REPLY_PREVIEW_CHARS = 140
 # authors whose quoted words reach the prompt as they are: the owner, the bot itself, Bot-Office's own lines
@@ -1019,7 +1019,7 @@ class JobStore:
                 ("cut_chars", "INTEGER NOT NULL DEFAULT 0"),
                 # 0.11.10: the chat line that carries an approval's Approve / Deny card
                 ("approval_id", "INTEGER"),
-                # 1.0.3: the owner's reply to an earlier message of this chat (its id), and the quote the
+                # 1.0.5: the owner's reply to an earlier message of this chat (its id), and the quote the
                 # bot got with it, as sent (so a later edit or rewind of the original does not change it)
                 ("reply_to", "INTEGER"),
                 ("reply_quote", "TEXT"),
@@ -3048,7 +3048,7 @@ class JobStore:
 
     @staticmethod
     def _reply_previews(db: sqlite3.Connection, bot_id: UUID | str, rows: list) -> dict[int, dict]:
-        """1.0.3: id -> {id, sender, text (first line, clipped), created_at, archived} of the messages
+        """1.0.5: id -> {id, sender, text (first line, clipped), created_at, archived} of the messages
         these rows reply to (same bot only)."""
         wanted = sorted({row["reply_to"] for row in rows if row["reply_to"]})
         if not wanted:
@@ -3074,7 +3074,7 @@ class JobStore:
                     or {"id": message_id, "missing": True})
 
     def reply_target(self, bot_id: UUID | str, message_id: int) -> tuple[int, str]:
-        """1.0.3: (id, prompt quote) of the message the owner replies to; ReplyError unless it is an
+        """1.0.5: (id, prompt quote) of the message the owner replies to; ReplyError unless it is an
         existing message of this bot's chat that the chat shows (not archived, not hidden)."""
         with closing(self._connect()) as db:
             row = db.execute("SELECT * FROM messages WHERE id=? AND bot_id=? AND archived_at IS NULL AND hidden=0",
@@ -3244,7 +3244,7 @@ class JobStore:
     ) -> tuple[Message, Job]:
         """Archive *message_id* and everything after it, queue the replacement, and record
         that the bot's provider session must be reset - all in one transaction. The replacement keeps
-        the original's reply (1.0.3: reply_to and its quote, also in the prompt) unless *reply* is given.
+        the original's reply (1.0.5: reply_to and its quote, also in the prompt) unless *reply* is given.
 
         Rechecks ownership, archive state, the seed and pending jobs under the write lock;
         a job that appeared since the caller's checks makes this fail with 409.
