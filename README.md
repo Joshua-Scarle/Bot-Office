@@ -145,7 +145,7 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
-## What changed in 1.0.5
+## What changed in 1.0.7
 
 **Reply to a message (like iMessage).** Owner request, Dec 1: "Allow users to reply to a message (kinda like in iMessage)." In a bot's chat you can reply to any earlier message, the bot's or your own. Use the ↩ button next to the sender line. With a mouse it shows when you hover over the message; on a touch screen it is always visible, and a swipe to the right on the bubble also starts a reply (not from the screen's left edge, which stays the back swipe, and not on a wide table or code block, which scrolls). A long press is left to text selection. A slash command sent while the chip is open clears it; it is not a reply. A chip above the composer shows who you are replying to and the first line of their message. Click the chip to see that message again; × or Esc cancels the reply. The sent message shows a small quote (sender and first line) above your text, on the bubble's side and never wider than the bubble. Editing a reply keeps its quote, and Retry re-runs it with the same quote. Click the quote to scroll to the original and highlight it briefly. If the original is not loaded, the chat opens the part around it ("Jump to latest" returns). If the original was archived by an edit or rewind, the chat says so.
 
