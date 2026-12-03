@@ -78,7 +78,7 @@ class Settings:
     stall_sweep_per_hour: int = 6
     # 0.12.39 rules sync (rules_sync.py): drop folder of rule files re-imported into bots' memory daily
     rules_sync_dir: Path | None = None
-    # 1.0.10 shared work (shared_work.py): local clone of the private work repo (None = off) and the sync period
+    # 1.0.11 shared work (shared_work.py): local clone of the private work repo (None = off) and the sync period
     shared_work_dir: Path | None = None
     shared_work_minutes: int = 30
     # upper bound of a bot's own turn timeout (bots.job_timeout, 60 s .. this)

@@ -1,4 +1,4 @@
-"""1.0.10 shared work repo: filters, sync (gitleaks, batches, plain push), save, find, health and SELF.md."""
+"""1.0.11 shared work repo: filters, sync (gitleaks, batches, plain push), save, find, health and SELF.md."""
 from __future__ import annotations
 
 import json
@@ -31,6 +31,11 @@ def remote(tmp_path: Path) -> tuple[Path, Path]:
     subprocess.run([GIT, "clone", "-q", str(bare), str(clone)], check=True, capture_output=True)
     git(clone, "checkout", "-q", "-B", "main")
     return bare, clone
+
+
+def repo_of(bare: Path) -> str:
+    """What _origin_matches compares a local bare remote's URL with."""
+    return str(bare).lower().removesuffix(".git")
 
 
 def fake_pat() -> str:
@@ -129,7 +134,7 @@ def test_sync_commits_pushes_and_quarantines_secrets(tmp_path: Path, remote) -> 
     src = tmp_path / "reports"
     write(src / "ms-lead" / "audit" / "findings.md", "# Findings\nheld-out gain 0.4 pt\n")
     write(src / "ms-lead" / "audit" / "oops.md", f"token = \"{fake_pat()}\"\n")
-    result = sw.sync(clone, data, [(src, "reports")], check_private=lambda: True, drive=False)
+    result = sw.sync(clone, data, [(src, "reports")], check_private=lambda: True, drive=False, repo=repo_of(bare))
     assert result.state == "ok", result.detail
     assert result.pushed and result.commits >= 1 and result.quarantined == 1
     pushed = git(bare, "ls-tree", "-r", "--name-only", "main").split()
@@ -146,7 +151,7 @@ def test_sync_commits_pushes_and_quarantines_secrets(tmp_path: Path, remote) -> 
     assert "ghp_" not in (data / sw.STATUS_FILE).read_text() and "ghp_" not in (data / "logs/shared-work.log").read_text()
     # the unchanged secret file is not copied (or flagged) again; a new clean file is
     write(src / "ms-lead" / "audit" / "next.md", "follow-up\n")
-    again = sw.sync(clone, data, [(src, "reports")], check_private=lambda: True, drive=False)
+    again = sw.sync(clone, data, [(src, "reports")], check_private=lambda: True, drive=False, repo=repo_of(bare))
     assert again.state == "ok" and again.quarantined == 0 and again.pushed
     assert "bots/ms-lead/reports/audit/next.md" in git(bare, "ls-tree", "-r", "--name-only", "main").split()
 
@@ -157,7 +162,8 @@ def test_sync_refuses_unless_repo_verified_private(tmp_path: Path, remote) -> No
     src = tmp_path / "work"
     write(src / "bot" / "a.md")
     for answer in (False, None):
-        result = sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda a=answer: a, drive=False)
+        result = sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda a=answer: a, drive=False,
+                         repo=repo_of(bare))
         assert result.state == "not_private"
         assert not (clone / "bots").exists()
     assert git(bare, "branch", "--list").strip() == ""
@@ -168,7 +174,7 @@ def test_sync_never_forces_on_diverged_clone(tmp_path: Path, remote) -> None:
     bare, clone = remote
     src = tmp_path / "work"
     write(src / "bot" / "a.md")
-    assert sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False).state == "ok"
+    assert sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare)).state == "ok"
     other = tmp_path / "other"
     subprocess.run([GIT, "clone", "-q", str(bare), str(other)], check=True, capture_output=True)
     write(other / "x.md")
@@ -179,7 +185,7 @@ def test_sync_never_forces_on_diverged_clone(tmp_path: Path, remote) -> None:
     git(clone, "add", "local.md")
     git(clone, "commit", "-qm", "local")
     before = git(bare, "rev-parse", "main")
-    result = sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False)
+    result = sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare))
     assert result.state == "failed" and "diverged" in result.detail
     assert git(bare, "rev-parse", "main") == before
 
@@ -191,7 +197,7 @@ def test_batches_split_large_syncs(tmp_path: Path, remote, monkeypatch) -> None:
     src = tmp_path / "work"
     for i in range(3):
         write(src / "bot" / f"f{i}.md", "0123456789\n")
-    result = sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False)
+    result = sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare))
     assert result.state == "ok" and result.commits >= 3
     assert int(git(bare, "rev-list", "--count", "main")) == result.commits
 
@@ -260,15 +266,16 @@ def test_bot_work_cli_find_and_where(tmp_path: Path, remote) -> None:
     out = subprocess.run([str(script), "find", "variance"], capture_output=True, text=True, env=env, check=True)
     assert out.stdout.strip() == str(clone / "bots/ms-lead/saved/x/study.md")
     where = subprocess.run([str(script), "where"], capture_output=True, text=True, env=env, check=True).stdout
-    assert "printpilot-bot-work" in where and "private" in where
+    assert f"clone: {clone}" in where and "remote" in where and "private" in where
     env.pop("BOT_OFFICE_AGENT_TOKEN", None)
     env.pop("BOT_OFFICE_API_URL", None)
     refused = subprocess.run([str(script), "save", "x.md"], capture_output=True, text=True, env=env, check=False)
     assert refused.returncode == 2
 
 
-def test_due_and_health(tmp_path: Path, remote) -> None:
+def test_due_and_health(tmp_path: Path, remote, monkeypatch) -> None:
     _, clone = remote
+    monkeypatch.setattr(sw, "REPO", "owner/work")
     data = tmp_path / "data"
     data.mkdir()
     assert not sw.due(data, None, 30)
@@ -277,6 +284,9 @@ def test_due_and_health(tmp_path: Path, remote) -> None:
     assert sw.health(data, None, 30) == {"state": "off", "drive": "off"}
     assert sw.health(data, tmp_path / "nope", 30)["state"] == "not_set_up"
     assert sw.health(data, clone, 30)["state"] == "never_run"
+    monkeypatch.setattr(sw, "REPO", "")
+    assert sw.health(data, clone, 30)["state"] == "not_set_up" and not sw.due(data, clone, 30)
+    monkeypatch.setattr(sw, "REPO", "owner/work")
     sw._write_json(data / sw.STATUS_FILE, {"state": "ok", "finished_epoch": __import__("time").time(),
                                            "drive": "not_configured"})
     assert not sw.due(data, clone, 30)
@@ -304,17 +314,98 @@ def test_drive_mirror_copies_without_git(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(sw.subprocess, "run", fake_run)
     big = write(tmp_path / "big.csv", size=10)
     assert sw._drive_mirror(tmp_path, [(big, "bots/b/work/big.csv")], []) == "ok"
-    assert calls[0][1] == "copy" and "/.git/**" in calls[0] and calls[0][3] == f"{sw.DRIVE_REMOTE}:{sw.DRIVE_FOLDER}"
-    assert calls[1][1] == "copyto" and calls[1][-1].endswith("/bots/b/work/big.csv")
-    assert not any(part in ("sync", "delete", "purge") for cmd in calls for part in cmd)
+    rclone = [c for c in calls if c[0].endswith("rclone")]
+    assert rclone[0][1] == "copy" and "--files-from-raw" in rclone[0]
+    assert rclone[0][3] == f"{sw.DRIVE_REMOTE}:{sw.DRIVE_FOLDER}"
+    assert any(c[1] == "dir" and c[-1] == str(big) for c in calls if "gitleaks" in c[0])  # scanned before upload
+    assert rclone[1][1] == "copyto" and rclone[1][-1].endswith("/bots/b/work/big.csv")
+    assert not any(part in ("sync", "delete", "purge") for cmd in rclone for part in cmd)
 
 
-def test_self_md_carries_the_shared_work_rule() -> None:
+def test_drive_mirror_skips_a_large_file_the_scan_flags(monkeypatch, tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1 if cmd[1:2] == ["dir"] else 0, "", "")
+
+    monkeypatch.setattr(sw.subprocess, "run", fake_run)
+    notes: list[str] = []
+    big = write(tmp_path / "big.csv", size=10)
+    sw._drive_mirror(tmp_path, [(big, "bots/b/work/big.csv")], notes)
+    assert not any(c[1] == "copyto" for c in calls) and "not copied to Drive" in notes[0]
+
+
+def test_self_md_carries_the_shared_work_rule(monkeypatch) -> None:
     from botoffice import workspace
 
+    monkeypatch.setattr(sw, "REPO", "owner/work")
+    line = workspace.shared_work_line()
     assert "put all your work in the shared work repo (or Drive) so other bots can access it; check it before " \
-           "redoing work" in workspace.SHARED_WORK_LINE
-    assert "{SHARED_WORK_LINE}" in Path(workspace.__file__).read_text()
+           "redoing work" in line and "owner/work" in line and "bot-work save" in line
+    monkeypatch.setattr(sw, "REPO", "")
+    assert "not set up" in workspace.shared_work_line()
+    assert "- Shared work: {shared_work_line()}" in Path(workspace.__file__).read_text()
+
+
+def test_hidden_dirs_and_cred_names_never_mirrored(tmp_path: Path) -> None:
+    src = tmp_path / "work"
+    write(src / "bot" / ".gemini" / "settings.json", "{}")
+    write(src / "bot" / ".hidden-notes.md")
+    write(src / "bot" / "oauth_state.json", "{}")
+    write(src / "bot" / "my-creds.json", "{}")
+    write(src / "bot" / "kubeconfig.yaml", "a: 1")
+    write(src / "bot" / "ok.md")
+    copier = sw._Copier(tmp_path / "clone", {})
+    sw.mirror_sources(copier, [(src, "work")])
+    assert [p.name for p in (tmp_path / "clone").rglob("*") if p.is_file()] == ["ok.md"]
+
+
+def test_staged_scan_fails_closed_on_gitleaks_errors(tmp_path: Path, remote) -> None:
+    _, clone = remote
+    for body in ("exit 1", "exit 2", "echo '[{\"RuleID\": \"x\"}]' > \"$7\"; exit 1"):
+        fake = tmp_path / "gl.sh"
+        fake.write_text("#!/bin/sh\n" + body.replace("$7", "${11}") + "\n")
+        fake.chmod(0o755)
+        assert sw._scan_staged(clone, str(fake)) is None, body
+
+
+@needs_gitleaks
+def test_sync_refuses_a_clone_whose_origin_is_not_the_work_repo(tmp_path: Path, remote) -> None:
+    bare, clone = remote
+    write(tmp_path / "work" / "bot" / "a.md")
+    result = sw.sync(clone, tmp_path, [(tmp_path / "work", "work")], check_private=lambda: True, drive=False,
+                     repo="someone/else")
+    assert result.state == "failed" and "origin" in result.detail
+    assert not (clone / "bots").exists() and git(bare, "branch", "--list").strip() == ""
+
+
+@needs_gitleaks
+def test_two_findings_in_one_file_make_one_lasting_quarantine_entry(tmp_path: Path, remote) -> None:
+    bare, clone = remote
+    data = tmp_path / "data"
+    data.mkdir()
+    src = tmp_path / "reports"
+    write(src / "bot" / "two.md", f"a = \"{fake_pat()}\"\nb = \"{fake_pat()}\"\n")
+    write(src / "bot" / "fine.md")
+    first = sw.sync(clone, data, [(src, "reports")], check_private=lambda: True, drive=False, repo=repo_of(bare))
+    assert first.state == "ok" and first.quarantined == 1
+    entry = json.loads((data / sw.QUARANTINE_FILE).read_text())["bots/bot/reports/two.md"]
+    assert entry["size"] and entry["mtime"]
+    again = sw.sync(clone, data, [(src, "reports")], check_private=lambda: True, drive=False, repo=repo_of(bare))
+    assert again.state == "ok" and again.quarantined == 0
+
+
+def test_save_refuses_protected_dirs_and_source_trees(tmp_path: Path, remote) -> None:
+    _, clone = remote
+    secret_dir = tmp_path / "private"
+    note = write(secret_dir / "note.md")
+    tree = tmp_path / "proj"
+    write(tree / "pyproject.toml")
+    write(tree / "README.md")
+    out = sw.save(clone, "bot", [str(note), str(tree)], "p", None, allowed_roots=[tmp_path], protected=[secret_dir])
+    assert out["results"][str(note)].startswith("refused") and out["results"][str(tree)].startswith("refused")
 
 
 def test_settings_default_and_off(monkeypatch) -> None:

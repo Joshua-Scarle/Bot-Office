@@ -10,7 +10,16 @@ import urllib.request
 from pathlib import Path
 
 CLONE = Path(os.environ.get("BOT_OFFICE_WORK_DIR") or Path.home() / "printpilot-bot-work")
-REPO_URL = "https://github.com/Joshua-Scarle/printpilot-bot-work"
+
+
+def _repo_url() -> str:
+    git = "/usr/bin/git" if Path("/usr/bin/git").exists() else "git"
+    out = subprocess.run([git, "-C", str(CLONE), "remote", "get-url", "origin"], capture_output=True, text=True,
+                         check=False).stdout.strip()
+    return out.removesuffix(".git") or "(not set up)"
+
+
+REPO_URL = _repo_url()
 HELP = f"""bot-work: shared work for all bots (private repo {REPO_URL}; clone {CLONE})
 
   bot-work save PATH [PATH ...] [--project NAME]   put your work products under bots/<you>/saved/NAME/

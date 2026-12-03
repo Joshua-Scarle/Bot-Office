@@ -131,7 +131,7 @@ def read_status_file(path: Path) -> dict | None:
 
 
 def _shared_work(settings: Any) -> dict[str, Any]:
-    """1.0.10: the shared work repo sync and the Drive mirror (enums and numbers only)."""
+    """1.0.11: the shared work repo sync and the Drive mirror (enums and numbers only)."""
     from . import shared_work
 
     try:

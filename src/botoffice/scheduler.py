@@ -320,7 +320,7 @@ class Scheduler:
             log.exception("rules sync failed")
         try:
             if shared_work.due(self.settings.data_dir, self.settings.shared_work_dir, self.settings.shared_work_minutes):
-                # 1.0.10: off the loop (copy, gitleaks, push can take minutes)
+                # 1.0.11: off the loop (copy, gitleaks, push can take minutes)
                 threading.Thread(target=self._shared_work_sync, name="botoffice-shared-work", daemon=True).start()
         except Exception:
             log.exception("shared work sync failed to start")

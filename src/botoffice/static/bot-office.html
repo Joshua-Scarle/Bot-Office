@@ -669,7 +669,7 @@ dialog textarea { min-height: 90px; resize: vertical; }
     </section>
     <section class="settings-section" id="set-shared-work" aria-labelledby="set-shared-work-title">
       <h3 id="set-shared-work-title">Shared work</h3>
-      <p class="muted">Every bot's work products (reports, research, plans, results) go to the private GitHub repo <a href="https://github.com/Joshua-Scarle/printpilot-bot-work" target="_blank" rel="noopener">Joshua-Scarle/printpilot-bot-work</a> after a secret scan, so other bots can find them. Google Drive copy: the folder "Bot Office Work", once Drive is connected on the server (docs/SHARED-WORK.md).</p>
+      <p class="muted">Every bot's work products (reports, research, plans, results) go to one private GitHub repo (<a id="shared-work-repo" target="_blank" rel="noopener"></a>) after a secret scan, so other bots can find them. Google Drive copy: the folder "Bot Office Work", once Drive is connected on the server (docs/SHARED-WORK.md).</p>
       <p id="shared-work-status" class="muted" role="status"></p>
       <div class="tools-bar"><button id="shared-work-sync" type="button">Sync now</button><span id="shared-work-state" class="muted" role="status"></span></div>
     </section>
@@ -5230,13 +5230,15 @@ async function loadSettings() {
   loadComputers();
   loadSharedWork();
 }
-// 1.0.10: the shared work repo sync and the Drive mirror
+// 1.0.11: the shared work repo sync and the Drive mirror
 const SHARED_DRIVE = { ok: "Drive copy: on.", failed: "Drive copy: the last copy failed.",
   not_configured: "Drive copy: off until Google Drive is connected on the server (one sign-in, docs/SHARED-WORK.md).", off: "" };
 async function loadSharedWork() {
   let data;
   try { data = await api("/v1/shared-work"); } catch (e) { $("shared-work-status").textContent = e.message; return; }
   const h = data.health || {};
+  const link = $("shared-work-repo");
+  link.textContent = data.repo_name || "not set up"; if (data.repo_name) link.href = "https://github.com/" + data.repo_name;
   const when = data.finished ? new Date(data.finished).toLocaleString() : "never";
   const repo = { ok: "GitHub: synced", failed: "GitHub: the last sync failed (" + (data.detail || "see the server log") + ")",
     not_private: "GitHub: stopped, the repo is not verified private", never_run: "GitHub: not synced yet",

@@ -41,7 +41,7 @@ def test_healthz_shape_no_auth_and_no_secrets(settings, tmp_path, monkeypatch):
         body = resp.json()
         text = resp.text
     assert set(body) == {"ok", "version", "uptime_seconds", "scheduler", "db_reachable", "paused", "pause_requested", "notify_backlog",
-                         "running_jobs", "backup", "disk_free_pct"}
+                         "running_jobs", "backup", "disk_free_pct", "shared_work"}
     assert body["db_reachable"] is True and body["running_jobs"] == 0
     assert set(body["backup"]) == {"state", "age_hours", "bytes", "stale"}
     assert body["backup"]["state"] == "ok"

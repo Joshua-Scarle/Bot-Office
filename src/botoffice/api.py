@@ -333,7 +333,7 @@ class AgentTaskReorder(BaseModel):
 
 
 class SharedWorkSave(BaseModel):
-    """1.0.10 `bot-work save`: files or folders to put in the shared work repo, under the calling bot's folder."""
+    """1.0.11 `bot-work save`: files or folders to put in the shared work repo, under the calling bot's folder."""
     paths: list[str] = Field(min_length=1, max_length=50)
     project: str = Field(default="", max_length=80)
 
@@ -2539,7 +2539,7 @@ def create_app(
         return item
 
     def _work_done(state: str, job: Job) -> None:
-        """1.0.10: a finished task syncs the shared work repo soon (the bot's mirrored folders and saves)."""
+        """1.0.11: a finished task syncs the shared work repo soon (the bot's mirrored folders and saves)."""
         if state.strip().lower() == "done" and settings.shared_work_dir is not None:
             shared_work.request(settings.data_dir, f"task done by bot {job.bot_id}")
 
@@ -2548,9 +2548,13 @@ def create_app(
         return [settings.data_dir / "workspaces" / str(job.id), home / "bot-office-work", home / "bot-office-reports",
                 home / "bo-work", Path(tempfile.gettempdir())]
 
+    def _protected_dirs() -> list[Path]:
+        return [p for p in (settings.data_dir, settings.private_dir, Path.home() / ".config", Path.home() / ".ssh")
+                if p is not None]
+
     @app.post("/v1/agent/shared-work/save")
     async def agent_shared_work_save(body: SharedWorkSave, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
-        """1.0.10 `bot-work save`: copy work into the shared work repo under the calling bot's own folder (from the
+        """1.0.11 `bot-work save`: copy work into the shared work repo under the calling bot's own folder (from the
         token, never an argument). Same filters as the periodic sync; pushed (after gitleaks) within minutes."""
         if settings.shared_work_dir is None:
             raise HTTPException(status_code=409, detail="the shared work repo is turned off on this server")
@@ -2560,7 +2564,8 @@ def create_app(
         try:
             return await asyncio.to_thread(shared_work.save, settings.shared_work_dir, bot.name, body.paths,
                                            body.project, settings.data_dir, allowed_roots=_work_roots(job),
-                                           workspace=settings.data_dir / "workspaces" / str(job.id))
+                                           workspace=settings.data_dir / "workspaces" / str(job.id),
+                                           protected=_protected_dirs())
         except FileNotFoundError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -2568,7 +2573,8 @@ def create_app(
     async def shared_work_status() -> dict:
         return {**shared_work.status(settings.data_dir), "health": shared_work.health(
             settings.data_dir, settings.shared_work_dir, settings.shared_work_minutes),
-            "drive_remote": shared_work.DRIVE_REMOTE, "drive_folder": shared_work.DRIVE_FOLDER}
+            "drive_remote": shared_work.DRIVE_REMOTE, "drive_folder": shared_work.DRIVE_FOLDER,
+            "repo_name": shared_work.REPO}
 
     @app.post("/v1/shared-work/sync", dependencies=[Depends(auth)])
     async def shared_work_sync() -> dict:

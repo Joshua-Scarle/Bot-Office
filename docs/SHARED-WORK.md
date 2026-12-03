@@ -1,13 +1,13 @@
-# Shared work: every bot's work where other bots can reach it (1.0.10)
+# Shared work: every bot's work where other bots can reach it (1.0.11)
 
-Joshua, Dec 3 2026: "I need all bots to put all their work on GitHub/Google Drive so other bots can access it."
+The owner, Dec 3 2026: "I need all bots to put all their work on GitHub/Google Drive so other bots can access it."
 
 ## Where things go
 
 | Kind of work | Where |
 |---|---|
 | Code | Its project's repo, through branches and PRs, as before. |
-| Everything else: reports, research notes, plans, data summaries, experiment results, drafts | The private repo **Joshua-Scarle/printpilot-bot-work** (one repo for all bots), mirrored to the Google Drive folder **Bot Office Work** once Drive is connected. |
+| Everything else: reports, research notes, plans, data summaries, experiment results, drafts | One private repo, `BOT_OFFICE_WORK_REPO` (owner/name, set in the service environment; one repo for all bots), mirrored to the Google Drive folder **Bot Office Work** once Drive is connected. |
 | Files over 1 MiB, bulk raw output | Not in git: a `*.pointer.md` / `_BULK-POINTER.md` names the VPS path (and the Drive copy when the Drive mirror is on). |
 
 Repo layout: `README.md` (generated index), `bots/<bot>/saved/<project>/` (what a bot saved with `bot-work save`),
@@ -27,10 +27,10 @@ Repo layout: `README.md` (generated index), `bots/<bot>/saved/<project>/` (what 
 
 ## Safety
 
-- Every sync first checks with the GitHub API that the repo is **private**; anything else (public, or the check
+- Every sync first checks that the clone's origin is `BOT_OFFICE_WORK_REPO`, then with the GitHub API that the repo is **private**; anything else (public, or the check
   failed) stops the pass before anything is copied or pushed (`state: not_private`).
 - Filters (`shared_work.admit`): allow-listed types only (documents, data, figures; scripts only through
-  `bot-work save`); never `.env`, keys, tokens, credentials, cookies, databases, logs, `.jsonl` transcripts,
+  `bot-work save`); never hidden files or folders, `.env`, keys, tokens, credentials, cookies, databases, logs, `.jsonl` transcripts,
   symlinks, hidden folders, venvs, site-packages, caches, worktrees, git checkouts or source trees.
 - Every batch (≤150 MB) is scanned with `gitleaks git --pre-commit --staged --redact` before its commit; a flagged
   file is removed from the commit and the clone and quarantined (`data/shared-work-quarantine.json`: path and rule
@@ -48,12 +48,14 @@ Repo layout: `README.md` (generated index), `bots/<bot>/saved/<project>/` (what 
 - Settings → Shared work shows the same and has **Sync now**.
 - Log: `data/logs/shared-work.log` (one JSON line per sync).
 - Operator CLI: `PYTHONPATH=src .venv/bin/python -m botoffice.shared_work sync|status|drive-status`.
+- Setup: create the repo private, clone it to `~/printpilot-bot-work`, set `BOT_OFFICE_WORK_REPO=owner/name` in a
+  service drop-in; every sync checks that the clone's origin is that repo.
 - Off switch: `BOT_OFFICE_WORK_DIR=off` (or `BOT_OFFICE_WORK_MINUTES=0` for no periodic sync) in the service env.
 
-## Turning on the Google Drive copy (one time, Joshua)
+## Turning on the Google Drive copy (one time, the owner)
 
 The Drive mirror is built and stays off until an rclone remote named `bo-drive` exists on the VPS. Connecting it
-needs Joshua's own Google sign-in in a browser; a bot cannot do it, and **no password is ever typed into the VPS
+needs the owner's own Google sign-in in a browser; a bot cannot do it, and **no password is ever typed into the VPS
 or given to a bot**: Google hands rclone an access token for Drive only.
 
 1. On the VPS (SSH as `ubuntu`): `rclone config`
