@@ -6,8 +6,10 @@ Bots reach it only through ``bin/machine`` and the job-scoped ``/v1/agent/machin
 (machines_api.py).
 
 Security shape (docs/COMPUTERS.md):
-- Pairing codes: 8 Crockford base32 characters, 10 minutes, single use, stored as sha256. Every
-  wrong try counts against every live code; a code with 5 wrong tries is locked.
+- Pairing codes: 8 Crockford base32 characters, 10 minutes, single use, stored as sha256. 1.0.10 (public
+  URL): wrong tries no longer lock live codes (anyone could then block pairing); /v1/machines/pair allows
+  PAIR_RATE_PER_IP tries per client and PAIR_RATE overall, so a code's 10 minutes allow at most
+  300 guesses at 2**40.
 - Device token ``bom_<machine id>_<32 random bytes, base64url>``: only its sha256 is stored and it
   is compared in constant time. It works only after the owner clicks Activate with the device's
   fingerprint on screen. Rotation keeps the old token for 5 minutes. Revoke ends it at once. The
@@ -42,7 +44,8 @@ CODE_LENGTH = 8
 CODE_TTL = timedelta(minutes=10)
 CODE_MAX_FAILURES = 5
 LIVE_CODES_MAX = 5
-PAIR_RATE = (10, 60.0)  # unauthenticated pair attempts per window (seconds), all callers together
+PAIR_RATE = (30, 60.0)  # unauthenticated pair attempts per window (seconds), all callers together
+PAIR_RATE_PER_IP = (5, 60.0)  # ... and per client address (Caddy sets X-Forwarded-For to the real peer)
 TOKEN_PREFIX = "bom_"
 TOKEN_RE = re.compile(r"bom_([0-9a-f]{12})_([A-Za-z0-9_-]{43})")
 ROTATE_OVERLAP = timedelta(minutes=5)
@@ -274,9 +277,8 @@ def redeem(store: JobStore, raw_code: object, hostname: object, os_name: object,
         row = db.execute("SELECT * FROM machine_pairing_codes WHERE code_hash=? AND used_at IS NULL AND expires_at>? "
                          "AND failures<?", (_code_hash(code), stamp, CODE_MAX_FAILURES)).fetchone() if code else None
         if row is None:
-            # a wrong try counts against every live code: guessing 40 bits in 5 tries is hopeless
-            db.execute("UPDATE machine_pairing_codes SET failures=failures+1 WHERE used_at IS NULL AND expires_at>?",
-                       (stamp,))
+            # 1.0.10: a wrong try no longer locks the live codes (on the public URL anyone could keep pairing
+            # blocked); the per-client and overall rate limits bound the guesses (see the module docstring)
             audit(db, "pair_failed")
             failed = True
         else:

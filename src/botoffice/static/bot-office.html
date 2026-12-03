@@ -706,7 +706,7 @@ dialog textarea { min-height: 90px; resize: vertical; }
     </section>
     <section class="settings-section" id="set-computers" aria-labelledby="set-computers-title">
       <h3 id="set-computers-title">Computers</h3>
-      <p class="muted">Your own computers that bots can reach through Bot Office (botoffice-agent on the computer, over its SSH tunnel). A bot asks once per task with one card: read (list, read, copy, screenshot), files (also write files) or shell (also run commands). After "Allow for this task" its calls run without more cards until the task ends, you end the grant, or the time cap passes. Revoke cuts a computer off at once; the computer's own deny-list always wins.</p>
+      <p class="muted">Your own computers that bots can reach through Bot Office (botoffice-agent on the computer; it connects out to Bot Office, never the other way). Bots use it only when you ask or a task needs something that is only there; YOLO never covers it. A bot asks once per task with one card: read (list, read, copy, screenshot), files (also write files) or shell (also run commands). After "Allow for this task" its calls run without more cards until the task ends, you end the grant, or the time cap passes. Revoke cuts a computer off at once; the computer's own deny-list always wins.</p>
       <div id="computers-access" class="tools-bar"></div>
       <div id="computers-list"></div>
       <div id="computers-grants"></div>

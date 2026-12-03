@@ -93,6 +93,7 @@ def register(app: FastAPI, *, store: JobStore, settings, auth: Callable, agent_s
     uploading: set[int] = set()  # push requests whose body is being received now
     app.state.machine_hub = hub
     pair_limit = machines.RateLimit(*machines.PAIR_RATE)
+    pair_limit_ip: dict[str, machines.RateLimit] = {}
     spool = Path(settings.data_dir)
 
     def call(fn, *args, **kwargs):
@@ -197,7 +198,12 @@ def register(app: FastAPI, *, store: JobStore, settings, auth: Callable, agent_s
 
     @app.post("/v1/machines/pair")
     async def pair(request: Request) -> dict:
-        if not pair_limit.allow():
+        client = (request.headers.get("x-forwarded-for") or "").split(",")[-1].strip() or \
+            (request.client.host if request.client else "local")
+        if len(pair_limit_ip) > 1000:
+            pair_limit_ip.clear()
+        per_ip = pair_limit_ip.setdefault(client, machines.RateLimit(*machines.PAIR_RATE_PER_IP))
+        if not per_ip.allow() or not pair_limit.allow():
             raise HTTPException(status_code=429, detail="too many pairing attempts; wait a minute")
         try:
             body = json.loads(await _body(request, PAIR_BODY_LIMIT) or b"{}")

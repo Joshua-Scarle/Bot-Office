@@ -18,9 +18,10 @@ done
 die() { echo "install.sh: $*" >&2; exit 1; }
 [ "$(id -u)" -ne 0 ] || die "run this as your own user, not root (no sudo)"
 [ -n "$SERVER" ] || { [ -f "$HERE/server.txt" ] && SERVER=$(tr -d ' \n\r' < "$HERE/server.txt"); }
-case "$SERVER" in https://*) ;; *) die "give the Bot Office URL: --server https://HOST" ;; esac
+printf '%s' "$SERVER" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$' || die "give the Bot Office URL: --server https://HOST"
 PY=$(command -v python3 || true)
 [ -n "$PY" ] || die "python3 is missing"
+case "$PY" in *[!A-Za-z0-9/._-]*) die "python3 path has unusual characters: $PY";; esac
 "$PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' || die "python3 is $("$PY" -V 2>&1); 3.10 or newer is needed"
 "$PY" -c 'import ssl, asyncio, json' || die "this python3 lacks ssl/asyncio"
 [ -d "$HERE/payload/botoffice_agent" ] && [ -d "$HERE/payload/websockets" ] || die "payload/ is missing next to install.sh"

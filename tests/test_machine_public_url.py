@@ -142,3 +142,15 @@ def test_toml_fallback_reads_the_agent_files():
         with pytest.raises(_toml.TOMLDecodeError):
             _toml.loads(bad)
     assert hashlib  # noqa: B018
+
+
+def test_pair_is_rate_limited_per_client_and_junk_does_not_block_the_owner(public):
+    store = public.app_state.store
+    code = machines.create_code(store, "laptop")["code"]
+    statuses = [public.post("/v1/machines/pair", headers=remote(**{"x-forwarded-for": "198.51.100.1"}),
+                            json={"code": "ZZZZ-ZZZZ"}).status_code for _ in range(machines.PAIR_RATE_PER_IP[0] + 2)]
+    assert statuses[-1] == 429 and statuses[0] == 403
+    # another client (the owner's laptop) still pairs with the live code
+    r = public.post("/v1/machines/pair", headers=remote(**{"x-forwarded-for": "198.51.100.2"}),
+                    json={"code": code, "hostname": "lap", "os": "Linux", "version": "0.3.0"})
+    assert r.status_code == 200, r.text

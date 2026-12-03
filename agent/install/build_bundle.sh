@@ -16,6 +16,7 @@ cp -R "$HERE/../src/botoffice_agent" "$OUT/payload/"
 cp "$HERE/../LICENSE" "$OUT/payload/botoffice_agent/LICENSE"
 find "$OUT/payload" -name __pycache__ -prune -exec rm -rf {} +
 cp "$HERE/install.sh" "$HERE/uninstall.sh" "$HERE/botoffice-agent.service" "$OUT/"
+cp "$HERE/README-laptop.md" "$OUT/README.md"
 chmod 755 "$OUT/install.sh" "$OUT/uninstall.sh"
 printf '%s\n' "$SERVER" > "$OUT/server.txt"
 (cd "$OUT" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)

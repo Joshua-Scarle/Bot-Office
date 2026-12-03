@@ -73,14 +73,14 @@ def test_pairing_code_expires(tmp_path):
         machines.redeem(store, code, "lap", "Linux", "0.1.0")
 
 
-def test_wrong_codes_lock_every_live_code(tmp_path):
+def test_wrong_codes_do_not_lock_the_live_code(tmp_path):
+    """1.0.10: on the public URL, junk tries must not block the owner's pairing (rate limits bound guessing)."""
     store, _ = make_store(tmp_path)
     code = machines.create_code(store)["code"]
-    for _ in range(machines.CODE_MAX_FAILURES):
+    for _ in range(machines.CODE_MAX_FAILURES + 3):
         with pytest.raises(machines.MachineError):
             machines.redeem(store, "ZZZZ-ZZZZ", "x", "x", "x")
-    with pytest.raises(machines.MachineError):
-        machines.redeem(store, code, "lap", "Linux", "0.1.0")  # locked out now, even the right one
+    assert machines.redeem(store, code, "lap", "Linux", "0.1.0")["status"] == "pending"
     for junk in (None, 5, "", "ABC", "ABCD-EFGU", "x" * 5000):
         assert machines.normalize_code(junk) is None
 
