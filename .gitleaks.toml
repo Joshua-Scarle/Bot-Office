@@ -11,6 +11,7 @@ commits = [
     '''fc276e7ccfdab4048c8d02d3c65b85f3ec9984e2''',
     '''4ecd3f00e753d697e0ba20294e4b63b82e070001''',
     '''34029a25e286afce2c9099ecdd6291560dc3a939''',
+    '''33e6f4831a7e53c26768f77e523cb306615c5303''',  # 34029a25 after filter-repo re-author (same fixture)
     '''558b3e5d71bfb5fcc8541e8805ecad8b4f912c26''',
     '''c434ca5143a3d893af0bb7292d6cbeb68493a692''',
     '''44f88eff90058c452a75ed9d197ddca8cb350532''',
