@@ -1625,11 +1625,11 @@ class Scheduler:
             # 0.12.37: the chat copy loses a leading header, bold labels and a filler closing (house_style);
             # the job keeps the reply as written
             text = house_style.tidy_reply(text)
-        # quiet updates: a turn the owner did not start posts routine progress quietly or not at all (quiet.py);
-        # the job keeps the reply (Activity) either way
+        # quiet updates: on a turn the owner did not start, a status-only "done" or a repeat of the open ask is
+        # shown in the chat but not counted as unread (quiet.py); nothing is hidden
         try:
             loudness = quiet.decide(self.store, job, data_dir=self.settings.data_dir, state=stated[0],
-                                    reason=stated[1], from_reply=from_reply, text=text, has_card=bool(cards),
+                                    reason=stated[1], from_reply=from_reply, has_card=bool(cards),
                                     has_files=bool(ids))
         except Exception:
             log.exception("could not decide how to post job %s; posting it as usual", job.id)
@@ -1640,7 +1640,7 @@ class Scheduler:
         with self.store.chat_lock:
             if self.store.publish_outcome(
                 job.bot_id, job.id, "assistant", text, source=job.source, attachments=ids, cut_chars=cut,
-                hidden=loudness in ("hide", "fold"), quiet=loudness == "quiet",
+                quiet=loudness in ("quiet", "fold"),
             ) is None:
                 return
             # One card per reply: the last ```ask fence wins; earlier ones are dropped.
@@ -1655,12 +1655,10 @@ class Scheduler:
                 # an assignment step that carries on is machinery: the next turn shows it (0.11.10)
                 # waiting on an approval: the chat's Approve / Deny card already says so
                 waiting_card = stated[0] == "waiting_on_user" and self.store.pending_approval(job.id)
-                # quiet updates: a repeated ask is folded into the open one; a not-the-owner's turn that stopped
-                # unfinished (not blocked, not waiting on the owner) is shown but not counted as unread
+                # quiet updates: the stop line of a repeated ask is shown but not counted as unread, like the ask
                 self.store.publish_outcome(job.bot_id, job.id, "system", error or "Not done", source=job.source,
-                                           hidden=(bool(job.assignment_id) and stated[0] == "continue") or waiting_card
-                                           or loudness == "fold",
-                                           quiet=loudness == "hide" and stated[0] in ("continue", "not_done"))
+                                           hidden=(bool(job.assignment_id) and stated[0] == "continue") or waiting_card,
+                                           quiet=loudness == "fold")
             self._write_memory(job, workspace)
 
     @staticmethod

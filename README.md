@@ -147,13 +147,12 @@ In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS u
 
 ## What changed (draft)
 
-- **Fewer needless chat updates from bots.** When you didn't start the turn yourself (a routine, a wake-up, a watch trigger, another bot's message, a task's automatic step), bots now post routine progress more quietly:
-  - A reply that is only a status line ("Done — W1 and W2 moving", "Done — D69 logged") no longer appears in the chat and doesn't add to the unread count. It is still kept on the job (Activity) and found by chat search.
-  - A short "done" reply that asks nothing and reports no problem (for example "D69 logged.") is still shown in the chat but doesn't add to the unread count.
-  - If a bot asks you the same waiting-on-you question again before you have replied, the repeat is folded into the earlier one instead of being posted and counted again.
-  - Nothing changes for anything that needs you: waiting-on-you and blocked messages, failures, questions with answer buttons, approval cards, replies with images or files, replies that ask a question or mention a problem, and a task's closing report all appear and count as unread as before.
+- **Fewer needless unread badges from bots.** Nothing is ever taken out of the chat. When you didn't start the turn yourself (a routine, a wake-up, a watch trigger, another bot's message, a task's automatic step):
+  - A reply that is only a status line ("Done — W1 and W2 moving", "Done — D69 logged") is still shown in the chat but doesn't add to the unread count.
+  - If a bot asks you the same waiting-on-you question again before you have replied (in the chat or with Reply on a task), the repeat is still shown but doesn't add to the unread count.
+  - Everything else appears and counts as unread as before: any reply with more than the status line, "not done" and "continuing" stops, waiting-on-you and blocked messages, failures, questions with answer buttons, approval cards and replies with images or files.
   - Nothing changes for turns you started: your own messages, your Start or Reply on a task, a turn you added a message to while it ran, and the automatic continuations of your own request.
-  - No screen changes. To switch it off office-wide, create an empty file named `QUIET_UPDATES_OFF` in the data folder.
+  - No screen changes. To switch it off office-wide, create an empty file named `QUIET_UPDATES_OFF` in the data folder. Switching it off affects new messages only; messages already posted without an unread mark stay that way.
 
 ## What changed in 1.0.12
 

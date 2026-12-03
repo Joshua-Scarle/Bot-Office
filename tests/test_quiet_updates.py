@@ -1,6 +1,8 @@
-"""Quiet updates (owner request, Dec 3): turns the owner did not start post routine progress quietly or
-not at all; asks, blocks, failures and owner-started turns post as before (botoffice/quiet.py)."""
+"""Quiet updates (owner request, Dec 3): nothing is hidden; on turns the owner did not start, a status-only
+"done" and a repeat of the open ask are shown but not counted as unread; everything else posts as before
+(botoffice/quiet.py)."""
 import asyncio
+from contextlib import closing
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -51,6 +53,11 @@ class Office:
         return [(m.role, m.text, m.hidden) for m in self.store.list_messages(self.bot.id, include_hidden=True)
                 if m.role != "user" and m.job_id == job.id]
 
+    def quiet(self, job):
+        with closing(self.store._connect()) as db:
+            return [(row["role"], bool(row["quiet"])) for row in db.execute(
+                "SELECT role, quiet FROM messages WHERE job_id=? AND role!='user' ORDER BY id", (str(job.id),))]
+
     def unread(self):
         return self.store.bot_unread(self.bot.id).unread_count
 
@@ -63,52 +70,50 @@ def test_owner_started_turns_still_post_and_count(settings, monkeypatch):
     assert office.shown(job) == [("assistant", "D69 logged.")] and office.unread() == 2
 
 
-def test_status_only_reply_of_a_non_owner_turn_posts_nothing(settings, monkeypatch):
+def test_status_only_done_of_a_non_owner_turn_is_shown_but_not_unread(settings, monkeypatch):
     office = Office(settings, monkeypatch)
     for source, sender in (("routine", None), ("wakeup", "Bot-Office"), ("inbox", "from CoS"),
                            ("trigger", None), ("chat", "Bot-Office")):
-        job = office.turn("BOT-OFFICE-STATUS: done — W1 and W2 moving", source=source, sender=sender)
+        job = office.turn("BOT-OFFICE-STATUS: done — idea 5 retest: no detectable change", source=source,
+                          sender=sender)
         assert job.status == JobStatus.SUCCEEDED and job.outcome == "done"
-        assert office.shown(job) == [], source
-        # kept: the job's chat row (hidden, like other machinery) and the Activity record
-        assert office.stored(job) == [("assistant", "Done — W1 and W2 moving", True)], source
-        assert job.evidence == "W1 and W2 moving"
+        # shown in the chat (never hidden), only left out of the unread count
+        assert office.shown(job) == [("assistant", "Done — idea 5 retest: no detectable change")], source
+        assert office.stored(job) == [("assistant", "Done — idea 5 retest: no detectable change", False)], source
+        assert office.quiet(job) == [("assistant", True)], source
     assert office.unread() == 0
-    hits, _ = office.store.search_messages("moving", bot_id=office.bot.id)
-    assert hits and all(hit["hidden"] for hit in hits)
+    hits, _ = office.store.search_messages("detectable", bot_id=office.bot.id)
+    assert hits and not any(hit["hidden"] for hit in hits)
 
 
-def test_status_only_not_done_of_a_non_owner_turn_is_quiet(settings, monkeypatch):
+def test_status_only_not_done_and_continue_still_count(settings, monkeypatch):
     office = Office(settings, monkeypatch)
     job = office.turn("BOT-OFFICE-STATUS: not_done — W1 and W2 moving", source="routine")
     assert job.status == JobStatus.INCOMPLETE
-    # no "(not_done: ...)" line; the stop is still shown, but not as unread
-    assert office.shown(job)[0] == ("system", "Not done: W1 and W2 moving")
-    assert ("assistant", "(not_done: W1 and W2 moving)", True) in office.stored(job)
-    assert office.unread() == 1  # only the "Stopped continuing automatically" line (auto-continue is off here)
+    assert ("assistant", "(not_done: W1 and W2 moving)") in office.shown(job)
+    assert ("system", "Not done: W1 and W2 moving") in office.shown(job)
+    assert not [hidden for _, _, hidden in office.stored(job) if hidden]
+    assert not [q for _, q in office.quiet(job) if q]
+    before = office.unread()
+    assert before >= 2
+    job = office.turn("BOT-OFFICE-STATUS: continue — next step", source="wakeup", sender="Bot-Office")
+    assert office.shown(job) and not [q for _, q in office.quiet(job) if q]
+    assert office.unread() > before
 
 
-def test_short_routine_progress_is_shown_but_not_unread(settings, monkeypatch):
-    office = Office(settings, monkeypatch)
-    job = office.turn("D69 logged; W1 and W2 moving.\nBOT-OFFICE-STATUS: done — logged D69", source="wakeup",
-                      sender="Bot-Office")
-    assert office.shown(job) == [("assistant", "D69 logged; W1 and W2 moving.")]
-    assert job.reply_text == "D69 logged; W1 and W2 moving." and office.unread() == 0
-
-
-def test_replies_that_matter_still_count_as_unread(settings, monkeypatch):
+def test_a_reply_with_a_body_still_counts(settings, monkeypatch):
     office = Office(settings, monkeypatch)
     loud = [
+        "D69 logged.\nBOT-OFFICE-STATUS: done — logged D69",
+        "idea 5 retest: no detectable change; CANDIDATE on UTS\nBOT-OFFICE-STATUS: done — retested",
         "The nightly build failed on step 3.\nBOT-OFFICE-STATUS: done — reported",
         "Should I merge W2 now?\nBOT-OFFICE-STATUS: done — asked",
-        "Please confirm the new price list.\nBOT-OFFICE-STATUS: done — drafted",
-        "Weekly report:\n" + "\n".join(f"- item {n}: shipped and checked" for n in range(12))
-        + "\nBOT-OFFICE-STATUS: done — report written",
         "Ran it, no status line at all.",
     ]
     for count, reply in enumerate(loud, start=1):
         job = office.turn(reply, source="routine")
         assert office.shown(job) and office.unread() == count, reply
+        assert office.quiet(job) == [("assistant", False)], reply
 
 
 def test_waiting_on_user_and_blocked_still_notify(settings, monkeypatch):
@@ -130,22 +135,34 @@ def test_ask_card_is_never_hidden(settings, monkeypatch):
     assert office.shown(job) == [("assistant", "Asked a question.")] and office.unread() >= 1
 
 
-def test_repeated_waiting_on_user_folds_into_the_open_ask(settings, monkeypatch):
+def test_repeated_waiting_on_user_is_shown_but_not_unread(settings, monkeypatch):
     office = Office(settings, monkeypatch)
     first = office.turn("BOT-OFFICE-STATUS: waiting_on_user — approve  the D69 budget", source="routine")
     assert len(office.shown(first)) == 2 and office.unread() == 2
     again = office.turn("Still need this.\nBOT-OFFICE-STATUS: waiting_on_user — approve the D69 \t budget",
                         source="wakeup", sender="Bot-Office")
-    assert office.shown(again) == [] and office.unread() == 2
-    assert [hidden for _, _, hidden in office.stored(again)] == [True, True]
+    # folded: still shown in the chat, not hidden, only left out of the unread count
+    assert office.shown(again) == [("assistant", "Still need this."),
+                                   ("system", "Not done (waiting on you): approve the D69 \t budget")]
+    assert [hidden for _, _, hidden in office.stored(again)] == [False, False]
+    assert office.quiet(again) == [("assistant", True), ("system", True)] and office.unread() == 2
     assert again.outcome.startswith("waiting_on_user") and again.reply_text == "Still need this."
-    # a different ask is shown
+    # a different ask counts
     other = office.turn("BOT-OFFICE-STATUS: waiting_on_user — approve the D70 budget", source="routine")
     assert len(office.shown(other)) == 2 and office.unread() == 4
-    # once the owner has written since, the same ask is shown again
+    # once the owner has written since (chat), the same ask counts again
     office.turn("Noted.\nBOT-OFFICE-STATUS: done — noted", text="I'll look later")
     repeat = office.turn("BOT-OFFICE-STATUS: waiting_on_user — approve the D70 budget", source="routine")
-    assert len(office.shown(repeat)) == 2
+    assert office.quiet(repeat) == [("assistant", False), ("system", False)]
+
+
+def test_owner_task_reply_resets_the_fold(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    office.turn("BOT-OFFICE-STATUS: waiting_on_user — approve the D69 budget", source="routine")
+    # the owner's Reply on a task: source "assignment", no sender
+    office.turn("Noted.\nBOT-OFFICE-STATUS: done — noted", source="assignment", text="Approved, go ahead")
+    repeat = office.turn("BOT-OFFICE-STATUS: waiting_on_user — approve the D69 budget", source="routine")
+    assert office.quiet(repeat) == [("assistant", False), ("system", False)]
 
 
 def test_off_switch_restores_the_old_behaviour(settings, monkeypatch):
@@ -182,17 +199,6 @@ def test_owner_started_rule():
         assert not quiet.owner_started(Store(), job(source))
 
 
-def test_routine_progress_rule():
-    assert quiet.routine_progress("D69 logged.", "logged D69")
-    assert quiet.routine_progress("W1 and W2 moving.")
-    assert not quiet.routine_progress("")
-    assert not quiet.routine_progress("Is W2 next?")
-    assert not quiet.routine_progress("Tests failed twice.")
-    assert not quiet.routine_progress("Done.", "could not reach the API")
-    assert not quiet.routine_progress("I need you to approve this.")
-    assert not quiet.routine_progress("x" * (quiet.QUIET_MAX_CHARS + 1))
-
-
 def test_task_loop_turns(settings):
     from test_loop import run_all
     from test_loop import setup as loop_setup
@@ -204,11 +210,12 @@ def test_task_loop_turns(settings):
     assert store.bot_unread(bot.id).unread_count >= 1
 
 
-def test_task_loop_status_only_done_is_hidden(settings):
+def test_task_loop_status_only_done_is_shown_but_not_unread(settings):
     from test_loop import run_all
     from test_loop import setup as loop_setup
     store, scheduler, _, bot, _item = loop_setup(settings, "step one\nBOT-OFFICE-STATUS: continue — next",
                                                 "BOT-OFFICE-STATUS: done — D69 logged")
     run_all(store, scheduler)
-    assert not [m for m in store.list_messages(bot.id) if m.role == "assistant"]
-    assert "Done — D69 logged" in [m.text for m in store.list_messages(bot.id, include_hidden=True) if m.hidden]
+    assert "Done — D69 logged" in [m.text for m in store.list_messages(bot.id) if m.role == "assistant"]
+    assert not [m for m in store.list_messages(bot.id, include_hidden=True) if m.hidden and m.role == "assistant"
+                and m.text.startswith("Done")]
