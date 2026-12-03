@@ -186,6 +186,7 @@ REMOTE_CLIENT_ALLOWLIST: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("GET", rf"^/v1/assignments/{_ID}/timeline$"),
         ("POST", rf"^/v1/assignments/{_ID}/(?:reply|start|stop)$"),
         ("GET", r"^/v1/jobs$"),
+        ("GET", r"^/v1/jobs/latest$"),                     # newest job per bot (Sheets bridge)
         ("GET", rf"^/v1/jobs/{_ID}$"),
         ("GET", rf"^/v1/jobs/{_ID}/events$"),
         ("POST", rf"^/v1/jobs/{_ID}/cancel$"),
