@@ -13,7 +13,6 @@ import os
 import re
 import secrets
 import sqlite3
-import tempfile
 import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -2546,7 +2545,7 @@ def create_app(
     def _work_roots(job: Job) -> list[Path]:
         home = Path.home()
         return [settings.data_dir / "workspaces" / str(job.id), home / "bot-office-work", home / "bot-office-reports",
-                home / "bo-work", Path(tempfile.gettempdir())]
+                home / "bo-work"]
 
     def _protected_dirs() -> list[Path]:
         return [p for p in (settings.data_dir, settings.private_dir, Path.home() / ".config", Path.home() / ".ssh")

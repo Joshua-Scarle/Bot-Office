@@ -149,6 +149,9 @@ def test_sync_commits_pushes_and_quarantines_secrets(tmp_path: Path, remote) -> 
     status = json.loads((data / sw.STATUS_FILE).read_text())
     assert status["state"] == "ok" and status["quarantined"] == 1
     assert "ghp_" not in (data / sw.STATUS_FILE).read_text() and "ghp_" not in (data / "logs/shared-work.log").read_text()
+    commits = int(git(bare, "rev-list", "--count", "main"))
+    idle = sw.sync(clone, data, [(src, "reports")], check_private=lambda: True, drive=False, repo=repo_of(bare))
+    assert idle.state == "ok" and idle.commits == 0 and int(git(bare, "rev-list", "--count", "main")) == commits
     # the unchanged secret file is not copied (or flagged) again; a new clean file is
     write(src / "ms-lead" / "audit" / "next.md", "follow-up\n")
     again = sw.sync(clone, data, [(src, "reports")], check_private=lambda: True, drive=False, repo=repo_of(bare))
@@ -303,23 +306,46 @@ def test_drive_off_without_remote(monkeypatch, tmp_path: Path) -> None:
     assert sw._drive_mirror(tmp_path, [], notes) == "not_configured" and notes == []
 
 
-def test_drive_mirror_copies_without_git(monkeypatch, tmp_path: Path) -> None:
+def test_drive_mirror_uploads_committed_content_only(monkeypatch, tmp_path: Path, remote) -> None:
+    _, clone = remote
+    data = tmp_path / "data"
+    data.mkdir()
+    write(clone / "bots/b/saved/p/notes.md", "clean\n")
+    git(clone, "add", "-A")
+    git(clone, "commit", "-qm", "c1")
+    write(clone / "bots/b/saved/p/notes.md", "changed after the scan\n")  # a later save, not committed yet
+    write(clone / "bots/b/saved/p/new.md", "not committed\n")
+    uploads: list[dict[str, str]] = []
     calls: list[list[str]] = []
+    real_run = subprocess.run
     monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
 
     def fake_run(cmd, **kwargs):
-        calls.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, "", "")
+        if str(cmd[0]).endswith("rclone"):
+            calls.append(cmd)
+            if cmd[1] == "copy":
+                src = Path(cmd[2])
+                uploads.append({p.relative_to(src).as_posix(): p.read_text() for p in src.rglob("*") if p.is_file()})
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if "gitleaks" in str(cmd[0]):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return real_run(cmd, **kwargs)
 
     monkeypatch.setattr(sw.subprocess, "run", fake_run)
     big = write(tmp_path / "big.csv", size=10)
-    assert sw._drive_mirror(tmp_path, [(big, "bots/b/work/big.csv")], []) == "ok"
-    rclone = [c for c in calls if c[0].endswith("rclone")]
-    assert rclone[0][1] == "copy" and "--files-from-raw" in rclone[0]
-    assert rclone[0][3] == f"{sw.DRIVE_REMOTE}:{sw.DRIVE_FOLDER}"
+    assert sw._drive_mirror(clone, [(big, "bots/b/work/big.csv")], [], data) == "ok"
+    assert uploads == [{"bots/b/saved/p/notes.md": "clean\n"}]
+    assert calls[0][3] == f"{sw.DRIVE_REMOTE}:{sw.DRIVE_FOLDER}"
     assert any(c[1] == "dir" and c[-1] == str(big) for c in calls if "gitleaks" in c[0])  # scanned before upload
-    assert rclone[1][1] == "copyto" and rclone[1][-1].endswith("/bots/b/work/big.csv")
-    assert not any(part in ("sync", "delete", "purge") for cmd in rclone for part in cmd)
+    assert any(c[1] == "copyto" and c[-1].endswith("/bots/b/work/big.csv") for c in calls)
+    assert not any(part in ("sync", "delete", "purge") for cmd in calls for part in cmd)
+    # nothing new committed: no second upload of the tree
+    assert sw._drive_mirror(clone, [], [], data) == "ok" and len(uploads) == 1
+    git(clone, "add", "bots/b/saved/p/new.md")
+    git(clone, "commit", "-qm", "c2")
+    assert sw._drive_mirror(clone, [], [], data) == "ok"
+    assert uploads[-1] == {"bots/b/saved/p/new.md": "not committed\n"}  # only what changed
 
 
 def test_drive_mirror_skips_a_large_file_the_scan_flags(monkeypatch, tmp_path: Path) -> None:
@@ -328,7 +354,7 @@ def test_drive_mirror_skips_a_large_file_the_scan_flags(monkeypatch, tmp_path: P
 
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
-        return subprocess.CompletedProcess(cmd, 1 if cmd[1:2] == ["dir"] else 0, "", "")
+        return subprocess.CompletedProcess(cmd, 1 if cmd[1:2] == ["dir"] else 0, "", "")  # git: empty, no HEAD
 
     monkeypatch.setattr(sw.subprocess, "run", fake_run)
     notes: list[str] = []
@@ -369,6 +395,16 @@ def test_staged_scan_fails_closed_on_gitleaks_errors(tmp_path: Path, remote) -> 
         fake.write_text("#!/bin/sh\n" + body.replace("$7", "${11}") + "\n")
         fake.chmod(0o755)
         assert sw._scan_staged(clone, str(fake)) is None, body
+
+
+@needs_gitleaks
+def test_sync_refuses_a_push_url_elsewhere(tmp_path: Path, remote) -> None:
+    bare, clone = remote
+    git(clone, "remote", "set-url", "--push", "origin", str(tmp_path / "elsewhere.git"))
+    write(tmp_path / "work" / "bot" / "a.md")
+    result = sw.sync(clone, tmp_path, [(tmp_path / "work", "work")], check_private=lambda: True, drive=False,
+                     repo=repo_of(bare))
+    assert result.state == "failed" and "origin" in result.detail
 
 
 @needs_gitleaks

@@ -500,9 +500,14 @@ def _batches(items: list[tuple[str, int]]) -> list[list[str]]:
 
 
 def _origin_matches(clone: Path, repo: str) -> bool:
-    url = _git(clone, "remote", "get-url", "origin", check=False).stdout.strip().lower()
-    url = re.sub(r"^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)", "", url)
-    return bool(repo) and url.removesuffix(".git").rstrip("/") == repo.lower()
+    """Both the fetch and the push URL of origin name *repo*."""
+    def norm(url: str) -> str:
+        url = re.sub(r"^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)", "", url.strip().lower())
+        return url.removesuffix(".git").rstrip("/")
+
+    fetch = _git(clone, "remote", "get-url", "origin", check=False).stdout
+    pushes = _git(clone, "remote", "get-url", "--push", "--all", "origin", check=False).stdout.splitlines()
+    return bool(repo) and norm(fetch) == repo.lower() and bool(pushes) and all(norm(u) == repo.lower() for u in pushes)
 
 
 def _remote_head(clone: Path) -> str | None:
@@ -547,8 +552,6 @@ def build_index(clone: Path) -> str:
         "stands in for a file or folder too big for git: it names the VPS path (and the Drive copy when the Drive "
         "mirror is on)."),
         "",
-        f"Last index: {_now()}",
-        "",
         "| Bot folder | Files | Last update (UTC) | Kinds | Newest files |",
         "|---|---|---|---|---|",
         *rows,
@@ -585,23 +588,52 @@ def drive_configured(remote: str = DRIVE_REMOTE) -> bool:
     return f"{remote}:" in out.stdout.split()
 
 
-def _drive_mirror(clone: Path, large: list[tuple[Path, str]], notes: list[str]) -> str:
-    """Copy what git committed (so gitleaks scanned it) to Drive, plus the big originals behind pointer files, each
-    scanned with gitleaks first. Never deletes on Drive."""
+DRIVE_STATE = "shared-work-drive.json"
+
+
+def _export_committed(clone: Path, since: str | None, dest: Path) -> int:
+    """Write the HEAD version (committed, so scanned) of every file changed since *since* (all when None) into
+    *dest*; never the working tree, which a later `bot-work save` may already have changed."""
+    if since and _git(clone, "cat-file", "-e", f"{since}^{{commit}}", check=False).returncode == 0:
+        out = _git(clone, "diff", "-z", "--name-only", "--diff-filter=AMR", since, "HEAD", check=False).stdout
+    else:
+        out = _git(clone, "ls-tree", "-r", "-z", "--name-only", "HEAD", check=False).stdout
+    paths = [p for p in out.split("\0") if p and p != ".gitignore"]
+    for i in range(0, len(paths), 500):
+        chunk = paths[i:i + 500]
+        archive = subprocess.run([GIT, "-C", str(clone), "archive", "--format=tar", "HEAD", "--", *chunk],
+                                 capture_output=True, timeout=CMD_TIMEOUT, check=True,
+                                 env={**os.environ, "GIT_LITERAL_PATHSPECS": "1"})
+        subprocess.run(["tar", "-x", "-C", str(dest)], input=archive.stdout, capture_output=True,
+                       timeout=CMD_TIMEOUT, check=True)
+    return len(paths)
+
+
+def _drive_mirror(clone: Path, large: list[tuple[Path, str]], notes: list[str], data_dir: Path | None = None) -> str:
+    """Copy what git committed (so gitleaks scanned it) to Drive, from HEAD, only what changed since the last good
+    copy; plus the big originals behind pointer files, each scanned with gitleaks first. Never deletes on Drive."""
     if not drive_configured():
         return "not_configured"
     rclone = shutil.which("rclone") or "/usr/bin/rclone"
     gitleaks = _gitleaks()
     target = f"{DRIVE_REMOTE}:{DRIVE_FOLDER}"
-    tracked = _git(clone, "ls-files", "-z", check=False).stdout.split("\0")
-    with tempfile.NamedTemporaryFile("w", suffix=".txt") as listing:
-        listing.write("\n".join(rel for rel in tracked if rel and rel != ".gitignore" and "\n" not in rel))
-        listing.flush()
-        run = subprocess.run([rclone, "copy", str(clone), target, "--files-from-raw", listing.name],
-                             capture_output=True, text=True, timeout=3600, check=False)
-    if run.returncode != 0:
-        notes.append(f"drive copy failed (rclone exit {run.returncode})")
-        return "failed"
+    state_file = Path(data_dir) / DRIVE_STATE if data_dir else None
+    since = _read_json(state_file, {}).get("sha") if state_file else None
+    head = _git(clone, "rev-parse", "-q", "--verify", "HEAD", check=False).stdout.strip()
+    if head and head != since:
+        with tempfile.TemporaryDirectory(prefix="bo-drive-") as tmp:
+            try:
+                _export_committed(clone, since, Path(tmp))
+            except (subprocess.SubprocessError, OSError):
+                notes.append("drive export of committed files failed")
+                return "failed"
+            run = subprocess.run([rclone, "copy", tmp, target], capture_output=True, text=True, timeout=3600,
+                                 check=False)
+        if run.returncode != 0:
+            notes.append(f"drive copy failed (rclone exit {run.returncode})")
+            return "failed"
+        if state_file:
+            _write_json(state_file, {"sha": head, "at": _now()})
     state = "ok"
     for src, rel in large:
         with contextlib.suppress(OSError):
@@ -718,47 +750,54 @@ def _sync(clone: Path, data_dir: Path, sources, push: bool, check_private, drive
     mirror_sources(copier, sources)
     if not (clone / ".gitignore").exists():
         (clone / ".gitignore").write_text(GITIGNORE)
-    (clone / "README.md").write_text(build_index(clone))
     result.copied, result.pointers = copier.copied, copier.pointers
-    for batch in _batches(_changed(clone)):
-        for i in range(0, len(batch), 500):
-            _git(clone, "add", "-A", "--", *batch[i:i + 500])
-        findings = _scan_staged(clone, gitleaks)
-        if findings is None:
-            _git(clone, "reset", "-q", check=False)
+    # the work first, then the index (built after quarantine, so it lists only what is really in the repo)
+    for phase in ("work", "index"):
+        if phase == "index":
+            index = clone / "README.md"
+            text = build_index(clone)
+            if index.exists() and index.read_text() == text:
+                break
+            index.write_text(text)
+        for batch in _batches(_changed(clone)):
+            for i in range(0, len(batch), 500):
+                _git(clone, "add", "-A", "--", *batch[i:i + 500])
+            findings = _scan_staged(clone, gitleaks)
+            if findings is None:
+                _git(clone, "reset", "-q", check=False)
+                _write_json(data_dir / QUARANTINE_FILE, quarantine)
+                result.state, result.detail = "failed", "gitleaks scan failed: nothing committed"
+                return
+            for rel in sorted({f["file"] for f in findings}):
+                rule = ", ".join(sorted({f["rule"] for f in findings if f["file"] == rel}))
+                path = clone / rel
+                _git(clone, "rm", "-q", "--cached", "--ignore-unmatch", "--", rel, check=False)
+                src_stat = None
+                with contextlib.suppress(OSError):
+                    src_stat = path.stat()
+                    path.unlink()
+                quarantine[rel] = {"rule": rule, "at": _now(),
+                                   "size": src_stat.st_size if src_stat else None,
+                                   "mtime": int(src_stat.st_mtime) if src_stat else None}
+                result.quarantined += 1
+                result.notes.append(f"quarantined {rel} (gitleaks rule {rule})")
             _write_json(data_dir / QUARANTINE_FILE, quarantine)
-            result.state, result.detail = "failed", "gitleaks scan failed: nothing committed"
-            return
-        for rel in sorted({f["file"] for f in findings}):
-            rule = ", ".join(sorted({f["rule"] for f in findings if f["file"] == rel}))
-            path = clone / rel
-            _git(clone, "rm", "-q", "--cached", "--ignore-unmatch", "--", rel, check=False)
-            src_stat = None
-            with contextlib.suppress(OSError):
-                src_stat = path.stat()
-                path.unlink()
-            quarantine[rel] = {"rule": rule, "at": _now(),
-                               "size": src_stat.st_size if src_stat else None,
-                               "mtime": int(src_stat.st_mtime) if src_stat else None}
-            result.quarantined += 1
-            result.notes.append(f"quarantined {rel} (gitleaks rule {rule})")
-        _write_json(data_dir / QUARANTINE_FILE, quarantine)
-        if findings and _scan_staged(clone, gitleaks) != []:
-            _git(clone, "reset", "-q", check=False)
-            result.state, result.detail = "failed", "gitleaks still flags staged files (or failed): nothing committed"
-            return
-        if not _git(clone, "diff", "--cached", "--quiet", check=False).returncode:
-            continue
-        _git(clone, "commit", "-q", "--no-verify", "-m", f"Bot Office work sync {_now()} ({len(batch)} paths)")
-        result.commits += 1
-        _write_json(data_dir / QUARANTINE_FILE, quarantine)
-        if push and not _push(clone, gitleaks, result):
-            return
+            if findings and _scan_staged(clone, gitleaks) != []:
+                _git(clone, "reset", "-q", check=False)
+                result.state, result.detail = "failed", "gitleaks still flags staged files (or failed): nothing committed"
+                return
+            if not _git(clone, "diff", "--cached", "--quiet", check=False).returncode:
+                continue
+            _git(clone, "commit", "-q", "--no-verify", "-m", f"Bot Office work sync {_now()} ({len(batch)} paths)")
+            result.commits += 1
+            _write_json(data_dir / QUARANTINE_FILE, quarantine)
+            if push and not _push(clone, gitleaks, result):
+                return
     _write_json(data_dir / QUARANTINE_FILE, quarantine)
     if push and not _push(clone, gitleaks, result):  # commits left from an earlier pass that could not push
         return
     if drive:
-        result.drive = _drive_mirror(clone, copier.large, result.notes)
+        result.drive = _drive_mirror(clone, copier.large, result.notes, data_dir)
 
 
 def _push(clone: Path, gitleaks: str, result: Result) -> bool:
