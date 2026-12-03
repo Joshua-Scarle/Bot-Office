@@ -364,3 +364,61 @@ def test_bot_resume_refused_for_chat_only_and_retired(tmp_path):
         tasks.agent_start(item.id, bot.id, 'job')
     assert error.value.status == 409 and 'retired' in str(error.value)
     assert tasks.get(item.id).status == 'blocked' and not _queued(store, item)
+
+
+# --- 1.0.8 review fixes ---
+
+@pytest.mark.parametrize('card', ['approval', 'question'])
+def test_bot_resume_refused_while_the_owner_has_a_card_open(tmp_path, card):
+    """review P2: a block the bot reported for the owner's help stays the owner's while the card is open."""
+    store = JobStore(tmp_path / 'db.sqlite')
+    bot = store.create_bot('Ada', '', 'codex', None)
+    store.update_bot(bot.id, auto_start_tasks=0)
+    tasks = Assignments(store)
+    item = _paused(store, tasks, bot, 'blocked', 'need the credentials')
+    with closing(store._connect()) as db:
+        job_id = db.execute("SELECT id FROM jobs WHERE assignment_id=?", (str(item.id),)).fetchone()[0]
+        if card == 'approval':
+            db.execute("INSERT INTO approvals (bot_id, job_id, assignment_id, tool, summary, input_hash, scope, "
+                       "source, status, created_at) VALUES (?,?,?,'Bash','sudo x','h','once','assignment',"
+                       "'pending',datetime('now'))", (str(bot.id), job_id, str(item.id)))
+        else:
+            db.execute("INSERT INTO questions (id, bot_id, job_id, assignment_id, message_id, payload, status, "
+                       "blocking, created_at) VALUES ('q1',?,?,?,1,'{}','open',1,datetime('now'))",
+                       (str(bot.id), job_id, str(item.id)))
+    with pytest.raises(AssignmentError) as error:
+        tasks.agent_start(item.id, bot.id, 'job')
+    assert error.value.status == 409 and f'{card} card' in str(error.value)
+    assert tasks.get(item.id).status == 'blocked' and not _queued(store, item)
+    # once the owner settles the card, the bot may resume it (an outage-style block)
+    with closing(store._connect()) as db:
+        db.execute("UPDATE approvals SET status='denied'")
+        db.execute("UPDATE questions SET status='answered'")
+    assert tasks.agent_start(item.id, bot.id, 'job').status == 'active'
+    assert len(_queued(store, item)) == 1
+    with closing(store._connect()) as db:
+        lines = [r[0] for r in db.execute("SELECT text FROM messages WHERE bot_id=? AND role='system'",
+                                          (str(bot.id),))]
+    assert 'Ada resumed its blocked task "was blocked"' in lines
+
+
+def test_bot_resume_from_inside_the_tasks_own_running_turn(tmp_path):
+    """review P3: start inside the task's own running turn sets it active, queues nothing more and says it
+    continues after this turn; that turn's status line then decides the next step."""
+    from botoffice.domain import JobStatus
+    store = JobStore(tmp_path / 'db.sqlite')
+    bot = store.create_bot('Ada', '', 'codex', None)
+    store.update_bot(bot.id, auto_start_tasks=0)
+    tasks = Assignments(store)
+    item = tasks.create(bot.id, {'title': 'in turn', 'start': True})
+    running = store.claim(['desktop-1'], {'codex'})
+    assert running.assignment_id == item.id
+    with closing(store._connect()) as db:
+        db.execute("UPDATE assignments SET status='blocked', status_note='outage' WHERE id=?", (str(item.id),))
+    assert tasks.agent_start(item.id, bot.id, running.id).status == 'active'
+    assert not _queued(store, item)
+    assert any(e['note'] == 'active: resumed by the bot (was blocked: outage); it continues after the current turn'
+               for e in tasks.events(item.id))
+    store.finish(running.id, JobStatus.INCOMPLETE, outcome='continue')
+    tasks.settle(running.id)
+    assert tasks.get(item.id).status == 'active' and len(_queued(store, item)) == 1

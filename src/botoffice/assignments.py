@@ -649,11 +649,20 @@ class Assignments:
                 if self._owner_stopped(db, row):
                     raise AssignmentError(409, "the owner stopped this task; only the owner starts it again")
                 if row["status"] in self.SELF_RESUMABLE:
+                    if card := self._owner_card_open(db, row):
+                        raise AssignmentError(409, f"not resumed: the owner has {card} open for this task or bot; "
+                                                   "the task stays with the owner until it is answered")
                     was = row["status"].replace("_", " ")
                     why = (row["status_note"] or "").strip()
-                    self._start(db, row, priority=LOOP_PRIORITY, actor=actor_of(bot_id),
-                                note=f"resumed by the bot (was {was}" + (f": {why[:300]})" if why else ")"),
+                    note = f"resumed by the bot (was {was}" + (f": {why[:300]})" if why else ")")
+                    if self._has_open_job(db, row["id"]):
+                        # e.g. called from the task's own running turn: nothing new is queued; that turn's
+                        # status line decides the next step when it settles (the task is active again)
+                        note += "; it continues after the current turn"
+                    self._start(db, row, priority=LOOP_PRIORITY, actor=actor_of(bot_id), note=note,
                                 text=f'Resume assignment "{row["title"]}"')
+                    name = db.execute("SELECT name FROM bots WHERE id=?", (row["bot_id"],)).fetchone()["name"]
+                    self._system_line(db, row["bot_id"], f'{name} resumed its {was} task "{row["title"]}"')
                     db.commit()
                     return self.get(assignment_id)
                 if row["status"] == "waiting_on_user":
@@ -671,6 +680,19 @@ class Assignments:
                 db.rollback()
                 raise
         return self.get(assignment_id)
+
+    @staticmethod
+    def _owner_card_open(db: sqlite3.Connection, row: sqlite3.Row) -> str | None:
+        """1.0.8 review: what the owner still has to act on for *row* or its bot (a pending approval card,
+        alone or in a batch, or an open question card), else None. While one is open a block the bot
+        reported for the owner's help stays the owner's: the bot cannot resume the task itself."""
+        if db.execute("SELECT 1 FROM approvals WHERE status='pending' AND (assignment_id=? OR bot_id=?) LIMIT 1",
+                      (row["id"], row["bot_id"])).fetchone():
+            return "an approval card"
+        if db.execute("SELECT 1 FROM questions WHERE status='open' AND (assignment_id=? OR bot_id=?) LIMIT 1",
+                      (row["id"], row["bot_id"])).fetchone():
+            return "a question card"
+        return None
 
     def hold_auto_start(self, bot_id: UUID | str, db: sqlite3.Connection | None = None) -> None:
         """The owner stopped the bot: tasks already on its list no longer start automatically
