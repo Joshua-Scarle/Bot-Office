@@ -145,6 +145,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed (draft)
+
+**A plain `--file` watch on a file that already exists is refused.** Dec 3, three times: a worker ran `claude -p ... > review.md` in the background and then `bot-task watch --file review.md --note ...`. The shell redirect creates `review.md` as soon as the review starts, so the watch fired at once ("review.md appeared"), the bot woke while the review was still running, and nothing woke it when the review finished. Now the server refuses (400) a `--file` watch without `--regex` when the file already exists. The refusal names both alternatives: `--pid PID` (fires when the process exits, e.g. `$!` after `cmd &`) or `--regex PATTERN` (fires on a line only the finished output writes). The check runs where watches are created, so every caller gets it, and it uses the same allowed-path rules as the poll, so it never reveals whether a protected file exists. A `--file` watch on a path that does not exist yet is accepted and fires once the file appears, as before. The `bot-task watch` help and the "How Bot-Office works" page now recommend `--pid` for waiting on a background command.
+
 ## What changed in 1.0.7
 
 **An app admin can see why a bot's queued jobs have not started.** Dec 3: two queued jobs of MS Worker 3 waited 1 to 4 hours while a run lane was free, the bot showed plain "queued", and an admin bot could not see why (`/v1/jobs` needs the owner token; bots never read the database).
@@ -301,7 +305,7 @@ Review fixes: a Sheet row approves through `POST /v1/approvals/{id}/approve-remo
 
 ## What changed in 0.12.61
 
-Bots can register background work with `bot-task watch` and resume when a process exits, a file appears, a log pattern matches, or the watch times out. Bot-Office also watches leftover job processes automatically. Watches persist across restarts.
+Bots can register background work with `bot-task watch` and resume when a process exits, a file appears, a log pattern matches, or the watch times out. To wait for a background command, watch its PID (`bot-task watch --pid $!`). A plain `--file` watch (no `--regex`) on a file that already exists is refused, since a shell redirect creates the file as soon as the command starts. Bot-Office also watches leftover job processes automatically. Watches persist across restarts.
 
 ## What changed in 0.12.60
 

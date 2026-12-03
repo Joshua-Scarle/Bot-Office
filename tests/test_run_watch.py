@@ -74,8 +74,8 @@ def test_paused_task_is_not_revived(settings, tmp_path, state):
         bot, task = make(client)
         a = Assignments(client.app.state.store)
         path = tmp_path / 'done'
-        path.touch()
         run_watch.add(a, bot['id'], assignment_id=task['id'], path=str(path), note='retry')
+        path.touch()
         with closing(a.store._connect()) as db:
             db.execute('UPDATE assignments SET status=? WHERE id=?', (state, task['id']))
         assert run_watch.poll(a) == 0
@@ -89,8 +89,8 @@ def test_closed_task_never_fires(settings, tmp_path, status):
         bot, task = make(client)
         a = Assignments(client.app.state.store)
         path = tmp_path / 'done'
-        path.touch()
         run_watch.add(a, bot['id'], assignment_id=task['id'], path=str(path), note='check')
+        path.touch()
         with closing(a.store._connect()) as db:
             db.execute('UPDATE assignments SET status=? WHERE id=?', (status, task['id']))
         assert run_watch.poll(a) == 0
@@ -102,8 +102,8 @@ def test_paused_bot_never_fires(settings, tmp_path):
         bot, _ = make(client)
         a = Assignments(client.app.state.store)
         path = tmp_path / 'done'
-        path.touch()
         run_watch.add(a, bot['id'], path=str(path), note='check')
+        path.touch()
         with closing(a.store._connect()) as db:
             db.execute('UPDATE bots SET chat_only=1 WHERE id=?', (bot['id'],))
         assert run_watch.poll(a) == 0
@@ -131,8 +131,8 @@ def test_retired_bot_never_fires(settings, tmp_path):
         bot, _ = make(client)
         a = Assignments(client.app.state.store)
         path = tmp_path / 'done'
-        path.touch()
         run_watch.add(a, bot['id'], path=str(path), note='check')
+        path.touch()
         with closing(a.store._connect()) as db:
             db.execute("INSERT INTO bot_sections (id,name,position,created_at) VALUES ('retired-test','Retired',0,?)", (now().isoformat(),))
             db.execute("INSERT OR REPLACE INTO bot_section_members (bot_id,section_id,position) VALUES (?,'retired-test',0)", (bot['id'],))
@@ -141,10 +141,11 @@ def test_retired_bot_never_fires(settings, tmp_path):
 
 # --- review fixes (review-1130c, section 4) ---
 
-def _due_file(tmp_path, name='done'):
-    path = tmp_path / name
+def _add_due(a, *args, path, **kwargs):
+    """A plain file watch that is due: registered before its file appears (an existing file is refused)."""
+    watch_id = run_watch.add(a, *args, path=str(path), **kwargs)
     path.touch()
-    return path
+    return watch_id
 
 
 def test_slow_regex_is_killed_not_run_in_process(settings, tmp_path, monkeypatch):
@@ -217,7 +218,7 @@ def test_task_stop_cancels_watches(settings, tmp_path):
     with client_for(settings) as client:
         bot, task = make(client)
         a = Assignments(client.app.state.store)
-        run_watch.add(a, bot['id'], assignment_id=task['id'], path=str(_due_file(tmp_path)), note='check')
+        _add_due(a, bot['id'], assignment_id=task['id'], path=tmp_path / 'done', note='check')
         assert client.post(f"/v1/tasks/{task['id']}/stop", headers=H).status_code == 200
         assert not run_watch.listing(a, bot['id'])
         assert run_watch.poll(a) == 0 and not jobs_of(a.store, task['id'])
@@ -230,7 +231,7 @@ def test_owner_stopped_task_never_fires(settings, tmp_path):
         a = Assignments(client.app.state.store)
         client.post(f"/v1/tasks/{task['id']}/start", headers=H)
         client.post(f"/v1/tasks/{task['id']}/stop", headers=H)
-        run_watch.add(a, bot['id'], assignment_id=task['id'], path=str(_due_file(tmp_path)), note='check')
+        _add_due(a, bot['id'], assignment_id=task['id'], path=tmp_path / 'done', note='check')
         before = len(jobs_of(a.store, task['id']))
         assert run_watch.poll(a) == 0
         assert len(jobs_of(a.store, task['id'])) == before
@@ -240,7 +241,7 @@ def test_bot_stop_and_job_cancel_cancel_watches(settings, tmp_path):
     with client_for(settings) as client:
         bot, _ = make(client)
         a = Assignments(client.app.state.store)
-        run_watch.add(a, bot['id'], path=str(_due_file(tmp_path)), note='chat watch')
+        _add_due(a, bot['id'], path=tmp_path / 'done', note='chat watch')
         a.stop_for_bot(bot['id'])
         assert not run_watch.listing(a, bot['id'])
 
@@ -251,8 +252,8 @@ def test_job_cancel_endpoint_cancels_that_turns_watches(settings, tmp_path):
         a = Assignments(client.app.state.store)
         client.post(f"/v1/tasks/{task['id']}/start", headers=H)
         job_id = str(jobs_of(a.store, task['id'])[0].id)
-        run_watch.add(a, bot['id'], job_id, path=str(_due_file(tmp_path)), note='from that turn')
-        other = run_watch.add(a, bot['id'], 'another-job', path=str(_due_file(tmp_path, 'b')), note='other turn')
+        _add_due(a, bot['id'], job_id, path=tmp_path / 'done', note='from that turn')
+        other = _add_due(a, bot['id'], 'another-job', path=tmp_path / 'b', note='other turn')
         assert client.post(f"/v1/jobs/{uuid4()}/cancel", headers=H).status_code == 404
         assert len(run_watch.listing(a, bot['id'])) == 2
         assert client.post(f"/v1/jobs/{job_id}/cancel", headers=H).status_code == 200
@@ -265,7 +266,7 @@ def test_auto_continue_off_never_fires(settings, tmp_path):
         bot, _ = make(client)
         a = Assignments(client.app.state.store)
         continuation.update(a.store, {'enabled': False})
-        run_watch.add(a, bot['id'], path=str(_due_file(tmp_path)), note='check')
+        _add_due(a, bot['id'], path=tmp_path / 'done', note='check')
         assert run_watch.poll(a) == 0
 
 
@@ -320,8 +321,8 @@ def test_watches_firing_together_share_one_turn(settings, tmp_path):
     with client_for(settings) as client:
         bot, task = make(client)
         a = Assignments(client.app.state.store)
-        w1 = run_watch.add(a, bot['id'], assignment_id=task['id'], path=str(_due_file(tmp_path, 'a')), note='one')
-        w2 = run_watch.add(a, bot['id'], assignment_id=task['id'], path=str(_due_file(tmp_path, 'b')), note='two')
+        w1 = _add_due(a, bot['id'], assignment_id=task['id'], path=tmp_path / 'a', note='one')
+        w2 = _add_due(a, bot['id'], assignment_id=task['id'], path=tmp_path / 'b', note='two')
         assert run_watch.poll(a) == 1
         jobs = jobs_of(a.store, task['id'])
         assert len(jobs) == 1 and w1 in jobs[0].prompt and w2 in jobs[0].prompt
@@ -375,3 +376,61 @@ def test_old_table_gets_new_columns(tmp_path):
     run_watch.init(db)
     cols = {r[1] for r in db.execute('PRAGMA table_info(run_watches)')}
     assert {'pids', 'offset'} <= cols
+
+
+# --- a plain file watch on a file that already exists (Dec 3: `claude -p ... > review.md` + --file review.md) ---
+
+def test_plain_file_watch_on_existing_file_refused(settings, tmp_path):
+    with client_for(settings) as client:
+        bot, task = make(client)
+        a = Assignments(client.app.state.store)
+        path = tmp_path / 'review.md'
+        path.touch()  # what `claude -p ... > review.md &` leaves behind at once
+        with pytest.raises(run_watch.AssignmentError) as err:
+            run_watch.add(a, bot['id'], assignment_id=task['id'], path=str(path), note='read the review')
+        assert err.value.status == 400
+        assert 'already exists' in err.value.detail and '--pid PID' in err.value.detail
+        assert '--regex PATTERN' in err.value.detail
+        assert not run_watch.listing(a, bot['id'])
+        # the two alternatives the message names are accepted
+        assert run_watch.add(a, bot['id'], path=str(path), pattern='^## Verdict', note='read the review')
+        proc = subprocess.Popen(['sleep', '30'])
+        try:
+            assert run_watch.add(a, bot['id'], pid=proc.pid, note='read the review')
+        finally:
+            proc.terminate(); proc.wait()
+
+
+def test_plain_file_watch_refused_through_the_agent_api(settings):
+    """Every caller gets the check: `bot-task watch --file review.md` posts a workspace-relative path."""
+    from uuid import UUID
+    with client_for(settings) as client:
+        store = client.app.state.store
+        bot = client.post('/v1/bots', headers=H, json={'name': 'Rev'}).json()
+        store.create('review it', 'codex', bot_id=UUID(bot['id']), source='chat')
+        job = store.claim(['desktop-1'], {'codex'})
+        assert job and str(job.bot_id) == bot['id']
+        token = {'Authorization': 'Bearer ' + store.issue_agent_token(job)}
+        workspace = settings.data_dir / 'workspaces' / str(job.id)
+        workspace.mkdir(parents=True, exist_ok=True)
+        body = {'path': 'review.md', 'note': 'read it'}
+        assert client.post('/v1/agent/watches', headers=token, json=body).status_code == 201  # not there yet
+        (workspace / 'out.md').touch()
+        response = client.post('/v1/agent/watches', headers=token, json={**body, 'path': 'out.md'})
+        assert response.status_code == 400
+        detail = response.json()['detail']
+        assert 'already exists' in detail and '--pid PID' in detail and '--regex PATTERN' in detail
+
+
+def test_plain_file_watch_on_missing_file_fires_once_it_appears(settings, tmp_path):
+    with client_for(settings) as client:
+        bot, task = make(client)
+        a = Assignments(client.app.state.store)
+        path = tmp_path / 'review.md'
+        wid = run_watch.add(a, bot['id'], assignment_id=task['id'], path=str(path), note='read the review')
+        assert run_watch.poll(a) == 0
+        path.write_text('done\n')
+        assert run_watch.poll(a) == 1
+        assert run_watch.poll(a) == 0
+        jobs = jobs_of(a.store, task['id'])
+        assert len(jobs) == 1 and wid in jobs[0].prompt and 'appeared' in jobs[0].prompt

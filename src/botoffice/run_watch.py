@@ -101,6 +101,14 @@ def add(assignments, bot_id, job_id=None, assignment_id=None, *, pid=None, path=
     if pid and not auto and not _bots_process(pid):
         # never another user's process: whether it exists or when it exits is not the bot's to learn
         raise AssignmentError(403, 'not a process the bots run')
+    if path and not pattern and not auto and _file_ready(assignments, job_id, path):
+        # `cmd > out.md &` creates out.md when cmd starts, so a plain file watch would fire at once
+        # and nothing would wake the bot when cmd finishes
+        raise AssignmentError(400, (
+            f'{path} already exists, so a --file watch without --regex would fire right away. '
+            'A shell redirect (cmd > file) creates the file when the command starts, not when it finishes. '
+            'To wait for a background command, use --pid PID (fires when that process exits; $! after `cmd &`), '
+            'or --regex PATTERN with --file (fires on a line that only the finished output writes).'))
     stamp = now()
     watch_id = str(uuid4())
     with closing(assignments._tx()) as db:
@@ -285,6 +293,16 @@ def _result(assignments, row, updates):
         except OSError:
             pass
     return None
+
+
+def _file_ready(assignments, job_id, path):
+    """True when a plain file watch on *path* would fire on the next poll. Checked through the same
+    allowed-path rules as the poll, so a refusal never reveals whether a protected file exists."""
+    try:
+        with _open_file(assignments, {'job_id': job_id}, path):
+            return True
+    except OSError:
+        return False
 
 
 def _log_tail(assignments, row):

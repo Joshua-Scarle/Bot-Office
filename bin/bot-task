@@ -48,6 +48,9 @@ HELP = """bot-task: your assignments, wake-ups and routines (works only inside a
   bot-task wake <id>|current|- (--at ISO | --in 2h | --on-change <id>) [--note TEXT]
         wake yourself later (5 min .. 30 days ahead; at most 5 pending, 24 a day); "-" = no assignment
   bot-task watch --pid PID|--file PATH [--regex PATTERN] [--log PATH] --note TEXT [--max-wait 3h]
+        wake when work finishes. For a background command use --pid $! (fires when it exits). --file alone
+        fires when the file appears and is refused if it already exists (cmd > out.md creates it at once);
+        with --regex it fires on a matching line, e.g. one only the finished output writes
   bot-task watch list | rm <id>                    background work watches
   bot-task wakes                                  your pending wake-ups
   bot-task unwake <wake-up id>
