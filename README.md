@@ -157,7 +157,8 @@ Fixes:
 - A partial index `messages_steer` on `messages(steer_job_id, steer_status)`.
 - The steer poll reuses one read connection per thread. A fresh connection parses the whole schema, about 3 ms.
 - An index `jobs_bot_latest` on `jobs(bot_id, created_at, id)`. `GET /v1/bots` reads only each bot's newest job (about 9 ms, was about 500 ms).
-- Image uploads have no client deadline, the same as files. The chip says "Uploading…" until the upload ends, × removes it, and the server still bounds remote requests (300 s).
+- Image uploads have no client deadline, the same as files. The chip says "Uploading…" until the upload ends, and × now cancels the upload itself, not just the chip. The server ends an upload that sends nothing for 60 s with 408 "the upload stalled", which frees its upload slot. A slow but steady upload is never cut.
+- The steer poll fails fast if the database is ever locked (100 ms busy timeout) and skips that tick instead of freezing the event loop for up to 10 s.
 - A client that drops an upload mid-body now writes one WARNING line (bytes received, seconds, bot) with status 499, instead of a traceback.
 
 Both indexes are created at startup (`CREATE INDEX IF NOT EXISTS`). Rollback: older code ignores them.
