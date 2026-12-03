@@ -194,6 +194,7 @@ class Bot(BaseModel):
     held_until: datetime | None = None
     held_reason: str | None = None
     held_cap: str | None = None
+    held_kind: str | None = None  # draft: cap | budget | usage_limit (budget/usage_limit keep status "queued")
     held_label: str | None = None
     # per-bot turn timeout in seconds (None: the service default); browser notifications on/off
     job_timeout: int | None = None
@@ -552,6 +553,7 @@ class Task(Assignment):
     held_until: datetime | None = None
     held_reason: str | None = None
     held_cap: str | None = None  # "per-bot daily" | "all-bots hourly"
+    held_kind: str | None = None  # "cap" (draft: the kind of hold held_label describes)
     held_label: str | None = None
 
 

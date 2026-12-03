@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import stat
 import threading
 import time
@@ -53,6 +54,10 @@ WATCHDOG_SECONDS = 60.0
 SWEEP_SECONDS = 300.0
 # a running turn this long past its timeout did not stop by itself (wait_for) and is cancelled
 HUNG_GRACE_SECONDS = 60
+# draft: a RUNNING row no lane task runs (an orphan) is finished or requeued by the watchdog after this long
+ORPHAN_GRACE_SECONDS = 120
+ORPHAN_FINISH_DELAYS = (0.5, 1.0, 2.0, 4.0)  # _reap_tasks retries failing an orphan while the database is locked
+CLAIM_ERROR_SLEEP = 1.0  # a claim that raised: the run loop logs it, waits this long and goes on
 MAX_INBOX_BYTES = 200_000
 MAX_INBOX_PER_TICK = 20
 INBOX_TEMP_MAX_AGE = 10 * 60
@@ -139,6 +144,13 @@ class Scheduler:
         self._job_ids: dict[int, str] = {}
         self._loop_task: asyncio.Task[None] | None = None
         self._stopping = False
+        # draft: jobs whose lane task ended with the row still RUNNING. _finishing: _finish_orphan is on it;
+        # _orphans: it could not, so the next watchdog pass recovers them (no grace period)
+        self._finishing: set[str] = set()
+        self._orphans: set[str] = set()
+        self._orphan_tasks: set[asyncio.Task[None]] = set()
+        self._orphan_thread: threading.Thread | None = None
+        self.orphan_runner: Callable[[Callable[[], None]], None] = self._orphan_thread_runner
 
     async def start(self) -> None:
         self.settings.ensure_dirs()
@@ -203,6 +215,7 @@ class Scheduler:
 
     async def _run_loop(self) -> None:
         while not self._stopping:
+            claim_failed = False
             # the pause is read once per pass, before any claim: what this pass saw is what it acts on, and
             # the acknowledgement (see pause_acknowledged) is only given for a pass that claims nothing
             self._pause_seen = self.paused()
@@ -214,7 +227,13 @@ class Scheduler:
                     continue
                 if self._stopping or self._pause_seen:
                     break
-                job = self.store.claim(self.settings.desktops, self._enabled_providers())
+                try:
+                    job = self.store.claim(self.settings.desktops, self._enabled_providers())
+                except Exception:
+                    # draft: a claim error (e.g. "database is locked") must never end the run loop
+                    log.exception("claim failed; the run loop retries in %s s", CLAIM_ERROR_SLEEP)
+                    claim_failed = True
+                    break
                 if not job:
                     break
                 task = asyncio.create_task(self._execute(lane, job), name=f"job-{job.id}")
@@ -226,7 +245,7 @@ class Scheduler:
                     self.tick()
                 except Exception:
                     log.exception("scheduler tick failed")
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(CLAIM_ERROR_SLEEP if claim_failed else 0.05)
 
     def paused(self) -> bool:
         """Maintenance pause: while the file <data_dir>/PAUSE exists nothing new starts and nothing fires
@@ -315,6 +334,20 @@ class Scheduler:
             self.post_digest()
         except Exception:
             log.exception("daily digest failed")
+        try:
+            # draft: a RUNNING row no lane task runs would otherwise block its bot until a restart
+            if not self._stopping and (orphans := self.orphaned_jobs()):
+                log.error("watchdog: %d running job(s) with no lane task: %s", len(orphans), ", ".join(orphans))
+
+                def recover(ids: list[str] = orphans) -> None:
+                    try:
+                        self.recover_orphans(ids)
+                    except Exception:
+                        log.exception("watchdog: recovering orphaned jobs failed; the next pass retries")
+
+                self.orphan_runner(recover)
+        except Exception:
+            log.exception("watchdog: orphan check failed")
         stamp = time.time()
         for lane, job_id in list(self._job_ids.items()):
             task, job = self._tasks.get(lane), self.store.get(job_id)
@@ -644,12 +677,104 @@ class Scheduler:
         self.store.complete_session_reset(bot_id, generation)
 
     def _reap_tasks(self) -> None:
+        """Free the lanes whose task ended. draft: a task that raised is logged at ERROR, and a job whose row
+        is still RUNNING (its runner failed outside _execute's handlers, or the cancel path could not record
+        the end) is failed with a clear error (_finish_orphan), so nothing is left that only a restart clears."""
         for lane, task in list(self._tasks.items()):
-            if task.done():
-                self._tasks.pop(lane, None)
-                self._job_ids.pop(lane, None)
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    task.result()
+            if not task.done():
+                continue
+            self._tasks.pop(lane, None)
+            job_id = self._job_ids.pop(lane, None)
+            error = None
+            if task.cancelled():
+                error = "the turn was cancelled but its end could not be recorded"
+            elif (exc := task.exception()) is not None:
+                log.error("job %s: its run task failed outside its own error handling", job_id,
+                          exc_info=(type(exc), exc, exc.__traceback__))
+                error = f"the turn's runner failed ({type(exc).__name__}: {failures.clip(str(exc), 200)})"
+            if self._stopping or not job_id:
+                continue  # shutting down: the row stays RUNNING for recover_interrupted at the next start
+            try:
+                row = self.store.get(job_id)
+            except Exception:
+                log.exception("job %s: could not read its row after its run task ended; the watchdog checks it",
+                              job_id)
+                self._orphans.add(job_id)
+                continue
+            if row is None or row.status != JobStatus.RUNNING:
+                continue
+            error = f"Bot-Office internal error: {error or 'the turn ended without recording its result'}"
+            log.error("job %s: its run task ended but the job is still running; failing it: %s", job_id, error)
+            self._finishing.add(job_id)
+            finisher = asyncio.get_running_loop().create_task(self._finish_orphan(job_id, error),
+                                                              name=f"orphan-{job_id}")
+            self._orphan_tasks.add(finisher)
+            finisher.add_done_callback(self._orphan_tasks.discard)
+
+    async def _finish_orphan(self, job_id: str, error: str) -> None:
+        """Fail a RUNNING job its lane task left behind, retrying with backoff while the database is
+        locked; if that never works, mark it for the watchdog (self._orphans)."""
+        try:
+            for delay in (*ORPHAN_FINISH_DELAYS, None):
+                try:
+                    if await asyncio.to_thread(self.store.fail_orphan, job_id, error):
+                        job = self.store.get(job_id)
+                        if job is not None:
+                            self._settle(job)
+                    self._orphans.discard(job_id)
+                    return
+                except sqlite3.OperationalError as exc:
+                    if delay is None or not any(word in str(exc).lower() for word in ("locked", "busy")):
+                        log.error("job %s: could not fail the orphaned job (%s); the watchdog retries", job_id, exc)
+                        break
+                    log.warning("job %s: database busy while failing the orphaned job; retry in %s s", job_id, delay)
+                    await asyncio.sleep(delay)
+                except Exception:
+                    log.exception("job %s: could not fail the orphaned job; the watchdog retries", job_id)
+                    break
+            self._orphans.add(job_id)
+        finally:
+            self._finishing.discard(job_id)
+
+    def orphaned_jobs(self) -> list[str]:
+        """RUNNING rows that no live lane task runs: marked by _reap_tasks, or started more than
+        ORPHAN_GRACE_SECONDS ago (claim and lane registration happen in one loop step, so a fresh claim
+        is never one)."""
+        live = {job_id for lane, job_id in self._job_ids.items()
+                if (task := self._tasks.get(lane)) is not None and not task.done()}
+        cutoff = self.clock().timestamp() - ORPHAN_GRACE_SECONDS
+        found = []
+        running = self.store.list_running()
+        self._orphans &= {str(job.id) for job in running}  # a marked job finished some other way
+        for job in running:
+            key = str(job.id)
+            if key in live or key in self._finishing:
+                continue
+            if key in self._orphans or (job.started_at is not None and job.started_at.timestamp() < cutoff):
+                found.append(key)
+        return found
+
+    def recover_orphans(self, job_ids: list[str]) -> list[dict]:
+        """Finish or requeue orphaned RUNNING jobs the way a restart does (recover_interrupted): replayed
+        once if their processes are proven gone, else failed. Blocking (it may stop leftover processes)."""
+        proven = procs.recovery_proof(job_ids)
+        steered: list[int] = []
+        affected = self.store.recover_interrupted(set(job_ids) - proven, steered, only=set(job_ids), cause="orphan")
+        for message_id in steered:
+            self._log_steer_turn(message_id)
+        for item in affected:
+            log.error("job %s: orphaned running job (no lane task) %s by the watchdog", item["id"], item["outcome"])
+            self._orphans.discard(item["id"])
+        with contextlib.suppress(Exception):
+            self.assignments.settle_pending()
+        return affected
+
+    def _orphan_thread_runner(self, fn: Callable[[], None]) -> None:
+        running = self._orphan_thread
+        if running is not None and running.is_alive():
+            return  # the last recovery is still stopping processes; the next pass looks again
+        self._orphan_thread = threading.Thread(target=fn, name="botoffice-orphans", daemon=True)
+        self._orphan_thread.start()
 
     async def _execute(self, lane: int | str, job: Job) -> None:
         log_path = self.settings.data_dir / "logs" / f"{job.id}.log"
@@ -1610,7 +1735,7 @@ class Scheduler:
             return {job_id: lane for lane, job_id in self._job_ids.items()
                     if (task := self._tasks.get(lane)) is not None and not task.done()}
 
-        # lanes are read on the loop, the database off it (claim_blockers waits for the write lock); read before
+        # lanes are read on the loop, the database off it (claim_blockers may wait briefly for the write lock); read before
         # and after, so a job claimed or finished meanwhile is not mistaken for an orphan
         before = live()
         jobs = await asyncio.to_thread(self.store.claim_blockers, bot_id, self._enabled_providers())
@@ -1620,7 +1745,8 @@ class Scheduler:
                 item["lane"] = lanes.get(item["id"], before.get(item["id"]))
                 if item["lane"] is None:
                     item["why"] = [("running row with no lane task: an orphan; it blocks this bot's queued jobs "
-                                    "until the next restart (recover_interrupted)")]
+                                    f"until the watchdog finishes or requeues it (~{ORPHAN_GRACE_SECONDS} s after "
+                                    "it started)")]
         return {"bot_id": str(bot_id), "paused": self.paused(), "loop_alive": self.liveness()["alive"],
                 "lanes": {"total": self.settings.run_lanes, "busy": len(lanes),
                           "running_rows": len(await asyncio.to_thread(self.store.running_job_ids))},

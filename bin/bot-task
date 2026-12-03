@@ -512,7 +512,6 @@ def admin(argv):
     return 0
 
 
-
 def admin_jobs(parser, rest):
     """GET /v1/agent/bots/BOT/jobs, a read-only view of why a bot's queued jobs wait."""
     parser.add_argument("bot")

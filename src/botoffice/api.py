@@ -12,6 +12,7 @@ import math
 import os
 import re
 import secrets
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -1291,7 +1292,7 @@ def create_app(
             elif bot.activity:
                 bot.status = "working" if bot.activity == "running" else "queued"
                 if bot.status == "queued" and (view := held.get(str(bot.id))):
-                    for key, value in view.items():  # 1.0.1: queued, but only behind an auto-continue cap
+                    for key, value in view.items():  # 1.0.1: queued, but only behind a cap (draft: or budget/usage park)
                         setattr(bot, key, datetime.fromisoformat(value) if key == "held_until" and value else value)
             elif state := waiting.get(str(bot.id)):
                 bot.status = state  # from its assignments: blocked or waiting
@@ -2278,7 +2279,10 @@ def create_app(
         _admin(job)
         target = _target_bot(bot_ref)
         _admin(job, target)
-        view = await scheduler.claim_view(target.id)
+        try:
+            view = await scheduler.claim_view(target.id)
+        except sqlite3.OperationalError as exc:  # the view never waits long for the write lock: retry later
+            raise HTTPException(status_code=503, detail=f"database busy, try again: {exc}") from exc
         return {**view, "bot_name": target.name}
 
     @app.post("/v1/agent/bots", response_model=Bot, status_code=201)

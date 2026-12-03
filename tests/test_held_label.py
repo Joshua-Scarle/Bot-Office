@@ -188,3 +188,39 @@ def test_review_fixes_1_0_1(settings):
         token = reader_token(d.store, d.bot("Cy"))
         status = d.client.get("/v1/agent/team/Bea/status", headers=token).json()
         assert status["state"] == "running" and status["job"]["status"] != "held_cap"
+
+
+def test_budget_hold_and_usage_limit_park_are_labelled_like_a_cap_hold(settings):
+    """draft: a daily budget hold and a usage-limit park show in the status label too (bot card, team status,
+    team list), each with its own wording; a past not_before is no hold (claim takes the job)."""
+    with Desk(settings) as d:
+        ada, bea, cid = d.bot("Ada"), d.bot("Bea"), d.bot("Cid")
+        _, budget_job, until = held_task(d.store, ada, kind="budget")
+        with d.store._connect() as db:
+            db.execute("UPDATE jobs SET error='held: daily budget used (40 unattended turns today)' WHERE id=?",
+                       (str(budget_job.id),))
+        held_task(d.store, bea, kind="usage_limit")
+        _, done_job, _ = held_task(d.store, cid, kind="usage_limit")
+        with d.store._connect() as db:  # its park is over: just queued
+            db.execute("UPDATE jobs SET not_before=? WHERE id=?",
+                       ((now() - timedelta(minutes=1)).isoformat(), str(done_job.id)))
+        when = continuation._held_when(until.isoformat(), "")
+        budget_label = f"held by the daily budget until {when} (Allow +N today in Needs-you)"
+        usage_label = f"parked: usage limit until {when}"
+        bots = {b["name"]: b for b in d.client.get("/v1/bots", headers=MASTER).json()}
+        assert bots["Ada"]["status"] == "queued" and bots["Ada"]["held_label"] == budget_label
+        assert bots["Ada"]["held_kind"] == "budget" and bots["Ada"]["held_cap"] is None
+        assert bots["Bea"]["held_label"] == usage_label and bots["Bea"]["held_kind"] == "usage_limit"
+        assert bots["Cid"]["status"] == "queued" and bots["Cid"]["held_label"] is None
+        dee = d.bot("Dee")
+        token = reader_token(d.store, dee)
+        for name, label in (("Ada", budget_label), ("Bea", usage_label)):
+            body = d.client.get(f"/v1/agent/team/{name}/status", headers=token).json()
+            assert body["held_label"] == label and body["job"]["held_label"] == label
+            assert body["job"]["status"] == "queued"  # only a cap hold is "held_cap"
+            with closing(d.store._connect()) as db:
+                [entry] = [b for b in team.team_list(db, str(dee.id))["bots"] if b["name"] == name]
+            assert label in render("team_list", {"bots": [entry]})
+        assert "held_label" not in d.client.get("/v1/agent/team/Cid/status", headers=token).json()["job"]
+    html = (ROOT / "src" / "botoffice" / "static" / "bot-office.html").read_text(encoding="utf-8")
+    assert 'bot.held_kind === "budget"' in html and '"Parked: usage limit until "' in html

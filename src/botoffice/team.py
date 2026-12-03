@@ -198,7 +198,9 @@ def team_list(db: sqlite3.Connection, reader_id: str) -> dict:
                               (row["id"],)).fetchone()[0]
             entry.update(readable=True, state=_state(db, row["id"]), last_activity=last,
                          open_tasks=_open_tasks(db, row["id"]))
-            if entry["state"] == continuation.HELD_ACTIVITY and (held := continuation.held_bots(db, row["id"]).get(row["id"])):
+            # draft: a budget hold or a usage-limit park is labelled like a cap hold (its state stays "queued")
+            if entry["state"] in (continuation.HELD_ACTIVITY, "queued") and (
+                    held := continuation.held_bots(db, row["id"]).get(row["id"])):
                 entry["held_label"] = held["held_label"]
         else:
             entry["readable"] = False
@@ -218,9 +220,14 @@ def team_status(db: sqlite3.Connection, reader: sqlite3.Row, target: sqlite3.Row
     if job is not None:
         current = {"job": job["id"][:8], "status": job["status"], "source": job["source"],
                    "started_at": job["started_at"], "finished_at": job["finished_at"]}
-        if job["status"] == "queued" and job["failure_kind"] == continuation.HELD and state != "running":
-            # 1.0.1: while the bot runs another turn, a held queued job keeps its plain "queued" status
-            current.update(status=continuation.HELD_ACTIVITY, **continuation.held_view(job["not_before"], job["error"]))
+        if (job["status"] == "queued" and state != "running"
+                and continuation.is_held(job["failure_kind"], job["not_before"])):
+            # 1.0.1: while the bot runs another turn, a held queued job keeps its plain "queued" status.
+            # draft: a budget hold and a usage-limit park get their label too; only a cap hold is "held_cap".
+            view = continuation.held_view(job["not_before"], job["error"], job["failure_kind"])
+            current.update(**view)
+            if job["failure_kind"] == continuation.HELD:
+                current["status"] = continuation.HELD_ACTIVITY
         if job["status"] not in ("running", "queued"):
             # the outcome comes from the visible, retained reply message itself, never from jobs.reply_text (the
             # job may have a hidden or archived final reply next to a visible progress message)

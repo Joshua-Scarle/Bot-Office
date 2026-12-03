@@ -1,11 +1,15 @@
 """bot-task admin jobs (GET /v1/agent/bots/{bot}/jobs): an app admin sees a bot's queued and running jobs and
 why the scheduler's claim skips each right now. Read-only: the same checks claim uses, rolled back."""
+import asyncio
 import json
+import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import closing
 from datetime import timedelta
 
+import pytest
 from fastapi.testclient import TestClient
 from test_bot_new import HELPER, _CliServer
 
@@ -13,6 +17,7 @@ from botoffice import continuation, failures
 from botoffice.api import create_app
 from botoffice.assignments import Assignments
 from botoffice.providers.fake import FakeAdapter
+from botoffice.scheduler import Scheduler
 from botoffice.store import now
 
 H = {"Authorization": "Bearer test-token"}
@@ -68,11 +73,13 @@ def test_reasons_follow_claims_checks_and_change_nothing(settings):
     before = dump(store)
     reasons = why(store, eng)
     assert reasons[claimable] == ["claimable (waiting for a lane)"]
-    assert reasons[on_task] == ["claimable (waiting for a lane)"]  # its gate reserved a turn: rolled back
+    # its gate reserved a turn (rolled back); claim takes the older claimable job of the bot first
+    assert reasons[on_task] == ["claimable (waiting for a lane) (if picked; another job of this bot is ahead)"]
     assert "usage-limit park" in reasons[park][0] and future in reasons[park][0]
     assert "a cap hold" in reasons[capped][0]
     assert "a retry wait" in reasons[retry][0]
-    assert reasons[gone] == ["_assignment_gate: its assignment is gone (the next claim cancels it)"]
+    assert reasons[gone] == [("_assignment_gate: its assignment is gone (the next claim cancels it) "
+                              "(if picked; another job of this bot is ahead)")]
     assert why(store, eng, frozenset())[claimable] == ["the provider codex is not enabled"]
     assert dump(store) == before  # nothing changed: no cancel, hold, charge or reserved turn
     with closing(store._connect()) as db:
@@ -162,4 +169,127 @@ def test_cli_admin_jobs(settings):
         assert refused.returncode == 1 and "403" in refused.stderr
     out = subprocess.run([sys.executable, "-I", str(HELPER), "help"], capture_output=True, text=True, check=True)
     assert "bot-task admin jobs BOT" in out.stdout
+    client.__exit__(None, None, None)
+
+
+def test_minutes_charged_by_the_gate_are_rolled_back(settings):
+    # review P2: _assignment_gate charges the minutes of a job's finished earlier runs (job_attempts) before it
+    # checks the budget; the view runs that gate, so the charge must not be kept
+    client, store, (_lead, eng, _ops) = setup(settings)
+    task = Assignments(store).create(eng.id, {"title": "t", "start": True})
+    with closing(store._connect()) as db, db:
+        db.execute("UPDATE assignments SET turns_used=0, budget_turns=5, minutes_used=0, budget_minutes=600 WHERE id=?",
+                   (str(task.id),))
+        db.execute("UPDATE jobs SET status='cancelled' WHERE bot_id=?", (str(eng.id),))
+    retried = queued(store, eng, source="assignment", assignment_id=str(task.id), assignment_minutes=0)
+    started = (now() - timedelta(minutes=30)).isoformat()
+    with closing(store._connect()) as db, db:
+        db.execute("INSERT INTO job_attempts (job_id,attempt,kind,error,started_at,finished_at,automatic) "
+                   "VALUES (?,1,'provider_error','boom',?,?,1)", (retried, started, now().isoformat()))
+        assert store_minutes(db, task, retried) == (0, 0)
+    before = dump(store)
+    reasons = why(store, eng)
+    assert reasons[retried] == ["claimable (waiting for a lane)"]
+    with closing(store._connect()) as db:
+        assert store_minutes(db, task, retried) == (0, 0)  # minutes_used and jobs.assignment_minutes unchanged
+        assert db.execute("SELECT turns_used FROM assignments WHERE id=?", (str(task.id),)).fetchone()[0] == 0
+    assert dump(store) == before
+    # the real claim does charge it: the test's attempt row is one the gate counts
+    job = store.claim(["desktop-1"], ENABLED)
+    assert str(job.id) == retried
+    with closing(store._connect()) as db:
+        minutes, charged = store_minutes(db, task, retried)
+    assert minutes > 25 and charged > 25
+    client.__exit__(None, None, None)
+
+
+def store_minutes(db, task, job_id):
+    used = db.execute("SELECT minutes_used FROM assignments WHERE id=?", (str(task.id),)).fetchone()[0]
+    charged = db.execute("SELECT assignment_minutes FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
+    return used or 0, charged or 0
+
+
+def test_view_holds_the_write_lock_only_briefly_and_fails_rather_than_wait(settings):
+    # review P2: no BEGIN IMMEDIATE around the whole view; a writer holding the lock makes it fail fast
+    client, store, (_lead, eng, _ops) = setup(settings)
+    for _ in range(3):
+        queued(store, eng)
+    blocker = sqlite3.connect(store.path, isolation_level=None)
+    blocker.execute("BEGIN IMMEDIATE")  # another writer (e.g. a long claim) holds the write lock
+    try:
+        started = time.monotonic()
+        with pytest.raises(sqlite3.OperationalError):
+            store.claim_blockers(eng.id, ENABLED)
+        assert time.monotonic() - started < 2  # VIEW_BUSY_MS, not the 10 s every other connection waits
+        # jobs the claim query itself skips need no gate and so no lock: still answered
+        reasons = why(store, eng, frozenset())
+        assert set(map(tuple, reasons.values())) == {("the provider codex is not enabled",)}
+    finally:
+        blocker.rollback()
+        blocker.close()
+    assert len(why(store, eng)) == 3
+    client.__exit__(None, None, None)
+
+
+def test_stale_hold_branches(settings):
+    client, store, (_lead, eng, _ops) = setup(settings)
+    held_at = (now() - timedelta(hours=1)).isoformat()
+    # owner wrote since it was held
+    spoke = queued(store, eng, auto_kind="task", failure_kind=continuation.HELD, held_at=held_at)
+    store.add_message(eng.id, "user", "hello", source="chat")
+    assert why(store, eng)[spoke] == [
+        "stale hold: you wrote since it was held, and your message comes first (the next claim cancels it)"]
+    with closing(store._connect()) as db, db:
+        db.execute("UPDATE jobs SET status='cancelled' WHERE bot_id=?", (str(eng.id),))
+    # its task is no longer active
+    task = Assignments(store).create(eng.id, {"title": "t"})
+    later = now().isoformat()
+    gone = queued(store, eng, auto_kind="task", failure_kind=continuation.HELD, held_at=later,
+                  source="assignment", assignment_id=str(task.id))
+    assert why(store, eng)[gone] == ["stale hold: its task is no longer active (the next claim cancels it)"]
+    with closing(store._connect()) as db, db:
+        db.execute("UPDATE jobs SET status='cancelled' WHERE bot_id=?", (str(eng.id),))
+    # held longer than hold_hours
+    continuation.update(store, {"hold_hours": 2})
+    late = queued(store, eng, auto_kind="chat", failure_kind=continuation.HELD,
+                  held_at=(now() - timedelta(hours=3)).isoformat())
+    with closing(store._connect()) as db, db:  # no owner message after it was held
+        db.execute("UPDATE messages SET created_at=? WHERE bot_id=?",
+                   ((now() - timedelta(hours=4)).isoformat(), str(eng.id)))
+    before = dump(store)
+    assert why(store, eng)[late] == ["stale hold: it waited more than 2 hours for a cap (the next claim cancels it)"]
+    assert dump(store) == before
+    client.__exit__(None, None, None)
+
+
+def test_running_job_with_a_live_lane(settings):
+    client, store, (_lead, eng, _ops) = setup(settings)
+    scheduler = Scheduler(store, settings, {"codex": FakeAdapter(enabled=False)})  # not started: lanes set by hand
+    job = store.create("work", "codex", bot_id=eng.id, source="chat")
+    assert store.claim(["desktop-1"], ENABLED).id == job.id
+    waiting = queued(store, eng)
+
+    async def scenario():
+        gate = asyncio.Event()
+        lane = asyncio.get_running_loop().create_task(gate.wait())
+        scheduler._tasks[1], scheduler._job_ids[1] = lane, str(job.id)
+        try:
+            return await scheduler.claim_view(eng.id)
+        finally:
+            gate.set()
+            await lane
+
+    view = asyncio.run(scenario())
+    jobs = {item["id"]: item for item in view["jobs"]}
+    assert jobs[str(job.id)]["lane"] == 1 and jobs[str(job.id)]["why"] == ["running"]  # not an orphan
+    assert jobs[waiting]["why"][0] == f"another job of the bot is running ({job.id})"
+    assert view["lanes"]["busy"] == 1 and view["lanes"]["running_rows"] == 1
+    client.__exit__(None, None, None)
+
+
+def test_error_is_clipped(settings):
+    client, store, (_lead, eng, _ops) = setup(settings)
+    job = queued(store, eng, error="x" * 5000)
+    item = next(i for i in store.claim_blockers(eng.id, ENABLED) if i["id"] == job)
+    assert item["error"] == failures.clip("x" * 5000) and len(item["error"]) < 5000
     client.__exit__(None, None, None)

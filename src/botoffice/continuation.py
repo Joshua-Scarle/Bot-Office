@@ -17,9 +17,9 @@ import os
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
-from . import autocontinue
+from . import autocontinue, failures
 from .cron import to_cron_time
 
 KEY = "auto_continue"
@@ -277,34 +277,69 @@ def cap_line(why: str, until: datetime) -> str:
 HELD_ACTIVITY = "held_cap"
 
 
-def held_view(not_before: str | None, error: str | None) -> dict[str, str | None]:
-    """held_until / held_reason / held_cap / held_label of a job a cap holds (its not_before and the
-    ``held: <why>`` error ``hold`` stored)."""
+HOLD_KINDS = (HELD, failures.BUDGET, failures.USAGE_LIMIT)  # draft: every queued job a hold keeps waiting
+
+
+def _held_when(not_before: str | None, fallback: str) -> str:
+    if not not_before:
+        return fallback
+    try:
+        return to_cron_time(datetime.fromisoformat(not_before)).strftime("%-d %b %-I:%M %p") + " ET"
+    except ValueError:
+        return fallback
+
+
+def held_view(not_before: str | None, error: str | None, kind: str | None = HELD) -> dict[str, str | None]:
+    """held_until / held_reason / held_cap / held_kind / held_label of a queued job a hold keeps waiting: an
+    auto-continue cap (its not_before and the ``held: <why>`` error ``hold`` stored), the daily budget (draft) or
+    a usage-limit park (draft). held_kind is cap | budget | usage_limit; held_cap is set for a cap hold only."""
+    if kind == failures.BUDGET:
+        why = (error or "").removeprefix("held: ").strip() or "daily budget used"
+        label = (f"held by the daily budget until {_held_when(not_before, 'midnight')} "
+                 "(Allow +N today in Needs-you)")
+        return {"held_until": not_before, "held_reason": why, "held_cap": None, "held_kind": "budget",
+                "held_label": label}
+    if kind == failures.USAGE_LIMIT:
+        why = (error or "").strip() or "usage limit"
+        label = f"parked: usage limit until {_held_when(not_before, 'the limit resets')}"
+        return {"held_until": not_before, "held_reason": why, "held_cap": None, "held_kind": "usage_limit",
+                "held_label": label}
     why = (error or "").removeprefix("held: ").strip() or "an auto-continue cap is reached"
     scope = "all-bots hourly" if "all-bots" in why else "per-bot daily"
-    when = "its window frees"
-    if not not_before:  # 1.0.1: release_held cleared it; the next claim re-checks the cap
-        when = "the next claim re-checks the cap"
-    else:
-        try:
-            when = to_cron_time(datetime.fromisoformat(not_before)).strftime("%-d %b %-I:%M %p") + " ET"
-        except ValueError:
-            pass
+    # 1.0.1: no not_before: release_held cleared it; the next claim re-checks the cap
+    when = _held_when(not_before, "the next claim re-checks the cap" if not not_before else "its window frees")
     label = (f"Held by the auto-continue cap until {when} ({scope}): {why}. Not a usage-limit park or a budget "
              "hold: only the owner can raise the cap (Settings > Auto-continue), or reply on the task to give it a turn now.")
-    return {"held_until": not_before, "held_reason": why, "held_cap": scope, "held_label": label}
+    return {"held_until": not_before, "held_reason": why, "held_cap": scope, "held_kind": "cap", "held_label": label}
+
+
+def is_held(failure_kind: str | None, not_before: str | None, stamp: datetime | None = None) -> bool:
+    """Is a queued job with this failure_kind/not_before waiting on a hold? A cap hold always (1.0.1); a budget
+    hold or a usage-limit park only while its not_before is still ahead (then the claim takes it)."""
+    if failure_kind == HELD:
+        return True
+    if failure_kind in (failures.BUDGET, failures.USAGE_LIMIT) and not_before:
+        return not_before > (stamp or datetime.now(UTC)).isoformat()
+    return False
 
 
 def held_bots(db: sqlite3.Connection, bot_id: str | None = None) -> dict[str, dict[str, str | None]]:
-    """{bot_id: held_view} for the bots whose queued work is all held by a cap (nothing running,
-    no other queued turn): the earliest-freed held job speaks for the bot."""
+    """{bot_id: held_view} for the bots whose queued work is all held (a cap, the daily budget or a usage-limit
+    park; nothing running, no other queued turn): the earliest-freed held job speaks for the bot."""
     scope, args = ("AND bot_id=?", (str(bot_id),)) if bot_id else ("", ())
+    stamp = datetime.now(UTC).isoformat()
+    kinds = ",".join("?" * len(HOLD_KINDS))
+    # held: a cap hold, or a budget/usage-limit hold whose not_before is still ahead (is_held, in SQL)
+    held_sql = (f"(COALESCE({{t}}.failure_kind,'')=? OR (COALESCE({{t}}.failure_kind,'') IN ({kinds}) "
+                f"AND {{t}}.not_before > ?))")
+    held_args = (HELD, *HOLD_KINDS, stamp)
     out: dict[str, dict[str, str | None]] = {}
-    for row in db.execute(f"SELECT bot_id, not_before, error FROM jobs j WHERE status='queued' AND failure_kind=? {scope} "
+    for row in db.execute(f"SELECT bot_id, not_before, error, failure_kind FROM jobs j WHERE status='queued' "
+                          f"AND {held_sql.format(t='j')} {scope} "
                           "AND bot_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM jobs o WHERE o.bot_id=j.bot_id AND "
-                          "(o.status='running' OR (o.status='queued' AND COALESCE(o.failure_kind,'')!=?))) "
-                          "ORDER BY COALESCE(not_before,''), created_at", (HELD, *args, HELD)):
-        out.setdefault(row["bot_id"], held_view(row["not_before"], row["error"]))
+                          f"(o.status='running' OR (o.status='queued' AND NOT {held_sql.format(t='o')}))) "
+                          "ORDER BY COALESCE(not_before,''), created_at", (*held_args, *args, *held_args)):
+        out.setdefault(row["bot_id"], held_view(row["not_before"], row["error"], row["failure_kind"]))
     return out
 
 

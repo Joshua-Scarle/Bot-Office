@@ -1237,9 +1237,9 @@ function setDot(dot, bot) {
   const status = bot.status || "idle";
   dot.hidden = Boolean(charOf(bot));
   dot.className = "dot " + (status === "working" ? "running" : status);
-  const held = status === "queued" && bot.held_label;  // 1.0.1: queued only behind an auto-continue cap
+  const held = status === "queued" && bot.held_label;  // 1.0.1: queued only behind a hold (cap, budget, usage limit)
   dot.title = held ? bot.held_label : status;
-  dot.setAttribute("aria-label", held ? "held by the auto-continue cap" : status);
+  dot.setAttribute("aria-label", held ? heldText(bot, false) : status);
 }
 
 function fillAvatar(node, bot, override) {
@@ -1573,6 +1573,13 @@ function heldUntil(iso) {
   const at = iso ? new Date(iso) : null;
   return at && !isNaN(at) ? at.toLocaleString([], { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) + " ET" : "its window frees";
 }
+// draft: what holds a queued bot (bot.held_kind): an auto-continue cap, the daily budget or a usage-limit park
+function heldText(bot, short) {
+  const until = heldUntil(bot.held_until);
+  if (bot.held_kind === "budget") return (short ? "Held by budget until " : "Held by the daily budget until ") + until;
+  if (bot.held_kind === "usage_limit") return "Parked: usage limit until " + until;
+  return (short ? "Held by cap until " : "Held by the auto-continue cap until ") + until;
+}
 function botRow(lay, sec, bot, filtering) {
   const row = el("div", "bot-row");
   row.dataset.bot = bot.id;
@@ -1590,7 +1597,7 @@ function botRow(lay, sec, bot, filtering) {
   wrap.append(avatar, dot);
   const meta = el("span", "meta");
   meta.append(el("div", "name", bot.name + (botYolo(bot) ? " · YOLO" : "")), el("div", "sub", modelLabel(bot.engine, bot.model) + " · " + (bot.capability_tier || "")), el("div", "sub counts", countsText));
-  if (bot.status === "queued" && bot.held_label) { meta.append(el("div", "sub held", "Held by cap until " + heldUntil(bot.held_until))); item.title += "\n" + bot.held_label; }
+  if (bot.status === "queued" && bot.held_label) { meta.append(el("div", "sub held", heldText(bot, true))); item.title += "\n" + bot.held_label; }
   const badge = unreadBadge(bot);
   if (badge) item.classList.add("has-unread");
   item.append(wrap, meta, badge || el("span"));
@@ -2333,8 +2340,8 @@ function describeTool(name, summary) {
 function liveStatus(view, now) {
   const at = typeof now === "number" ? now : Date.now();
   if (view.status === "queued") {
-    const held = currentBot();  // 1.0.1: a cap hold is not a retry
-    if (held && held.status === "queued" && held.held_label) return "Held by the auto-continue cap until " + heldUntil(held.held_until);
+    const held = currentBot();  // 1.0.1: a cap hold is not a retry (draft: nor a budget hold or usage-limit park)
+    if (held && held.status === "queued" && held.held_label) return heldText(held, false);
     if (view.notBefore && new Date(view.notBefore).getTime() > at)
       return "Waiting to retry at " + new Date(view.notBefore).toLocaleTimeString([], { timeStyle: "short" });
     return "Waiting to start";
@@ -3401,7 +3408,7 @@ async function loadMessages() {
   if (bot.activity && !hasPending) {
     const turn = el("div", "msg assistant live turn" + (bot.activity === "running" ? "" : " is-waiting"));
     const row = workingRow();
-    row.status.textContent = bot.activity === "running" ? "Starting up" : bot.held_label ? "Held by the auto-continue cap until " + heldUntil(bot.held_until) : "Waiting to start";
+    row.status.textContent = bot.activity === "running" ? "Starting up" : bot.held_label ? heldText(bot, false) : "Waiting to start";
     if (bot.activity !== "running" && bot.held_label) row.status.title = bot.held_label;
     turn.append(row.row);
     nodes.push(turn);

@@ -740,6 +740,32 @@ def _model(cls, row: sqlite3.Row | None, dates: tuple[str, ...]):
 
 
 POLL_BUSY_SECONDS = 0.1  # 1.0.5: the steer poll on the event loop waits at most this long for a writer
+VIEW_BUSY_MS = 250  # draft: bot-task admin jobs waits at most this long for the write lock, then fails
+CLAIMABLE = "claimable (waiting for a lane)"
+# recover_interrupted's wording: after a controller restart, or (draft) for a watchdog orphan, a RUNNING row
+# no lane task runs any more (its runner failed outside its own error handling)
+RECOVERY_TEXT = {
+    "restart": {
+        "steer": "Bot-Office restarted during the turn, so it runs as the next turn.",
+        "stopped_error": "assignment stopped; not replayed after restart",
+        "stopped": "Bot-Office restarted during this turn; not replayed (its assignment was stopped).",
+        "attempt": "interrupted by controller restart",
+        "requeued": ("Bot-Office restarted during this turn; retrying from the last confirmed session; "
+                     "prior actions may have occurred."),
+        "failed_error": "interrupted by controller restart; not retried: {why}",
+        "failed": "Bot-Office restarted during this turn; not retried again ({why}).",
+    },
+    "orphan": {
+        "steer": "The turn stopped unexpectedly, so it runs as the next turn.",
+        "stopped_error": "interrupted: the turn's runner stopped unexpectedly; not replayed (assignment stopped)",
+        "stopped": "This turn stopped unexpectedly inside Bot-Office; not replayed (its assignment was stopped).",
+        "attempt": "interrupted: the turn's runner stopped unexpectedly",
+        "requeued": ("This turn stopped unexpectedly inside Bot-Office; retrying from the last confirmed session; "
+                     "prior actions may have occurred."),
+        "failed_error": "interrupted: the turn's runner stopped unexpectedly; not retried: {why}",
+        "failed": "This turn stopped unexpectedly inside Bot-Office; not retried ({why}).",
+    },
+}
 
 
 class JobStore:
@@ -1495,6 +1521,12 @@ class JobStore:
             return {str(row["bot_id"]) for row in db.execute(
                 "SELECT DISTINCT bot_id FROM jobs WHERE status=? AND bot_id IS NOT NULL", (JobStatus.RUNNING.value,))}
 
+    def list_running(self) -> list[Job]:
+        """The RUNNING jobs (the watchdog's orphan check)."""
+        with closing(self._connect()) as db:
+            rows = db.execute("SELECT * FROM jobs WHERE status=?", (JobStatus.RUNNING.value,)).fetchall()
+        return [job for job in map(self._job, rows) if job is not None]
+
     def running_job_ids(self) -> list[str]:
         with closing(self._connect()) as db:
             return [row["id"] for row in db.execute("SELECT id FROM jobs WHERE status=?", (JobStatus.RUNNING.value,))]
@@ -1805,9 +1837,13 @@ class JobStore:
         return ids
 
     def recover_interrupted(
-        self, held: set[str] | frozenset[str] = frozenset(), queued_steers: list[int] | None = None
+        self, held: set[str] | frozenset[str] = frozenset(), queued_steers: list[int] | None = None,
+        *, only: set[str] | frozenset[str] | None = None, cause: str = "restart",
     ) -> list[dict]:
         """After a controller restart: re-queue each RUNNING job once, else fail it.
+
+        draft: the watchdog also calls it for orphans (*only* those RUNNING ids, ``cause="orphan"``): a running
+        row no lane task runs any more, so nothing else would ever finish it. Same rules, its own wording.
 
         A job whose leftover provider processes could not be stopped (*held*) is never
         replayed. Each transition and its chat notice commit together, so a repeated
@@ -1815,6 +1851,7 @@ class JobStore:
         interrupted attempt already took may have happened. Returns the affected rows. Message ids of
         pending steers turned into queued turns are appended to *queued_steers* (the caller logs them).
         """
+        text = RECOVERY_TEXT[cause]
         stamp = now().isoformat()
         affected = []
         made: list[int] = []
@@ -1824,7 +1861,9 @@ class JobStore:
                 rows = db.execute("SELECT * FROM jobs WHERE status=?", (JobStatus.RUNNING.value,)).fetchall()
                 for row in rows:
                     key = row["id"]
-                    made.extend(self._queue_steers(db, key, "Bot-Office restarted during the turn, so it runs as the next turn."))
+                    if only is not None and key not in only:
+                        continue
+                    made.extend(self._queue_steers(db, key, text["steer"]))
                     stopped = row["assignment_id"] and not db.execute(
                         "SELECT 1 FROM assignments WHERE id=? AND status='active'", (row["assignment_id"],)).fetchone()
                     if stopped:
@@ -1832,9 +1871,9 @@ class JobStore:
                         db.execute(
                             "UPDATE jobs SET status=?, finished_at=?, error=?, failure_kind='interrupted', slot=NULL,"
                             " agent_token_hash=NULL WHERE id=?",
-                            (JobStatus.CANCELLED.value, stamp, "assignment stopped; not replayed after restart", key),
+                            (JobStatus.CANCELLED.value, stamp, text["stopped_error"], key),
                         )
-                        notice = "Bot-Office restarted during this turn; not replayed (its assignment was stopped)."
+                        notice = text["stopped"]
                         outcome = "cancelled"
                     elif key not in held and not row["restart_attempts"]:
                         # the interrupted execution goes into the attempt history; the replay runs
@@ -1842,7 +1881,7 @@ class JobStore:
                         db.execute(
                             "INSERT INTO job_attempts (job_id,attempt,kind,error,reply_text,started_at,finished_at,"
                             "automatic) VALUES (?,?,'interrupted',?,?,?,?,0)",
-                            (key, execution(row), "interrupted by controller restart", row["draft_text"],
+                            (key, execution(row), text["attempt"], row["draft_text"],
                              row["started_at"], stamp),
                         )
                         db.execute(
@@ -1855,17 +1894,16 @@ class JobStore:
                             "INSERT INTO job_events (job_id,seq,kind,data,created_at) VALUES (?,?,?,?,?)",
                             (key, seq + 1, "retry", json.dumps({"attempt": execution(row) + 1, "restart": True}), stamp),
                         )
-                        notice = ("Bot-Office restarted during this turn; retrying from the last confirmed session; "
-                                  "prior actions may have occurred.")
+                        notice = text["requeued"]
                         outcome = "requeued"
                     else:
                         why = ("its earlier processes could not be proven stopped" if key in held
                                else "it was already retried once after a restart")
                         db.execute(
                             "UPDATE jobs SET status=?, finished_at=?, error=?, failure_kind='interrupted' WHERE id=?",
-                            (JobStatus.FAILED.value, stamp, f"interrupted by controller restart; not retried: {why}", key),
+                            (JobStatus.FAILED.value, stamp, text["failed_error"].format(why=why), key),
                         )
-                        notice = f"Bot-Office restarted during this turn; not retried again ({why})."
+                        notice = text["failed"].format(why=why)
                         outcome = "failed"
                     if row["bot_id"] and db.execute("SELECT 1 FROM bots WHERE id=?", (row["bot_id"],)).fetchone() and not db.execute(
                         "SELECT 1 FROM messages WHERE bot_id=? AND job_id=? AND role='user' AND archived_at IS NOT NULL",
@@ -1891,6 +1929,36 @@ class JobStore:
         if queued_steers is not None:
             queued_steers.extend(made)  # only after the commit: a rolled-back recovery logs nothing
         return affected
+
+    def fail_orphan(self, job_id: UUID | str, error: str) -> bool:
+        """draft: the lane task of a RUNNING job ended without finishing its row (an exception outside
+        _execute's handlers): fail it with *error* and a chat line, release its desktop and agent token, and turn
+        its pending steers into queued turns. False if the row is no longer RUNNING (finished meanwhile).
+        Raises sqlite3.OperationalError when the database stays locked (the caller retries, then marks it)."""
+        stamp = now().isoformat()
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                row = db.execute("SELECT * FROM jobs WHERE id=? AND status=?",
+                                 (str(job_id), JobStatus.RUNNING.value)).fetchone()
+                if row is None:
+                    db.rollback()
+                    return False
+                db.execute("UPDATE jobs SET status=?, finished_at=?, error=?, failure_kind=?, slot=NULL, "
+                           "agent_token_hash=NULL WHERE id=? AND status=?",
+                           (JobStatus.FAILED.value, stamp, error, failures.LAUNCH, row["id"], JobStatus.RUNNING.value))
+                db.execute("DELETE FROM agent_tokens WHERE job_id=?", (row["id"],))
+                self._queue_steers(db, row["id"], "The turn failed inside Bot-Office, so it runs as the next turn.")
+                if row["bot_id"] and db.execute("SELECT 1 FROM bots WHERE id=?", (row["bot_id"],)).fetchone():
+                    db.execute("INSERT INTO messages (bot_id,role,source,text,job_id,created_at,attachments) "
+                               "VALUES (?,?,?,?,?,?,'[]')",
+                               (row["bot_id"], "system", row["source"],
+                                f"This turn failed inside Bot-Office and was stopped: {error}", row["id"], stamp))
+                db.commit()
+                return True
+            except BaseException:
+                db.rollback()
+                raise
 
     def cancel(self, job_id: UUID | str, *, queue_steers: bool = True, reason: str = "cancelled") -> Job | None:
         """Cancel a queued job. Steers still pending on it become queued turns (unless the caller,
@@ -1977,35 +2045,47 @@ class JobStore:
 
     def claim_blockers(self, bot_id: UUID | str, enabled_providers: set[str] | frozenset[str]) -> list[dict]:
         """bot-task admin jobs: the bot's queued and running jobs, each with why ``claim`` would skip it
-        right now. Read-only: the same filters and gates claim uses, run inside a transaction that is always
-        rolled back (_assignment_gate charges minutes and reserves a turn; nothing of that is kept). Each job's
-        gates run in their own savepoint, as if it were the job claim picked."""
+        right now. Read-only, and it never stalls ``claim`` (review fix): the rows are read with plain autocommit
+        reads (WAL snapshots, no transaction, no lock), and only the gates, which write (_assignment_gate charges
+        minutes and reserves a turn), run in a BEGIN IMMEDIATE transaction per job that is always rolled back.
+        So the write lock is held for one job's gates at a time (milliseconds); claim's 10 s busy wait covers it.
+        The view's own busy timeout is VIEW_BUSY_MS: if a writer holds the lock longer, the view fails
+        (sqlite3.OperationalError, a 503 at the route) instead of queuing behind it. Queued jobs come in claim's
+        order; a job that would pass every gate only gets its turn after an earlier claimable one of the same bot
+        (claim takes one job per bot), so its answer says "(if picked; another job of this bot is ahead)"."""
         stamp = now()
         fields = ("id", "source", "status", "created_at", "not_before", "auto_kind", "failure_kind", "error",
                   "assignment_id", "provider")
         out: list[dict] = []
         with closing(self._connect()) as db:
-            db.execute("BEGIN IMMEDIATE")  # the gates write (then roll back): take the write lock up front
-            try:
-                rows = db.execute("SELECT * FROM jobs WHERE bot_id=? AND status IN (?,?) ORDER BY "
-                                  "CASE status WHEN 'running' THEN 0 ELSE 1 END, created_at, id",
-                                  (str(bot_id), JobStatus.RUNNING.value, JobStatus.QUEUED.value)).fetchall()
-                running = [row["id"] for row in rows if row["status"] == JobStatus.RUNNING.value]
-                for row in rows:
-                    item = {key: row[key] for key in fields}
-                    item["why"] = self._claim_why(db, row, running, enabled_providers, stamp)
-                    out.append(item)
-            finally:
-                db.rollback()
+            db.execute(f"PRAGMA busy_timeout={VIEW_BUSY_MS}")
+            running = db.execute("SELECT * FROM jobs WHERE bot_id=? AND status=? ORDER BY started_at, id",
+                                 (str(bot_id), JobStatus.RUNNING.value)).fetchall()
+            queued = db.execute(
+                "SELECT * FROM jobs AS queued WHERE bot_id=? AND status=? ORDER BY MAX(priority, 0), COALESCE((SELECT "
+                + PRIORITY_RANK.format("a.") + " FROM assignments AS a WHERE a.id=queued.assignment_id), 2), "
+                "created_at, id", (str(bot_id), JobStatus.QUEUED.value)).fetchall()  # claim's order
+            running_ids = [row["id"] for row in running]
+            ahead = False  # an earlier queued job of the bot passes every gate: claim would take that one
+            for row in [*running, *queued]:
+                item = {key: row[key] for key in fields}
+                item["error"] = failures.clip(row["error"]) if row["error"] else row["error"]
+                why, gated = self._claim_why(db, row, running_ids, enabled_providers, stamp)
+                if gated and ahead:
+                    why = [f"{why[0]} (if picked; another job of this bot is ahead)", *why[1:]]
+                ahead = ahead or why == [CLAIMABLE]
+                item["why"] = why
+                out.append(item)
         return out
 
     @staticmethod
     def _claim_why(db: sqlite3.Connection, row: sqlite3.Row, running: list[str],
-                   enabled_providers: set[str] | frozenset[str], stamp: datetime) -> list[str]:
-        """Why claim skips the queued job *row* now, in claim's order (an empty list never: the last
-        answer is "claimable (waiting for a lane)"). A running job gets ["running"]."""
+                   enabled_providers: set[str] | frozenset[str], stamp: datetime) -> tuple[list[str], bool]:
+        """Why claim skips the queued job *row* now, in claim's order (never an empty list: the last
+        answer is CLAIMABLE), and whether the gates were run (as if claim picked it). A running job gets
+        ["running"]. The gates run in their own short write transaction, always rolled back."""
         if row["status"] == JobStatus.RUNNING.value:
-            return ["running"]
+            return ["running"], False
         why = []
         others = [job_id for job_id in running if job_id != row["id"]]
         if others:
@@ -2017,27 +2097,29 @@ class JobStore:
                     failures.USAGE_LIMIT: "a usage-limit park"}.get(row["failure_kind"] or "", "a retry wait")
             why.append(f"not_before {row['not_before']} is in the future ({kind})")
         if why:
-            return why  # the claim query itself skips it; the gates run only for a job it selects
+            return why, False  # the claim query itself skips it; the gates run only for a job it selects
         job_id = row["id"]
-        db.execute("SAVEPOINT claim_why")
+        db.execute("BEGIN IMMEDIATE")  # held for this one job's gates only; VIEW_BUSY_MS, then the view fails
         try:
+            now_status = db.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if now_status is None or now_status[0] != JobStatus.QUEUED.value:
+                return [f"changed during the view: now {now_status[0] if now_status else 'gone'}"], False
             stale = continuation.stale_hold(db, job_id, stamp)
             if stale is not None:
-                return [f"stale hold: {stale} (the next claim cancels it)"]
+                return [f"stale hold: {stale} (the next claim cancels it)"], True
             capped = continuation.cap_gate(db, job_id, stamp)
             if capped is not None:
-                return [f"cap_gate: {capped[0]} (the next claim holds it until {capped[1].isoformat()})"]
+                return [f"cap_gate: {capped[0]} (the next claim holds it until {capped[1].isoformat()})"], True
             refused = _assignment_gate(db, job_id)
             if refused is not None:
-                return [f"_assignment_gate: {refused} (the next claim cancels it)"]
+                return [f"_assignment_gate: {refused} (the next claim cancels it)"], True
             held = budgets.budget_gate(db, job_id, stamp)
             if held is not None:
                 return [(f"budget_gate: daily budget used ({held}) (the next claim holds it until "
-                         f"{budgets.next_day(stamp).isoformat()})")]
-            return ["claimable (waiting for a lane)"]
+                         f"{budgets.next_day(stamp).isoformat()})")], True
+            return [CLAIMABLE], True
         finally:
-            db.execute("ROLLBACK TO claim_why")
-            db.execute("RELEASE claim_why")
+            db.rollback()
 
     def finish(
         self,
