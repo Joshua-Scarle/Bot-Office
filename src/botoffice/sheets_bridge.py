@@ -413,6 +413,22 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect())
 
 
+MAX_RESPONSE_BYTES = 8_000_000
+
+
+def _read_capped(resp: Any, resp_headers: dict[str, str], cap: int | None = None) -> bytes:
+    """The whole body, or BridgeError when it is larger than *cap* (default MAX_RESPONSE_BYTES). Never a cut-off
+    prefix: a truncated JSON list used to parse as nothing and blank the Bots tab (Dec 3)."""
+    cap = MAX_RESPONSE_BYTES if cap is None else cap
+    length = resp_headers.get("content-length", "").strip()
+    if length.isdigit() and int(length) > cap:
+        raise BridgeError(f"response exceeds {cap} bytes (Content-Length {length})")
+    data = resp.read(cap + 1)
+    if len(data) > cap:
+        raise BridgeError(f"response exceeds {cap} bytes")
+    return data
+
+
 def default_transport(
     method: str,
     url: str,
@@ -423,11 +439,8 @@ def default_transport(
     request = urllib.request.Request(url, data=body, method=method, headers=req_headers)
     try:
         with _OPENER.open(request, timeout=HTTP_TIMEOUT_S) as resp:
-            return (
-                resp.getcode(),
-                {k.lower(): v for k, v in resp.headers.items()},
-                resp.read(8_000_000),
-            )
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.getcode(), resp_headers, _read_capped(resp, resp_headers)
     except urllib.error.HTTPError as exc:
         return (
             exc.code,
@@ -755,17 +768,26 @@ class BotOfficeClient:
             raise BridgeError(f"GET /v1/bots failed with HTTP {status}")
         return data
 
-    def list_tasks(self) -> list[dict[str, Any]]:
-        status, data = self.request("GET", "/v1/tasks")
-        if status != 200 or not isinstance(data, list):
-            return []
+    def _get_list(self, path: str) -> list[dict[str, Any]]:
+        """GET *path* and return its JSON list. A non-200, a body that is not a list, or a truncated / unparsable
+        body raises BridgeError, so a failed read keeps the last good tab instead of writing blanks."""
+        status, data = self.request("GET", path)
+        if status != 200:
+            raise BridgeError(f"GET {path} failed with HTTP {status}")
+        if not isinstance(data, list):
+            raise BridgeError(f"GET {path} did not return a JSON list")
         return data
 
+    def list_tasks(self) -> list[dict[str, Any]]:
+        return self._get_list("/v1/tasks")
+
     def list_jobs(self) -> list[dict[str, Any]]:
-        status, data = self.request("GET", "/v1/jobs")
-        if status != 200 or not isinstance(data, list):
-            return []
-        return data
+        """Every job ever run (grows without bound; the Bots tab uses :meth:`list_latest_jobs`)."""
+        return self._get_list("/v1/jobs")
+
+    def list_latest_jobs(self) -> list[dict[str, Any]]:
+        """Each bot's newest job (by created_at), one per bot, without prompt or reply text."""
+        return self._get_list("/v1/jobs/latest")
 
     def list_needs_you(self) -> list[dict[str, Any]]:
         status, data = self.request("GET", "/v1/needs-you")
@@ -1096,7 +1118,7 @@ class SheetsBridge:
     def build_bots_rows(self) -> list[list[Any]]:
         bots = self.bo.list_bots()
         tasks = self.bo.list_tasks()
-        jobs = self.bo.list_jobs()
+        jobs = self.bo.list_latest_jobs()
 
         active_task_by_bot: dict[str, str] = {}
         for task in tasks:

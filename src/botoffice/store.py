@@ -1506,6 +1506,25 @@ class JobStore:
             rows = db.execute("SELECT * FROM jobs ORDER BY created_at, id").fetchall()
         return [self._job(row) for row in rows if row is not None]
 
+    def list_filtered(self, *, bot_id: UUID | None = None, since: datetime | None = None,
+                      limit: int | None = None) -> list[Job]:
+        """Jobs filtered by bot and/or ``created_at >= since``; with ``limit`` the newest ``limit`` of those.
+        Always oldest first (created_at, then id), like :meth:`list`. (GET /v1/jobs?bot_id/since/limit)"""
+        where, args = [], []
+        if bot_id is not None:
+            where.append("bot_id=?")
+            args.append(str(bot_id))
+        if since is not None:
+            where.append("created_at>=?")
+            args.append((since if since.tzinfo else since.replace(tzinfo=UTC)).astimezone(UTC).isoformat())
+        sql = "SELECT * FROM jobs" + (" WHERE " + " AND ".join(where) if where else "")
+        if limit is not None:
+            sql = f"SELECT * FROM ({sql} ORDER BY created_at DESC, id DESC LIMIT ?)"
+            args.append(int(limit))
+        with closing(self._connect()) as db:
+            rows = db.execute(sql + " ORDER BY created_at, id", args).fetchall()
+        return [job for job in map(self._job, rows) if job is not None]
+
     def latest_jobs(self, db: sqlite3.Connection | None = None) -> dict[UUID, Job]:
         """{bot_id: the bot's newest job (created_at, then id)} for every bot, one index seek per bot (1.0.5:
         GET /v1/bots used to read and parse every job ever run, on the event loop, at every poll)."""

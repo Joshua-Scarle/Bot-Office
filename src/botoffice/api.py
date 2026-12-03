@@ -1001,9 +1001,31 @@ def create_app(
         response_model_exclude={"__all__": {"reply_text", "draft_text"}},
         dependencies=[Depends(auth)],
     )
-    async def list_jobs() -> list[Job]:
-        """All jobs. The full audit reply is on ``GET /v1/jobs/{id}`` (``reply_text``)."""
-        return store.list()
+    async def list_jobs(
+        limit: int | None = Query(default=None, ge=1, le=10000),
+        bot_id: UUID | None = None,
+        since: datetime | None = None,
+    ) -> list[Job]:
+        """All jobs, oldest first. The full audit reply is on ``GET /v1/jobs/{id}`` (``reply_text``).
+
+        Optional filters: ``bot_id`` (one bot's jobs), ``since`` (``created_at >= since``, ISO 8601) and
+        ``limit`` (the newest N of those, still oldest first). With none of them: every job, as before."""
+        if limit is None and bot_id is None and since is None:
+            return store.list()
+        return await asyncio.to_thread(store.list_filtered, bot_id=bot_id, since=since, limit=limit)
+
+    @app.get(
+        "/v1/jobs/latest",
+        response_model=list[Job],
+        response_model_exclude={"__all__": {"prompt", "reply_text", "draft_text"}},
+        dependencies=[Depends(auth)],
+    )
+    async def latest_jobs() -> list[Job]:
+        """Each bot's newest job (by ``created_at``, then ``id``), one per bot; bots with no job are
+        absent. Size grows with the number of bots, not of jobs (the Sheets bridge's Bots tab reads this, not
+        every job ever run). ``prompt``, ``reply_text`` and ``draft_text`` are left out."""
+        latest = await asyncio.to_thread(store.latest_jobs)
+        return sorted(latest.values(), key=lambda job: (job.created_at, str(job.id)))
 
     @app.get("/v1/jobs/{job_id}", dependencies=[Depends(auth)])
     async def get_job(job_id: UUID) -> dict[str, Any]:
