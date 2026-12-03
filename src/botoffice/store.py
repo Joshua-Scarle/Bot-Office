@@ -750,8 +750,18 @@ class JobStore:
         # SQLite's database-wide write lock. There is no per-bot lock, so there is no lock
         # order to get wrong; neither lock is ever held while waiting for a job to stop.
         self.chat_lock = threading.RLock()
+        self._poll_local = threading.local()  # 1.0.5: one reused read connection per thread for hot polls
         if initialize:
             self.initialize()
+
+    def _poll_db(self) -> sqlite3.Connection:
+        """A read connection this thread keeps (1.0.5). A fresh connection parses the whole schema on its first
+        statement (~3 ms here); the running turns' steer polls (20 per second each) pay that only once. Autocommit,
+        so no read transaction is held between polls and WAL checkpoints are never blocked."""
+        db = getattr(self._poll_local, "db", None)
+        if db is None:
+            db = self._poll_local.db = self._connect()
+        return db
 
     def initialize(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -959,6 +969,10 @@ class JobStore:
                 ("approval_id", "INTEGER"),
             ))
             db.execute("CREATE INDEX IF NOT EXISTS messages_bot ON messages (bot_id, id)")
+            # 1.0.5: every running turn polls its pending steers every 50 ms on the event loop; without this
+            # index each poll scanned the whole messages table, which starved uploads and every other request
+            db.execute("CREATE INDEX IF NOT EXISTS messages_steer ON messages (steer_job_id, steer_status) "
+                       "WHERE steer_job_id IS NOT NULL")
             db.execute(
                 """CREATE TABLE IF NOT EXISTS routines (
                     id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, cron TEXT NOT NULL,
@@ -1056,6 +1070,8 @@ class JobStore:
             db.execute("CREATE INDEX IF NOT EXISTS jobs_claim ON jobs(status, priority, created_at)")
             # 0.12.1: most per-bot job lookups (running/queued turn, last failure, caps) filter on bot_id
             db.execute("CREATE INDEX IF NOT EXISTS jobs_bot ON jobs(bot_id, status, created_at)")
+            # 1.0.5: a bot's latest job (GET /v1/bots status) without reading every job
+            db.execute("CREATE INDEX IF NOT EXISTS jobs_bot_latest ON jobs(bot_id, created_at, id)")
             db.execute("CREATE TABLE IF NOT EXISTS agent_tokens (token_hash TEXT PRIMARY KEY, job_id TEXT NOT NULL, bot_id TEXT NOT NULL)")
 
             # Unread state per bot. revision changes on every "mark as unread" so a stale
@@ -1454,6 +1470,16 @@ class JobStore:
             rows = db.execute("SELECT * FROM jobs ORDER BY created_at, id").fetchall()
         return [self._job(row) for row in rows if row is not None]
 
+    def latest_jobs(self, db: sqlite3.Connection | None = None) -> dict[UUID, Job]:
+        """{bot_id: the bot's newest job (created_at, then id)} for every bot, one index seek per bot (1.0.5:
+        GET /v1/bots used to read and parse every job ever run, on the event loop, at every poll)."""
+        if db is None:
+            with closing(self._connect()) as own:
+                return self.latest_jobs(own)
+        rows = db.execute("SELECT j.* FROM bots b JOIN jobs j ON j.id = (SELECT id FROM jobs WHERE bot_id=b.id "
+                          "ORDER BY created_at DESC, id DESC LIMIT 1)").fetchall()
+        return {job.bot_id: job for job in map(self._job, rows) if job is not None and job.bot_id}
+
     def running_bot_ids(self) -> set[str]:
         """Bots with a running turn (per-bot desktops of these bots are never stopped as idle)."""
         with closing(self._connect()) as db:
@@ -1539,11 +1565,22 @@ class JobStore:
             return (_model(Message, message, ("created_at",)), result_job), note
 
     def pending_steers(self, job_id: UUID | str) -> list[Message]:
-        with closing(self._connect()) as db:
-            # the owner's messages first, then other bots' (0.11.10), each in the order sent
-            rows = db.execute("SELECT * FROM messages WHERE steer_job_id=? AND steer_status='pending' "
-                              "AND archived_at IS NULL ORDER BY source='inbox', id", (str(job_id),)).fetchall()
+        # polled every 50 ms per running turn on the event loop: indexed (messages_steer) and on a reused connection
+        sql = ("SELECT * FROM messages WHERE steer_job_id=? AND steer_status='pending' "  # the owner's first, then
+               "AND archived_at IS NULL ORDER BY source='inbox', id")                    # other bots' (0.11.10)
+        try:
+            rows = self._poll_db().execute(sql, (str(job_id),)).fetchall()
+        except sqlite3.Error:
+            self._drop_poll_db()   # a broken connection is not reused; the caller treats the error as "busy"
+            raise
         return [_model(Message, row, ("created_at",)) for row in rows]
+
+    def _drop_poll_db(self) -> None:
+        db = getattr(self._poll_local, "db", None)
+        self._poll_local.db = None
+        if db is not None:
+            with contextlib.suppress(sqlite3.Error):
+                db.close()
 
     def delivered_steers(self, job_id: UUID | str) -> int:
         """How many owner messages were steered into *job_id* while it ran."""

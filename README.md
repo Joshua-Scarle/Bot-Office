@@ -145,6 +145,23 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.0.5
+
+**Image uploads work again on a busy office.** Dec 2 2026, 8:24 PM ET: pasted and attached images failed on the public site with "No answer from the server after 30 s", and the service log showed a `ClientDisconnect` traceback in `upload_attachment`. No release changed the upload code. The cause was the controller's event loop, which was about 90% busy:
+- Each running turn checks for pending steers every 50 ms, on the event loop. That query had no index, so every check scanned the whole `messages` table. Messages went from about 450 a day to about 5,400 a day between Nov 29 and Dec 2 (bots starting their own tasks, YOLO by default, more automatic turns since 1.0.4), and more turns ran at the same time.
+- `GET /v1/bots`, which every open page asks for every few seconds, read and parsed every job ever run (4,400), on the event loop, about 0.5 to 1.5 s each time.
+
+An upload is read on the same loop, so a few MB arrived slowly. The page gave image uploads a fixed 30 s deadline and aborted them; files had no deadline, so they only went slowly.
+
+Fixes:
+- A partial index `messages_steer` on `messages(steer_job_id, steer_status)`.
+- The steer poll reuses one read connection per thread. A fresh connection parses the whole schema, about 3 ms.
+- An index `jobs_bot_latest` on `jobs(bot_id, created_at, id)`. `GET /v1/bots` reads only each bot's newest job (about 9 ms, was about 500 ms).
+- Image uploads have no client deadline, the same as files. The chip says "Uploading…" until the upload ends, × removes it, and the server still bounds remote requests (300 s).
+- A client that drops an upload mid-body now writes one WARNING line (bytes received, seconds, bot) with status 499, instead of a traceback.
+
+Both indexes are created at startup (`CREATE INDEX IF NOT EXISTS`). Rollback: older code ignores them.
+
 ## What changed in 1.0.4
 
 **Auto-continue caps raised 4x.** Joshua, Dec 2 2026. The default caps on automatic turns are now 80 a day per bot (`per_bot_day`, was 20) and 80 an hour for all bots together (`per_hour`, was 20; raised too, since at 20 the hourly cap would bind first). A one-time startup migration (meta key `auto_continue.cap-raise-1.0.4`) raises a cap saved in Settings at exactly the old default 20 to 80; any other saved value (for example 35, or unlimited) is kept. If it raised a cap, turns held by the caps are released for a re-check at once, as when the owner edits a cap in Settings. One INFO line in the log says what changed. Environment defaults (`BOT_OFFICE_AUTO_TURNS_PER_BOT_DAY`, `BOT_OFFICE_AUTO_TURNS_PER_HOUR`) still apply when set. Rollback: older code reads the saved 80s as saved values, so to restore 20 set the caps in Settings → Bot behavior.

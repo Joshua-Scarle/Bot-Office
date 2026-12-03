@@ -925,6 +925,7 @@ class AuthError extends Error {}
 // Every call now has a deadline; voice calls decode or synthesise audio and get a longer one. Pass timeoutMs: 0 for none.
 const API_TIMEOUT_MS = 30000;
 const API_VOICE_TIMEOUT_MS = 120000;
+const UPLOAD_TIMEOUT_MS = 0;  // 1.0.5: attachment uploads (images and files) have no client deadline
 async function api(path, options = {}) {
   const { timeoutMs, ...fetchOptions } = options;
   const headers = {};
@@ -2796,7 +2797,9 @@ async function addImages(files) {
     const item = isImage ? { preview: URL.createObjectURL(file), bot: bot.id } : { file: { name: file.name || "file", size: file.size }, bot: bot.id };
     pendingImages.push(item); added++; updateImages();
     const url = "/v1/bots/" + bot.id + "/attachments" + (isImage ? "" : "?name=" + encodeURIComponent(file.name || "file"));
-    api(url, {method: "POST", body: file, timeoutMs: isImage ? undefined : 0}).then((result) => { item.id = result.id; if (item.removed) deleteUpload(item); }).catch((error) => { item.error = error.message; }).finally(updateImages);
+    // 1.0.5: no 30 s deadline for images either: a few MB on a slow uplink (or a busy server) takes longer, and the
+    // browser used to abort it mid-body. The chip says "Uploading…" and × removes it; the server bounds the request.
+    api(url, {method: "POST", body: file, timeoutMs: UPLOAD_TIMEOUT_MS}).then((result) => { item.id = result.id; if (item.removed) deleteUpload(item); }).catch((error) => { item.error = error.message; }).finally(updateImages);
   }
   return added;
 }

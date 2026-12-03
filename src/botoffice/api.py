@@ -7,6 +7,7 @@ from contextlib import closing
 import hashlib
 import hmac
 import json
+import logging
 import math
 import os
 import re
@@ -26,6 +27,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingRes
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from . import approval_batch, approval_classes, attachments, auto_merge, avatars, baseline, continuation, duet_bridge, git_guard, github_access, grok_bridge, health
@@ -499,6 +501,8 @@ class StallSweepConfig(BaseModel):
     leads: dict[str, str] | None = None
     exclude: list[str] | None = None
 
+
+log = logging.getLogger("botoffice.api")
 
 CHAT_PAGE = Path(__file__).parent / "static" / "bot-office.html"
 MAX_ICON_BYTES = avatars.MAX_UPLOAD_BYTES
@@ -1275,7 +1279,7 @@ def create_app(
                                  (str(bots[0].id),)).fetchone()
                 latest = {bots[0].id: store._job(row)} if row is not None else {}
             else:
-                latest = {job.bot_id: job for job in store.list() if job.bot_id}
+                latest = store.latest_jobs(db)  # 1.0.5: not every job ever run (that starved the event loop)
             held = continuation.held_bots(db, bots[0].id if len(bots) == 1 else None)
         waiting = assignments.bot_states()
         _with_steering(bots)
@@ -1511,10 +1515,17 @@ def create_app(
             recent.append(time.monotonic())
             attachment_uploads[bot_id] = recent
             data = bytearray()
-            async for chunk in request.stream():
-                if len(data) + len(chunk) > limit:
-                    raise HTTPException(status_code=413, detail=too_big)
-                data.extend(chunk)
+            started = time.monotonic()
+            try:
+                async for chunk in request.stream():
+                    if len(data) + len(chunk) > limit:
+                        raise HTTPException(status_code=413, detail=too_big)
+                    data.extend(chunk)
+            except ClientDisconnect:
+                # 1.0.5: the browser (or the proxy) gave up mid-body: one line, not a traceback; nothing is stored
+                log.warning("upload cancelled by the client after %d of %s bytes in %.1f s (bot %s)",
+                            len(data), length or "?", time.monotonic() - started, bot_id)
+                return Response(status_code=499)
             if not data:
                 raise HTTPException(status_code=400, detail="file is empty" if name else "image is empty")
             mime = _sniff_image(data)
