@@ -739,6 +739,9 @@ def _model(cls, row: sqlite3.Row | None, dates: tuple[str, ...]):
     return cls.model_validate(values)
 
 
+POLL_BUSY_SECONDS = 0.1  # 1.0.5: the steer poll on the event loop waits at most this long for a writer
+
+
 class JobStore:
     def __init__(self, path: Path, initialize: bool = True):
         self.path = Path(path)
@@ -755,12 +758,18 @@ class JobStore:
             self.initialize()
 
     def _poll_db(self) -> sqlite3.Connection:
-        """A read connection this thread keeps (1.0.5). A fresh connection parses the whole schema on its first
-        statement (~3 ms here); the running turns' steer polls (20 per second each) pay that only once. Autocommit,
-        so no read transaction is held between polls and WAL checkpoints are never blocked."""
+        """A read connection this thread keeps for hot polls (1.0.5). A fresh connection parses the whole schema on
+        its first statement (~3 ms here); the running turns' steer polls (20 per second each) pay that only once.
+        Autocommit, so no read transaction is held between polls and WAL checkpoints are never blocked. A short
+        busy timeout: a poll on the event loop skips its tick instead of freezing the loop behind a writer."""
+        if not self._initialized:
+            self.initialize()
         db = getattr(self._poll_local, "db", None)
         if db is None:
-            db = self._poll_local.db = self._connect()
+            db = sqlite3.connect(self.path, timeout=POLL_BUSY_SECONDS, isolation_level=None)
+            db.row_factory = sqlite3.Row
+            db.execute(f"PRAGMA busy_timeout={int(POLL_BUSY_SECONDS * 1000)}")
+            self._poll_local.db = db
         return db
 
     def initialize(self) -> None:
@@ -1564,15 +1573,21 @@ class JobStore:
             result_job = self._job(queued_job) if queued_job is not None else self._job(row)
             return (_model(Message, message, ("created_at",)), result_job), note
 
-    def pending_steers(self, job_id: UUID | str) -> list[Message]:
-        # polled every 50 ms per running turn on the event loop: indexed (messages_steer) and on a reused connection
-        sql = ("SELECT * FROM messages WHERE steer_job_id=? AND steer_status='pending' "  # the owner's first, then
-               "AND archived_at IS NULL ORDER BY source='inbox', id")                    # other bots' (0.11.10)
-        try:
-            rows = self._poll_db().execute(sql, (str(job_id),)).fetchall()
-        except sqlite3.Error:
-            self._drop_poll_db()   # a broken connection is not reused; the caller treats the error as "busy"
-            raise
+    def pending_steers(self, job_id: UUID | str, *, poll: bool = False) -> list[Message]:
+        """The job's pending steers, the owner's first, then other bots' (0.11.10), each in the order sent.
+        ``poll=True`` (1.0.5, the running turn's 50 ms poll on the event loop): a reused connection with a short
+        busy timeout; sqlite3.Error (e.g. locked) means "skip this tick". The query is indexed (messages_steer)."""
+        sql = ("SELECT * FROM messages WHERE steer_job_id=? AND steer_status='pending' "
+               "AND archived_at IS NULL ORDER BY source='inbox', id")
+        if not poll:
+            with closing(self._connect()) as db:
+                rows = db.execute(sql, (str(job_id),)).fetchall()
+        else:
+            try:
+                rows = self._poll_db().execute(sql, (str(job_id),)).fetchall()
+            except sqlite3.Error:
+                self._drop_poll_db()   # never reuse a connection that failed
+                raise
         return [_model(Message, row, ("created_at",)) for row in rows]
 
     def _drop_poll_db(self) -> None:

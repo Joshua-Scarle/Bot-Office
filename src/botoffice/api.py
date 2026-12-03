@@ -543,6 +543,7 @@ STT_MIN_SECONDS, STT_MAX_SECONDS = 0.3, 120.0
 STT_PER_MINUTE = 20
 TTS_PER_MINUTE = 120
 SPEAKABLE_PER_MINUTE = 60
+UPLOAD_IDLE_SECONDS = 60.0  # 1.0.5: an attachment upload that sends nothing for this long is ended (408)
 STT_READ_SECONDS = 30.0  # a slow upload never holds a connection open longer
 # synthesized audio is served as an opaque download, never rendered as a document
 AUDIO_HEADERS = {
@@ -1516,16 +1517,25 @@ def create_app(
             attachment_uploads[bot_id] = recent
             data = bytearray()
             started = time.monotonic()
+            loop = asyncio.get_running_loop()
             try:
-                async for chunk in request.stream():
-                    if len(data) + len(chunk) > limit:
-                        raise HTTPException(status_code=413, detail=too_big)
-                    data.extend(chunk)
+                # 1.0.5: the page sets no deadline on an upload (a slow uplink may need minutes), so the server ends
+                # one that stalls: no byte for UPLOAD_IDLE_SECONDS frees its upload slot with 408
+                async with asyncio.timeout(UPLOAD_IDLE_SECONDS) as idle:
+                    async for chunk in request.stream():
+                        if len(data) + len(chunk) > limit:
+                            raise HTTPException(status_code=413, detail=too_big)
+                        data.extend(chunk)
+                        idle.reschedule(loop.time() + UPLOAD_IDLE_SECONDS)
             except ClientDisconnect:
                 # 1.0.5: the browser (or the proxy) gave up mid-body: one line, not a traceback; nothing is stored
                 log.warning("upload cancelled by the client after %d of %s bytes in %.1f s (bot %s)",
                             len(data), length or "?", time.monotonic() - started, bot_id)
                 return Response(status_code=499)
+            except TimeoutError as exc:
+                log.warning("upload stalled: no data for %.0f s after %d of %s bytes (bot %s)",
+                            UPLOAD_IDLE_SECONDS, len(data), length or "?", bot_id)
+                raise HTTPException(status_code=408, detail="the upload stalled; try again") from exc
             if not data:
                 raise HTTPException(status_code=400, detail="file is empty" if name else "image is empty")
             mime = _sniff_image(data)

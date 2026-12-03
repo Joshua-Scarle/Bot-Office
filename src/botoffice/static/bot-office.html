@@ -927,7 +927,7 @@ const API_TIMEOUT_MS = 30000;
 const API_VOICE_TIMEOUT_MS = 120000;
 const UPLOAD_TIMEOUT_MS = 0;  // 1.0.5: attachment uploads (images and files) have no client deadline
 async function api(path, options = {}) {
-  const { timeoutMs, ...fetchOptions } = options;
+  const { timeoutMs, signal, ...fetchOptions } = options;  // signal (1.0.5): the caller may cancel (an upload's ×)
   const headers = {};
   if (getToken()) headers["Authorization"] = "Bearer " + getToken();
   if (REMOTE_CSRF && !["GET", "HEAD"].includes((fetchOptions.method || "GET").toUpperCase())) headers["X-Bot-Office-CSRF"] = REMOTE_CSRF;
@@ -936,6 +936,7 @@ async function api(path, options = {}) {
   const limit = timeoutMs !== undefined ? timeoutMs : (path.startsWith("/v1/voice/") ? API_VOICE_TIMEOUT_MS : API_TIMEOUT_MS);
   const ctrl = new AbortController();
   const timer = limit > 0 ? setTimeout(() => ctrl.abort(), limit) : null;
+  if (signal) { if (signal.aborted) ctrl.abort(); else signal.addEventListener("abort", () => ctrl.abort(), {once: true}); }
   try {
     const response = await fetch(path, { ...fetchOptions, headers, cache: "no-store", credentials: REMOTE_OWNER ? "same-origin" : "omit", signal: ctrl.signal });
     if (response.status === 401) throw new AuthError("Token rejected");
@@ -952,6 +953,10 @@ async function api(path, options = {}) {
     const type = response.headers.get("content-type") || "";
     return type.includes("application/json") ? await response.json() : await response.blob();
   } catch (err) {
+    if (err && err.name === "AbortError" && signal && signal.aborted) {
+      const error = new Error("Cancelled."); error.status = 0; error.cancelled = true;
+      throw error;
+    }
     if (err && err.name === "AbortError") {
       const error = new Error("No answer from the server after " + Math.round(limit / 1000) + " s. Check the connection and try again.");
       error.status = 0; error.timeout = true;
@@ -2781,6 +2786,7 @@ function deleteUpload(item) {
 function removeImage(item, sent = false) {
   const i = pendingImages.indexOf(item); if (i >= 0) pendingImages.splice(i, 1);
   item.removed = true; if (!sent) deleteUpload(item);
+  if (!item.id && item.abort) item.abort.abort();  // 1.0.5: × on a chip still uploading cancels the upload itself
   if (item.preview) URL.revokeObjectURL(item.preview);
 }
 function clearImages() { for (const item of [...pendingImages]) removeImage(item); updateImages(); }
@@ -2795,11 +2801,12 @@ async function addImages(files) {
     if (!file.size) { setStatus((file.name || "That file") + " is empty.", true); continue; }
     // any other type is uploaded as a file by name; the server's limit (50 MB unless configured) answers with a clear error
     const item = isImage ? { preview: URL.createObjectURL(file), bot: bot.id } : { file: { name: file.name || "file", size: file.size }, bot: bot.id };
+    item.abort = new AbortController();
     pendingImages.push(item); added++; updateImages();
     const url = "/v1/bots/" + bot.id + "/attachments" + (isImage ? "" : "?name=" + encodeURIComponent(file.name || "file"));
     // 1.0.5: no 30 s deadline for images either: a few MB on a slow uplink (or a busy server) takes longer, and the
-    // browser used to abort it mid-body. The chip says "Uploading…" and × removes it; the server bounds the request.
-    api(url, {method: "POST", body: file, timeoutMs: UPLOAD_TIMEOUT_MS}).then((result) => { item.id = result.id; if (item.removed) deleteUpload(item); }).catch((error) => { item.error = error.message; }).finally(updateImages);
+    // browser used to abort it mid-body. The chip says "Uploading…"; × cancels it; the server ends a stalled one (408).
+    api(url, {method: "POST", body: file, timeoutMs: UPLOAD_TIMEOUT_MS, signal: item.abort.signal}).then((result) => { item.id = result.id; if (item.removed) deleteUpload(item); }).catch((error) => { item.error = error.message; }).finally(updateImages);
   }
   return added;
 }

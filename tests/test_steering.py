@@ -430,7 +430,7 @@ def test_interrupt_with_nothing_pending_continues_instead_of_failing(settings, t
         ws = settings.data_dir / 'workspaces' / job['id']
         wait_for(lambda: (ws / 'ready').exists())
         # the steer disappears between the SIGINT and the resume (e.g. archived by a rewind)
-        monkeypatch.setattr(store, 'pending_steers', lambda jid: [] if (ws / 'interrupted').exists() else real(jid))
+        monkeypatch.setattr(store, 'pending_steers', lambda jid, **kw: [] if (ws / 'interrupted').exists() else real(jid, **kw))
         mid = client.post(url, headers=H, json={'text':'steer'}).json()['message']['id']
         (ws / 'boundary').touch()
         finished = wait_for(lambda: (j := store.get(job['id'])).status not in (JobStatus.QUEUED, JobStatus.RUNNING) and j)

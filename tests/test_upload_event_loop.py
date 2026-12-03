@@ -47,33 +47,59 @@ def test_pending_steer_poll_uses_an_index_not_a_table_scan(client_bot):
     assert "messages_steer" in plan and "SCAN messages" not in plan, plan
 
 
-def test_pending_steers_reuses_one_connection_and_still_sees_new_steers(client_bot, monkeypatch):
+def test_pending_steers_poll_reuses_one_connection_and_still_sees_new_steers(client_bot, monkeypatch):
     _client, bot, store = client_bot
     job = store.create("work", "codex", bot_id=bot)
     with closing(store._connect()) as db:
         db.execute("UPDATE jobs SET status='running' WHERE id=?", (str(job.id),))
-    assert store.pending_steers(job.id) == []
+    assert store.pending_steers(job.id, poll=True) == []
     opened = []
-    real = store._connect
-    monkeypatch.setattr(store, "_connect", lambda: opened.append(1) or real())
-    for _ in range(20):
-        assert store.pending_steers(job.id) == []
+    real = sqlite3.connect
+    with monkeypatch.context() as m:
+        m.setattr(sqlite3, "connect", lambda *a, **k: opened.append(1) or real(*a, **k))
+        for _ in range(20):
+            assert store.pending_steers(job.id, poll=True) == []
     assert opened == []  # the poll does not open (and parse the schema of) a new connection each time
     # a steer written through another connection is seen by the very next poll (no stale read transaction)
     assert store.post_steer(bot, "owner steer", []) is not None
-    with closing(real()) as db:
+    with closing(store._connect()) as db:
         db.execute("INSERT INTO messages (bot_id,role,source,text,created_at,attachments,steer_job_id,steer_status) "
                    "VALUES (?,'user','inbox','bot steer','2000-01-01T00:00:00+00:00','[]',?,'pending')", (bot, str(job.id)))
-    assert [m.text for m in store.pending_steers(job.id)] == ["owner steer", "bot steer"]  # owner first
+    assert [m.text for m in store.pending_steers(job.id, poll=True)] == ["owner steer", "bot steer"]  # owner first
+    assert [m.text for m in store.pending_steers(job.id)] == ["owner steer", "bot steer"]  # same answer off the poll
 
 
-def test_pending_steers_drops_a_broken_connection(client_bot):
+def test_pending_steers_poll_drops_a_broken_connection(client_bot):
     _client, _bot, store = client_bot
-    store.pending_steers("x")
+    store.pending_steers("x", poll=True)
     store._poll_local.db.close()
     with pytest.raises(sqlite3.Error):
-        store.pending_steers("x")
-    assert store.pending_steers("x") == []  # reconnected
+        store.pending_steers("x", poll=True)
+    assert store.pending_steers("x", poll=True) == []  # reconnected
+
+
+def test_pending_steers_poll_does_not_freeze_behind_a_writer(client_bot):
+    """The poll runs on the event loop: it answers while a writer holds its transaction (WAL), and should the
+    database ever be locked it waits at most ~0.1 s (then skips the tick) instead of the usual 10 s."""
+    import time as clock
+    _client, _bot, store = client_bot
+    store.pending_steers("x", poll=True)
+    assert store._poll_local.db.execute("PRAGMA busy_timeout").fetchone()[0] == 100
+    writer = store._connect()
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE bots SET name=name")
+        started = clock.monotonic()
+        assert store.pending_steers("x", poll=True) == []
+        assert clock.monotonic() - started < 1
+    finally:
+        writer.execute("ROLLBACK")
+        writer.close()
+
+
+def test_running_turn_polls_with_the_cheap_path():
+    source = (Path(__file__).resolve().parents[1] / "src" / "botoffice" / "providers" / "cli.py").read_text()
+    assert "sink.store.pending_steers(job.id, poll=True)" in source
 
 
 def test_latest_jobs_matches_reading_every_job(tmp_path):
@@ -141,8 +167,55 @@ def test_client_disconnect_mid_upload_is_one_log_line(settings, caplog):
     assert not folder.exists() or not [p for p in folder.iterdir() if p.name != "INDEX.md"]
 
 
-def test_page_gives_image_uploads_no_30_second_deadline():
+def test_page_gives_image_uploads_no_30_second_deadline_and_x_cancels():
     page = PAGE.read_text()
     assert re.search(r"const UPLOAD_TIMEOUT_MS = 0;", page)
-    call = re.search(r'api\(url, \{method: "POST", body: file, timeoutMs: ([^}]+)\}\)', page)
+    call = re.search(r'api\(url, \{method: "POST", body: file, timeoutMs: ([^,}]+), signal: item\.abort\.signal\}\)', page)
     assert call and call.group(1).strip() == "UPLOAD_TIMEOUT_MS", "images and files share the no-deadline upload"
+    assert "item.abort = new AbortController();" in page
+    assert "if (!item.id && item.abort) item.abort.abort();" in page  # × on a chip still uploading
+    assert 'signal.addEventListener("abort", () => ctrl.abort(), {once: true})' in page
+
+
+def test_stalled_upload_ends_with_408_and_frees_its_slot(settings, monkeypatch, caplog):
+    from botoffice import api as api_mod
+    monkeypatch.setattr(api_mod, "UPLOAD_IDLE_SECONDS", 0.3)
+
+    async def scenario():
+        app = create_app(settings, {"codex": FakeAdapter()})
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                bot = (await client.post("/v1/bots", headers=H, json={"name": "stall"})).json()["id"]
+                url = f"/v1/bots/{bot}/attachments"
+                hang = asyncio.Event()
+
+                async def stalled():
+                    yield PNG[:1000]
+                    await hang.wait()   # the uplink goes quiet without closing
+                    yield b""
+                results = await asyncio.gather(*(client.post(url, headers=H, content=stalled()) for _ in range(4)))
+                assert [r.status_code for r in results] == [408] * 4
+                hang.set()
+                ok = await client.post(url, headers=H, content=PNG)   # all 4 slots are free again
+                assert ok.status_code == 201, ok.text
+    with caplog.at_level(logging.WARNING, logger="botoffice.api"):
+        asyncio.run(scenario())
+    assert any("upload stalled" in r.getMessage() for r in caplog.records)
+
+
+def test_slow_but_steady_upload_is_not_cut(settings, monkeypatch):
+    from botoffice import api as api_mod
+    monkeypatch.setattr(api_mod, "UPLOAD_IDLE_SECONDS", 0.3)
+
+    async def scenario():
+        app = create_app(settings, {"codex": FakeAdapter()})
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                bot = (await client.post("/v1/bots", headers=H, json={"name": "slow"})).json()["id"]
+
+                async def trickle():   # 1.2 s in total, never 0.3 s without a byte
+                    for i in range(0, 12_000, 1000):
+                        yield PNG[i:i + 1000]
+                        await asyncio.sleep(0.1)
+                return (await client.post(f"/v1/bots/{bot}/attachments", headers=H, content=trickle())).status_code
+    assert asyncio.run(scenario()) == 201

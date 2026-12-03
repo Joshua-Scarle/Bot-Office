@@ -739,7 +739,7 @@ class CliAdapter:
             if not sink:
                 return []
             try:
-                return sink.store.pending_steers(job.id)
+                return sink.store.pending_steers(job.id, poll=True)  # 1.0.5: indexed, reused connection
             except sqlite3.Error:
                 return None
 
