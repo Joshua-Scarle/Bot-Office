@@ -145,7 +145,7 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
-## What changed (draft)
+## What changed in 1.0.9
 
 **The Sheets "Bots" tab no longer goes blank when the jobs list grows.** Dec 3: `last_status_line` was empty and `last_turn_utc` showed a stale `updated_at` for every bot. The bridge read the Bots tab's job data from `GET /v1/jobs`, which returns every job ever run. That list grew past the bridge's 8,000,000-byte read cap (about 2,700 jobs were created on Dec 2 alone), the transport silently returned a cut-off body, the JSON did not parse, `list_jobs` quietly turned that into "no jobs", and the tab was written with blanks. Nothing was logged.
 
