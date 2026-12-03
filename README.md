@@ -145,7 +145,7 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
-## What changed (draft)
+## What changed in 1.0.12
 
 **Background watches: no more silent misses at the daily wake-up limit, and every ending is recorded.** On Dec 3, MS Worker 1 and MS Lead each had their own background runs finish (a Sonnet review, score-mining and rescore runs), but neither bot woke until another bot's hourly message reached it. The cause was not the restarts: each bot already had 24 wake-ups in the previous 24 hours (`MAX_WAKEUPS_PER_DAY`), so `_fire` cancelled every new wake-up, including the watch fires and the bots' fallback `bot-task wake`s. The only trace was a "Wake-up skipped" chat line.
 
