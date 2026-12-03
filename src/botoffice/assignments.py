@@ -13,7 +13,7 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
-from . import autocontinue, continuation, failures
+from . import autocontinue, continuation, failures, msg_guard
 from .catalog import default_effort
 from .cron import to_cron_time
 from .domain import CLOSED_STATUSES, Assignment, Task, Wakeup
@@ -22,6 +22,7 @@ from .store import (
     BUDGET_USED,
     PRIORITY_RANK,
     JobStore,
+    add_queued_context,
     assignment_event,
     charge_assignment_minutes,
     now,
@@ -1791,6 +1792,11 @@ class Assignments:
                     db.execute("UPDATE agent_message_origin SET wake_decision='not waiting' WHERE message_id=?",
                                (reply["id"],))
                     fired = 0
+                elif self._reply_as_context(db, bot_id, reply, origin["assignment_id"]):
+                    # usage fixes: an acknowledgement / nothing-for-me reply goes to the next real turn, no wake
+                    db.execute("UPDATE agent_message_origin SET wake_decision='queued as context' WHERE message_id=?",
+                               (reply["id"],))
+                    fired = 0
                 else:
                     fired = self._queue_reply_wake(db, bot_id, reply, origin["assignment_id"])
                     db.execute("UPDATE agent_message_origin SET wake_decision=? WHERE message_id=?",
@@ -1800,6 +1806,19 @@ class Assignments:
                 db.rollback()
                 raise
         return fired
+
+    def _reply_as_context(self, db: sqlite3.Connection, bot_id: str, reply: dict, assignment_id: str | None) -> bool:
+        """Usage fixes: a reply that is only an acknowledgement or says there is nothing for the other bot to do
+        (msg_guard.is_context_only), to a turn with no open task waiting on it, is attached to the bot's next real
+        turn instead of waking it. A failed or unfinished reply, or one a task waits on, still wakes."""
+        if reply["status"] != "succeeded" or not msg_guard.is_context_only(reply["reply_text"] or ""):
+            return False
+        task = db.execute("SELECT status FROM assignments WHERE id=?", (assignment_id,)).fetchone() if assignment_id else None
+        if task is not None and task["status"] not in CLOSED_STATUSES:
+            return False
+        who = reply["target"] or "another bot"
+        add_queued_context(db, bot_id, f"{who} replied to the message you sent: {(reply['reply_text'] or '').strip()}")
+        return True
 
     def _queue_reply_wake(self, db: sqlite3.Connection, bot_id: str, reply: dict, assignment_id: str | None) -> int:
         """The wake-up for a reply, through ``_fire`` (so ``continuation.decide`` and the wake-up limits apply).

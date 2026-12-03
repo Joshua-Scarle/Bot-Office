@@ -739,6 +739,15 @@ def _model(cls, row: sqlite3.Row | None, dates: tuple[str, ...]):
     return cls.model_validate(values)
 
 
+QUEUED_CONTEXT_CHARS = 1500  # one queued note's text in a prompt
+
+
+def add_queued_context(db: sqlite3.Connection, bot_id: str, text: str) -> None:
+    """Usage fixes: a note for *bot_id*'s next real turn (inside the caller's transaction)."""
+    db.execute("INSERT INTO queued_context (bot_id, text, created_at) VALUES (?,?,?)",
+               (bot_id, text[:QUEUED_CONTEXT_CHARS], now().isoformat()))
+
+
 class JobStore:
     def __init__(self, path: Path, initialize: bool = True):
         self.path = Path(path)
@@ -978,6 +987,10 @@ class JobStore:
                 ("pending_run", "TEXT"),
                 # 0.10.0: "bot" when the bot made it through its job token (limited per bot)
                 ("created_by", "TEXT NOT NULL DEFAULT 'user'"),
+                # usage fixes: opted in to the model-free pre-check (routine_precheck.py), and its skipped runs
+                ("precheck", "INTEGER NOT NULL DEFAULT 0"),
+                ("precheck_skips", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_skip_at", "TEXT"),
             ))
             # Audit trail of every stream event, kept after a bot is deleted.
             db.execute(
@@ -1120,6 +1133,14 @@ class JobStore:
             from . import run_watch
             run_watch.init(db)
             msg_guard.init(db)  # 0.12.77: bot-message hold/warning state per exchange
+            # usage fixes: acknowledgement/FYI bot messages and "X replied" notices that did not wake the bot,
+            # attached to its next real turn's prompt (job_id: the turn that carried them)
+            db.execute("CREATE TABLE IF NOT EXISTS queued_context (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                       "bot_id TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL, job_id TEXT, "
+                       "delivered_at TEXT)")
+            db.execute("CREATE INDEX IF NOT EXISTS queued_context_bot ON queued_context(bot_id, job_id)")
+            from . import routine_precheck
+            routine_precheck.migrate(db)  # usage fixes: once, existing check routines by name
             db.execute("CREATE TABLE IF NOT EXISTS questions (id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, "
                        "job_id TEXT, assignment_id TEXT, message_id INTEGER NOT NULL, payload TEXT NOT NULL, "
                        "status TEXT NOT NULL, answer TEXT, blocking INTEGER NOT NULL, created_at TEXT NOT NULL, "
@@ -1632,8 +1653,11 @@ class JobStore:
 
     def compaction_blockers(self, bot_id: UUID | str, job_id: UUID | str | None = None,
                             db: sqlite3.Connection | None = None, *, task_ok: bool = False,
-                            chain: tuple[str, ...] = ()) -> list[str]:
+                            chain: tuple[str, ...] = (), requested: bool = False) -> list[str]:
         """0.12.54: why *bot_id* is not at a natural break for an early compaction (empty: it is).
+        Usage fixes: a *requested* compaction (the bot's ``desk compact`` or the default answer to the nudge) is
+        held back only by another turn running; it is queued ahead of queued turns, and open cards and tasks in
+        progress do not hold it back.
         Another queued or running turn (any but *job_id*), a pending steer, an open ``desk ask`` question,
         a pending approval card, or a task it is working on (active, or waiting on another bot). With *db*,
         checked on that connection (inside the caller's transaction). With *task_ok* (0.12.56: the bot itself
@@ -1659,6 +1683,9 @@ class JobStore:
 
         if task_ok:
             checks = checks[:-1]
+        if requested:
+            checks = (("another turn is running",
+                       "SELECT 1 FROM jobs WHERE bot_id=? AND status='running' AND id!=? LIMIT 1", (bot, skip)),)
 
         def run(conn: sqlite3.Connection) -> list[str]:
             return [why for why, sql, args in checks if conn.execute(sql, args).fetchone() is not None]
@@ -2599,8 +2626,14 @@ class JobStore:
     def enqueue_agent_message(self, sender: Bot, target: Bot, text: str, origin_id: str | None, since: str,
                               inbox_caps: tuple[int, int] | None = None, *, mode: str = "steer",
                               can_steer: Callable[[Job], bool] | None = None,
-                              limits: msg_guard.Limits = msg_guard.DEFAULT) -> tuple[Message, Job, dict]:
+                              limits: msg_guard.Limits = msg_guard.DEFAULT,
+                              context_ok: bool = False) -> tuple[Message, Job | None, dict]:
         """Send *text* from *sender* to *target* (bot-msg, desk message, the message-agent API).
+
+        Usage fixes: with *context_ok* (any send that does not wait for a reply), a message that is an
+        acknowledgement/thanks or explicitly FYI-only (``msg_guard.is_context_only``) starts no turn and joins no
+        running one: it is shown in the chat and attached to the target's next real turn as context
+        (``queued_context``; delivery "context", job None, job_id ``context:<id>``).
 
         *mode* "steer" (the default, 0.11.10): when *target* is running a turn its engine can take a
         message in (*can_steer*), and *target* lets bots steer it (``bot_steer``), the message joins that
@@ -2656,14 +2689,29 @@ class JobStore:
                     _inbox_limit(db, (10**9, inbox_caps[1]), from_bot=str(sender.id))
                 msg_guard.record(db, str(sender.id), str(target.id), verdict, now(), limits)
                 running = None
-                if mode == "steer" and getattr(target, "bot_steer", True):
+                context = context_ok and msg_guard.is_context_only(text)
+                if mode == "steer" and getattr(target, "bot_steer", True) and not context:
                     row = db.execute(
                         "SELECT * FROM jobs WHERE bot_id=? AND status='running' AND source!='inbox' "
                         "AND NOT EXISTS (SELECT 1 FROM agent_messages a WHERE a.job_id=jobs.id) "
                         "ORDER BY source IN ('chat','api') DESC, started_at LIMIT 1", (str(target.id),)).fetchone()
                     if row is not None and (can_steer is None or can_steer(self._job(row))):
                         running = row
-                if running is not None:
+                if context:
+                    target_row = db.execute("INSERT INTO messages (bot_id,role,sender,source,text,created_at) "
+                                            "VALUES (?,'user',?,'inbox',?,?)",
+                                            (str(target.id), f'bot {sender.name}', text, stamp)).lastrowid
+                    sent = db.execute("INSERT INTO messages (bot_id,role,sender,source,text,created_at) "
+                                      "VALUES (?,'user',?,'inbox',?,?)",
+                                      (str(sender.id), f'to {target.name}', text, stamp)).lastrowid
+                    db.execute("INSERT INTO agent_messages (id,from_bot,to_bot,body,job_id,thread_id,hop,created_at) "
+                               "VALUES (?,?,?,?,?,?,?,?)", (message_id, str(sender.id), str(target.id), text,
+                                                            f"context:{message_id}", thread or message_id, hop, stamp))
+                    db.execute("INSERT INTO agent_message_links (message_id,reply_to,sender_message_id,target_message_id) "
+                               "VALUES (?,?,?,?)", (message_id, reply_to, sent, target_row))
+                    add_queued_context(db, str(target.id), f"Message from bot {sender.name}: {text}")
+                    delivery, job = "context", None
+                elif running is not None:
                     cursor = db.execute(
                         "INSERT INTO messages (bot_id,role,sender,source,text,created_at,steer_job_id,steer_status) "
                         "VALUES (?,'user',?,'inbox',?,?,?,'pending')",
@@ -2703,7 +2751,23 @@ class JobStore:
         item["delivery"] = delivery
         if verdict.warning:
             item["warning"] = verdict.warning
-        return _model(Message, row, ("created_at",)), self._job(job), item
+        return _model(Message, row, ("created_at",)), self._job(job) if job is not None else None, item
+
+    def take_queued_context(self, bot_id: UUID | str, job_id: UUID | str) -> list[str]:
+        """Usage fixes: the context queued for *bot_id* (acknowledgements, FYIs, reply notices that did not wake it),
+        claimed for turn *job_id*; a retry of that turn gets the same notes again."""
+        stamp = now().isoformat()
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                db.execute("UPDATE queued_context SET job_id=?, delivered_at=? WHERE bot_id=? AND job_id IS NULL",
+                           (str(job_id), stamp, str(bot_id)))
+                rows = db.execute("SELECT text FROM queued_context WHERE job_id=? ORDER BY id", (str(job_id),)).fetchall()
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+        return [row["text"] for row in rows]
 
     def allow_message_exchange(self, pair: str, limits: msg_guard.Limits = msg_guard.DEFAULT) -> bool:
         """0.12.77 the owner's "allow this exchange" (API: owner only)."""
@@ -2800,9 +2864,12 @@ class JobStore:
         item.pop("seq", None)
         if status is None and item["job_id"].startswith("steer:"):
             item["status"] = "delivered" if steer == "delivered" else "sent"
+        elif status is None and item["job_id"].startswith("context:"):
+            item["status"] = "sent"  # usage fixes: it goes to the receiver's next turn as context
         else:
             item["status"] = AGENT_STATUS.get(status, status)
-        item["mode"] = "steer" if item.get("steered_into") or item["job_id"].startswith("steer:") else "queue"
+        item["mode"] = ("context" if item["job_id"].startswith("context:") else
+                        "steer" if item.get("steered_into") or item["job_id"].startswith("steer:") else "queue")
         return item
 
     def list_agent_messages(self, bot: str | None = None) -> list[dict]:
@@ -3351,8 +3418,8 @@ class JobStore:
     @staticmethod
     def _routine(row: sqlite3.Row | None) -> Routine | None:
         if row is not None:
-            row = dict(row) | {"enabled": bool(row["enabled"])}
-        return _model(Routine, row, ("created_at", "last_run_at", "scan_cursor", "pending_run"))
+            row = dict(row) | {"enabled": bool(row["enabled"]), "precheck": bool(row["precheck"])}
+        return _model(Routine, row, ("created_at", "last_run_at", "scan_cursor", "pending_run", "last_skip_at"))
 
     def create_routine(
         self,
@@ -3364,6 +3431,7 @@ class JobStore:
         catch_up: str = "once",
         created_by: str = "user",
         max_bot_routines: int | None = None,
+        precheck: bool = False,
     ) -> Routine:
         """*max_bot_routines* (bot-made routines) is checked in the insert's transaction."""
         routine_id = str(uuid4())
@@ -3375,10 +3443,10 @@ class JobStore:
                 ).fetchone()[0] >= max_bot_routines:
                     raise OverflowError(f"limit of {max_bot_routines} bot-made routines reached")
                 db.execute(
-                    "INSERT INTO routines (id,bot_id,cron,prompt,enabled,created_at,name,catch_up,scan_cursor,created_by)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO routines (id,bot_id,cron,prompt,enabled,created_at,name,catch_up,scan_cursor,created_by,"
+                    "precheck) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (routine_id, str(bot_id), cron, prompt, int(enabled), now().isoformat(), name, catch_up,
-                     _minute(now()).isoformat(), created_by),
+                     _minute(now()).isoformat(), created_by, int(precheck)),
                 )
                 db.commit()
             except BaseException:
@@ -3402,7 +3470,8 @@ class JobStore:
     def update_routine(self, routine_id: UUID | str, **fields: object) -> Routine | None:
         if not fields:
             return self.get_routine(routine_id)
-        if not fields.keys() <= {"cron", "prompt", "enabled", "last_run_at", "name", "bot_id", "catch_up", "scan_cursor"}:
+        if not fields.keys() <= {"cron", "prompt", "enabled", "last_run_at", "name", "bot_id", "catch_up", "scan_cursor",
+                                 "precheck"}:
             raise ValueError("unknown routine field")
         if ("cron" in fields or fields.get("enabled")) and "scan_cursor" not in fields:
             # a new schedule or a re-enabled routine starts now; time spent disabled is not "missed"
@@ -3414,7 +3483,7 @@ class JobStore:
             fields["bot_id"] = str(bot_id if isinstance(bot_id, UUID) else UUID(str(bot_id)))
         values = [
             int(v)
-            if k == "enabled"
+            if k in ("enabled", "precheck")
             else v.isoformat()
             if isinstance(v, datetime)
             else v
@@ -3435,6 +3504,29 @@ class JobStore:
             return False
         cursor = datetime.fromisoformat(row["scan_cursor"]) if row["scan_cursor"] else None
         return cursor == scanned.scan_cursor
+
+    def skip_routine_run(self, routine: Routine, cursor: datetime, fired: datetime, bot_id: UUID | str,
+                         notice: str | None = None) -> bool:
+        """Usage fixes: the pre-check found nothing changed, so the run due at *fired* is skipped with no model
+        call: the routine advances as if it ran (cursor, last_run_at, owed run cleared) and the skip is counted
+        (precheck_skips, last_skip_at). False if the routine changed since *routine* was read."""
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                if not self._routine_unchanged(db, routine):
+                    db.rollback()
+                    return False
+                db.execute("UPDATE routines SET scan_cursor=?, last_run_at=?, pending_run=NULL, "
+                           "precheck_skips=precheck_skips+1, last_skip_at=? WHERE id=?",
+                           (cursor.isoformat(), fired.isoformat(), now().isoformat(), str(routine.id)))
+                if notice and db.execute("SELECT 1 FROM bots WHERE id=?", (str(bot_id),)).fetchone():
+                    db.execute("INSERT INTO messages (bot_id,role,source,text,created_at) VALUES (?,?,?,?,?)",
+                               (str(bot_id), "system", "routine", notice, now().isoformat()))
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+        return True
 
     def advance_routine(self, routine: Routine, cursor: datetime, bot_id: UUID | str | None = None,
                         notice: str | None = None, *, pending: datetime | None = None) -> bool:

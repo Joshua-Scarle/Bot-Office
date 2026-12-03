@@ -437,6 +437,7 @@ class AgentRoutine(BaseModel):
     cron: str = Field(min_length=1, max_length=100)
     prompt: str = Field(min_length=1, max_length=20_000)
     enabled: bool = True
+    precheck: bool = False  # usage fixes: a check routine that runs only when something changed
 
     _cron = field_validator("cron")(_check_cron)
 
@@ -446,6 +447,7 @@ class AgentRoutineUpdate(BaseModel):
     cron: str | None = Field(default=None, min_length=1, max_length=100)
     prompt: str | None = Field(default=None, min_length=1, max_length=20_000)
     enabled: bool | None = None
+    precheck: bool | None = None
 
     @field_validator("cron")
     @classmethod
@@ -2188,8 +2190,8 @@ def create_app(
                               "asked again next turn. Finish your reply as usual."}
         return {"requested": True, "tokens": data["tokens"], "hard_limit": data["hard_limit"],
                 "soft_limit": data["soft_limit"],
-                "detail": "Compaction requested: it runs after this turn ends, if nothing else is queued, "
-                          "open or in progress for you then. Finish your reply as usual."}
+                "detail": "Compaction requested: it runs after this turn ends, before your next queued turn "
+                          "(open cards and tasks in progress do not hold it back). Finish your reply as usual."}
 
     @app.post("/v1/agent/desktop/extend")
     async def agent_desktop_extend(body: AgentDesktopExtend, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
@@ -2648,7 +2650,7 @@ def create_app(
                 owner = target.id
         try:
             return store.create_routine(owner, body.cron, body.prompt, body.enabled, name=body.name,
-                                        created_by="bot", max_bot_routines=MAX_BOT_ROUTINES)
+                                        created_by="bot", max_bot_routines=MAX_BOT_ROUTINES, precheck=body.precheck)
         except OverflowError as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
 
@@ -2677,7 +2679,7 @@ def create_app(
         try:
             _, _, item = scheduler.turns.post_agent_message(
                 sender, target, body.body, str(binding.id) if binding else None, mode=body.mode,
-                can_steer=lambda job: blocked(job) is None)
+                can_steer=lambda job: blocked(job) is None, context_ok=not body.wait)
         except TurnError as exc:
             status = 429 if isinstance(exc, MessageHeldError) or "limit" in str(exc) else 400
             # 0.12.39: a refused send stays visible in the sender's chat after its turn ends (0.12.77: at most
@@ -2690,6 +2692,10 @@ def create_app(
             with contextlib.suppress(Exception):
                 store.add_message(sender.id, "system", f"Message to {target.name} sent, but: {item['warning']}.",
                                   source="inbox")
+        if item.get("delivery") == "context":
+            item["note"] = (f"An acknowledgement or FYI needs no turn: {target.name} gets it as context with its next "
+                            "turn. Don't send thank-you or acknowledgement-only messages to other bots.")
+            return _warned(item)
         if item.get("delivery") == "steer":
             item["note"] = (f"Delivered to {target.name} while it works; it reads it within its current task and "
                             "answers with a message to you if you asked something (it appears in your chat).")
@@ -3273,7 +3279,7 @@ def create_app(
     async def create_routine(bot_id: UUID, body: RoutineCreate) -> Routine:
         _bot(bot_id)
         return store.create_routine(bot_id, body.cron, body.prompt, body.enabled, name=body.name,
-                                    catch_up=body.catch_up)
+                                    catch_up=body.catch_up, precheck=body.precheck)
 
     @app.get("/v1/bots/{bot_id}/routines", response_model=list[Routine], dependencies=[Depends(auth)])
     async def list_routines(bot_id: UUID) -> list[Routine]:
@@ -3666,7 +3672,8 @@ def create_app(
         if scheduler.paused():
             raise HTTPException(status_code=409, detail="paused (data/PAUSE): nothing is woken")
         return await asyncio.to_thread(stall_sweep.sweep, store, scheduler.assignments, settings.stall_sweep_hours,
-                                       per_hour=settings.stall_sweep_per_hour, paused=scheduler.paused)
+                                       per_hour=settings.stall_sweep_per_hour, paused=scheduler.paused,
+                                       data_dir=settings.data_dir)
 
     @app.post("/v1/rules-sync/run", dependencies=[Depends(auth)])
     async def run_rules_sync(all_files: bool = False) -> dict:

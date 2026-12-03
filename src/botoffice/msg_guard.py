@@ -122,6 +122,39 @@ def is_ack(text: str) -> bool:
         and all(ch in ACK_MARKS for ch in rest)
 
 
+# usage fixes (item 5): FYI-only messages. Explicitly marked FYI / no action, with no question, no request or problem
+# word and no data (number, id, path, link, code): those go to the bot's next turn as context instead of waking it
+_STATUS_LINE = re.compile(r"^\s*BOT-OFFICE-STATUS:.*$", re.MULTILINE | re.IGNORECASE)
+_FYI_START = re.compile(r"^\W*(?:fyi|for your information|heads[- ]up|just so you know|for the record)\b", re.IGNORECASE)
+_NO_ACTION = re.compile(
+    r"\b(?:no (?:action|reply|response|answer)s? (?:is )?(?:needed|required|necessary)"
+    r"|no need to (?:reply|respond|answer|act)"
+    r"|nothing(?:'s| is)? (?:left |else |more )?(?:for (?:me|you) )?to (?:do|act on)(?: for (?:me|you))?"
+    r"|nothing(?:'s| is)? (?:left|else|more) for (?:me|you)|nothing for (?:me|you))\b", re.IGNORECASE)
+_REQUEST = re.compile(
+    r"\b(?:please|pls|plz|can you|could you|would you|will you|can u|needs? you|you (?:should|must|need|have to)"
+    r"|make sure|let me know|lmk|tell me|send me|ask|check|review|approve|decide|confirm|urgent|asap"
+    r"|block(?:ed|er|ing)?|todo|action item|must|should|wait(?:ing)? (?:on|for) you|errors?|fail(?:ed|ing|ure)?"
+    r"|broken?|bugs?|issues?|problems?|wrong|help|instead|but|however|except|unless)\b", re.IGNORECASE)
+CONTEXT_MAX_CHARS = 400
+
+
+def is_context_only(text: str) -> bool:
+    """Usage fixes: a bot-to-bot message (or reply) that needs no turn of its own: acknowledgement/thanks only
+    (``is_ack``), or explicitly FYI / no action needed with no question, request or problem word and no data.
+    Conservative: anything else wakes the bot as before."""
+    raw = _STATUS_LINE.sub("", text.replace("’", "'")).strip()
+    if not raw:
+        return False
+    if is_ack(raw):
+        return True
+    if len(raw) > CONTEXT_MAX_CHARS or "?" in raw or _NEW_CONTENT.search(raw):
+        return False
+    if not (_FYI_START.search(raw) or _NO_ACTION.search(raw)):
+        return False
+    return not _REQUEST.search(_NO_ACTION.sub(" ", raw))
+
+
 def similar(a: str, b: str, threshold: float) -> bool:
     if not a or not b:
         return a == b

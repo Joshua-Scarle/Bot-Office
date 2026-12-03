@@ -3,7 +3,7 @@
 The hard limit (``compaction.hard_limit``, 400k by default) is what each CLI auto-compacts at by itself,
 mid-turn if need be. Smart compaction lets a bot compact *earlier*, but only where it cannot hurt its
 work: after a turn has finished, with its context above a soft threshold (``soft_pct`` of the hard
-limit, 60% by default) and the bot at a natural break (``store.compaction_blockers`` is empty: no other
+limit, 38% by default: about 150k of 400k) and the bot at a natural break (``store.compaction_blockers`` is empty: no other
 turn queued or running, no pending steer, no open question or approval card, no task in progress).
 A bot may also ask for it (``desk compact``) when it judges it is at a good break; that request is
 carried out after the turn that made it ends, unless a question or approval is open.
@@ -24,6 +24,14 @@ neither a task in progress nor the turn's own automatic continuation holds such 
 ahead of the continuation); another queued turn, a steer, an open question or an approval still do. A deferral also holds back the smart compaction after that turn. The bot is asked again
 every turn until it compacts (the context drops below the threshold) or the CLI compacts at the hard limit.
 
+Usage fixes (owner, Dec 2 2026): a *requested* compaction (``desk compact``, or the default-compact answer to the
+nudge) runs before the bot's next queued turn: queued turns, open question or approval cards and tasks in
+progress no longer hold it back, only a turn still running does (``store.compaction_blockers(requested=True)``).
+If a turn is running, the request stays pending in the state and is carried out when that turn ends. A wake
+(wake-up, routine, watch, bot message) after more than ``IDLE_WAKE_SECONDS`` idle with the context over
+``IDLE_WAKE_TOKENS`` compacts first (trigger "idle"): the idle gap means the cache is cold anyway, so the wake
+would re-write the whole context; the compaction turn is queued ahead of the wake.
+
 State: ``<state dir>/context.json`` per bot (last reported usage, window, the last compaction and a
 pending bot request); every compaction is appended to ``<data>/compactions.jsonl`` (0600). Settings
 live in the ``compaction`` meta row (``GET/PUT /v1/settings``).
@@ -42,12 +50,13 @@ from . import isolation, safefs
 from .compaction import compact_token_limit, hard_limit, window_for
 
 ENGINES = ("claude", "codex")  # the CLIs Bot Office can compact headless
-TRIGGERS = ("hard", "smart", "bot", "manual")
-TRIGGER_LABELS = {"hard": "auto at the hard limit", "smart": "smart", "bot": "asked by the bot", "manual": "manual"}
+TRIGGERS = ("hard", "smart", "bot", "manual", "idle")
+TRIGGER_LABELS = {"hard": "auto at the hard limit", "smart": "smart", "bot": "asked by the bot", "manual": "manual",
+                  "idle": "on a wake after an idle hour"}
 KEY = "compaction"
 DEFAULTS: dict[str, Any] = {
     "smart": True,  # compact early at a natural break
-    "soft_pct": 60,  # ... once context use reaches this share of the hard limit
+    "soft_pct": 38,  # ... once context use reaches this share of the hard limit (about 150k of 400k)
     "bot_requests": True,  # `desk compact` is honoured
     "cooldown_min": 10,  # no smart compaction this soon after the last compaction of the bot
     "nudge": True,  # 0.12.56: above the threshold, each turn asks the bot to compact or say why not
@@ -64,6 +73,10 @@ DECISIONS_FILE = "compaction-decisions.jsonl"  # 0.12.56: one line per asked tur
 CODEX_PROMPT = ("Bot-Office context checkpoint: your conversation is being compacted between turns. "
                 "Do no work and use no tools. Reply with only: OK")
 CODEX_LIMIT_FLOOR = 1_000
+IDLE_WAKE_SECONDS = 3600  # a wake after this long idle ...
+IDLE_WAKE_TOKENS = 100_000  # ... with more context than this compacts first
+WAKE_SOURCES = ("wakeup", "routine", "trigger", "inbox")  # turns that wake an idle bot (not the owner's chat)
+PENDING_MAX_SECONDS = 24 * 3600  # a requested compaction still pending after this long is dropped
 MIN_TOKENS = 2 * CODEX_LIMIT_FLOOR  # less than this is not worth a compaction turn
 _lock = threading.Lock()
 
@@ -204,6 +217,33 @@ def take_request(bot_dir: Path, job_id: str) -> dict[str, Any] | None:
     return taken[0] if taken else None
 
 
+def set_pending(bot_dir: Path, reason: str) -> None:
+    """A requested compaction a running turn held back: carried out when that turn ends."""
+    _change_state(bot_dir, lambda data: data.update(pending={"reason": " ".join(reason.split())[:300], "at": _now()}))
+
+
+def pending(bot_dir: Path, now: datetime | None = None) -> dict[str, Any] | None:
+    """The requested compaction still owed (None, also once it is older than PENDING_MAX_SECONDS)."""
+    item = read_state(bot_dir).get("pending")
+    if not isinstance(item, dict) or not isinstance(item.get("at"), str):
+        return None
+    with contextlib.suppress(ValueError):
+        if ((now or datetime.now(UTC)) - datetime.fromisoformat(item["at"])).total_seconds() <= PENDING_MAX_SECONDS:
+            return item
+    return None
+
+
+def clear_pending(bot_dir: Path) -> None:
+    if "pending" in read_state(bot_dir):
+        _change_state(bot_dir, lambda data: data.pop("pending", None))
+
+
+def idle_wake_due(tokens: int | None, idle_seconds: float | None) -> bool:
+    """A wake after more than an hour idle with more than 100k of context compacts first."""
+    return (isinstance(tokens, int) and tokens > IDLE_WAKE_TOKENS and idle_seconds is not None
+            and idle_seconds > IDLE_WAKE_SECONDS)
+
+
 # ---- 0.12.56: the per-turn compaction decision ----
 def _append(path: Path, entry: dict[str, Any]) -> None:
     with contextlib.suppress(OSError):
@@ -321,6 +361,7 @@ def log_compaction(data_dir: Path, bot_dir: Path, *, bot_id: str, engine: str, m
     def change(data: dict) -> None:
         if ran:
             data["last"] = {k: entry[k] for k in ("at", "trigger", "before", "after", "job_id")}
+            data.pop("pending", None)  # a requested compaction still owed is done too
             if isinstance(after, int):
                 data["tokens"], data["at"] = after, entry["at"]
     _change_state(bot_dir, change)
@@ -381,6 +422,14 @@ def decide(trigger: str, *, tokens: int | None, hard: int, settings: dict[str, A
     if isinstance(last, dict) and isinstance(last.get("at"), str):
         with contextlib.suppress(ValueError):
             since = (now - datetime.fromisoformat(last["at"])).total_seconds()
+    if trigger == "idle":
+        if not settings["smart"]:
+            return False, "smart compaction is off"
+        if isinstance(tokens, int) and tokens < MIN_TOKENS:
+            return False, "the context is too small to compact"
+        if since is not None and since < settings["cooldown_min"] * 60:
+            return False, "compacted recently"
+        return True, "a wake after more than an hour idle"
     if trigger == "bot":
         if not settings["bot_requests"]:
             return False, "bot requests are turned off"

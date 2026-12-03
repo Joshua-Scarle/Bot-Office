@@ -14,7 +14,9 @@ Progress (a task's ``last_progress_at`` moving, or any newer turn of the bot oth
 wake-ups) starts a new stall: the strikes count again. A stalled last turn whose strike-1 wake-up ended done
 counts as resolved (no strike 2). Not swept: tasks that are only open (never started, or stopped by the owner),
 bots that are working (a turn queued or running), have an approval card pending or a wake-up pending,
-bots in the Retired or Hidden section, and bots on the sweep's exclude list. Every wake goes through
+bots in the Retired or Hidden section, and bots on the sweep's exclude list. Usage fixes: nor a bot with a live
+background job: a pending background watch (``bot-task watch``), or a running process or ``systemd --user`` unit of
+the bot (background.py; read outside the write transaction, once per bot per pass). Every wake goes through
 ``Assignments._fire``, so chat-only bots, auto-continue off and the wake-up and automatic-turn caps still
 apply, and a wake-up that does not run says why in the chat. At most ``BOT_OFFICE_STALL_SWEEP_PER_HOUR``
 turns (default 6) are queued an hour, across all bots (wake-ups that were not queued do not count). A lead
@@ -36,6 +38,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from uuid import uuid4
 
+from . import background
 from .cron import to_cron_time
 from .domain import CLOSED_STATUSES
 from .rules import untrusted
@@ -48,6 +51,7 @@ SWEPT_TASK_STATUSES = ("active", "waiting_on_bot", "waiting_on_user", "blocked")
 SWEPT_JOB_STATUSES = ("incomplete", "failed")
 SKIPPED_SECTIONS = ("Retired", "Hidden")
 LOOKBACK_HOURS = 72  # an older stalled turn is history, not something to wake a bot for
+RECENT_JOB_DAYS = 7  # usage fixes: the turn workspaces a background job of the bot may run in
 
 
 class StallSweepError(ValueError):
@@ -275,8 +279,37 @@ def _wake(assignments, db: sqlite3.Connection, bot_id: str, note: str, custom: t
     return job_id
 
 
+def live_background(store: JobStore, bot_ids: set[str], data_dir=None) -> dict[str, list[str]]:
+    """Usage fixes: the bots of *bot_ids* with a live background job, and what it is. Model-free; outside any
+    write transaction (it reads /proc and asks ``systemctl --user`` once)."""
+    probe = background.Probe(data_dir)
+    out: dict[str, list[str]] = {}
+    since = (now() - timedelta(days=RECENT_JOB_DAYS)).isoformat()
+    with closing(store._connect()) as db:
+        rows = {row["id"]: row for row in db.execute("SELECT id, name FROM bots").fetchall()}
+        for bot_id in sorted(bot_ids):
+            if bot_id not in rows:
+                continue
+            found = []
+            try:
+                watch = db.execute("SELECT note FROM run_watches WHERE bot_id=? AND status='pending' ORDER BY created_at "
+                                   "LIMIT 1", (bot_id,)).fetchone()
+            except sqlite3.Error:
+                watch = None
+            if watch is not None:
+                found.append(f"a pending watch ({watch['note'][:80]})")
+            jobs = [row["id"] for row in db.execute("SELECT id FROM jobs WHERE bot_id=? AND created_at>?", (bot_id, since))]
+            try:
+                found += probe.live(bot_id, rows[bot_id]["name"], jobs)
+            except Exception:
+                log.exception("background check failed for bot %s", bot_id)
+            if found:
+                out[bot_id] = found
+    return out
+
+
 def sweep(store: JobStore, assignments, hours: float, *, per_hour: int = 6, stamp: datetime | None = None,
-          blocking: bool = True, paused=None) -> dict:
+          blocking: bool = True, paused=None, data_dir=None) -> dict:
     """One pass. Returns {"woken": n, "escalated": n, "skipped": n} ("busy": True when *blocking* is False and
     another pass is running: the scheduler never waits for a manual one). One bad item never stops the pass."""
     counts = {"woken": 0, "escalated": 0, "skipped": 0}
@@ -287,19 +320,25 @@ def sweep(store: JobStore, assignments, hours: float, *, per_hour: int = 6, stam
     try:
         if paused is not None and paused():
             return {**counts, "paused": True}  # checked again once the lock is held (a manual pass may wait)
-        return _sweep(store, assignments, hours, per_hour, stamp or now(), counts, paused)
+        return _sweep(store, assignments, hours, per_hour, stamp or now(), counts, paused, data_dir)
     finally:
         _LOCK.release()
 
 
 def _sweep(store: JobStore, assignments, hours: float, per_hour: int, stamp: datetime, counts: dict,
-           paused=None) -> dict:
+           paused=None, data_dir=None) -> dict:
     cutoff = stamp - timedelta(hours=hours)
     with closing(store._connect()) as db:
         _table(db)
         db.commit()
         items = _stalls(db, cutoff, stamp)
+    live = live_background(store, {item["bot_id"] for item in items}, data_dir) if items else {}
     for item in sorted(items, key=lambda item: item["since"]):
+        if item["bot_id"] in live:  # waiting on its own background job: not stalled
+            log.info("stall sweep: %s not woken, its bot has a live background job: %s", item["subject"],
+                     "; ".join(live[item["bot_id"]][:3]))
+            counts["skipped"] += 1
+            continue
         if paused is not None and paused():
             break  # PAUSE appeared during the pass: nothing more is woken
         with closing(assignments._tx()) as db:

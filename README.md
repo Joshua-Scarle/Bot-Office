@@ -145,6 +145,33 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed (usage fixes, version TBD)
+
+Joshua approved items 1, 2, 5 and 7 of the Dec 3 2026 usage-waste report (Dec 2 2026). Items 3, 4 and 6 are not part of this change.
+
+**1. Earlier voluntary compaction.** The soft (smart) compaction threshold is now 38% of the hard limit (`soft_pct` default 38, was 60): about 150k of the 400k hard limit, which stays where it is. A value saved in Settings (or `BOT_OFFICE_SMART_COMPACT_PCT`) still wins, so set it to 38 there if one is saved. A compaction the bot requested (`desk compact`, or saying nothing when the nudge asks, which counts as compact) now runs before the bot's next queued turn. Queued turns, open question or approval cards and tasks in progress no longer hold it back; only a turn that is still running does. In that case the request stays pending and runs when that turn ends. Before, "not at a natural break: a question is open" or a queued routine turn refused it every time (Bot-Office Lead sat at 240k–345k all day with 20+ refused requests). The smart compaction a bot did not request still waits for a natural break. New: a wake (wake-up, routine, watch or bot message) that follows more than 1 h idle, with more than 100k of context, first gets a compaction turn queued ahead of it (trigger `idle`, shown as "on a wake after an idle hour"). The cache is cold after an hour, so the wake would have re-written the whole context. The 10-minute cooldown applies. Codex uses its checkpoint turn as before.
+
+**2. Model-free pre-check for check routines.** A routine can opt in with `precheck` (API `precheck: true`; `bot-task routine add|edit --precheck`, `--no-precheck` to turn it off). Before each run Bot-Office checks, without a model call, whether anything changed since the routine's last run started:
+- a new message to the bot (owner, a bot message that started or steered a turn, a reply from a bot);
+- a task event, or a question or approval card opened, answered or decided;
+- a wake-up or background watch that fired;
+- for a lead: the same for the bots it leads, plus a subordinate's turn that failed or ended unfinished.
+
+If nothing changed, the run is skipped (`precheck_skips` and `last_skip_at` on the routine, plus a log line). If something changed, the turn runs as before. A pre-checked routine still runs at least every 6 h. New commits are not checked. A one-time migration turns `precheck` on for existing routines whose name is exactly a check name ("Progress check", "Hourly check", "Subordinate check", "Hourly progress check" and so on, any case). It matches only by name, never by prompt text. Any other routine must be opted in by hand.
+
+**5. Acknowledgements and FYIs no longer wake a bot.** A bot-to-bot message that is only an acknowledgement or thanks ("thanks", "got it 👍"), or is explicitly FYI / no action needed, starts no turn and is not steered into a running one. The second kind must also have no question, no request or problem word and no data (number, id, path, link, code). The message shows in the chat and is attached, as data, to the bot's next real turn (delivery `context`). The same applies to an "X replied to the message you sent" notice whose reply is such an acknowledgement or says there is nothing to do, unless a task of the asking bot is still open and waiting on it. Anything with a question, a request or new data still wakes the bot as before. A message sent with `wait` (team ask) is never deferred.
+
+**7. The stall sweep sees background jobs.** Before it wakes a bot or its lead about a stall, the sweep checks whether the bot has a live background job, and leaves it alone if so. It counts any of these:
+- a pending `bot-task watch`;
+- a running process carrying the bot's `BOT_OFFICE_BOT_ID` marker, or working in the bot's directory or a recent turn workspace (started in the last 24 h);
+- a running `systemd --user` service or scope whose name or description names the bot (its id or a name slug such as `mpg-worker-1`), or whose working directory is the bot's.
+
+Bot-Office has no Railway lock or status files to read. A Railway job counts when a bot process follows it (for example `railway logs`) or a watch waits on it.
+
+**Shared rules for all bots** (to add to the shared rules; `shared-memory.md` is not edited by this change):
+- Don't send thank-you or acknowledgement-only messages to other bots.
+- Wait for a background job with one blocking `timeout 540 bash -c 'until <done check>; do sleep 30; done'` instead of repeated short polls.
+
 ## What changed in 1.0.4
 
 **Auto-continue caps raised 4x.** Joshua, Dec 2 2026. The default caps on automatic turns are now 80 a day per bot (`per_bot_day`, was 20) and 80 an hour for all bots together (`per_hour`, was 20; raised too, since at 20 the hourly cap would bind first). A one-time startup migration (meta key `auto_continue.cap-raise-1.0.4`) raises a cap saved in Settings at exactly the old default 20 to 80; any other saved value (for example 35, or unlimited) is kept. If it raised a cap, turns held by the caps are released for a re-check at once, as when the owner edits a cap in Settings. One INFO line in the log says what changed. Environment defaults (`BOT_OFFICE_AUTO_TURNS_PER_BOT_DAY`, `BOT_OFFICE_AUTO_TURNS_PER_HOUR`) still apply when set. Rollback: older code reads the saved 80s as saved values, so to restore 20 set the caps in Settings → Bot behavior.

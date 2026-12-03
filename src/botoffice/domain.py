@@ -465,6 +465,12 @@ class Routine(BaseModel):
     catch_up: CatchUp = "once"
     # "bot": made by the bot itself through its job token (0.10.0, limited per bot)
     created_by: Literal["user", "bot"] = "user"
+    # usage fixes: a check routine (progress / subordinate check) opted in to the model-free pre-check: a run
+    # starts a turn only when something changed since the routine's last run (routine_precheck.py); a skipped
+    # run is counted here, with no model call
+    precheck: bool = False
+    precheck_skips: int = 0
+    last_skip_at: datetime | None = None
     scan_cursor: datetime | None = Field(default=None, exclude=True)
     version: int = Field(default=0, exclude=True)
     pending_run: datetime | None = Field(default=None, exclude=True)
@@ -476,6 +482,7 @@ class RoutineCreate(BaseModel):
     prompt: str = Field(min_length=1, max_length=100_000)
     enabled: bool = True
     catch_up: CatchUp = "once"
+    precheck: bool = False  # usage fixes: run only when something changed (routine_precheck.py)
 
     _cron = field_validator("cron")(_check_cron)
 
@@ -487,6 +494,7 @@ class RoutineUpdate(BaseModel):
     enabled: bool | None = None
     bot_id: UUID | None = None
     catch_up: CatchUp | None = None
+    precheck: bool | None = None
 
     @field_validator("cron")
     @classmethod
