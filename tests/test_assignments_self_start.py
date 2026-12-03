@@ -246,3 +246,121 @@ def test_migration_leaves_existing_bots_off(tmp_path):
     assert tasks.get(parked.id).status == 'open'
     assert store.create_bot('New', '', 'codex', None).auto_start_tasks is True
     assert store.get_bot(store.find_bot('New').id).auto_start_tasks is True
+
+
+# --- 1.0.8 (draft): a bot resumes its own blocked or waiting_on_bot task ---
+
+def _paused(store, tasks, bot, status, note):
+    """A task of *bot* that ran one turn and is now *status* (its turn settled, nothing queued)."""
+    item = tasks.create(bot.id, {'title': f'was {status}', 'start': False})
+    tasks.start(item.id)
+    with closing(store._connect()) as db:
+        db.execute("UPDATE jobs SET status='done', started_at=created_at, finished_at=created_at, "
+                   "assignment_settled=1 WHERE assignment_id=?", (str(item.id),))
+        db.execute("UPDATE assignments SET status=?, status_note=?, turns_used=1 WHERE id=?",
+                   (status, note, str(item.id)))
+    return item
+
+
+def _queued(store, item):
+    with closing(store._connect()) as db:
+        return db.execute("SELECT id, auto_kind, priority FROM jobs WHERE assignment_id=? AND status='queued'",
+                          (str(item.id),)).fetchall()
+
+
+@pytest.mark.parametrize('status, was', [('blocked', 'blocked'), ('waiting_on_bot', 'waiting on bot')])
+def test_bot_resumes_its_own_paused_task(tmp_path, status, was):
+    store = JobStore(tmp_path / 'db.sqlite')
+    bot = store.create_bot('Ada', '', 'codex', None)
+    store.update_bot(bot.id, auto_start_tasks=0)
+    tasks = Assignments(store)
+    item = _paused(store, tasks, bot, status, 'controller down')
+    assert tasks.agent_start(item.id, bot.id, 'job').status == 'active'
+    queued = _queued(store, item)
+    # one automatic loop turn: the auto-continue caps count it at claim
+    assert len(queued) == 1 and queued[0]['auto_kind'] == 'loop'
+    note = f'resumed by the bot (was {was}: controller down)'
+    assert any(e['kind'] == 'status' and e['note'] == f'active: {note}' and e['actor'] == f'bot:{bot.id}'
+               for e in tasks.events(item.id))
+    # a second start on the now-active task is refused and queues nothing more
+    with pytest.raises(AssignmentError) as error:
+        tasks.agent_start(item.id, bot.id, 'job')
+    assert error.value.status == 409 and 'already active' in str(error.value)
+    assert len(_queued(store, item)) == 1
+
+
+def test_resumed_turn_is_held_by_the_auto_continue_cap(tmp_path):
+    import json
+    from datetime import datetime, timezone
+    from botoffice import continuation
+    store = JobStore(tmp_path / 'db.sqlite')
+    bot = store.create_bot('Ada', '', 'codex', None)
+    store.update_bot(bot.id, auto_start_tasks=0)
+    tasks = Assignments(store)
+    item = _paused(store, tasks, bot, 'blocked', 'outage')
+    with closing(store._connect()) as db:
+        db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                   (continuation.KEY, json.dumps({'per_bot_day': 1})))
+        db.execute("UPDATE jobs SET auto_kind='loop', started_at=? WHERE assignment_id=?",
+                   (datetime.now(timezone.utc).isoformat(), str(item.id)))
+    tasks.agent_start(item.id, bot.id, 'job')
+    job_id = _queued(store, item)[0]['id']
+    with closing(store._connect()) as db:
+        held = continuation.cap_gate(db, job_id, datetime.now(timezone.utc))
+    assert held is not None and 'per-bot cap' in held[0]
+
+
+def test_bot_resume_still_refused(tmp_path):
+    """waiting on the owner, stopped by the owner, budget used up, another bot's task: all refused."""
+    store = JobStore(tmp_path / 'db.sqlite')
+    ada = store.create_bot('Ada', '', 'codex', None)
+    bea = store.create_bot('Bea', '', 'codex', None)
+    for bot in (ada, bea):
+        store.update_bot(bot.id, auto_start_tasks=0)
+    tasks = Assignments(store)
+
+    asking = _paused(store, tasks, ada, 'waiting_on_user', 'which file?')
+    with pytest.raises(AssignmentError) as error:
+        tasks.agent_start(asking.id, ada.id, 'job')
+    assert error.value.status == 409 and "owner's answer" in str(error.value)
+    assert tasks.get(asking.id).status == 'waiting_on_user' and not _queued(store, asking)
+
+    stopped = _paused(store, tasks, ada, 'blocked', 'outage')
+    tasks.stop(stopped.id)
+    with pytest.raises(AssignmentError) as error:
+        tasks.agent_start(stopped.id, ada.id, 'job')
+    assert error.value.status == 409 and 'owner stopped' in str(error.value)
+    assert tasks.get(stopped.id).status == 'open' and not _queued(store, stopped)
+
+    spent = _paused(store, tasks, ada, 'blocked', 'outage')
+    with closing(store._connect()) as db:
+        db.execute("UPDATE assignments SET turns_used=budget_turns WHERE id=?", (str(spent.id),))
+    with pytest.raises(AssignmentError) as error:
+        tasks.agent_start(spent.id, ada.id, 'job')
+    assert error.value.status == 409 and 'budget' in str(error.value)
+    assert tasks.get(spent.id).status == 'blocked' and not _queued(store, spent)
+
+    theirs = _paused(store, tasks, bea, 'waiting_on_bot', 'asked Ada')
+    with pytest.raises(AssignmentError) as error:
+        tasks.agent_start(theirs.id, ada.id, 'job')
+    assert error.value.status == 403
+    assert tasks.get(theirs.id).status == 'waiting_on_bot' and not _queued(store, theirs)
+
+
+def test_bot_resume_refused_for_chat_only_and_retired(tmp_path):
+    store = JobStore(tmp_path / 'db.sqlite')
+    bot = store.create_bot('Ada', '', 'codex', None)
+    store.update_bot(bot.id, auto_start_tasks=0)
+    tasks = Assignments(store)
+    item = _paused(store, tasks, bot, 'blocked', 'outage')
+    store.update_bot(bot.id, chat_only=1)
+    with pytest.raises(AssignmentError) as error:
+        tasks.agent_start(item.id, bot.id, 'job')
+    assert error.value.status == 409 and 'chat-only' in str(error.value)
+    store.update_bot(bot.id, chat_only=0)
+    from botoffice.grouping import retire_bot
+    retire_bot(store, bot.id)
+    with pytest.raises(AssignmentError) as error:
+        tasks.agent_start(item.id, bot.id, 'job')
+    assert error.value.status == 409 and 'retired' in str(error.value)
+    assert tasks.get(item.id).status == 'blocked' and not _queued(store, item)
