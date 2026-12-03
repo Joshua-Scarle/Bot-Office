@@ -65,6 +65,9 @@ HELP = """bot-task: your assignments, wake-ups and routines (works only inside a
         admin powers never reach a private bot, another admin or a bot with sudo (those stay the owner's)
   bot-task admin jobs BOT [--json]                a bot's queued and running jobs, and why each has not started:
         the scheduler's own claim checks, run read-only (same limits: never a private bot, another admin or sudo)
+  bot-task admin watches BOT [--since ISO] [--json]   a bot's background watches, newest first, and how each
+        ended (fired, expired, cancelled by restart or by the bot, wake-up skipped and why) with the wake-up
+        and job it made; read-only, same limits as admin jobs
   bot-task add TITLE --for BOT --start            give another bot a task and start it now
   bot-task edit / drop ID ...                     also any bot-made task on another bot's list (drop needs --note)
   bot-task routine list --bot BOT | add --for BOT ... | edit / rm <id>   another bot's bot-made routines
@@ -492,6 +495,8 @@ def admin(argv):
         return 0
     if action == "jobs":
         return admin_jobs(parser, rest)
+    if action == "watches":
+        return admin_watches(parser, rest)
     if action != "edit-bot":
         print(HELP, file=sys.stderr)
         return 2
@@ -544,6 +549,36 @@ def admin_jobs(parser, rest):
         if item.get("error"):
             print(f"    error: {item['error']}")
         print(f"    why: {'; '.join(item['why'])}")
+    return 0
+
+
+def admin_watches(parser, rest):
+    """GET /v1/agent/bots/BOT/watches, a read-only view of a bot's watches and how each ended."""
+    parser.add_argument("bot")
+    parser.add_argument("--since", help="only watches created at or after this ISO time (UTC unless it has an offset)")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(rest)
+    query = f"?{urllib.parse.urlencode({'since': args.since})}" if args.since else ""
+    data = call("GET", f"/v1/agent/bots/{quote(args.bot)}/watches{query}")
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    since = f" since {data['since']}" if data.get("since") else ""
+    print(f"{data['bot_name']} ({data['bot_id']}): {len(data['watches'])} watches{since}, newest first")
+    for item in data["watches"]:
+        ended = f"  ended {item['ended_at']}" if item.get("ended_at") else ""
+        print(f"{item['id']}  [{item['status']}]  {item['kind']}{' (auto)' if item['auto'] else ''}  "
+              f"created {item['created_at']}{ended}")
+        how = item["how_ended"] + (f": {item['detail']}" if item.get("detail") else "")
+        print(f"    how: {how}")
+        if item.get("deferred_at"):
+            print(f"    deferred at {item['deferred_at']} (daily wake-up limit)")
+        if item.get("result"):
+            print(f"    result: {item['result']}")
+        wake = item.get("wakeup")
+        if wake:
+            print(f"    wake-up {wake['id']} [{wake['status'] or 'missing'}]  job {wake['job_id'] or '-'}")
+        print(f"    note: {item['note']}")
     return 0
 
 

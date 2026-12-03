@@ -15,6 +15,15 @@ Review fixes (0.12.61):
 - a manual PID watch only accepts processes owned by the user bots run as.
 - after a restart, pending PID watches whose processes are gone (the restart stops them) end with
   a chat line instead of waking every bot at once.
+
+1.0.12 (Dec 3 watch misses):
+- every path that ends a watch records how (end_reason, end_detail, ended_at), and why the wake-up was
+  skipped when ``Assignments._fire`` drops it; ``bot-task admin watches BOT`` shows them (``admin_listing``).
+- a watch that fires while its bot has had MAX_WAKEUPS_PER_DAY wake-ups in the last 24 hours is deferred,
+  not dropped: it stays pending with its result kept, says so once in the chat, and wakes the bot as soon as
+  the rolling window has room (before, the wake-up was cancelled and the bot never heard of it).
+- after a restart, a bot whose PID watches ended gets one normal wake-up turn listing them (at most one per
+  bot, through the usual wake-up rules), not only a chat line.
 """
 from contextlib import closing
 from datetime import datetime, timedelta
@@ -31,7 +40,7 @@ from . import attachments
 from uuid import uuid4
 
 from . import isolation, priority, procs
-from .assignments import AssignmentError, now
+from .assignments import MAX_WAKEUPS_PER_DAY, AssignmentError, now
 
 MAX_AUTO = 10  # pending auto watches per bot (one per turn)
 MAX_MANUAL = 10  # pending manual watches per bot
@@ -62,6 +71,33 @@ def init(db):
         db.execute("ALTER TABLE run_watches ADD COLUMN pids TEXT")
     if "offset" not in have:
         db.execute("ALTER TABLE run_watches ADD COLUMN offset INTEGER NOT NULL DEFAULT 0")
+    # 1.0.12: how a watch ended (see END_LABELS), and a fire held back by the daily wake-up limit
+    for column in ("ended_at", "end_reason", "end_detail", "result", "deferred_at"):
+        if column not in have:
+            db.execute(f"ALTER TABLE run_watches ADD COLUMN {column} TEXT")
+
+
+# end_reason values (1.0.12); rows ended before then have none and are inferred by admin_listing
+END_LABELS = {
+    'fired': 'fired',
+    'expired': 'expired (auto watch still running at its deadline)',
+    'wake_skipped': 'fired, but the wake-up was skipped',
+    'not_woken': 'fired, but no wake-up was made',
+    'restart': 'cancelled by restart',
+    'bot': 'cancelled by the bot',
+    'owner': "cancelled by the owner's Stop",
+    'bot_deleted': 'cancelled: bot deleted',
+}
+
+
+def _end(db, ids, status, reason, detail=None, wakeup_id=None):
+    """Mark pending watches *ids* ended, recording how (in the caller's transaction)."""
+    ids = list(ids)
+    if not ids:
+        return 0
+    return db.execute(f"UPDATE run_watches SET status=?, end_reason=?, end_detail=?, ended_at=?, "
+                      f"wakeup_id=coalesce(?, wakeup_id) WHERE status='pending' AND id IN ({','.join('?' * len(ids))})",
+                      (status, reason, detail, now().isoformat(), wakeup_id, *ids)).rowcount
 
 
 def _runner_uid():
@@ -151,25 +187,29 @@ def remove(assignments, bot_id, ref):
         rows = db.execute("SELECT id FROM run_watches WHERE bot_id=? AND status='pending' AND id LIKE ?", (str(bot_id), ref + '%')).fetchall()
         if len(ref) < 8 or len(rows) != 1:
             raise AssignmentError(404, 'watch not found or ambiguous')
-        db.execute("UPDATE run_watches SET status='cancelled' WHERE id=?", (rows[0][0],))
+        _end(db, [rows[0][0]], 'cancelled', 'bot', 'bot-task unwatch')
         db.commit()
 
 
-def cancel_pending(db, *, assignment_ids=(), bot_id=None, job_id=None):
-    """The owner stopped something: its pending watches never fire (runs in the caller's transaction).
-    Returns how many were cancelled."""
+def cancel_pending(db, *, assignment_ids=(), bot_id=None, job_id=None, reason='owner'):
+    """The owner stopped something (or deleted the bot: *reason* 'bot_deleted'): its pending watches never
+    fire (runs in the caller's transaction). Returns how many were cancelled."""
     try:
+        detail = 'bot deleted' if reason == 'bot_deleted' else None
         cancelled = 0
         if assignment_ids:
             ids = list(assignment_ids)
-            cancelled += db.execute(f"UPDATE run_watches SET status='cancelled' WHERE status='pending' AND "
-                                    f"assignment_id IN ({','.join('?' * len(ids))})", ids).rowcount
+            found = [r[0] for r in db.execute(f"SELECT id FROM run_watches WHERE status='pending' AND "
+                                              f"assignment_id IN ({','.join('?' * len(ids))})", ids)]
+            cancelled += _end(db, found, 'cancelled', reason, detail or 'task stopped')
         if bot_id is not None:
-            cancelled += db.execute("UPDATE run_watches SET status='cancelled' WHERE status='pending' AND bot_id=?",
-                                    (str(bot_id),)).rowcount
+            found = [r[0] for r in db.execute("SELECT id FROM run_watches WHERE status='pending' AND bot_id=?",
+                                              (str(bot_id),))]
+            cancelled += _end(db, found, 'cancelled', reason, detail or 'bot stopped')
         if job_id is not None:
-            cancelled += db.execute("UPDATE run_watches SET status='cancelled' WHERE status='pending' AND job_id=?",
-                                    (str(job_id),)).rowcount
+            found = [r[0] for r in db.execute("SELECT id FROM run_watches WHERE status='pending' AND job_id=?",
+                                              (str(job_id),))]
+            cancelled += _end(db, found, 'cancelled', reason, detail or 'turn cancelled')
         return cancelled
     except Exception as exc:  # an old database without the table: nothing to cancel
         if 'no such table' in str(exc):
@@ -326,7 +366,8 @@ def poll(assignments):
     for row in rows:
         updates = {}
         try:
-            result = _result(assignments, row, updates)
+            # a watch deferred by the daily wake-up limit already fired: keep its first result
+            result = row['result'] if row['deferred_at'] and row['result'] else _result(assignments, row, updates)
         except Exception:
             continue
         if updates and not result:
@@ -350,8 +391,7 @@ def _fire_group(assignments, bot_id, assignment_id, items):
                     live.append((row, result, log))
             expired = [row for row, result, _ in live if result == 'expired']
             live = [item for item in live if item[1] != 'expired']
-            for row in expired:
-                db.execute("UPDATE run_watches SET status='expired' WHERE id=?", (row['id'],))
+            _end(db, [row['id'] for row in expired], 'expired', 'expired')
             if expired:
                 assignments._system_line(db, bot_id, "Stopped watching background work still running after its "
                                          f"time limit (no wake-up): {'; '.join(r['note'][:80] for r in expired)}.")
@@ -364,12 +404,31 @@ def _fire_group(assignments, bot_id, assignment_id, items):
             task = db.execute("SELECT status FROM assignments WHERE id=?", (assignment_id,)).fetchone() if assignment_id else None
             retired = db.execute("SELECT 1 FROM bot_section_members m JOIN bot_sections s ON s.id=m.section_id WHERE m.bot_id=? AND lower(s.name) IN ('retired','hidden')", (bot_id,)).fetchone()
             if not bot or bot['chat_only'] or retired or (assignment_id and (not task or task['status'] in ('done', 'dropped'))):
-                db.execute(f"UPDATE run_watches SET status='cancelled' WHERE id IN ({marks})", ids)
+                detail = ('bot gone' if not bot else 'chat-only bot' if bot['chat_only'] else 'retired or hidden bot'
+                          if retired else 'task closed')
+                _end(db, ids, 'cancelled', 'not_woken', detail)
+                db.commit()
+                return 0
+            if assignments.wake_cap_reached(db, bot_id):
+                # 1.0.12: deferred, not dropped; it fires once the rolling 24-hour window has room
+                stamp = now().isoformat()
+                fresh = [(row, result) for row, result, _ in live if not row['deferred_at']]
+                for row, result in fresh:
+                    db.execute("UPDATE run_watches SET deferred_at=?, result=?, end_detail=? WHERE id=? AND status='pending'",
+                               (stamp, result[:500], f'deferred: {MAX_WAKEUPS_PER_DAY} wake-ups in 24 hours', row['id']))
+                if fresh:
+                    assignments._system_line(db, bot_id, (
+                        f"Background work finished, but this bot has had {MAX_WAKEUPS_PER_DAY} wake-ups in the last "
+                        "24 hours, so the wake-up waits until the limit allows one: "
+                        f"{'; '.join(row['note'][:80] for row, _ in fresh)}."))
                 db.commit()
                 return 0
             parts = []
             for row, result, log in live:
                 part = f"Background watch {row['id']} fired: {result}.\nNext: {row['note']}"
+                if row['deferred_at']:
+                    part += (f"\n(It fired at {row['deferred_at'][:19].replace('T', ' ')} UTC; the wake-up waited for "
+                             "the daily wake-up limit.)")
                 if log:
                     part += f"\nLast lines of {row['log_path']}:\n{log}"
                 parts.append(part)
@@ -380,9 +439,14 @@ def _fire_group(assignments, bot_id, assignment_id, items):
                        (wake_id, bot_id, assignment_id, note[:2000], now().isoformat()))
             wake = db.execute('SELECT * FROM wakeups WHERE id=?', (wake_id,)).fetchone()
             # the normal wake-up rules apply: an owner-stopped or paused task, chat-only, auto-continue off
-            fired = assignments._fire(db, wake, custom=(prompt, f"Background watch: {note}"))
-            db.execute(f"UPDATE run_watches SET status=?, wakeup_id=? WHERE id IN ({marks})",
-                       ('fired' if fired else 'cancelled', wake_id, *ids))
+            why = []
+            fired = assignments._fire(db, wake, custom=(prompt, f"Background watch: {note}"), why=why)
+            for row, result, _ in live:
+                db.execute("UPDATE run_watches SET result=? WHERE id=?", (result[:500], row['id']))
+            if fired:
+                _end(db, ids, 'fired', 'fired', None, wake_id)
+            else:
+                _end(db, ids, 'cancelled', 'wake_skipped', (why[0] if why else 'wake-up not queued')[:300], wake_id)
             db.commit()
             return fired
         except BaseException:
@@ -390,28 +454,131 @@ def _fire_group(assignments, bot_id, assignment_id, items):
             raise
 
 
+RESTART_NOTE = 'Bot-Office restarted; watched background processes are gone'
+
+
 def after_restart(assignments):
-    """At startup: a restart stops the processes bots left running, so pending PID watches whose
-    processes are gone end with one chat line per bot rather than all waking their bots at once."""
+    """At startup: a restart stops the processes bots started in a turn with `cmd &`, nohup or setsid
+    (they live in the controller's cgroup; systemd-run --user units survive), so pending PID watches whose
+    processes are gone end. 1.0.12: each such bot gets one normal wake-up turn listing them (the usual
+    wake-up rules and limits apply), plus the chat line; a watch deferred by the daily limit, whose process
+    had already exited before the restart, is left to fire as usual."""
     with closing(assignments.store._connect()) as db:
-        rows = db.execute("SELECT * FROM run_watches WHERE status='pending' AND (pid IS NOT NULL OR pids IS NOT NULL)").fetchall()
+        rows = db.execute("SELECT * FROM run_watches WHERE status='pending' AND deferred_at IS NULL "
+                          "AND (pid IS NOT NULL OR pids IS NOT NULL)").fetchall()
     ended = {}
     for row in rows:
         if _processes_gone(row):
             ended.setdefault(row['bot_id'], []).append(row)
+    for bot_id, items in ended.items():
+        _restart_wake(assignments, bot_id, items)
+    return sum(len(items) for items in ended.values())
+
+
+def _restart_wake(assignments, bot_id, items):
     with closing(assignments._tx()) as db:
         try:
-            for bot_id, items in ended.items():
-                db.execute(f"UPDATE run_watches SET status='cancelled' WHERE status='pending' AND id IN "
-                           f"({','.join('?' * len(items))})", [r['id'] for r in items])
-                assignments._system_line(db, bot_id, "Bot-Office restarted and the background processes it was "
-                                         "watching are gone, so these watches ended without a wake-up: "
-                                         f"{'; '.join(r['note'][:80] for r in items)}.")
+            ids = [r['id'] for r in items if db.execute("SELECT 1 FROM run_watches WHERE id=? AND status='pending'",
+                                                        (r['id'],)).fetchone()]
+            items = [r for r in items if r['id'] in ids]
+            if not items:
+                db.commit()
+                return 0
+            assignments._system_line(db, bot_id, "Bot-Office restarted and the background processes it was "
+                                     "watching are gone, so these watches ended: "
+                                     f"{'; '.join(r['note'][:80] for r in items)}.")
+            # one wake-up per bot: on the task when every watch was on the same open task, else a chat turn
+            tasks = {r['assignment_id'] for r in items}
+            task_id = tasks.pop() if len(tasks) == 1 else None
+            if task_id and not db.execute("SELECT 1 FROM assignments WHERE id=? AND status NOT IN ('done','dropped')",
+                                          (task_id,)).fetchone():
+                task_id = None
+            lines = []
+            for r in items:
+                what = f"PID {r['pid']}" if r['pid'] else f"{len(_group(r))} processes"
+                lines.append(f"- watch {r['id'][:8]} ({what}, set {r['created_at'][:16].replace('T', ' ')} UTC): {r['note']}")
+            prompt = ("Bot-Office restarted, and the processes these background watches waited for are gone, so the "
+                      "watches ended without firing:\n" + '\n'.join(lines) + "\n\nA restart stops processes a turn "
+                      "started with `cmd &`, nohup or setsid. Check each one's output or log: it may have finished "
+                      "before the restart, or been stopped by it. Re-run what was stopped (a `systemd-run --user` "
+                      "unit survives restarts) and set a new watch if you still need one. If nothing needs doing, "
+                      "say so briefly.")
+            wake_id = str(uuid4())
+            db.execute("INSERT INTO wakeups (id,bot_id,assignment_id,note,status,created_at) VALUES (?,?,?,?,'pending',?)",
+                       (wake_id, bot_id, task_id, RESTART_NOTE, now().isoformat()))
+            wake = db.execute('SELECT * FROM wakeups WHERE id=?', (wake_id,)).fetchone()
+            why = []
+            fired = assignments._fire(db, wake, custom=(prompt, f"Background watch: {RESTART_NOTE}"), why=why)
+            detail = 'woken once after the restart' if fired else f"restart wake-up skipped: {why[0] if why else 'not queued'}"
+            _end(db, ids, 'cancelled', 'restart', detail[:300], wake_id)
             db.commit()
+            return fired
         except BaseException:
             db.rollback()
             raise
-    return sum(len(items) for items in ended.values())
+
+
+def _result_label(result):
+    """The fire result without file paths (a regex or file watch names its file)."""
+    if not result:
+        return None
+    if result.startswith('pattern matched'):
+        return 'pattern matched'
+    if result.endswith(' appeared'):
+        return 'file appeared'
+    if result.startswith('the regex took over'):
+        return 'regex too slow; the watch stopped'
+    return result[:200]
+
+
+def _kind(row):
+    if row['pids']:
+        return 'pids'
+    if row['pid']:
+        return 'pid'
+    return 'regex' if row['pattern'] else 'file'
+
+
+def admin_listing(assignments, bot_id, since=None, limit=200):
+    """bot-task admin watches, read-only: the bot's watches (newest first, created at or after *since*) and
+    how each ended. Never the regex, paths or prompts; the note is cut to 80 characters. Rows ended
+    before 1.0.12 recorded no end_reason: theirs is inferred from the status and the wake-up row."""
+    sql = ("SELECT w.*, k.status AS wake_status, k.job_id AS wake_job, k.fired_at AS wake_fired_at "
+           "FROM run_watches w LEFT JOIN wakeups k ON k.id = w.wakeup_id WHERE w.bot_id=?")
+    args = [str(bot_id)]
+    if since is not None:
+        sql += " AND w.created_at >= ?"
+        args.append(since)
+    sql += " ORDER BY w.created_at DESC LIMIT ?"
+    args.append(int(limit))
+    with closing(assignments.store._connect()) as db:
+        rows = db.execute(sql, args).fetchall()
+    out = []
+    for r in rows:
+        reason, detail, ended = r['end_reason'], r['end_detail'], r['ended_at']
+        if r['status'] == 'pending':
+            how = ('pending, deferred by the daily wake-up limit' if r['deferred_at'] else 'pending')
+        elif reason:
+            how = END_LABELS.get(reason, reason)
+        else:  # ended before 1.0.12: inferred
+            ended = r['wake_fired_at']
+            if r['status'] in ('fired', 'expired'):
+                how = END_LABELS[r['status']]
+            elif r['wakeup_id'] and r['wake_status'] == 'cancelled':
+                how, detail = END_LABELS['wake_skipped'], "inferred; the reason is in the bot's chat (not recorded then)"
+            else:
+                how, detail = 'cancelled', ('inferred; not recorded then: a restart (process gone), a Stop, the bot, '
+                                            'or a closed task')
+        out.append({
+            'id': r['id'], 'created_at': r['created_at'], 'kind': _kind(r), 'auto': bool(r['auto']),
+            'status': r['status'], 'ended_at': ended, 'how_ended': how, 'detail': detail,
+            'deferred_at': r['deferred_at'], 'result': _result_label(r['result']), 'deadline': r['deadline'],
+            'assignment_id': r['assignment_id'], 'job_id': r['job_id'],
+            'wakeup': ({'id': r['wakeup_id'], 'status': r['wake_status'], 'job_id': r['wake_job']}
+                       if r['wakeup_id'] else None),
+            'note': (r['note'] or '')[:80],
+        })
+    return out
 
 
 def auto_watch(assignments, job, note):

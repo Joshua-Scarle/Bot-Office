@@ -321,3 +321,64 @@ def test_only_the_newest_queued_jobs_are_checked_and_the_output_says_so(settings
         out = cli.run("admin", "jobs", "Ops")  # a short queue: no note
         assert out.returncode == 0 and "newest of" not in out.stdout
     client.__exit__(None, None, None)
+
+
+# --- 1.0.12: bot-task admin watches BOT [--since ISO] (GET /v1/agent/bots/{bot}/watches) ---
+
+def _watch(store, bot, tmp_path, name, note="check the review"):
+    from botoffice import run_watch
+    return run_watch.add(Assignments(store), bot.id, path=str(tmp_path / name), pattern="^EXIT ",
+                         note=note + " " + "x" * 200)
+
+
+def test_admin_watches_route_is_admin_only_and_read_only(settings, tmp_path):
+    from botoffice import run_watch
+    client, store, (lead, eng, ops) = setup(settings)
+    _, eng_token = running_token(store, eng)
+    wid = _watch(store, eng, tmp_path, "secret-out.log")
+    run_watch.remove(Assignments(store), eng.id, wid[:8])
+    assert client.get("/v1/agent/bots/Ops/watches", headers=eng_token).status_code == 403
+    assert client.get("/v1/agent/bots/Eng/watches", headers=eng_token).status_code == 403
+    assert client.get("/v1/agent/bots/Eng/watches", headers=H).status_code in (401, 403)
+    _, token = running_token(store, lead)
+    before = dump(store)
+    data = client.get("/v1/agent/bots/Eng/watches", headers=token).json()
+    assert dump(store) == before
+    assert data["bot_name"] == "Eng" and [w["id"] for w in data["watches"]] == [wid]
+    item = data["watches"][0]
+    assert item["kind"] == "regex" and item["status"] == "cancelled" and item["how_ended"] == "cancelled by the bot"
+    assert len(item["note"]) == 80 and item["ended_at"] and item["wakeup"] is None
+    text = json.dumps(data)
+    assert "secret-out" not in text and "^EXIT" not in text  # no paths, regex or prompt
+    later = client.get("/v1/agent/bots/Eng/watches", headers=token, params={"since": "2999-01-01T00:00"}).json()
+    assert later["watches"] == [] and later["since"].startswith("2999-01-01T00:00:00+00:00")
+    assert client.get("/v1/agent/bots/Eng/watches", headers=token, params={"since": "yesterday"}).status_code == 400
+    assert client.get("/v1/agent/bots/Nobody/watches", headers=token).status_code == 404
+    for flag in ({"team_private": True}, {"app_admin": True}, {"allow_sudo": True}):
+        client.patch(f"/v1/bots/{ops.id}", headers=H, json=flag)
+        assert client.get("/v1/agent/bots/Ops/watches", headers=token).status_code == 403, flag
+        client.patch(f"/v1/bots/{ops.id}", headers=H, json={key: False for key in flag})
+    assert client.get("/v1/agent/bots/Lead/watches", headers=token).status_code == 200  # itself
+    client.__exit__(None, None, None)
+
+
+def test_cli_admin_watches(settings, tmp_path):
+    client, store, (lead, eng, _ops) = setup(settings)
+    _, token = running_token(store, lead)
+    wid = _watch(store, eng, tmp_path, "out.log", note="review done")
+    with _CliServer(client, token) as cli:
+        out = cli.run("admin", "watches", "Eng")
+        assert out.returncode == 0, out.stderr
+        assert out.stdout.startswith(f"Eng ({eng.id}): 1 watches, newest first")
+        assert wid in out.stdout and "[pending]  regex" in out.stdout and "how: pending" in out.stdout
+        assert "note: review done" in out.stdout
+        none = cli.run("admin", "watches", "Eng", "--since", "2999-01-01")
+        assert none.returncode == 0 and "0 watches since 2999-01-01" in none.stdout
+        raw = cli.run("admin", "watches", "Eng", "--json")
+        assert raw.returncode == 0 and json.loads(raw.stdout)["watches"][0]["id"] == wid
+        client.patch(f"/v1/bots/{eng.id}", headers=H, json={"allow_sudo": True})
+        refused = cli.run("admin", "watches", "Eng")
+        assert refused.returncode == 1 and "403" in refused.stderr
+    out = subprocess.run([sys.executable, "-I", str(HELPER), "help"], capture_output=True, text=True, check=True)
+    assert "bot-task admin watches BOT [--since ISO]" in out.stdout
+    client.__exit__(None, None, None)

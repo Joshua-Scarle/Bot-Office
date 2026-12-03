@@ -2777,7 +2777,8 @@ class JobStore:
             for assignment_id in dropped:
                 assignment_event(db, assignment_id, "status", "dropped: bot deleted", actor="user")
             db.execute("UPDATE wakeups SET status='cancelled' WHERE bot_id=? AND status='pending'", (key,))
-            db.execute("UPDATE run_watches SET status='cancelled' WHERE bot_id=? AND status='pending'", (key,))
+            from . import run_watch
+            run_watch.cancel_pending(db, bot_id=key, reason='bot_deleted')
             db.execute("DELETE FROM bots WHERE id=?", (key,))
             db.commit()
         return [self._job(row) for row in running]

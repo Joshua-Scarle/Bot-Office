@@ -145,6 +145,15 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed (draft)
+
+**Background watches: no more silent misses at the daily wake-up limit, and every ending is recorded.** On Dec 3, MS Worker 1 and MS Lead each had their own background runs finish (a Sonnet review, score-mining and rescore runs), but neither bot woke until another bot's hourly message reached it. The cause was not the restarts: each bot already had 24 wake-ups in the previous 24 hours (`MAX_WAKEUPS_PER_DAY`), so `_fire` cancelled every new wake-up, including the watch fires and the bots' fallback `bot-task wake`s. The only trace was a "Wake-up skipped" chat line.
+
+- **A watch that fires at the daily wake-up limit is deferred, not dropped.** It stays pending, keeps its first result (even past its deadline, it does not change to "timed out"), says so once in the bot's chat, and wakes the bot as soon as the rolling 24-hour window has room. The limit itself is unchanged. Plain `bot-task wake` wake-ups and reply wake-ups are still dropped at the limit, with a chat line, as before.
+- **After a restart, the bot is woken once.** Pending PID watches whose processes are gone (a restart stops processes started in a turn with `cmd &`, nohup or setsid, since they share the controller's cgroup; `systemd-run --user` units survive) still end. Now their bot also gets one normal wake-up turn that lists them, at most one per bot per restart. The usual wake-up rules and limits apply. The chat line stays. `KillMode` is unchanged.
+- **`bot-task admin watches BOT [--since ISO] [--json]`** (`GET /v1/agent/bots/{bot}/watches`, app admins only, with the same limits as `bot-task admin jobs`; read-only). It lists the bot's watches, newest first. For each: id, created, kind (pid, pids, file, regex), status, when it ended, how it ended (fired; expired; fired but the wake-up was skipped, and why; fired but no wake-up was made, and why; cancelled by restart, by the bot, by the owner's Stop, or because the bot was deleted), the wake-up and job it made, and the first 80 characters of the note. It never shows the regex, paths or prompts.
+- **New `run_watches` columns** (added by `ALTER TABLE` at startup): `ended_at`, `end_reason`, `end_detail`, `result`, `deferred_at`. They are set on every path that ends a watch. Rows that ended before this change have no recorded reason, so the listing infers one from the status and the wake-up row, and says that it is inferred.
+
 ## What changed in 1.0.11
 
 Every bot's work is now where other bots can reach it. See `docs/SHARED-WORK.md`.

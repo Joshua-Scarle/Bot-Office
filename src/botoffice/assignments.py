@@ -1739,19 +1739,30 @@ class Assignments:
                     raise
         return fired
 
+    @staticmethod
+    def wake_cap_reached(db: sqlite3.Connection, bot_id: str, stamp: datetime | None = None) -> bool:
+        """The bot has had MAX_WAKEUPS_PER_DAY wake-ups fire in the last 24 hours (a rolling window)."""
+        since = ((stamp or now()) - timedelta(days=1)).isoformat()
+        return db.execute("SELECT COUNT(*) FROM wakeups WHERE bot_id=? AND status='fired' AND fired_at>=?",
+                          (str(bot_id), since)).fetchone()[0] >= MAX_WAKEUPS_PER_DAY
+
     def _fire(self, db: sqlite3.Connection, wakeup: sqlite3.Row, *, change: tuple[str, str, str] | None = None,
-              reply: tuple[str, str] | None = None, custom: tuple[str, str] | None = None) -> int:
+              reply: tuple[str, str] | None = None, custom: tuple[str, str] | None = None,
+              why: list[str] | None = None) -> int:
         """Mark *wakeup* fired and queue its turn, or cancel it (daily cap, bot gone, assignment closed or
         out of budget, or ``continuation.decide`` stops it: chat-only bot, auto-continue off, task
         waiting on the owner or blocked) with a chat line. Runs inside the caller's transaction. A *reply*
         wake-up (0.11.12, ``wake_for_replies``) is (prompt, chat text): the other bot's reply, not a note.
         A *custom* one (0.12.39, stall_sweep) is (prompt, chat text) as well. 1.0.6: no wake-up counts the
         automatic turns in a row any more (the retired "consecutive" guard); the caps still apply, and a
-        reply wake-up still stops at the chat limit ``max`` of reply wake-ups since the owner last wrote."""
+        reply wake-up still stops at the chat limit ``max`` of reply wake-ups since the owner last wrote.
+        A wake-up it cancels appends the reason to *why* when given (run_watch records it on the watch)."""
         stamp = now()
 
         def cancel(reason: str) -> int:
             # never silent: the bot's chat says which wake-up was dropped and why
+            if why is not None:
+                why.append(reason)
             db.execute("UPDATE wakeups SET status='cancelled', fired_at=? WHERE id=?", (stamp.isoformat(), wakeup["id"]))
             named = f' ("{wakeup["note"][:80]}")' if wakeup["note"] else ""
             self._system_line(db, wakeup["bot_id"], f"Wake-up{named} skipped: {reason}.")
@@ -1784,8 +1795,7 @@ class Assignments:
         if reply and self._reply_wakes_since_owner(db, wakeup["bot_id"]) >= continuation.chat_limit(settings):
             return cancel(f"{continuation.chat_limit(settings)} bot reply wake-ups in a row since you last wrote "
                           "(the chat limit)")
-        if db.execute("SELECT COUNT(*) FROM wakeups WHERE bot_id=? AND status='fired' AND fired_at>=?",
-                      (wakeup["bot_id"], (stamp - timedelta(days=1)).isoformat())).fetchone()[0] >= MAX_WAKEUPS_PER_DAY:
+        if self.wake_cap_reached(db, wakeup["bot_id"], stamp):
             return cancel(f"the limit of {MAX_WAKEUPS_PER_DAY} wake-ups per day was reached")
         # fired before its turn is queued: the status change that queues it cannot fire it again
         db.execute("UPDATE wakeups SET status='fired', fired_at=? WHERE id=?", (stamp.isoformat(), wakeup["id"]))

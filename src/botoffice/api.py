@@ -2314,6 +2314,28 @@ def create_app(
             raise HTTPException(status_code=503, detail=f"database busy, try again: {exc}") from exc
         return {**view, "bot_name": target.name}
 
+    @app.get("/v1/agent/bots/{bot_ref}/watches")
+    async def agent_admin_bot_watches(bot_ref: str, since: str | None = None, limit: int = 200,
+                                      job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        """1.0.12, bot-task admin watches, read-only: a bot's background watches, newest first, and how each
+        ended (fired, expired, cancelled by restart, by the bot or by a Stop, or fired with its wake-up skipped,
+        and why), with the wake-up and job it made. Never the regex, paths or prompts; notes cut to 80
+        characters. App admins only, with the same limits as bot-task admin jobs."""
+        from . import run_watch
+        _admin(job)
+        target = _target_bot(bot_ref)
+        _admin(job, target)
+        stamp = None
+        if since:
+            try:
+                parsed = datetime.fromisoformat(since.strip().replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="since must be an ISO date or time, e.g. 2026-12-03T11:00Z") from exc
+            stamp = (parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)).astimezone(UTC).isoformat()
+        watches = await asyncio.to_thread(run_watch.admin_listing, assignments, target.id, stamp,
+                                          max(1, min(int(limit), 500)))
+        return {"bot_id": str(target.id), "bot_name": target.name, "since": stamp, "watches": watches}
+
     @app.post("/v1/agent/bots", response_model=Bot, status_code=201)
     async def agent_create_bot(body: BotCreate, job: Job = Depends(agent_scope)) -> Bot:  # noqa: B008
         """0.12.20: a running bot creates a bot.
