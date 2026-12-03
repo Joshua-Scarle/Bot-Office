@@ -145,7 +145,7 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
-## What changed (draft)
+## What changed in 1.0.7
 
 **An app admin can see why a bot's queued jobs have not started.** Dec 3: two queued jobs of MS Worker 3 waited 1 to 4 hours while a run lane was free, the bot showed plain "queued", and an admin bot could not see why (`/v1/jobs` needs the owner token; bots never read the database).
 
