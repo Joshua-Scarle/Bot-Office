@@ -55,7 +55,7 @@ log = logging.getLogger(__name__)
 REPO = os.environ.get("BOT_OFFICE_WORK_REPO", "Joshua-Scarle/printpilot-bot-work")
 BRANCH = "main"
 MAX_FILE_BYTES = int(float(os.environ.get("BOT_OFFICE_WORK_MAX_FILE_MB") or "1") * 1024 * 1024)
-MAX_DIR_FILES = int(os.environ.get("BOT_OFFICE_WORK_MAX_DIR_FILES") or "300")
+MAX_DIR_FILES = int(os.environ.get("BOT_OFFICE_WORK_MAX_DIR_FILES") or "200")
 BATCH_BYTES = 150 * 1024 * 1024
 SAVE_MAX_FILES = 500
 DRIVE_REMOTE = os.environ.get("BOT_OFFICE_DRIVE_REMOTE", "bo-drive")
@@ -80,7 +80,11 @@ SKIP_DIR = re.compile(
     r"^(\.git|\.venv|venv.*|\.?env|node_modules|__pycache__|\.cache|site-packages|dist-packages|\.tox|build|dist|"
     r".*\.egg-info|\.mypy_cache|\.pytest_cache|\.ruff_cache|\.ipynb_checkpoints|pydeps|_wt|wt|wt-.*|worktrees?|"
     r"lib|lib64|include|bin|share|logs?|tmp|\.claude|\.codex|\.grok|\.opencode|\.config|\.ssh|\.gnupg)$", re.IGNORECASE)
-CODE_MARKERS = (".git", "pyproject.toml", "setup.py", "setup.cfg", "package.json")
+CODE_MARKERS = (".git", "pyproject.toml", "setup.py", "setup.cfg", "package.json", "requirements.txt", "Dockerfile",
+                "Makefile")
+# the periodic mirror takes documents and data only; scripts reach the repo only when a bot saves them on purpose
+# (code itself belongs in its project's repo)
+CODE_SUFFIXES = frozenset({".py", ".sh", ".r", ".sql", ".toml"})
 # log-like names that can carry tokens or transcripts even with an allowed suffix
 LOG_NAME = re.compile(r"(\.log\.|transcript|stream-json|run\.log|session.*\.jsonl$|\.jsonl$)", re.IGNORECASE)
 
@@ -174,9 +178,11 @@ def health(data_dir: Path | None, clone: Path | None, interval_minutes: int) -> 
 
 # ---------------------------------------------------------------- admission
 
-def admit(path: Path) -> str:
-    """'copy', 'pointer' (allowed type but too big) or 'skip'."""
+def admit(path: Path, *, code: bool = True) -> str:
+    """'copy', 'pointer' (allowed type but too big) or 'skip'. *code* False: scripts are skipped too."""
     name = path.name
+    if not code and path.suffix.lower() in CODE_SUFFIXES:
+        return "skip"
     if path.is_symlink() or not path.is_file():
         return "skip"
     if SECRET_NAME.search(name) or LOG_NAME.search(name) or name.endswith((".pointer.md",)):
@@ -223,8 +229,9 @@ def _pointer_text(src: Path, why: str, drive_rel: str | None = None) -> str:
 
 
 class _Copier:
-    def __init__(self, clone: Path, quarantine: dict) -> None:
+    def __init__(self, clone: Path, quarantine: dict, *, code: bool = False) -> None:
         self.clone = clone
+        self.code = code
         self.quarantine = quarantine
         self.copied = 0
         self.pointers = 0
@@ -242,7 +249,7 @@ class _Copier:
         return False
 
     def file(self, src: Path, rel: str) -> str:
-        verdict = admit(src)
+        verdict = admit(src, code=self.code)
         if verdict == "skip" or self._quarantined(src, rel):
             return "skip"
         dest = self.clone / rel
@@ -272,7 +279,7 @@ class _Copier:
                 continue
             dirs[:] = sorted(d for d in dirs if not SKIP_DIR.match(d) and not (here / d).is_symlink())
             rel_dir = (Path(rel_root) / here.relative_to(root)).as_posix()
-            wanted = [f for f in sorted(files) if admit(here / f) != "skip"]
+            wanted = [f for f in sorted(files) if admit(here / f, code=self.code) != "skip"]
             if len(wanted) > MAX_DIR_FILES:
                 self._bulk_pointer(here, rel_dir, wanted)
                 continue
@@ -338,7 +345,7 @@ def save(clone: Path, bot_name: str, paths: list[str], project: str = "", data_d
         raise FileNotFoundError("the shared work clone is not set up on this server")
     project = re.sub(r"[^A-Za-z0-9._-]+", "-", project or "").strip("-.") or datetime.now(UTC).strftime("%Y-%m")
     base = f"bots/{bot_folder(bot_name)}/saved/{project}"
-    copier = _Copier(Path(clone), _read_json(Path(data_dir) / QUARANTINE_FILE, {}) if data_dir else {})
+    copier = _Copier(Path(clone), _read_json(Path(data_dir) / QUARANTINE_FILE, {}) if data_dir else {}, code=True)
     report: dict[str, str] = {}
     files_seen = 0
     for raw in paths[:50]:

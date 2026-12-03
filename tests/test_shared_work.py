@@ -63,6 +63,22 @@ def test_admit(tmp_path: Path, name: str, verdict: str) -> None:
     assert sw.admit(write(tmp_path / name)) == verdict
 
 
+def test_mirror_skips_scripts_but_save_keeps_them(tmp_path: Path) -> None:
+    script = write(tmp_path / "analysis.py", "print(1)\n")
+    assert sw.admit(script) == "copy"
+    assert sw.admit(script, code=False) == "skip"
+    assert sw.admit(write(tmp_path / "summary.md"), code=False) == "copy"
+    clone = tmp_path / "clone"
+    copier = sw._Copier(clone, {})
+    sw.mirror_sources(copier, [(tmp_path / "src", "work")])
+    write(tmp_path / "src" / "bot" / "fit.py")
+    write(tmp_path / "src" / "bot" / "run" / "requirements.txt")  # a job bundle / source tree
+    write(tmp_path / "src" / "bot" / "run" / "out.md")
+    write(tmp_path / "src" / "bot" / "note.md")
+    sw.mirror_sources(copier, [(tmp_path / "src", "work")])
+    assert sorted(p.name for p in clone.rglob("*") if p.is_file()) == ["note.md"]
+
+
 def test_admit_size_cap_and_symlink(tmp_path: Path) -> None:
     big = write(tmp_path / "big.csv", size=sw.MAX_FILE_BYTES + 1)
     assert sw.admit(big) == "pointer"
@@ -305,3 +321,52 @@ def test_gitleaks_binary_path_is_absolute_or_missing() -> None:
     found = sw._gitleaks()
     assert found is None or Path(found).is_file()
     assert shutil.which("git") or Path(GIT).exists()
+
+
+@pytest.fixture
+def api_setup(settings, tmp_path: Path):
+    from contextlib import closing
+    from dataclasses import replace
+
+    from fastapi.testclient import TestClient
+
+    from botoffice.api import create_app
+    from botoffice.providers.fake import FakeAdapter
+
+    clone = tmp_path / "work-clone"
+    subprocess.run([GIT, "init", "-q", "-b", "main", str(clone)], check=True)
+    app = create_app(replace(settings, shared_work_dir=clone, shared_work_minutes=0), {"codex": FakeAdapter()})
+    with TestClient(app) as client:
+        store = app.state.store
+        (settings.data_dir / "PAUSE").write_text("tests\n")
+        bot = store.create_bot("Ada Lead (BO)", "", "codex", None)
+        job = store.create("work", "codex", bot_id=bot.id, source="chat")
+        with closing(store._connect()) as db:
+            db.execute("UPDATE jobs SET status='running' WHERE id=?", (str(job.id),))
+        yield client, settings, clone, job, {"Authorization": "Bearer " + store.issue_agent_token(job)}
+
+
+def test_api_save_uses_the_token_bot_and_job_workspace(api_setup) -> None:
+    client, settings, clone, job, auth = api_setup
+    ws = settings.data_dir / "workspaces" / str(job.id)
+    report = write(ws / "report.md", "# result\n")
+    token_file = settings.data_dir / "token"
+    body = {"paths": [str(report), str(token_file)], "project": "p1"}
+    assert client.post("/v1/agent/shared-work/save", json=body,
+                       headers={"Authorization": "Bearer test-token"}).status_code == 401
+    out = client.post("/v1/agent/shared-work/save", json=body, headers=auth)
+    assert out.status_code == 200, out.text
+    data = out.json()
+    assert data["folder"] == "bots/ada-lead/saved/p1"
+    assert data["results"][str(report)] == "saved"
+    assert not data["results"][str(token_file)].startswith("saved")
+    assert (clone / "bots/ada-lead/saved/p1/report.md").exists()
+    assert (settings.data_dir / sw.PENDING_FILE).exists()
+    status = client.get("/v1/shared-work", headers={"Authorization": "Bearer test-token"}).json()
+    assert status["health"] == {"state": "off", "drive": "off"}  # minutes=0 here: no periodic sync
+
+
+def test_healthz_reports_shared_work_enums(api_setup) -> None:
+    client = api_setup[0]
+    body = client.get("/healthz").json()
+    assert body["shared_work"] == {"state": "off", "drive": "off"}

@@ -667,6 +667,12 @@ dialog textarea { min-height: 90px; resize: vertical; }
       <p class="muted">Only at a natural break: the turn finished and the bot has nothing else queued or running, no message waiting, no open question or approval and no task in progress. It runs as a short turn of its own with the keep/drop policy; the chat shows one line with the tokens before and after. Cursor, Antigravity and OpenCode compact on their own.</p>
       <div class="tools-bar"><button id="behavior-save" type="button" class="primary">Save</button><span id="behavior-state" class="muted" role="status"></span></div>
     </section>
+    <section class="settings-section" id="set-shared-work" aria-labelledby="set-shared-work-title">
+      <h3 id="set-shared-work-title">Shared work</h3>
+      <p class="muted">Every bot's work products (reports, research, plans, results) go to the private GitHub repo <a href="https://github.com/Joshua-Scarle/printpilot-bot-work" target="_blank" rel="noopener">Joshua-Scarle/printpilot-bot-work</a> after a secret scan, so other bots can find them. Google Drive copy: the folder "Bot Office Work", once Drive is connected on the server (docs/SHARED-WORK.md).</p>
+      <p id="shared-work-status" class="muted" role="status"></p>
+      <div class="tools-bar"><button id="shared-work-sync" type="button">Sync now</button><span id="shared-work-state" class="muted" role="status"></span></div>
+    </section>
     <section class="settings-section" id="set-notify" aria-labelledby="set-notify-title">
       <h3 id="set-notify-title">Email notifications</h3>
       <p class="muted">Bot Office emails you through its external watchdog (set up on the server; see the README): one daily digest, plus an immediate email only for urgent problems (the server or controller down, the backup failing, a provider failing sign-in for several bots at once, a bot repeatedly trying to read protected files). The mail carries only counts, bot labels, job ids and short reason codes, never message text or bot names. <span id="notify-configured" class="muted" role="status"></span></p>
@@ -5222,7 +5228,28 @@ async function loadSettings() {
   showLayer("rules", rules); showLayer("system", system); showBehavior(settings); showNotify(settings); showApprovals(settings.approvals);
   showEngines(engines);
   loadComputers();
+  loadSharedWork();
 }
+// 1.0.10: the shared work repo sync and the Drive mirror
+const SHARED_DRIVE = { ok: "Drive copy: on.", failed: "Drive copy: the last copy failed.",
+  not_configured: "Drive copy: off until Google Drive is connected on the server (one sign-in, docs/SHARED-WORK.md).", off: "" };
+async function loadSharedWork() {
+  let data;
+  try { data = await api("/v1/shared-work"); } catch (e) { $("shared-work-status").textContent = e.message; return; }
+  const h = data.health || {};
+  const when = data.finished ? new Date(data.finished).toLocaleString() : "never";
+  const repo = { ok: "GitHub: synced", failed: "GitHub: the last sync failed (" + (data.detail || "see the server log") + ")",
+    not_private: "GitHub: stopped, the repo is not verified private", never_run: "GitHub: not synced yet",
+    not_set_up: "GitHub: the clone is not set up on the server", off: "Turned off on this server" }[h.state] || "GitHub: unknown";
+  $("shared-work-status").textContent = `${repo}; last sync ${when}` + (h.state === "off" ? "" : `. ${SHARED_DRIVE[h.drive] || ""}`);
+}
+$("shared-work-sync").onclick = async () => {
+  const button = $("shared-work-sync");
+  button.disabled = true; $("shared-work-state").textContent = "Syncing (can take minutes)...";
+  try { await api("/v1/shared-work/sync", { method: "POST", timeoutMs: 20 * 60 * 1000 }); $("shared-work-state").textContent = "Done."; }
+  catch (e) { if (e instanceof AuthError) return handleError(e); $("shared-work-state").textContent = e.message; }
+  finally { button.disabled = false; loadSharedWork(); }
+};
 function showEngines(engines) {
   $("engines-list").replaceChildren(...engines.map((e) => {
     const row = el("div", "engine-row");
