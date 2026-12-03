@@ -3,6 +3,7 @@
 resumes tasks paused only by the retired guard."""
 import json
 from contextlib import closing
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
@@ -11,6 +12,7 @@ from test_bot_reply_wake import ASYNC, Desk
 from test_continuation import fresh, run_all, run_next, save, system_lines, task_queued, task_setup
 
 from botoffice import continuation
+from botoffice.domain import JobStatus
 from botoffice.store import now
 
 pytestmark = pytest.mark.continuation_defaults
@@ -52,6 +54,61 @@ def test_a_chat_reply_wake_fires_after_many_automatic_turns(settings):
     desk.all()
     assert desk.jobs_of(desk.asker_bot, source="wakeup")
     assert not any("in a row without a reply" in line for line in system_lines(desk.store, desk.asker_bot))
+
+
+def test_a_two_bot_reply_ping_pong_stops_at_the_chat_max(settings):
+    """1.0.5 review: with the retired guard gone, the chat limit "max" (10) still bounds reply wake-ups:
+    two bots that keep messaging each other are each woken at most 10 times since the owner wrote."""
+    count = iter(range(1000))
+
+    peer_started = []
+
+    def both(job):
+        """Each reply wakes its asker, which asks back (a new question each time, so msg_guard lets it
+        pass): two chains, Test Bot's (from the owner's chat) and Peer's (from its first inbox turn)."""
+        me = desk.store.get_bot(job.bot_id)
+        other = desk.peer_bot if str(me.id) == str(desk.asker_bot.id) else desk.asker_bot
+        if job.source == "inbox" and (me.id != desk.peer_bot.id or peer_started):
+            return "Answered.\nBOT-OFFICE-STATUS: done — checked the answer against the source, it matches"
+        if job.source == "inbox":
+            peer_started.append(1)
+        with closing(desk.store._connect()) as db:  # past the 10-second gap between two messages to one bot
+            db.execute("UPDATE agent_messages SET created_at=?", ((now() - timedelta(seconds=20)).isoformat(),))
+            db.commit()
+        desk.scheduler.turns.post_agent_message(me, other, f"question {next(count)}: what next?", str(job.id),
+                                                mode="queue")
+        return ASYNC
+
+    desk = Desk(settings, both, peer=both)
+    save(desk.store, per_bot_day=None, per_hour=None)  # only the chat limit is left to stop it
+    desk.start_chat()
+    desk.all(limit=200)
+    for bot in (desk.asker_bot, desk.peer_bot):
+        wakes = desk.jobs_of(bot, source="wakeup")
+        assert len(wakes) == 10, (bot.name, len(wakes))
+        assert any("10 bot reply wake-ups in a row since you last wrote (the chat limit)" in line
+                   for line in system_lines(desk.store, bot))
+    assert desk.store.claim(["desktop-1"], {"codex"}) is None  # the ping-pong ended
+
+
+def test_the_owner_writing_resets_the_reply_wake_count(settings):
+    desk = Desk(settings, lambda job: (desk.ask(job), ASYNC)[1] if job.source == "chat"
+                else "ok\nBOT-OFFICE-STATUS: done — checked the answer against the source, it matches")
+    with closing(desk.store._connect()) as db:  # 10 reply wake-ups before the owner wrote
+        for _ in range(10):
+            message = str(uuid4())
+            db.execute("INSERT INTO agent_messages (id,from_bot,to_bot,body,job_id,thread_id,hop,created_at) "
+                       "VALUES (?,?,?,'x',?,?,0,?)",
+                       (message, str(desk.asker_bot.id), str(desk.peer_bot.id), str(uuid4()), str(uuid4()),
+                        (now() - timedelta(minutes=1)).isoformat()))
+            db.execute("INSERT INTO agent_message_origin (message_id,origin_job,woke_at,wake_decision) "
+                       "VALUES (?,?,?,'woke')", (message, str(uuid4()), now().isoformat()))
+        assert desk.book._reply_wakes_since_owner(db, str(desk.asker_bot.id)) == 10
+    desk.start_chat()  # the owner writes: the count starts again
+    desk.all()
+    [wake] = desk.jobs_of(desk.asker_bot, source="wakeup")
+    assert wake.status == JobStatus.SUCCEEDED
+    assert not any("the chat limit" in line for line in system_lines(desk.store, desk.asker_bot))
 
 
 # --- the other guards still stop ---
@@ -143,6 +200,28 @@ def test_the_migration_resumes_a_guard_paused_task_once(settings):
     _pause(store, item, RETIRED_NOTE, "consecutive")
     assert book.resume_consecutive_paused() == []
     assert book.get(item.id).status == "waiting_on_user"
+
+
+def test_the_migration_leaves_a_pause_older_than_48_hours(settings, caplog):
+    import logging
+    store, scheduler, _, bot, item = task_setup(settings, *fresh(10))
+    book = scheduler.assignments
+    run_next(store, scheduler)
+    _pause(store, item, RETIRED_NOTE, "consecutive")
+    recent = book.create(bot.id, {"title": "Recent", "goal": "g", "start": True})
+    run_next(store, scheduler)
+    _pause(store, recent, RETIRED_NOTE, "consecutive")
+    with closing(store._connect()) as db:  # the old one paused 49 hours ago, the recent one 47
+        for task, hours in ((item, 49), (recent, 47)):
+            db.execute("UPDATE jobs SET finished_at=? WHERE assignment_id=?",
+                       ((now() - timedelta(hours=hours)).isoformat(), str(task.id)))
+    with caplog.at_level(logging.INFO, logger="botoffice.continuation"):
+        assert book.resume_consecutive_paused() == [str(recent.id)]
+    assert book.get(item.id).status == "waiting_on_user" and not task_queued(store, item)
+    [line] = [r for r in caplog.records if str(item.id) in r.getMessage() and "older than 48 hours" in r.getMessage()]
+    assert line.levelno == logging.INFO
+    with closing(store._connect()) as db:  # still once only
+        assert db.execute("SELECT 1 FROM meta WHERE key=?", (continuation.NO_CONSECUTIVE_MIGRATION,)).fetchone()
 
 
 def test_the_migration_skips_a_task_something_else_would_stop(settings):
