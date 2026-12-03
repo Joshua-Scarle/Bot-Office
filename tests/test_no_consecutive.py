@@ -1,4 +1,4 @@
-"""1.0.5: the pause after N (default 10) automatic turns in a row without an owner reply is removed
+"""1.0.6: the pause after N (default 10) automatic turns in a row without an owner reply is removed
 (Joshua, Dec 2 2026). The other guards stay; a saved "consecutive" is ignored; a one-time startup step
 resumes tasks paused only by the retired guard."""
 import json
@@ -57,7 +57,7 @@ def test_a_chat_reply_wake_fires_after_many_automatic_turns(settings):
 
 
 def test_a_two_bot_reply_ping_pong_stops_at_the_chat_max(settings):
-    """1.0.5 review: with the retired guard gone, the chat limit "max" (10) still bounds reply wake-ups:
+    """1.0.6 review: with the retired guard gone, the chat limit "max" (10) still bounds reply wake-ups:
     two bots that keep messaging each other are each woken at most 10 times since the owner wrote."""
     count = iter(range(1000))
 
@@ -187,7 +187,7 @@ def test_the_migration_resumes_a_guard_paused_task_once(settings):
 
     assert book.resume_consecutive_paused() == [str(item.id)]
     resumed = book.get(item.id)
-    assert resumed.status == "active" and "1.0.5" in resumed.status_note
+    assert resumed.status == "active" and "1.0.6" in resumed.status_note
     [queued] = task_queued(store, item)
     with closing(store._connect()) as db:
         assert db.execute("SELECT auto_kind FROM jobs WHERE id=?", (str(queued.id),)).fetchone()[0] == "loop"

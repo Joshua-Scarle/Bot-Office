@@ -1318,7 +1318,7 @@ class Assignments:
     CONSECUTIVE_RESUME_WINDOW = timedelta(hours=48)  # an older pause stays paused (logged), not resumed
 
     def resume_consecutive_paused(self) -> list[str]:
-        """1.0.5, one time (``continuation.NO_CONSECUTIVE_MIGRATION``), in one transaction with its meta
+        """1.0.6, one time (``continuation.NO_CONSECUTIVE_MIGRATION``), in one transaction with its meta
         key: a task the retired "consecutive" guard paused, and nothing else, gets its next automatic turn.
         Only when that guard is clearly the only reason: the task is waiting_on_user with that guard's
         note, its newest finished turn's decision was "consecutive", no turn is queued or running, and
@@ -1353,7 +1353,7 @@ class Assignments:
                     if not paused_at or paused_at < cutoff:
                         too_old.append((row["id"], paused_at or "unknown"))
                         continue
-                    self._set_status(db, row, "active", "resumed: 1.0.5 removed the pause after automatic turns "
+                    self._set_status(db, row, "active", "resumed: 1.0.6 removed the pause after automatic turns "
                                      "without a reply from you", job_id=last["id"])
                     row = self._row(db, row["id"])
                     self._enqueue_turn(db, row, f'Continue assignment {_quoted(row)} (next step).',
@@ -1367,9 +1367,9 @@ class Assignments:
                 db.rollback()
                 raise
         for task_id, paused_at in too_old:
-            continuation.log.info("no-consecutive (1.0.5): task %s paused by the retired guard at %s is older than "
+            continuation.log.info("no-consecutive (1.0.6): task %s paused by the retired guard at %s is older than "
                                   "48 hours; left paused (resume it by hand)", task_id, paused_at)
-        continuation.log.info("no-consecutive (1.0.5): %d task(s) paused only by the retired guard resumed%s",
+        continuation.log.info("no-consecutive (1.0.6): %d task(s) paused only by the retired guard resumed%s",
                               len(resumed), f": {', '.join(resumed)}" if resumed else "")
         return resumed
 
@@ -1568,7 +1568,7 @@ class Assignments:
                            "AND source IN ('chat','api')", (row["bot_id"],)).fetchone()[0]
         run: list[tuple[str, str]] = []  # newest first while collecting
         automatic, collecting = 0, True
-        # how far back the run is read: enough for the no-progress check (1.0.5: no longer tied to the
+        # how far back the run is read: enough for the no-progress check (1.0.6: no longer tied to the
         # retired "consecutive" setting; 12 keeps the old default lookback of 10 + no_progress + 2)
         limit = int(settings["no_progress"]) + 12
         for turn in db.execute("SELECT id,priority,outcome,reply_text,COALESCE(started_at,created_at) AS began "
@@ -1745,7 +1745,7 @@ class Assignments:
         out of budget, or ``continuation.decide`` stops it: chat-only bot, auto-continue off, task
         waiting on the owner or blocked) with a chat line. Runs inside the caller's transaction. A *reply*
         wake-up (0.11.12, ``wake_for_replies``) is (prompt, chat text): the other bot's reply, not a note.
-        A *custom* one (0.12.39, stall_sweep) is (prompt, chat text) as well. 1.0.5: no wake-up counts the
+        A *custom* one (0.12.39, stall_sweep) is (prompt, chat text) as well. 1.0.6: no wake-up counts the
         automatic turns in a row any more (the retired "consecutive" guard); the caps still apply, and a
         reply wake-up still stops at the chat limit ``max`` of reply wake-ups since the owner last wrote."""
         stamp = now()
@@ -1778,7 +1778,7 @@ class Assignments:
             if decision.code == "chat_only":
                 return cancel(f"{bot['name']} is chat-only, so it does not wake itself")
             return cancel(decision.why)
-        # 1.0.5 review: the chat limit "max" bounds a bot-to-bot reply ping-pong (on a task too). It counts
+        # 1.0.6 review: the chat limit "max" bounds a bot-to-bot reply ping-pong (on a task too). It counts
         # only this bot's reply wake-ups since the owner last wrote to it, not its loop turns (the retired
         # "consecutive" pause stays removed)
         if reply and self._reply_wakes_since_owner(db, wakeup["bot_id"]) >= continuation.chat_limit(settings):

@@ -98,7 +98,7 @@ def test_productive_continues_are_not_capped_early(settings):
 
 
 def test_fresh_continues_run_to_the_budget_without_an_owner_reply(settings):
-    """1.0.5: no pause after 10 automatic turns without a reply; the task's own budget still ends it."""
+    """1.0.6: no pause after 10 automatic turns without a reply; the task's own budget still ends it."""
     fresh = [f"Completed unit {n}: wrote module{n} covering topic{n}{CONT}next" for n in range(30)]
     store, scheduler, _, _, item = setup(settings, *fresh, budget_turns=30)
     jobs = run_all(store, scheduler)

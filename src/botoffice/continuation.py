@@ -25,8 +25,8 @@ from .cron import to_cron_time
 KEY = "auto_continue"
 CAP_RAISE_MIGRATION = "auto_continue.cap-raise-1.0.4"  # meta key: the 1.0.4 cap raise ran
 OLD_CAP, NEW_CAP = 20, 80  # 1.0.4: a cap saved at the old default is raised with it
-# meta key: the 1.0.5 one-time resume of tasks paused only by the retired "consecutive" guard ran
-NO_CONSECUTIVE_MIGRATION = "auto_continue.no-consecutive-1.0.5"
+# meta key: the 1.0.6 one-time resume of tasks paused only by the retired "consecutive" guard ran
+NO_CONSECUTIVE_MIGRATION = "auto_continue.no-consecutive-1.0.6"
 log = logging.getLogger("botoffice.continuation")
 CHAIN_MAX_LIMIT = 50
 # jobs.auto_kind: the automatic turns the caps count (owner chat, Start/Reply, routines and bot
@@ -45,7 +45,7 @@ DEFAULTS: dict[str, object] = {
     "evidence_min": 12,  # the shortest evidence text (characters) that counts
     "hold_hours": 12,  # an automatic turn a cap held longer than this is dropped with a line, not run late
 }
-# 1.0.5: settings that are no longer used. A saved value (or an old client sending one) is accepted
+# 1.0.6: settings that are no longer used. A saved value (or an old client sending one) is accepted
 # and ignored; BOT_OFFICE_AUTO_CONSECUTIVE is ignored too. "consecutive" paused automatic turns after
 # N in a row without a reply from the owner; the owner had it removed (Dec 2 2026).
 RETIRED = ("consecutive",)
@@ -124,7 +124,7 @@ def get(store) -> dict[str, object]:
 
 
 def chat_limit(settings: dict[str, object]) -> int:
-    """The continuations in a row a chat really gets: ``max`` (1.0.5: the retired ``consecutive``
+    """The continuations in a row a chat really gets: ``max`` (1.0.6: the retired ``consecutive``
     no longer lowers it)."""
     return int(settings["max"])
 
@@ -173,7 +173,7 @@ class Decision:
     go: bool
     code: str  # continue | chat_only | off | status | budget | question | approval | owner | needs_user |
     #            no_progress | chain_max | external (0.12.74: the task waits on a job or bot)
-    #            (1.0.5: "consecutive" is retired; older jobs may still carry it as auto_decision)
+    #            (1.0.6: "consecutive" is retired; older jobs may still carry it as auto_decision)
     why: str = ""
 
 
@@ -225,7 +225,7 @@ def decide(settings: dict[str, object], turn: Turn) -> Decision:
     number = turn.automatic + 1
     if turn.path == "chat" and number > int(settings["max"]):
         return stop("chain_max", f"{settings['max']} continuations in a row (the chat limit)")
-    # 1.0.5: no pause after N automatic turns in a row without a reply from the owner (retired
+    # 1.0.6: no pause after N automatic turns in a row without a reply from the owner (retired
     # "consecutive"); the caps, no_progress, needs_user and budgets above still stop the loop
     return Decision(True, "continue")
 

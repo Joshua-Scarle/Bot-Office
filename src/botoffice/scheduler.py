@@ -160,9 +160,9 @@ class Scheduler:
         with contextlib.suppress(Exception):
             self.assignments.settle_pending()  # turns that finished just before a crash
         try:
-            self.assignments.resume_consecutive_paused()  # 1.0.5, one time
+            self.assignments.resume_consecutive_paused()  # 1.0.6, one time
         except Exception:
-            log.exception("1.0.5 resume of tasks paused by the retired consecutive guard failed; retried next start")
+            log.exception("1.0.6 resume of tasks paused by the retired consecutive guard failed; retried next start")
         with contextlib.suppress(Exception):
             from . import run_watch
             run_watch.after_restart(self.assignments)  # the restart stopped the watched processes

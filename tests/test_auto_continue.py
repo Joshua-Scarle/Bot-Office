@@ -225,7 +225,7 @@ def test_max_is_the_chat_limit_and_the_retired_consecutive_is_ignored(settings, 
     from botoffice.api import create_app
     client = TestClient(create_app(settings, {"codex": FakeAdapter()}))
     owner = {"Authorization": "Bearer test-token"}
-    # 1.0.5: max alone may be raised to 50 (no longer capped by "consecutive")
+    # 1.0.6: max alone may be raised to 50 (no longer capped by "consecutive")
     alone = client.put("/v1/settings", headers=owner, json={"auto_continue": {"max": 50}})
     assert alone.status_code == 200 and alone.json()["auto_continue"]["max"] == 50
     assert alone.json()["auto_continue_chat_limit"] == 50
@@ -242,7 +242,7 @@ def test_max_is_the_chat_limit_and_the_retired_consecutive_is_ignored(settings, 
 def test_the_continuing_bubble_counts_against_max(settings):
     from botoffice import continuation
     store, scheduler, _, bot = _setup(settings, [NOT_DONE])
-    continuation.update(store, {"consecutive": 3})  # 1.0.5: retired, ignored; max stays 10
+    continuation.update(store, {"consecutive": 3})  # 1.0.6: retired, ignored; max stays 10
     _run_one(store, scheduler)
     [queued] = _queued(store, bot)
     assert "Automatic continuation 1 of 10" in queued["prompt"]

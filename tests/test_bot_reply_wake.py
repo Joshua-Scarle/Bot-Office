@@ -146,7 +146,7 @@ def test_a_chat_only_bot_is_not_woken(settings):
 
 
 def test_automatic_turns_without_a_reply_no_longer_stop_a_reply_wake(settings):
-    """1.0.5: the retired "consecutive" limit (even saved at 1) does not stop a reply wake after many
+    """1.0.6: the retired "consecutive" limit (even saved at 1) does not stop a reply wake after many
     automatic turns since the owner spoke."""
     desk = Desk(settings, lambda job: (desk.ask(job), ASYNC)[1])
     save(desk.store, consecutive=1)

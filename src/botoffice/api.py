@@ -172,7 +172,7 @@ class AutoContinueBody(BaseModel):
     enabled: bool | None = None
     max: int | None = None
     no_progress: int | None = None
-    consecutive: int | None = None  # 1.0.5: retired; accepted from old clients and ignored
+    consecutive: int | None = None  # 1.0.6: retired; accepted from old clients and ignored
     # a whole number, or null / "unlimited" for no cap
     per_bot_day: int | Literal["unlimited"] | None = None
     per_hour: int | Literal["unlimited"] | None = None
@@ -1900,7 +1900,7 @@ def create_app(
                 "yolo_audit_count": yolo.count(store),
                 "auto_continue": auto,
                 "auto_continue_max_limit": baseline.AUTO_CONTINUE_MAX,
-                # what a chat chain really gets (1.0.5: always max; kept for older clients)
+                # what a chat chain really gets (1.0.6: always max; kept for older clients)
                 "auto_continue_chat_limit": continuation.chat_limit(auto),
                 "auto_continue_defaults": continuation.defaults(),
                 "approvals": {**approval_classes.settings(store), "gates": gates,
