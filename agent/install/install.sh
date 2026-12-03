@@ -18,6 +18,8 @@ done
 die() { echo "install.sh: $*" >&2; exit 1; }
 [ "$(id -u)" -ne 0 ] || die "run this as your own user, not root (no sudo)"
 [ -n "$SERVER" ] || { [ -f "$HERE/server.txt" ] && SERVER=$(tr -d ' \n\r' < "$HERE/server.txt"); }
+case "$SERVER" in *"
+"*) die "the server URL has a line break";; esac
 printf '%s' "$SERVER" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$' || die "give the Bot Office URL: --server https://HOST"
 PY=$(command -v python3 || true)
 [ -n "$PY" ] || die "python3 is missing"
