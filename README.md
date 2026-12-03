@@ -145,7 +145,7 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
-## What changed (draft)
+## What changed in 1.0.8
 
 **A plain `--file` watch on a file that already exists is refused.** Dec 3, three times: a worker ran `claude -p ... > review.md` in the background and then `bot-task watch --file review.md --note ...`. The shell redirect creates `review.md` as soon as the review starts, so the watch fired at once ("review.md appeared"), the bot woke while the review was still running, and nothing woke it when the review finished. Now the server refuses (400) a `--file` watch without `--regex` when the file already exists. The refusal names both alternatives: `--pid PID` (fires when the process exits, e.g. `$!` after `cmd &`) or `--regex PATTERN` (fires on a line only the finished output writes). The check runs where watches are created, so every caller gets it, and it uses the same allowed-path rules as the poll, so it never reveals whether a protected file exists. A `--file` watch on a path that does not exist yet is accepted and fires once the file appears, as before. The `bot-task watch` help and the "How Bot-Office works" page now recommend `--pid` for waiting on a background command.
 
