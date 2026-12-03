@@ -145,6 +145,16 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.0.11
+
+Every bot's work is now where other bots can reach it. See `docs/SHARED-WORK.md`.
+
+- **Shared work repo:** reports, research notes, plans, data summaries, experiment results and drafts go to one private GitHub repo (`BOT_OFFICE_WORK_REPO`, cloned to `~/printpilot-bot-work`); code still goes to its project's repo. Layout `bots/<bot>/{saved,work,reports}/` with a generated `README.md` index.
+- **Automatic:** the scheduler sweep mirrors the bots' work folders every 30 minutes (`BOT_OFFICE_WORK_MINUTES`) and within about 5 minutes after a bot finishes a task or runs `bot-work save <file-or-folder> --project <name>` (the bot comes from the job token). `bot-work find <words>` searches it. SELF.md tells every bot to put its work there and check it before redoing work.
+- **Safety:** the repo must be verified private and the clone's origin must be that repo, or nothing is copied or pushed. Allow-listed types only, 1 MiB cap (bigger files get a pointer file), no hidden files, secrets-like names, databases, logs, source trees or Bot-Office data dirs. Each batch is scanned with gitleaks (`--redact`) before its commit and again before each plain push (never forced); a flagged file is quarantined.
+- **Google Drive:** the folder "Bot Office Work" mirrors the committed (scanned) content once an rclone remote `bo-drive` exists; it needs the owner's one-time Google sign-in (`docs/SHARED-WORK.md`). Until then `/healthz` shows `shared_work.drive: not_configured`.
+- **Status:** `/healthz` `shared_work` block (enums and numbers), `GET /v1/shared-work`, `POST /v1/shared-work/sync`, Settings → Shared work (with Sync now), `data/logs/shared-work.log`.
+
 ## What changed in 1.0.10
 
 Bots can use the owner's own computer (the laptop), like Grok Bot's computer access, but only with the owner's grant. See `docs/COMPUTERS.md` and `agent/README.md`.
