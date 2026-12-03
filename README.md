@@ -145,6 +145,16 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed (draft)
+
+**An app admin can see why a bot's queued jobs have not started.** Dec 3: two queued jobs of MS Worker 3 waited 1 to 4 hours while a run lane was free, the bot showed plain "queued", and an admin bot could not see why (`/v1/jobs` needs the owner token; bots never read the database).
+
+- **`bot-task admin jobs BOT [--json]`** (`GET /v1/agent/bots/{bot}/jobs`, job token). App admins only, with the same limits as the other admin powers: never a private bot, another admin or a bot with sudo (403); an unknown name is a 404. For each queued or running job of the bot it lists the id, source, status, created_at, not_before, auto_kind, failure_kind, error and task (assignment) id, and why the scheduler's claim skips it right now: another job of the bot is running; the provider is not enabled; not_before is in the future (a cap hold, a daily budget hold, a usage-limit park or a retry wait); a stale hold, `cap_gate`, `_assignment_gate` or `budget_gate` would refuse it; or "claimable (waiting for a lane)".
+- **Read-only.** The reasons come from claim's own filters and gates, run in a transaction that is always rolled back (the task gate charges minutes and reserves a turn; none of that is kept). Nothing is cancelled, held or released.
+- **Lanes as the scheduler sees them.** The header gives the lanes busy in this process, the RUNNING rows in the database (what `/healthz` counts), whether the run loop is alive and whether Bot-Office is paused. A running job that no lane task holds is flagged as an orphan: it blocks the bot's queued jobs until the next restart.
+- The admin bot's SELF.md names the command.
+- Rollback: no schema change; the route and command are new and nothing else uses them.
+
 ## What changed in 1.0.6
 
 **No more pause after 10 automatic turns without a reply from you.** Joshua, Dec 2 2026: "Tell bot office lead to remove this guard rail." The `consecutive` guard is removed. It paused a bot after N (default 10) automatic turns in a row without an owner reply, with "paused, not blocked: N automatic turns in a row without a reply from you". Task loop turns, check and evidence turns, wake-ups and bot-reply wakes now keep going. Everything else still stops them as before: the per-bot daily and all-bots hourly caps (80/80, with their hold and `hold_hours`), the chat continuation limit `max` (which also still ends a bot-to-bot reply ping-pong: a bot gets at most `max` reply wake-ups since you last wrote to it, on a task or in a chat; only reply wake-ups count, not loop turns), `no_progress`, the blocked/needs-you phrases, open questions and approvals, task budgets and the message guard.

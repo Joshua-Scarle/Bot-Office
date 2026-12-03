@@ -1975,6 +1975,70 @@ class JobStore:
             db.commit()
         return self.get(job_id)
 
+    def claim_blockers(self, bot_id: UUID | str, enabled_providers: set[str] | frozenset[str]) -> list[dict]:
+        """bot-task admin jobs: the bot's queued and running jobs, each with why ``claim`` would skip it
+        right now. Read-only: the same filters and gates claim uses, run inside a transaction that is always
+        rolled back (_assignment_gate charges minutes and reserves a turn; nothing of that is kept). Each job's
+        gates run in their own savepoint, as if it were the job claim picked."""
+        stamp = now()
+        fields = ("id", "source", "status", "created_at", "not_before", "auto_kind", "failure_kind", "error",
+                  "assignment_id", "provider")
+        out: list[dict] = []
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")  # the gates write (then roll back): take the write lock up front
+            try:
+                rows = db.execute("SELECT * FROM jobs WHERE bot_id=? AND status IN (?,?) ORDER BY "
+                                  "CASE status WHEN 'running' THEN 0 ELSE 1 END, created_at, id",
+                                  (str(bot_id), JobStatus.RUNNING.value, JobStatus.QUEUED.value)).fetchall()
+                running = [row["id"] for row in rows if row["status"] == JobStatus.RUNNING.value]
+                for row in rows:
+                    item = {key: row[key] for key in fields}
+                    item["why"] = self._claim_why(db, row, running, enabled_providers, stamp)
+                    out.append(item)
+            finally:
+                db.rollback()
+        return out
+
+    @staticmethod
+    def _claim_why(db: sqlite3.Connection, row: sqlite3.Row, running: list[str],
+                   enabled_providers: set[str] | frozenset[str], stamp: datetime) -> list[str]:
+        """Why claim skips the queued job *row* now, in claim's order (an empty list never: the last
+        answer is "claimable (waiting for a lane)"). A running job gets ["running"]."""
+        if row["status"] == JobStatus.RUNNING.value:
+            return ["running"]
+        why = []
+        others = [job_id for job_id in running if job_id != row["id"]]
+        if others:
+            why.append(f"another job of the bot is running ({', '.join(others)})")
+        if row["provider"] not in enabled_providers:
+            why.append(f"the provider {row['provider']} is not enabled")
+        if row["not_before"] and row["not_before"] > stamp.isoformat():
+            kind = {continuation.HELD: "a cap hold", failures.BUDGET: "a daily budget hold",
+                    failures.USAGE_LIMIT: "a usage-limit park"}.get(row["failure_kind"] or "", "a retry wait")
+            why.append(f"not_before {row['not_before']} is in the future ({kind})")
+        if why:
+            return why  # the claim query itself skips it; the gates run only for a job it selects
+        job_id = row["id"]
+        db.execute("SAVEPOINT claim_why")
+        try:
+            stale = continuation.stale_hold(db, job_id, stamp)
+            if stale is not None:
+                return [f"stale hold: {stale} (the next claim cancels it)"]
+            capped = continuation.cap_gate(db, job_id, stamp)
+            if capped is not None:
+                return [f"cap_gate: {capped[0]} (the next claim holds it until {capped[1].isoformat()})"]
+            refused = _assignment_gate(db, job_id)
+            if refused is not None:
+                return [f"_assignment_gate: {refused} (the next claim cancels it)"]
+            held = budgets.budget_gate(db, job_id, stamp)
+            if held is not None:
+                return [(f"budget_gate: daily budget used ({held}) (the next claim holds it until "
+                         f"{budgets.next_day(stamp).isoformat()})")]
+            return ["claimable (waiting for a lane)"]
+        finally:
+            db.execute("ROLLBACK TO claim_why")
+            db.execute("RELEASE claim_why")
+
     def finish(
         self,
         job_id: UUID | str,

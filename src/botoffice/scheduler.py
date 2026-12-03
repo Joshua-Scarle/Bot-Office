@@ -1601,6 +1601,31 @@ class Scheduler:
                     self._cancel_reasons.setdefault(str(job.id), reason)
                 task.cancel()
 
+    async def claim_view(self, bot_id: UUID | str) -> dict:
+        """bot-task admin jobs, read-only: the bot's queued and running jobs with why claim skips
+        each now (store.claim_blockers), plus the run lanes as this process sees them. ``busy`` counts lane
+        tasks still running; ``running_rows`` counts RUNNING rows in the database (what /healthz shows).
+        A running job with ``lane`` None has no lane task here: nothing will finish it before a restart."""
+        def live() -> dict[str, int]:
+            return {job_id: lane for lane, job_id in self._job_ids.items()
+                    if (task := self._tasks.get(lane)) is not None and not task.done()}
+
+        # lanes are read on the loop, the database off it (claim_blockers waits for the write lock); read before
+        # and after, so a job claimed or finished meanwhile is not mistaken for an orphan
+        before = live()
+        jobs = await asyncio.to_thread(self.store.claim_blockers, bot_id, self._enabled_providers())
+        lanes = live()
+        for item in jobs:
+            if item["status"] == JobStatus.RUNNING.value:
+                item["lane"] = lanes.get(item["id"], before.get(item["id"]))
+                if item["lane"] is None:
+                    item["why"] = [("running row with no lane task: an orphan; it blocks this bot's queued jobs "
+                                    "until the next restart (recover_interrupted)")]
+        return {"bot_id": str(bot_id), "paused": self.paused(), "loop_alive": self.liveness()["alive"],
+                "lanes": {"total": self.settings.run_lanes, "busy": len(lanes),
+                          "running_rows": len(await asyncio.to_thread(self.store.running_job_ids))},
+                "enabled_providers": sorted(self._enabled_providers()), "jobs": jobs}
+
     def slots(self) -> list[dict[str, object]]:
         leased = {job.slot: job for job in self.store.list() if job.status == JobStatus.RUNNING and job.slot}
         result = []

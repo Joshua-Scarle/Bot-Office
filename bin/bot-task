@@ -60,6 +60,8 @@ HELP = """bot-task: your assignments, wake-ups and routines (works only inside a
         [--notify on|off] [--digest on|off] [--steer on|off] [--chat-only on|off]
         never engine, instructions, access, sudo, scheduled-run profile, budgets, team visibility or admin;
         admin powers never reach a private bot, another admin or a bot with sudo (those stay the owner's)
+  bot-task admin jobs BOT [--json]                a bot's queued and running jobs, and why each has not started:
+        the scheduler's own claim checks, run read-only (same limits: never a private bot, another admin or sudo)
   bot-task add TITLE --for BOT --start            give another bot a task and start it now
   bot-task edit / drop ID ...                     also any bot-made task on another bot's list (drop needs --note)
   bot-task routine list --bot BOT | add --for BOT ... | edit / rm <id>   another bot's bot-made routines
@@ -485,6 +487,8 @@ def admin(argv):
         data = call("GET", "/v1/agent/team")
         print("app admin: yes" if data.get("app_admin") else "app admin: no (only the owner can make a bot an admin)")
         return 0
+    if action == "jobs":
+        return admin_jobs(parser, rest)
     if action != "edit-bot":
         print(HELP, file=sys.stderr)
         return 2
@@ -505,6 +509,34 @@ def admin(argv):
             body[key] = onoff[body[key]]
     bot = call("PATCH", f"/v1/agent/bots/{quote(args.bot)}", body)
     print(f"updated {bot['name']} ({bot['id']}): {', '.join(sorted(body)) or 'nothing'}")
+    return 0
+
+
+
+def admin_jobs(parser, rest):
+    """GET /v1/agent/bots/BOT/jobs, a read-only view of why a bot's queued jobs wait."""
+    parser.add_argument("bot")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(rest)
+    data = call("GET", f"/v1/agent/bots/{quote(args.bot)}/jobs")
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    lanes = data["lanes"]
+    print(f"{data['bot_name']} ({data['bot_id']}): lanes {lanes['busy']}/{lanes['total']} busy "
+          f"(running rows in the database: {lanes['running_rows']}); "
+          f"paused: {'yes' if data['paused'] else 'no'}; run loop: {'alive' if data['loop_alive'] else 'NOT RUNNING'}; "
+          f"enabled providers: {', '.join(data['enabled_providers']) or 'none'}")
+    if not data["jobs"]:
+        print("no queued or running jobs")
+    for item in data["jobs"]:
+        lane = f"  lane {item['lane']}" if item.get("lane") is not None else ""
+        print(f"{item['id']}  [{item['status']}{lane}]  source {item['source'] or '-'}  created {item['created_at']}")
+        print(f"    not_before {item['not_before'] or '-'}  auto_kind {item['auto_kind'] or '-'}  "
+              f"failure_kind {item['failure_kind'] or '-'}  assignment {item['assignment_id'] or '-'}")
+        if item.get("error"):
+            print(f"    error: {item['error']}")
+        print(f"    why: {'; '.join(item['why'])}")
     return 0
 
 

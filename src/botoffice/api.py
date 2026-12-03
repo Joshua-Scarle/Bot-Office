@@ -2270,6 +2270,17 @@ def create_app(
             raise HTTPException(status_code=422, detail=jsonable_encoder(exc.errors(include_url=False))) from exc
         return await update_bot(target.id, update)
 
+    @app.get("/v1/agent/bots/{bot_ref}/jobs")
+    async def agent_admin_bot_jobs(bot_ref: str, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        """bot-task admin jobs, read-only: a bot's queued and running jobs and why the scheduler's
+        claim skips each right now. App admins only, with the other admin powers' limits: never a private
+        bot, another admin or a bot with sudo."""
+        _admin(job)
+        target = _target_bot(bot_ref)
+        _admin(job, target)
+        view = await scheduler.claim_view(target.id)
+        return {**view, "bot_name": target.name}
+
     @app.post("/v1/agent/bots", response_model=Bot, status_code=201)
     async def agent_create_bot(body: BotCreate, job: Job = Depends(agent_scope)) -> Bot:  # noqa: B008
         """0.12.20: a running bot creates a bot.
