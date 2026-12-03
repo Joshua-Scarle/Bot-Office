@@ -34,6 +34,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from . import approval_batch, approval_classes, attachments, auto_merge, avatars, baseline, continuation, duet_bridge, git_guard, github_access, grok_bridge, health
 from . import bot_desktops, email_policy, failures, grouping, isolation, needs_you, notify, recall, safefs, team, vnc, yolo
 from . import policy as policy_mod
+from . import machines_api
 from . import sections as sections_mod
 from . import slash as slash_mod
 from . import rules as action_rules
@@ -2314,6 +2315,9 @@ def create_app(
                                  f"{bot.default_provider})", policy="bot-task bot-new")
         return bot
 
+    # E6-1: paired computers (Settings > Computers, bin/machine); machine approvals are decided there
+    machine_routes = machines_api.register(app, store=store, settings=settings, auth=auth, agent_scope=agent_scope)
+
     @app.post("/v1/agent/ask", status_code=201)
     async def agent_ask(request: Request, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
         from . import questions
@@ -3739,6 +3743,8 @@ def create_app(
         """Approve once (also Re-run of an expired request): one-shot grant + resume turn. 0.12.65: idempotent:
         a card already decided (or decided again since *seen*) comes back unchanged with already_decided: true
         and no new grant or resume turn."""
+        if (handled := machine_routes.decide(approval_id, "approve")) is not None:
+            return handled
         rules.expire()
         body = body or ApprovalApprove()
         return _approval_call(rules.approve, approval_id, assignments, body.seen, body.rerun)
@@ -3756,6 +3762,8 @@ def create_app(
     async def deny(approval_id: int, body: ApprovalDeny | None = None) -> dict:
         """Deny (0.12.47: with an optional note for the bot; the bot is woken to carry on without the action
         when its task is still open, unless follow_up is false). Recorded in policy_audit."""
+        if (handled := machine_routes.decide(approval_id, "deny")) is not None:
+            return handled
         body = body or ApprovalDeny()
         return _approval_call(rules.deny, approval_id, assignments, body.note, body.follow_up, body.seen)
 

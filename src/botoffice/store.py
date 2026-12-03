@@ -287,6 +287,8 @@ def _init_control_tables(db: sqlite3.Connection) -> None:
     db.execute("CREATE INDEX IF NOT EXISTS approvals_batch ON approvals(batch_id)")
     # 0.12.73: the resume turn declined the step (bot-task approvals skip N): closed for good, with the bot's reason
     add_columns(db, "approvals", (("skipped_at", "TEXT"), ("skip_note", "TEXT")))
+    from . import machines  # E6-1: paired computers (machines, pairing codes, grants, requests, audit)
+    machines.init_tables(db)
     db.execute(
         """CREATE TABLE IF NOT EXISTS gate_log (
             id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT, job_id TEXT, provider TEXT, decision TEXT NOT NULL,
@@ -718,11 +720,15 @@ def approval_card(store: JobStore, item: dict) -> dict:
     """0.11.10: what the chat's Approve / Deny card shows for one approval."""
     from . import approval_classes
     label = approval_classes.label(store, item["preset"]) or PRESET_LABELS.get(item["preset"]) or item["preset"]
-    return {"id": item["id"], "status": item["status"], "label": label, "summary": item["summary"],
+    card = {"id": item["id"], "status": item["status"], "label": label, "summary": item["summary"],
             "tool": item["tool"], "scope": item["scope"], "expires_at": item["expires_at"],
             "decided_at": item["decided_at"], "resumed": bool(item["resume_job_id"]),
             "decisions": int(item.get("decisions") or 0), "skipped": bool(item.get("skipped_at")),
             "skip_note": item.get("skip_note")}
+    if item.get("source") == "machine":  # E6-1: the computer, tool and canonical arguments
+        from . import machines
+        card.update(machines.card(store, item))
+    return card
 
 
 def _model(cls, row: sqlite3.Row | None, dates: tuple[str, ...]):

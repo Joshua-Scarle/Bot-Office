@@ -441,6 +441,17 @@ dialog textarea { min-height: 90px; resize: vertical; }
 .approval-row input[type=checkbox] { margin-top: 4px; }
 .approval-row .muted { font-size: 13px; }
 .approval-warn { padding: 8px 10px; border: 1px solid #8a6d2b; border-radius: 8px; background: #221d12; font-size: 14px; }
+.computer-row { display: grid; gap: 6px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.computer-row.revoked { opacity: .55; }
+.computer-code { font: 600 28px/1.3 ui-monospace, monospace; letter-spacing: .08em; }
+.machine-args { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; font-size: 13px; }
+.machine-args dt { opacity: .75; }
+.machine-args dd { margin: 0; word-break: break-word; font-family: ui-monospace, monospace; }
+.grant-banner { margin: 0 8px 8px; padding: 6px 8px; border: 1px solid #8a6d2b; border-radius: 8px; background: #221d12; font-size: 13px; display: grid; gap: 4px; }
+.grant-banner .grant-line { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+.computer-audit { max-height: 320px; overflow: auto; font-size: 13px; }
+.computer-audit .engine-row { font-family: ui-monospace, monospace; word-break: break-word; }
+.computer-filters { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .question-option { display: block; text-align: left; }
 .question-option small { display: block; opacity: .75; }
 .question-prompt { white-space: pre-wrap; }
@@ -509,6 +520,7 @@ dialog textarea { min-height: 90px; resize: vertical; }
     <button id="new-bot" class="new-bot" title="New bot">+ <span>New bot</span></button>
     <button id="board-open" type="button">Board</button>
     <input id="bot-search" class="bot-search" type="search" placeholder="Search bots ( / )" aria-label="Search bots by name, description or model" autocomplete="off" spellcheck="false">
+    <section id="computer-grants-banner" class="grant-banner" aria-label="Live computer access" aria-live="polite" hidden></section>
     <section id="needs-you" class="needs-you" aria-label="Needs you" hidden>
       <div class="needs-head"><button id="needs-toggle" class="needs-toggle" type="button" aria-expanded="false" aria-controls="needs-list"><span>Needs you</span><span id="needs-count" class="needs-count" hidden>0</span></button><button id="notify-enable" class="ghost" type="button" hidden>Turn on notifications</button><button id="needs-clear-all" class="ghost" type="button" title="Hide every item that is not waiting on an approval or an answer; an item shows again if it changes" hidden>Clear all</button></div>
       <div id="needs-yolo" role="status" hidden></div>
@@ -691,6 +703,16 @@ dialog textarea { min-height: 90px; resize: vertical; }
       <p class="muted" id="approval-gates"></p>
       <p class="approval-warn" id="approval-unpausable" role="note" hidden></p>
       <div class="tools-bar"><button id="approvals-save" type="button" class="primary">Save</button><span id="approvals-state" class="muted" role="status"></span></div>
+    </section>
+    <section class="settings-section" id="set-computers" aria-labelledby="set-computers-title">
+      <h3 id="set-computers-title">Computers</h3>
+      <p class="muted">Your own computers that bots can reach through Bot Office (botoffice-agent on the computer, over its SSH tunnel). A bot asks once per task with one card: read (list, read, copy, screenshot), files (also write files) or shell (also run commands). After "Allow for this task" its calls run without more cards until the task ends, you end the grant, or the time cap passes. Revoke cuts a computer off at once; the computer's own deny-list always wins.</p>
+      <div id="computers-access" class="tools-bar"></div>
+      <div id="computers-list"></div>
+      <div id="computers-grants"></div>
+      <div id="computers-audit-box"><h4>Audit</h4><div class="computer-filters"><label>Computer <select id="audit-machine"></select></label><label>Bot <select id="audit-bot"></select></label><label>Session (job id) <input id="audit-job" type="text" size="14" spellcheck="false"></label><button id="audit-load" type="button" class="mini">Show</button></div><div id="computers-audit" class="computer-audit"></div></div>
+      <div class="tools-bar"><button id="computer-add" type="button">Add computer</button><span id="computers-state" class="muted" role="status"></span></div>
+      <div id="computer-code" hidden></div>
     </section>
     <section class="settings-section" id="set-engines" aria-labelledby="set-engines-title">
       <h3 id="set-engines-title">Engines</h3>
@@ -3132,6 +3154,7 @@ function approvalPreview(text) {
   return { shown, more, changed: shown !== text };
 }
 function renderApproval(a, bot) {
+  if (a.machine) return renderMachineApproval(a, bot);
   const card = el("div", "approval-card " + a.status);
   card.setAttribute("role", "group");
   card.setAttribute("aria-label", "Approval " + a.id);
@@ -3176,6 +3199,86 @@ function renderApproval(a, bot) {
     card.append(bar);
   }
   return card;
+}
+/* a call to one of the owner's computers (Settings > Computers): the whole action, never clipped */
+function computerHours(min) {
+  if (!min) return "";
+  return min >= 60 ? Math.floor(min / 60) + " h" + (min % 60 ? " " + (min % 60) + " min" : "") : min + " min";
+}
+function computerClock(iso) {
+  return iso ? new Date(iso).toLocaleTimeString([], { timeStyle: "short" }) : "";
+}
+function machineApprovalState(a) {
+  const g = a.machine.grant;
+  if (a.status === "pending") return "Waiting for you" + (a.expires_at ? " · until " + computerClock(a.expires_at) : "");
+  if (a.status === "approved" && g && g.live) return "Allowed for this task · " + g.scope + " until the task ends, at the latest " + computerClock(g.expires_at);
+  if (a.status === "approved" && g) return "Allowed for this task · grant ended" + (g.end_reason ? " (" + g.end_reason + ")" : "");
+  if (a.status === "approved") return "Allowed for this task";
+  if (a.status === "denied") return "Denied";
+  return "No answer in time · denied";
+}
+function machineGrantRows(a) {
+  const m = a.machine;
+  const rows = [["Bot", a.bot_name || ""], ["Computer", m.name + (m.hostname ? " (" + m.hostname + ")" : "")],
+    ["Task", m.task || ""], ["Scope", m.scope + (m.widen_from ? " (widens " + m.widen_from + ")" : "") + ": " + (m.scope_words || "")],
+    ["How long", "until the task ends, at most " + computerHours(m.cap_minutes)]];
+  (m.calls || []).forEach((c, i) => rows.push([i ? "" : "First calls", c]));
+  const list = el("dl", "machine-args");
+  for (const [k, v] of rows) if (v) list.append(el("dt", "", k), el("dd", "", v));
+  return list;
+}
+async function endComputerGrant(g, after) {
+  if (!confirm("End this grant now? Calls in flight stop and their commands are killed on " + (g.machine_name || "the computer") + ". The rest of this task asks again.")) return;
+  try { await api("/v1/machine-grants/" + g.id + "/end", { method: "POST" }); }
+  catch (e) { if (e instanceof AuthError) return handleError(e); setStatus(e.message, true); }
+  if (after) await after();
+  await loadGrantBanner();
+}
+function renderMachineApproval(a, bot) {
+  const m = a.machine;
+  const card = el("div", "approval-card " + a.status);
+  card.setAttribute("role", "group");
+  card.setAttribute("aria-label", "Computer approval " + a.id);
+  card.append(el("strong", "", bot.name + (m.widen_from ? " asks for wider access to " : " asks to use ") + "your computer " + m.name + " for this task"));
+  card.append(machineGrantRows({ ...a, bot_name: bot.name }));
+  if (m.full_access) card.append(el("div", "approval-warn", "Shell: commands run as you on this computer, with your files and network, unless sandboxing is on. Every call is in the audit; End grant stops them."));
+  card.append(el("div", "muted", machineApprovalState(a)));
+  const g = m.grant;
+  if (a.status === "approved" && g && g.live) {
+    const bar = el("div", "tools-bar");
+    bar.append(computerButton("End grant", () => endComputerGrant({ id: g.id, machine_name: m.name }, async () => { state.msgSig = ""; await loadMessages(); })));
+    card.append(bar);
+  }
+  if (a.status !== "pending") return card;
+  const bar = el("div", "tools-bar");
+  const yes = el("button", "primary", "Allow for this task");
+  const no = el("button", "", "Deny");
+  const act = async (fn) => {
+    yes.disabled = no.disabled = true;
+    try { await fn(); state.msgSig = ""; await loadMessages(); await loadGrantBanner(); }
+    catch (e) { yes.disabled = no.disabled = false; if (e instanceof AuthError) return handleError(e); setStatus(e.message, true); }
+  };
+  yes.type = no.type = "button";
+  yes.onclick = () => act(() => api("/v1/approvals/" + a.id + "/approve", { method: "POST" }));
+  no.onclick = () => act(() => api("/v1/approvals/" + a.id + "/deny", { method: "POST" }));
+  bar.append(yes, no);
+  card.append(bar);
+  return card;
+}
+/* the sidebar banner: every live task grant, with End grant */
+async function loadGrantBanner() {
+  const box = $("computer-grants-banner");
+  let grants = [];
+  try { grants = (await api("/v1/machine-grants")).filter((g) => g.kind === "task"); }
+  catch (e) { if (e instanceof AuthError) throw e; return; }
+  box.hidden = !grants.length;
+  box.replaceChildren(...(grants.length ? [el("strong", "", "Computer access live")] : []), ...grants.map((g) => {
+    const line = el("div", "grant-line");
+    line.append(el("span", "", (g.bot_name || "a bot") + " · " + g.scope + " on " + (g.machine_name || "") + " · until " + computerClock(g.expires_at)),
+      computerButton("End grant", () => endComputerGrant(g)));
+    line.title = g.task || "";
+    return line;
+  }));
 }
 function renderQuestion(question, botId) {
   const card = el("div", "question-card");
@@ -5118,6 +5221,7 @@ async function loadSettings() {
   $("yolo-count").textContent = "YOLO actions audited: " + settings.yolo_audit_count;
   showLayer("rules", rules); showLayer("system", system); showBehavior(settings); showNotify(settings); showApprovals(settings.approvals);
   showEngines(engines);
+  loadComputers();
 }
 function showEngines(engines) {
   $("engines-list").replaceChildren(...engines.map((e) => {
@@ -5135,7 +5239,7 @@ $("engines-recheck").onclick = async () => {
   finally { button.disabled = false; }
 };
 $("office-settings").onclick = async () => {
-  for (const id of ["rules-state", "system-state", "behavior-state", "approvals-state", "passkeys-state", "password-state"]) $(id).textContent = "";
+  for (const id of ["rules-state", "system-state", "behavior-state", "approvals-state", "passkeys-state", "password-state", "computers-state"]) $(id).textContent = "";
   $("set-advanced").open = false;
   $("settings-dialog").showModal();
   loadPasskeys();
@@ -5194,6 +5298,179 @@ $("password-form").onsubmit = async (event) => {
     loadPasskeys();
   } catch (e) { if (e instanceof AuthError) return handleError(e); state.textContent = e.message; }
   finally { $("pw-save").disabled = false; }
+};
+/* Settings > Computers: the owner's own computers (botoffice-agent), prompt settings, flags, live grants, audit */
+function computerTime(iso) {
+  if (!iso) return "";
+  const t = new Date(iso), s = Math.round((Date.now() - t.getTime()) / 1000);
+  if (s >= 0 && s < 60) return "just now";
+  if (s >= 0 && s < 3600) return Math.round(s / 60) + " min ago";
+  if (s >= 0 && s < 86400) return Math.round(s / 3600) + " h ago";
+  return t.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+}
+async function loadComputers() {
+  try { showComputers(await api("/v1/machines")); }
+  catch (e) { if (e instanceof AuthError) return handleError(e); $("computers-state").textContent = e.message; }
+}
+async function computerAction(path, options, done) {
+  $("computers-state").textContent = "Working...";
+  try { await api(path, options); $("computers-state").textContent = done; }
+  catch (e) { if (e instanceof AuthError) return handleError(e); $("computers-state").textContent = e.message; }
+  await loadComputers();
+}
+function computerButton(label, onclick, cls) {
+  const b = el("button", cls || "mini", label);
+  b.type = "button";
+  b.onclick = onclick;
+  return b;
+}
+const COMPUTER_FLAGS = [
+  ["sandbox", "Sandbox shell commands (bwrap): run commands read-only, without network, with private folders hidden"],
+  ["confirm_local", "Confirm on the computer too: one pop-up there per grant (and per widening)"]];
+const COMPUTER_PROMPTS = [["ask", "Always ask: one card per task (default)"],
+  ["remember", "Remember for this bot: after one card, its next tasks start without one (30 days)"],
+  ["allow", "Always allow: no cards; every call is still audited and capped"]];
+function computerRow(m) {
+  const row = el("div", "computer-row " + m.status);
+  row.append(el("strong", "", m.name + (m.hostname ? " (" + m.hostname + ")" : "")));
+  const facts = [m.os || "", m.status === "revoked" ? "" : (m.online ? "● Online" : "○ Offline") +
+    (m.last_seen_at ? " · last seen " + computerTime(m.last_seen_at) : ""), m.status].filter(Boolean);
+  row.append(el("div", "muted", facts.join(" · ")));
+  if (m.fingerprint) row.append(el("div", "", "Fingerprint " + m.fingerprint));
+  if (m.status === "revoked") { row.append(el("div", "muted", "Revoked " + computerTime(m.revoked_at))); return row; }
+  const bar = el("div", "tools-bar");
+  if (m.status === "pending") {
+    row.append(el("div", "approval-warn", "Waiting for Activate: compare this fingerprint with the one `botoffice-agent status` prints on the computer"));
+    const fp = m.fingerprint;
+    bar.append(computerButton("Activate", () => {
+      if (!confirm("Activate " + (m.hostname || m.name) + "?\nFingerprint " + fp + "\nOnly if the computer prints exactly this fingerprint.")) return;
+      computerAction("/v1/machines/" + m.id + "/activate", { method: "POST", body: JSON.stringify({ fingerprint: fp }) }, "Activated.");
+    }, "primary"));
+  } else if (m.status === "active") {
+    const rotate = computerButton("Rotate token", () =>
+      computerAction("/v1/machines/" + m.id + "/rotate", { method: "POST" }, "Token rotated."));
+    rotate.disabled = !m.online;
+    if (!m.online) rotate.title = "The computer must be online to receive a new token";
+    bar.append(rotate);
+  }
+  bar.append(computerButton("Revoke", () => {
+    if (!confirm("Revoke " + m.name + "? Bots lose access to it at once.")) return;
+    computerAction("/v1/machines/" + m.id + "/revoke", { method: "POST" }, "Revoked.");
+  }));
+  row.append(bar);
+  const mode = el("select");
+  mode.setAttribute("aria-label", "Prompt setting for " + m.name);
+  for (const [value, label] of COMPUTER_PROMPTS) {
+    const o = el("option", "", label); o.value = value; mode.append(o);
+  }
+  mode.value = m.prompt_mode || "ask";
+  mode.onchange = async () => {
+    if (mode.value === "allow" && !confirm("Always allow on " + m.name + "? Bots then use it without any card; only the deny-list on the computer, the audit and the time cap remain.")) { mode.value = m.prompt_mode || "ask"; return; }
+    await computerAction("/v1/machines/" + m.id, { method: "PATCH", body: JSON.stringify({ prompt_mode: mode.value }) }, "Saved for " + m.name + ".");
+  };
+  const modeLabel = el("label", "", "Asking ");
+  modeLabel.append(mode);
+  row.append(modeLabel);
+  const flags = m.flags || {}, local = m.local_flags || {};
+  for (const [key, label] of COMPUTER_FLAGS) {
+    const lab = el("label", "check");
+    const box = el("input");
+    box.type = "checkbox"; box.checked = !!flags[key];
+    box.onchange = async () => {
+      box.disabled = true;
+      $("computers-state").textContent = "Saving...";
+      try { await api("/v1/machines/" + m.id, { method: "PATCH", body: JSON.stringify({ [key]: box.checked }) }); $("computers-state").textContent = "Saved for " + m.name + "."; }
+      catch (e) { box.checked = !box.checked; if (e instanceof AuthError) return handleError(e); $("computers-state").textContent = e.message; }
+      finally { box.disabled = false; }
+    };
+    lab.append(box, " " + label);
+    row.append(lab);
+  }
+  row.append(el("div", "muted", "The computer's own setting wins: if its config says on or off, that applies; this only counts when it says 'server'."));
+  const own = COMPUTER_FLAGS.filter(([key]) => local[key] && local[key] !== "server")
+    .map(([key]) => (key === "sandbox" ? "sandbox " : "confirm on the computer ") + local[key]);
+  if (own.length) row.append(el("div", "muted", "This computer's own config: " + own.join(", ")));
+  return row;
+}
+function showComputers(data) {
+  const machines = data.machines || [], grants = data.grants || [];
+  const access = $("computers-access");
+  const on = data.computer_access !== false;
+  const cap = el("input");
+  cap.type = "number"; cap.min = "1"; cap.max = "1440"; cap.value = String(data.grant_cap_min || 240);
+  cap.setAttribute("aria-label", "Grant time cap in minutes");
+  const capLabel = el("label", "", "Grant cap (minutes) ");
+  capLabel.append(cap);
+  cap.onchange = () => computerAction("/v1/machine-settings", { method: "PATCH", body: JSON.stringify({ grant_cap_min: Number(cap.value) }) }, "Saved: new grants end after " + cap.value + " min at the latest.");
+  access.replaceChildren(on
+    ? computerButton("Stop all computer access", () => {
+      if (!confirm("Stop all computer access? Every grant ends, running commands are killed, waiting cards are denied, and bots cannot use any computer until you resume.")) return;
+      computerAction("/v1/machines/stop-all", { method: "POST" }, "All computer access stopped.").then(loadGrantBanner);
+    }, "")
+    : computerButton("Resume computer access", () => computerAction("/v1/machines/resume-all", { method: "POST" }, "Resumed: bots can ask again."), "primary"),
+    el("span", on ? "muted" : "approval-warn", on ? "Computer access is on." : "Computer access is stopped."), capLabel);
+  $("computers-list").replaceChildren(...(machines.length ? machines.map(computerRow) : [el("p", "muted", "No computers yet.")]));
+  const box = $("computers-grants");
+  box.replaceChildren(el("h4", "", "Live grants"));
+  if (!grants.length) box.append(el("p", "muted", "No live grants."));
+  for (const g of grants) {
+    const row = el("div", "engine-row");
+    const what = g.kind === "remember"
+      ? g.bot_name + " · remembered " + g.scope + " on " + g.machine_name + " · until " + new Date(g.expires_at).toLocaleDateString()
+      : g.bot_name + " · " + g.scope + " on " + g.machine_name + " · " + (g.task || "") + " · until " + computerClock(g.expires_at);
+    row.append(el("span", "", what), g.kind === "remember"
+      ? computerButton("Forget", () => computerAction("/v1/machine-grants/" + g.id + "/end", { method: "POST" }, "Forgotten: " + g.bot_name + " asks again."))
+      : computerButton("End grant", () => endComputerGrant(g, loadComputers)));
+    box.append(row);
+  }
+  const pick = (id, items, label) => {
+    const select = $(id), keep = select.value;
+    const all = el("option", "", "All"); all.value = "";
+    select.replaceChildren(all, ...items.map(([value, text]) => { const o = el("option", "", text); o.value = value; return o; }));
+    select.value = items.some(([value]) => value === keep) ? keep : "";
+    select.setAttribute("aria-label", label);
+  };
+  pick("audit-machine", machines.map((m) => [m.id, m.name]), "Audit: computer");
+  pick("audit-bot", (state.bots || []).map((b) => [b.id, b.name]), "Audit: bot");
+  loadComputerAudit();
+}
+async function loadComputerAudit() {
+  const params = new URLSearchParams({ limit: "200" });
+  for (const [key, id] of [["machine_id", "audit-machine"], ["bot_id", "audit-bot"], ["job_id", "audit-job"]]) {
+    const value = $(id).value.trim();
+    if (value) params.set(key, value);
+  }
+  const box = $("computers-audit");
+  try {
+    const rows = await api("/v1/machines/audit?" + params.toString());
+    box.replaceChildren(...(rows.length ? rows.map((r) => {
+      const row = el("div", "engine-row");
+      row.append(el("span", "", computerTime(r.at || r.created_at) + " · " + r.event + " · " + (r.machine_name || "") +
+        (r.bot_name ? " · " + r.bot_name : "") + (r.job_id ? " · job " + String(r.job_id).slice(0, 8) : "") +
+        (r.grant_id ? " · grant #" + r.grant_id : "") + (r.detail ? " · " + r.detail : "")));
+      row.title = r.job_id ? "job " + r.job_id : "";
+      return row;
+    }) : [el("p", "muted", "Nothing yet.")]));
+  } catch (e) { if (e instanceof AuthError) return handleError(e); box.replaceChildren(el("p", "muted", e.message)); }
+}
+$("audit-load").onclick = () => loadComputerAudit();
+$("computer-add").onclick = async () => {
+  const name = prompt("A name for the computer (e.g. Laptop):", "");
+  if (name === null) return;
+  const button = $("computer-add");
+  button.disabled = true;
+  try {
+    const r = await api("/v1/machines/pairing-codes", { method: "POST", body: JSON.stringify({ name: name.trim() }) });
+    const area = $("computer-code");
+    const expires = r.expires_at ? "Expires " + new Date(r.expires_at).toLocaleTimeString([], { timeStyle: "short" }) : "";
+    area.replaceChildren(el("div", "computer-code", r.code), el("div", "muted", expires),
+      el("pre", "approval-command", "botoffice-agent pair " + r.code),
+      el("p", "muted", "Valid for 10 minutes, once. Then come back here, check the fingerprint the computer prints, and click Activate."),
+      computerButton("Refresh list", () => loadComputers()));
+    area.hidden = false;
+    $("computers-state").textContent = "Pairing code ready.";
+  } catch (e) { if (e instanceof AuthError) return handleError(e); $("computers-state").textContent = e.message; }
+  finally { button.disabled = false; }
 };
 $("settings-close").onclick = () => $("settings-dialog").close();
 function layerButtons(prefix, path, label) {
@@ -5507,7 +5784,7 @@ async function needsAction(item, action) {
       await api("/v1/assignments/" + item.assignment_id, {method: "PATCH", body: JSON.stringify({status: "done"})});
     } else if (action === "retry") {
       await api("/v1/jobs/" + item.job_id + "/retry", {method: "POST"});
-    } else if (action === "approve" || action === "rerun" || action === "deny") {
+    } else if (action === "approve" || action === "rerun" || action === "deny" || action === "allow_task") {
       // 0.12.65: a double click is a no-op (already_decided), shown as a note, not an error
       const done = await api("/v1/approvals/" + item.approval_id + "/" + (action === "deny" ? "deny" : "approve"),
         {method: "POST", body: JSON.stringify({seen: item.decisions || 0, rerun: action === "rerun"})});
@@ -5552,7 +5829,7 @@ async function loadNeedsYou() {
   $("needs-yolo").textContent = "YOLO actions audited: " + settings.yolo_audit_count;
   const labels = {reply: "Reply", start: "Continue", done: "Done", retry: "Retry", dismiss: "Dismiss",
     approve: "Approve once", deny: "Deny", rerun: "Re-run", approve_batch: "Approve all once", deny_batch: "Deny all", resume: "Resume", allow: "Allow +10 today", allow_exchange: "Allow this exchange", dismiss_exchange: "Dismiss",
-    answer: "Answer", skip: "Skip", keep: "Keep waiting", settings: "Open Settings", clear: "Clear"};
+    answer: "Answer", skip: "Skip", keep: "Keep waiting", settings: "Open Settings", clear: "Clear", allow_task: "Allow for this task"};
   $("needs-list").replaceChildren(...items.map((item) => {
     const row = el("div", "needs-item");
     const ask = el("button", "needs-ask", item.ask);
@@ -5676,7 +5953,7 @@ function poll() {
     state.tick += 1;
     try {
       if (state.tick % 2 === 0) { await loadBots(); }
-      if (state.tick % 8 === 0) { await loadNeedsYou(); }
+      if (state.tick % 8 === 0) { await loadNeedsYou(); await loadGrantBanner(); }
       await loadMessages();
     } catch (err) { handleError(err); }
   }, 2000);
@@ -5706,6 +5983,7 @@ async function start() {
     await loadMessages();
     poll();
     await loadNeedsYou();
+    await loadGrantBanner();
     await loadChoices();
   } catch (err) { handleError(err); }
 }

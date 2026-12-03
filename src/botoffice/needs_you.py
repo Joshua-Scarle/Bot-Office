@@ -315,7 +315,8 @@ def _approvals(db, bots: dict, items: list[dict], store: JobStore | None = None)
     # its note, and its id changes so it notifies again
     batches = approval_batch.needs_you_items(db, bots, store)
     for row in db.execute("SELECT a.* FROM approvals a LEFT JOIN approval_batches b ON b.id=a.batch_id WHERE "
-                          "(a.status='pending' OR (a.status='expired' AND a.resume_job_id IS NULL AND "
+                          # an expired machine approval (E6-1) was a deny: no Re-run
+                          "(a.status='pending' OR (a.status='expired' AND a.resume_job_id IS NULL AND a.source<>'machine' AND "
                           "COALESCE(a.reasked_at, a.created_at)>=?)) AND (b.id IS NULL OR b.status<>'pending' OR "
                           # a card its open batch cannot grant (timed out, decided once) shows on its own: Re-run
                           "a.status<>'pending' OR a.decisions>0 OR a.job_id<>b.job_id OR "
@@ -328,6 +329,16 @@ def _approvals(db, bots: dict, items: list[dict], store: JobStore | None = None)
         # 0.12.73: a card decided once and asked again (pending, decisions > 0) is granted only by an explicit
         # Re-run (approve with rerun + seen); a plain Approve would be a no-op and leave the bot parked
         expired = row["status"] == "expired"
+        if row["source"] == "machine":  # E6-1: one card per task asks for a scope on a computer
+            items.append({
+                "id": f"p:{row['id']}:{row['status']}", "kind": "approval", "state": row["status"],
+                "bot_id": row["bot_id"], "bot_name": bot["name"], "notify": bool(bot["notify"]),
+                "approval_id": row["id"], "job_id": row["job_id"], "title": f"Approval #{row['id']}",
+                "class": "Controlling a computer", "ask": row["summary"], "command": row["summary"],
+                "fingerprint": row["input_hash"], "length": len(row["summary"]), "at": row["created_at"], "reasked": False,
+                "actions": ["allow_task", "deny"],
+            })
+            continue
         rerun = expired or int(row["decisions"] or 0) > 0
         reasks = int(row["reasks"] or 0)
         items.append({
