@@ -33,7 +33,8 @@ write_status() {  # state rc
 
 ship_out() {  # returns nonzero if results could not be delivered
   [ -d "$OUT_DIR" ] || return 0
-  retry aws s3 sync --only-show-errors "$OUT_DIR" "$S3/results/" || { echo "[aws-exp] WARN: results sync failed"; return 1; }
+  # cp --recursive, not sync: sync lists the bucket, and the instance role may only write objects
+  retry aws s3 cp --recursive --only-show-errors "$OUT_DIR" "$S3/results/" || { echo "[aws-exp] WARN: results upload failed"; return 1; }
   tar -czf "$ROOT/out.tar.gz" -C "$ROOT" out && up "$ROOT/out.tar.gz" out.tar.gz
 }
 
@@ -77,10 +78,17 @@ finish() {  # state rc
 START=$(date +%s)
 write_status running null
 
-# Source: a tarball uploaded by aws-exp, or a git clone.
-if [ "$SRC_KIND" = s3 ]; then
-  aws s3 cp --only-show-errors "$S3/in.tar.gz" "$ROOT/in.tar.gz" && tar -xzf "$ROOT/in.tar.gz" -C "$WORK" \
-    || finish setup_failed 97
+# Source: a tarball uploaded by aws-exp, a git clone, or none (--cmd alone runs in an empty WORK).
+# The tarball comes through a presigned GET URL made by the runner: the instance role can only write objects.
+if [ "$SRC_KIND" = none ]; then
+  :
+elif [ "$SRC_KIND" = url ]; then
+  if retry curl -fsS --max-time 600 -o "$ROOT/in.tar.gz" "$SRC_URL" && tar -xzf "$ROOT/in.tar.gz" -C "$WORK"; then
+    echo "[aws-exp] payload downloaded via presigned URL ($(stat -c %s "$ROOT/in.tar.gz") bytes)"
+  else
+    echo "[aws-exp] payload download via presigned URL failed"
+    finish setup_failed 97
+  fi
 else
   command -v git >/dev/null || dnf -y -q install git || finish setup_failed 97
   git clone -q "$REPO" "$WORK" || finish setup_failed 97

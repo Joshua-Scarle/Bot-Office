@@ -5,17 +5,26 @@ the instance. Stdlib Python 3.11+ plus the official AWS CLI v2 (`~/.local/bin/aw
 Kaggle's free GPU stays first choice when a job fits there; aws-exp replaces the Railway `mpg-job-worker` runner
 for everything else. Railway keeps hosting production web services.
 
-Credentials come only from `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` or `~/.aws` (the AWS CLI chain).
-aws-exp never prints, stores or forwards them: errors are redacted, instances use an IAM role, and launches
-refuse `--env` keys, URLs with embedded credentials, or commands that contain key material.
+Credentials come from the AWS CLI chain: the `printpilot-exp` profile in `~/.aws` (from `config.toml`), unless
+`AWS_PROFILE` or `AWS_ACCESS_KEY_ID` is already set. aws-exp never prints, stores or forwards them: errors are
+redacted, instances use an IAM role, and launches refuse `--env` keys, URLs with embedded credentials, or
+commands that contain key material. It refuses to run against any account other than `account_id`.
 
-## One-time
+## Account (exists; created by Chief Of Staff)
+
+One account (ID in the machine-local config), us-east-1, IAM user `printpilot-exp-runner` (profile
+`printpilot-exp`). One private results bucket (name in the machine-local config), instance profile
+`printpilot-exp-instance` (writes objects to the bucket), budget `printpilot-exp` ($55/month, email
+alerts), default security group, no SSH key. Every instance, volume and Spot request carries the tag
+`project=printpilot-exp`; IAM denies launches without it. The vendored `config.toml` is a template:
+the real one is `~/.config/aws-exp/config.toml` on each machine (or `AWS_EXP_CONFIG`).
+
+The runner key cannot create IAM roles/users, budgets, security groups, key pairs, EventBridge schedules or
+Lambdas, so aws-exp creates none of them: `aws-exp setup` is verify-only (same as `doctor`).
 
 ```bash
-aws-exp policy            # day-to-day IAM policy for the operator access key (iam/operator-policy.json)
-aws-exp policy --setup    # extra one-time policy for setup / killswitch reset (iam/setup-policy.json)
-aws-exp setup             # bucket, IAM roles, $55/month budget alarm -> team@, budget kill switch
-aws-exp doctor            # credentials, resources, Spot vCPU quotas
+aws-exp doctor            # identity/account, bucket read/write, budget, default SG, launch dry run, quotas
+aws-exp policy            # reference IAM policy: exactly what aws-exp calls (iam/operator-policy.json)
 ```
 
 ## Jobs
@@ -26,7 +35,7 @@ aws-exp launch --job-dir JOB_DIR --type cpu-big --python --max-hours 3 --wait   
 python3 /workspace/tools/railway_job/job_pass.py JOB_DIR/_aws_out
 
 # git repo (URL is cloned on the instance; a local path uploads committed files)
-aws-exp launch --repo https://github.com/org/repo --ref main --cmd 'python train.py --out $OUT_DIR' --type gpu
+aws-exp launch --repo https://github.com/org/repo --ref main --cmd 'python train.py --out $OUT_DIR' --type cpu
 aws-exp launch --repo . --cmd 'bash scripts/sweep.sh' --type cpu --region cheapest --dry-run   # price it first
 
 aws-exp ls [--all]        # running jobs (and recent finished ones)
@@ -35,36 +44,51 @@ aws-exp status JOB
 aws-exp fetch JOB --out DIR
 aws-exp cost [--by-service]
 aws-exp kill JOB... | --all
-aws-exp reap              # terminate anything past its deadline (cron-safe)
-aws-exp killswitch status|trip|reset
+aws-exp reap              # terminate anything past its deadline, then the budget check (cron, every 15 min)
+aws-exp killswitch status|check|trip|reset
 ```
 
-`--type` takes a class from `config.toml` (`cpu-small` 4 vCPU, `cpu` 16, `cpu-big` 32, `gpu` T4/L4/A10G,
+`--cmd` alone (no `--job-dir`/`--repo`) runs a command in an empty directory. `--type` takes a class from
+`config.toml` (`tiny` t3.micro, `cpu-small` 4 vCPU, `cpu` 16, `cpu-big` 32, `gpu` T4/L4/A10G,
 `gpu-big`) or an EC2 type. Candidates are tried cheapest-first by current Spot price, falling back on capacity
 errors. `--python` provisions Python 3.13 with uv from the job's `requirements.txt`, or the Railway image pins
 in `aws_exp/requirements-ml.txt` so numbers stay comparable. Anything written to `$OUT_DIR` is uploaded.
 
+The GPU Spot vCPU quota is 0 on this account (`gpu_spot_vcpus = 0` in `config.toml`), so `--type gpu`,
+`gpu-big` or any g/p type fails at once with a message, before any AWS call. Standard Spot is 32 vCPUs.
+
+Job source delivery: the instance role (`printpilot-exp-instance`) may only write objects
+(PutObject/AbortMultipartUpload), so it cannot read its own source from S3. aws-exp uploads `in.tar.gz`, signs a
+presigned GET URL for it with the runner key (`aws s3 presign`, expiry = the job's max-hours, never more than
+7 days) and puts that URL in user-data; the instance downloads it with curl. The URL names the runner's access
+key ID (an identifier) but carries no secret key; aws-exp refuses temporary credentials, whose session token
+would end up in the URL. Results still upload with the instance role.
+
 ## Safety limits
 
 - Hard max-hours, three layers: the instance schedules its own power-off at the deadline (shutdown behavior
-  = terminate) and kills the command `GRACE` (10 min) earlier so results upload; an EventBridge Scheduler
-  one-shot terminates the instance 5 min after the deadline even if the OS hangs; `aws-exp reap` from cron.
+  = terminate) and kills the command `GRACE` (10 min) earlier so results upload; `aws-exp reap` from cron
+  terminates anything past its `exp-deadline` tag. (No EventBridge layer: the account grants no Scheduler.)
 - `hard_max_hours` (24), `max_job_usd` (Spot price x max-hours, $15), `max_running` (4) in `config.toml`.
-- Budget: AWS Budgets $55/month on the whole account; emails team@ at 80% actual, 100% forecast, 100% actual.
-  At 100% actual it also publishes to SNS, which runs the `printpilot-exp-killswitch` Lambda: it terminates
-  every `printpilot-exp=true` instance in all configured regions and writes `control/KILLSWITCH`, which blocks
-  new launches until `aws-exp killswitch reset`. Budgets data refreshes a few times a day, so the per-job
-  limits above are the fast guard and the budget is the backstop.
+- Budget kill switch, run by `aws-exp reap` / `aws-exp killswitch check` (and before every launch): spend =
+  the `printpilot-exp` budget's actual (budgets:ViewBudget) + every recorded job in the last 24 h (Budgets lags)
+  + active tagged instances with no job record. That double-counts on purpose. At `killswitch_pct` (100%) of
+  $55 it writes `control/KILLSWITCH`, terminates every `project=printpilot-exp` instance (even if the marker
+  write fails) and blocks launches until `aws-exp killswitch reset`. If the budget cannot be read it fails open
+  to the month's recorded jobs (Spot price x hours x 1.25). A launch whose `job.json` cannot be written is
+  terminated, so no job escapes the estimate. Budgets also sends email alerts.
+  No Lambda (the account grants none); `aws_exp/killswitch.py` is the Lambda variant for later, not deployed.
 - Spot interruption: the instance polls the interruption notice and uploads partial results.
-- Everything is tagged `printpilot-exp=true` (instance, volume, Spot request, roles, bucket, topic, Lambda).
-- S3 `jobs/` expire after 90 days.
+- No SSH key and the default security group; logs and results go to S3 only.
+- Spend without Cost Explorer: `aws-exp cost` and the kill switch use the budget figure (budgets:ViewBudget)
+  plus recent job runtime x Spot price; if the budget is unreadable, the whole month's job runtime x Spot
+  price (x1.25). `--by-service` needs ce:GetCostAndUsage and is skipped with a warning without it.
 
 ## Layout
 
 - `bin/aws-exp`: entry point. `aws_exp/cli.py`: commands. `aws_exp/bootstrap.sh`: user-data body.
-- `aws_exp/killswitch.py`: budget Lambda. `iam/operator-policy.json`: access-key policy (attach as a managed
-  policy; it is over the 2048-character inline limit). `iam/setup-policy.json`: attach only while running
-  `aws-exp setup` or `killswitch reset`, then detach. `config.toml`.
+- `iam/operator-policy.json`: reference policy (`aws-exp policy`). `iam/setup-policy.json` and
+  `aws_exp/killswitch.py`: from the original design (aws-exp created its own resources); not used on this account.
 - S3: `jobs/<id>/{job.json,in.tar.gz,job.log,status.json,DONE.json,out.tar.gz,results/}`, `control/KILLSWITCH`.
 
 ## Tests
@@ -73,4 +97,5 @@ in `aws_exp/requirements-ml.txt` so numbers stay comparable. Anything written to
 .venv/bin/pytest -q tests/    # moto server + real AWS CLI, local bootstrap runs, kill switch, secrets
 ```
 
-`tests/test_live.py` runs only when real credentials are present and `AWS_EXP_LIVE=1`.
+`tests/test_live.py` runs only with real credentials and `AWS_EXP_LIVE=1`: one `tiny` Spot job (well under a
+cent) that writes a unique marker, checked in S3, then waits for the instance to terminate itself.

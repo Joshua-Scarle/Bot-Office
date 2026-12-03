@@ -224,15 +224,16 @@ A tripwire, not a sandbox: a bot with full CLI access, running as the same Unix 
 
 The owner, 3 Dec 2026: experiments move from Railway to AWS EC2 Spot through `aws-exp`
 (docs/aws-experiments.md); Railway keeps production web services, and Kaggle stays first choice when a job fits.
-The 0.12.49 Railway runner allows above stay until the live AWS test passes.
+The live AWS test passed on the box (Dec 3 2026); the 0.12.49 Railway runner allows above stay until a
+release retires them.
 
 - **No card:** `aws-exp launch/ls/logs/status/fetch/cost/kill/reap/doctor/policy`, `aws-exp killswitch
   status|trip` (tripping only stops spend), also run as `python3 .../aws-exp`. aws-exp enforces max-hours (hard
   cap 24), $15 per job, 4 running jobs, and the $55/month budget kill switch itself. Raw `aws` reads:
   `describe-*`, `list-*`, `get-*`, `head-*`, `wait`, `s3 ls`, `s3 presign`, `s3 cp/sync` to a local path,
   `configure list/get`.
-- **Asks (`deploy`):** `aws-exp setup`, `aws-exp killswitch reset`, `--allow-cost` and `--allow-secret-env`
-  (also abbreviated, as argparse accepts `--allow-c`), an aws-exp command word filled in at run time, and every
+- **Asks (`deploy`):** `aws-exp setup` (verify-only, same as `doctor`), `aws-exp killswitch reset`,
+  `--allow-cost` and `--allow-secret-env` (also abbreviated, as argparse accepts `--allow-c`), an aws-exp command word filled in at run time, and every
   other raw `aws` call (`ec2 run-instances`, `terminate-instances`, `iam`, `budgets`, `lambda`, S3 uploads and
   deletes).
 - **Asks (`credentials`):** `aws configure set/import/...` (writes the AWS key files).

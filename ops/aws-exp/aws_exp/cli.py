@@ -19,7 +19,6 @@ import tempfile
 import time
 import tomllib
 import uuid
-import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -85,16 +84,20 @@ def warn(msg):
 # ---------------------------------------------------------------- aws cli wrapper
 
 class Aws:
-    def __init__(self):
+    def __init__(self, profile=None):
         self.bin = (os.environ.get("AWS_EXP_AWS_BIN") or shutil.which("aws")
                     or str(Path.home() / ".local/bin/aws"))
+        # the config profile applies only when the caller has not chosen credentials already
+        self.env = None
+        if profile and not os.environ.get("AWS_PROFILE") and not os.environ.get("AWS_ACCESS_KEY_ID"):
+            self.env = {**os.environ, "AWS_PROFILE": profile}
 
     def run(self, *args, region=None, stdin=None):
         cmd = [self.bin, *map(str, args), "--output", "json", "--no-cli-pager"]
         if region:
             cmd += ["--region", region]
         try:
-            return subprocess.run(cmd, capture_output=True, text=True, input=stdin)
+            return subprocess.run(cmd, capture_output=True, text=True, input=stdin, env=self.env)
         except FileNotFoundError:
             raise ExpError(f"AWS CLI v2 not found ({self.bin}); install it or set AWS_EXP_AWS_BIN")
 
@@ -132,7 +135,7 @@ def load_config():
 class Ctx:
     def __init__(self, cfg=None, aws=None):
         self.cfg = cfg or load_config()
-        self.aws = aws or Aws()
+        self.aws = aws or Aws(self.cfg.get("profile"))
         self._account = None
 
     @property
@@ -141,7 +144,16 @@ class Ctx:
 
     @property
     def tag(self):
-        return self.cfg.get("tag_key", "printpilot-exp")
+        return self.cfg.get("tag_key", "project")
+
+    @property
+    def tag_value(self):
+        return self.cfg.get("tag_value", "printpilot-exp")
+
+    @property
+    def tags(self):
+        """The required ownership tag as an EC2 tag list."""
+        return [{"Key": self.tag, "Value": self.tag_value}]
 
     @property
     def home(self):
@@ -158,25 +170,30 @@ class Ctx:
     @property
     def account(self):
         if not self._account:
+            if not str(self.cfg.get("account_id") or ""):
+                raise ExpError("config has no account_id: point AWS_EXP_CONFIG at the machine's aws-exp config "
+                               "(e.g. ~/.config/aws-exp/config.toml) with account_id and bucket set")
             try:
                 self._account = self.aws("sts", "get-caller-identity", region=self.home)["Account"]
             except AwsError as e:
-                raise ExpError(f"no usable AWS credentials ({e.code or 'error'}); set AWS_ACCESS_KEY_ID/"
-                               "AWS_SECRET_ACCESS_KEY or configure ~/.aws, then run `aws-exp doctor`")
+                raise ExpError(f"no usable AWS credentials ({e.code or 'error'}); configure AWS profile "
+                               f"{self.cfg.get('profile') or '(none)'} in ~/.aws, then run `aws-exp doctor`")
+            want = str(self.cfg.get("account_id") or "")
+            if want and self._account != want:
+                got, self._account = self._account, None
+                raise ExpError(f"credentials are for account {got}, but config.toml expects {want}; refusing")
         return self._account
 
     @property
     def bucket(self):
         return self.cfg.get("bucket") or f"{self.p}-{self.account}"
 
+    @property
+    def instance_profile(self):
+        return self.cfg.get("instance_profile") or f"{self.p}-instance"
+
     def s3(self, key=""):
         return f"s3://{self.bucket}/{key}"
-
-    def role(self, kind):
-        return f"{self.p}-{kind}"
-
-    def role_arn(self, kind):
-        return f"arn:aws:iam::{self.account}:role/{self.role(kind)}"
 
 
 # ---------------------------------------------------------------- s3 helpers
@@ -215,7 +232,7 @@ ACTIVE_STATES = "pending,running,stopping,stopped,shutting-down"
 
 def find_instances(ctx, job_id=None, states="pending,running", regions=None):
     rows = []
-    filters = [f"Name=tag:{ctx.tag},Values=true", f"Name=instance-state-name,Values={states}"]
+    filters = [f"Name=tag:{ctx.tag},Values={ctx.tag_value}", f"Name=instance-state-name,Values={states}"]
     if job_id:
         filters.append(f"Name=tag:exp-job-id,Values={job_id}")
     for region in regions or ctx.regions:
@@ -231,6 +248,8 @@ def find_instances(ctx, job_id=None, states="pending,running", regions=None):
 
 
 def terminate(ctx, rows):
+    if rows:
+        ctx.account  # never act on an account other than config.account_id
     by_region = {}
     for r in rows:
         by_region.setdefault(r["region"], []).append(r["id"])
@@ -241,6 +260,18 @@ def terminate(ctx, rows):
 
 def is_gpu(type_or_class):
     return type_or_class.startswith("gpu") or bool(re.match(r"^(g|p)\d", type_or_class))
+
+
+def check_gpu_quota(ctx, type_arg):
+    """Fail fast when a GPU launch cannot start: the account's GPU Spot vCPU quota (config gpu_spot_vcpus)
+    is 0. The runner key cannot read Service Quotas, so the value comes from config.toml."""
+    types = [type_arg] + list(ctx.cfg["types"].get(type_arg) or [])
+    quota = ctx.cfg.get("gpu_spot_vcpus")
+    if any(is_gpu(t) for t in types) and quota is not None and float(quota) <= 0:
+        raise ExpError(f"--type {type_arg} needs a GPU, but the account's GPU Spot vCPU quota is 0 "
+                       "(\"All G and VT Spot Instance Requests\", L-3819A6DF, us-east-1), so AWS would refuse it. "
+                       "Nothing was launched. Use a cpu class, or ask Chief Of Staff to request a GPU Spot quota "
+                       "increase and then set gpu_spot_vcpus in config.toml.")
 
 
 def spot_prices(ctx, region, types):
@@ -282,8 +313,16 @@ def resolve_ami(ctx, region, gpu, override=None):
     if override:
         ami = override
     else:
-        param = ctx.cfg["ami"]["gpu" if gpu else "cpu"]
-        ami = ctx.aws("ssm", "get-parameter", "--name", param, region=region)["Parameter"]["Value"]
+        spec = ctx.cfg["ami"]["gpu" if gpu else "cpu"]
+        if spec.startswith("/aws/service/"):
+            ami = ctx.aws("ssm", "get-parameter", "--name", spec, region=region)["Parameter"]["Value"]
+        else:  # newest Amazon-owned image by name (the runner key has no ssm:GetParameter)
+            imgs = ctx.aws("ec2", "describe-images", "--owners", "amazon", "--filters", f"Name=name,Values={spec}",
+                           "Name=state,Values=available", "Name=architecture,Values=x86_64",
+                           region=region).get("Images", [])
+            if not imgs:
+                raise ExpError(f"no Amazon AMI named {spec!r} in {region}; fix [ami] in config.toml or pass --ami")
+            ami = max(imgs, key=lambda i: i.get("CreationDate", ""))["ImageId"]
     try:
         imgs = ctx.aws("ec2", "describe-images", "--image-ids", ami, region=region).get("Images", [])
         root = (imgs[0].get("RootDeviceName") if imgs else None) or "/dev/xvda"
@@ -320,7 +359,7 @@ def pack_git(path, ref):
     return p.stdout
 
 
-RESERVED_ENV = {"JOB_ID", "BUCKET", "DEADLINE_EPOCH", "GRACE_SECS", "SRC_KIND", "REPO", "REF", "CMD_B64", "SETUP_PY",
+RESERVED_ENV = {"JOB_ID", "BUCKET", "DEADLINE_EPOCH", "GRACE_SECS", "SRC_KIND", "SRC_URL", "REPO", "REF", "CMD_B64", "SETUP_PY",
                 "PY_VERSION", "NPROCS", "DEFAULT_REQS", "JOB_ENV_B64", "OUT_DIR", "PATH", "HOME", "ROOT", "LOG",
                 "WORK", "S3", "PREFIX", "SHUTDOWN", "IMDS", "SHIPPER", "START", "LD_PRELOAD", "LD_LIBRARY_PATH",
                 "BASH_ENV", "ENV", "VIRTUAL_ENV", "PYTHONPATH"}
@@ -343,12 +382,37 @@ def check_env(pairs, allow_secret):
     return env
 
 
+MAX_PRESIGN_SECS = 7 * 24 * 3600  # SigV4 presigned URLs cannot live longer
+
+
+def presign_payload(ctx, key, hours):
+    """Short-lived GET URL for the job source. The instance role may only write objects (no s3:GetObject), so
+    the runner signs the download with its own key; the URL expires after the job's max-hours (7 days at most).
+    The URL carries the runner's access key ID (an identifier, not a secret) but never the secret key."""
+    expires = max(1, min(int(hours * 3600), MAX_PRESIGN_SECS))
+    url = ctx.aws("s3", "presign", ctx.s3(key), "--expires-in", str(expires), region=ctx.home)
+    url = url.strip() if isinstance(url, str) else ""
+    if not re.match(r"https?://", url):
+        raise ExpError("aws s3 presign returned no URL for the job source")
+    check_presigned(url)
+    return url, expires
+
+
+def check_presigned(url):
+    """A presigned URL may name the access key ID; it must not carry a secret key or session token."""
+    if re.search(r"X-Amz-Security-Token=", url, re.I):
+        raise ExpError("refusing: temporary credentials would put a session token in user-data via the presigned "
+                       "URL; run aws-exp with the printpilot-exp profile (long-term runner key)")
+    if any(v in url for v in secret_values() - set(KEY_ID_RE.findall(url))):
+        raise ExpError("refusing: the presigned URL contains AWS credentials")
+
+
 def render_userdata(job_id, bucket, deadline_epoch, cmd, src_kind, repo="", ref="", setup_py=False,
-                    py_version="3.13", nprocs="", env=None, grace_secs=600):
+                    py_version="3.13", nprocs="", env=None, grace_secs=600, src_url=""):
     reqs = (HERE / "requirements-ml.txt").read_text()
     vals = {
         "JOB_ID": job_id, "BUCKET": bucket, "DEADLINE_EPOCH": str(int(deadline_epoch)),
-        "GRACE_SECS": str(int(grace_secs)), "SRC_KIND": src_kind, "REPO": repo, "REF": ref,
+        "GRACE_SECS": str(int(grace_secs)), "SRC_KIND": src_kind, "SRC_URL": src_url, "REPO": repo, "REF": ref,
         "CMD_B64": base64.b64encode(cmd.encode()).decode(), "SETUP_PY": "1" if setup_py else "0",
         "PY_VERSION": py_version, "NPROCS": str(nprocs or ""), "DEFAULT_REQS": reqs,
         "JOB_ENV_B64": base64.b64encode("".join(f"export {k}={shlex.quote(v)}\n" for k, v in (env or {}).items())
@@ -358,7 +422,10 @@ def render_userdata(job_id, bucket, deadline_epoch, cmd, src_kind, repo="", ref=
     head += [f"{k}={shlex.quote(v)}" for k, v in vals.items()]
     ud = "\n".join(head) + "\n" + (HERE / "bootstrap.sh").read_text()
     plain = cmd + "\n" + "\n".join(f"{k}={v}" for k, v in (env or {}).items())
-    assert_no_secrets(ud + "\n" + plain, "user-data")  # cmd and env are base64 inside ud, so check them decoded
+    # cmd and env are base64 inside ud, so check them decoded; the presigned URL is checked on its own
+    if src_url:
+        check_presigned(src_url)
+    assert_no_secrets((ud.replace(shlex.quote(src_url), "''") if src_url else ud) + "\n" + plain, "user-data")
     return ud
 
 
@@ -388,15 +455,19 @@ def cmd_launch(ctx, a):
     if not 0 < hours <= float(cfg.get("hard_max_hours", 24)):
         raise ExpError(f"--max-hours must be in (0, {cfg.get('hard_max_hours', 24)}]")
     env = check_env(a.env, a.allow_secret_env)
-    if not (a.job_dir or a.repo):
-        raise ExpError("give --job-dir DIR or --repo URL|PATH")
+    if a.job_dir and a.repo:
+        raise ExpError("give --job-dir DIR or --repo URL|PATH, not both")
     cmd = a.cmd or ("bash run_job.sh" if a.job_dir else None)
     if not cmd:
-        raise ExpError("--cmd is required with --repo")
+        raise ExpError("give --job-dir DIR, or --cmd (optionally with --repo URL|PATH)")
     if a.job_dir and not Path(a.job_dir, "run_job.sh").is_file() and not a.cmd:
         raise ExpError("run_job.sh missing in --job-dir (or pass --cmd)")
+    if a.repo and "://" in a.repo and has_userinfo(a.repo):
+        raise ExpError("refusing a --repo URL with embedded credentials; push a public repo or pass a local path")
 
-    job_id = new_job_id(a.name or (Path(a.job_dir).resolve().name if a.job_dir else Path(a.repo.rstrip("/")).stem))
+    check_gpu_quota(ctx, a.type)
+    job_id = new_job_id(a.name or (Path(a.job_dir).resolve().name if a.job_dir else
+                                   Path(a.repo.rstrip("/")).stem if a.repo else "cmd"))
     cands = plan_candidates(ctx, a.type, a.region)
     cap = float(cfg.get("max_job_usd", 15))
     if not a.allow_cost:
@@ -414,23 +485,31 @@ def cmd_launch(ctx, a):
         out(json.dumps({"job_id": job_id, "candidates": cands, "max_hours": hours, "cmd": cmd}, indent=1))
         return 0
 
+    ctx.account  # wrong-account credentials stop here
     if killswitch_marker(ctx):
         raise ExpError("budget kill switch is tripped; see `aws-exp killswitch status` (Joshua resets it)")
+    if budget_check(ctx)["tripped"]:
+        raise ExpError("budget limit reached: kill switch tripped, launches are blocked (see `aws-exp cost`)")
     running = find_instances(ctx, regions=ctx.regions + [c[0] for c in cands if c[0] not in ctx.regions])
     if len(running) >= int(cfg.get("max_running", 4)):
         raise ExpError(f"{len(running)} printpilot-exp instances already running (max_running={cfg.get('max_running')})")
 
     deadline = time.time() + hours * 3600
     if a.job_dir:
-        src_kind, payload, repo = "s3", pack_dir(a.job_dir), ""
+        src_kind, payload, repo = "url", pack_dir(a.job_dir), ""
+    elif not a.repo:
+        src_kind, payload, repo = "none", None, ""
     elif Path(a.repo).expanduser().is_dir():
-        src_kind, payload, repo = "s3", pack_git(str(Path(a.repo).expanduser()), a.ref), ""
+        src_kind, payload, repo = "url", pack_git(str(Path(a.repo).expanduser()), a.ref), ""
     else:
         src_kind, payload, repo = "git", None, a.repo
     if repo and has_userinfo(repo):
         raise ExpError("refusing a --repo URL with embedded credentials; push a public repo or pass a local path")
+    src_key, src_url = f"jobs/{job_id}/in.tar.gz", ""
+    if payload is not None:  # the instance fetches the source with curl via this URL (its role cannot read S3)
+        src_url, _ = presign_payload(ctx, src_key, hours)
     ud = render_userdata(job_id, ctx.bucket, deadline, cmd, src_kind, repo=repo, ref=a.ref or "",
-                         setup_py=a.python, nprocs=a.nprocs or "", env=env)
+                         setup_py=a.python, nprocs=a.nprocs or "", env=env, src_url=src_url)
     if len(ud.encode()) > USERDATA_LIMIT:
         raise ExpError(f"user-data is {len(ud.encode())} bytes (limit 16 KB); put the command in a script")
 
@@ -439,48 +518,19 @@ def cmd_launch(ctx, a):
             if len(payload) > 2 * 1024 ** 3:
                 raise ExpError("job source is over 2 GB; keep data in S3 and fetch it from the job")
             Path(td, "in.tar.gz").write_bytes(payload)
-            ctx.aws("s3", "cp", Path(td, "in.tar.gz"), ctx.s3(f"jobs/{job_id}/in.tar.gz"), "--only-show-errors",
-                    region=ctx.home)
+            ctx.aws("s3", "cp", Path(td, "in.tar.gz"), ctx.s3(src_key), "--only-show-errors", region=ctx.home)
             out(f"uploaded source ({len(payload) / 1e6:.1f} MB)")
         Path(td, "ud.sh").write_text(ud)
-        inst, region, itype, iprice = None, None, None, None
-        last_err = None
-        for region, itype, iprice in cands:
-            ami, root = resolve_ami(ctx, region, is_gpu(a.type) or is_gpu(itype), a.ami)
-            tags = [{"Key": ctx.tag, "Value": "true"}, {"Key": "Name", "Value": f"{ctx.p}:{job_id}"},
-                    {"Key": "exp-job-id", "Value": job_id}, {"Key": "exp-deadline", "Value": iso(deadline)},
-                    {"Key": "exp-max-hours", "Value": f"{hours:g}"},
-                    {"Key": "exp-owner", "Value": os.environ.get("AWS_EXP_OWNER") or os.environ.get("USER", "?")}]
-            spot = {"SpotInstanceType": "one-time", "InstanceInterruptionBehavior": "terminate"}
-            if a.max_price:
-                spot["MaxPrice"] = str(a.max_price)
-            try:
-                res = ctx.aws(
-                    "ec2", "run-instances", "--image-id", ami, "--instance-type", itype, "--count", "1",
-                    "--iam-instance-profile", f"Name={ctx.role('instance')}",
-                    "--instance-market-options", json.dumps({"MarketType": "spot", "SpotOptions": spot}),
-                    "--instance-initiated-shutdown-behavior", "terminate",
-                    "--metadata-options", "HttpTokens=required,HttpEndpoint=enabled",
-                    "--block-device-mappings", json.dumps([{"DeviceName": root, "Ebs": {
-                        "VolumeSize": int(a.disk or cfg.get("default_disk_gb", 40)), "VolumeType": "gp3",
-                        "DeleteOnTermination": True}}]),
-                    "--tag-specifications", json.dumps([{"ResourceType": rt, "Tags": tags}
-                                                        for rt in ("instance", "volume", "spot-instances-request")]),
-                    "--user-data", f"file://{Path(td, 'ud.sh')}", region=region)
-                inst = res["Instances"][0]["InstanceId"]
-                break
-            except AwsError as e:
-                last_err = e
-                if e.code not in CAPACITY_ERRORS:
-                    raise
-                warn(f"{itype} in {region}: {e.code}; trying next candidate")
-        if not inst:
-            raise ExpError(f"no Spot capacity for {a.type}: {last_err}")
-    try:
-        schedule_terminate(ctx, job_id, region, inst, deadline)
+        try:
+            inst, region, itype, iprice = run_spot(ctx, a, cands, job_id, deadline, hours, Path(td, "ud.sh"))
+        except ExpError:
+            if payload is not None:  # nothing will read the uploaded source
+                ctx.aws.run("s3", "rm", ctx.s3(src_key), "--only-show-errors", region=ctx.home)
+            raise
+    try:  # the kill switch may have tripped while we launched: fail closed
         if killswitch_marker(ctx):
             raise ExpError("kill switch tripped during launch")
-    except Exception as e:  # without the deadline schedule a hung instance could run forever: fail closed
+    except Exception as e:
         ctx.aws.ok("ec2", "terminate-instances", "--instance-ids", inst, region=region, ignore={"InvalidInstanceID.NotFound"})
         raise ExpError(f"launch protection failed, instance {inst} terminated: {e}")
 
@@ -491,8 +541,10 @@ def cmd_launch(ctx, a):
             "owner": os.environ.get("AWS_EXP_OWNER") or os.environ.get("USER", "?")}
     try:
         s3_put_text(ctx, f"jobs/{job_id}/job.json", json.dumps(meta, indent=1))
-    except AwsError as e:
-        warn(f"could not write job.json ({e.code}); the job runs and stops at its deadline, but logs/fetch need it")
+    except AwsError as e:  # without the record the job is invisible to the spend estimate: fail closed
+        ctx.aws.ok("ec2", "terminate-instances", "--instance-ids", inst, region=region,
+                   ignore={"InvalidInstanceID.NotFound"})
+        raise ExpError(f"could not write jobs/{job_id}/job.json ({e.code}); instance {inst} terminated")
     out(f"launched {job_id}: {itype} spot in {region} ({inst}), "
         f"${iprice or 0:.3f}/h, hard stop {iso(deadline)}")
     out(f"  logs:    aws-exp logs {job_id} -f\n  results: aws-exp fetch {job_id}\n  stop:    aws-exp kill {job_id}")
@@ -502,15 +554,56 @@ def cmd_launch(ctx, a):
     return 0
 
 
-def schedule_terminate(ctx, job_id, region, inst, deadline):
-    """Layer 3 of the hard limit: EventBridge Scheduler terminates the instance at the deadline (+5 min)."""
-    at = dt.datetime.fromtimestamp(deadline + 300, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
-    ctx.aws("scheduler", "create-schedule", "--name", f"{ctx.p}-{job_id}"[:64],
-            "--schedule-expression", f"at({at})", "--schedule-expression-timezone", "UTC",
-            "--flexible-time-window", "Mode=OFF", "--action-after-completion", "DELETE",
-            "--target", json.dumps({"Arn": "arn:aws:scheduler:::aws-sdk:ec2:terminateInstances",
-                                    "RoleArn": ctx.role_arn("scheduler"),
-                                    "Input": json.dumps({"InstanceIds": [inst]})}), region=region)
+def run_spot(ctx, a, cands, job_id, deadline, hours, ud_path):
+    """Try the candidates cheapest-first; return (instance_id, region, type, price)."""
+    cfg = ctx.cfg
+    last_err = None
+    for region, itype, iprice in cands:
+        ami, root = resolve_ami(ctx, region, is_gpu(a.type) or is_gpu(itype), a.ami)
+        tags = ctx.tags + [
+            {"Key": "Name", "Value": f"{ctx.p}:{job_id}"},
+            {"Key": "exp-job-id", "Value": job_id}, {"Key": "exp-deadline", "Value": iso(deadline)},
+            {"Key": "exp-max-hours", "Value": f"{hours:g}"},
+            {"Key": "exp-owner", "Value": os.environ.get("AWS_EXP_OWNER") or os.environ.get("USER", "?")}]
+        spot = {"SpotInstanceType": "one-time", "InstanceInterruptionBehavior": "terminate"}
+        if a.max_price:
+            spot["MaxPrice"] = str(a.max_price)
+        try:
+            res = ctx.aws(
+                "ec2", "run-instances", "--image-id", ami, "--instance-type", itype, "--count", "1",
+                "--iam-instance-profile", f"Name={ctx.instance_profile}",
+                "--instance-market-options", json.dumps({"MarketType": "spot", "SpotOptions": spot}),
+                "--instance-initiated-shutdown-behavior", "terminate",
+                "--metadata-options", "HttpTokens=required,HttpEndpoint=enabled",
+                "--block-device-mappings", json.dumps([{"DeviceName": root, "Ebs": {
+                    "VolumeSize": int(a.disk or cfg.get("default_disk_gb", 40)), "VolumeType": "gp3",
+                    "DeleteOnTermination": True}}]),
+                "--tag-specifications", json.dumps([{"ResourceType": rt, "Tags": tags}
+                                                    for rt in ("instance", "volume", "spot-instances-request")]),
+                "--user-data", f"file://{ud_path}", region=region)
+            return res["Instances"][0]["InstanceId"], region, itype, iprice
+        except AwsError as e:
+            last_err = e
+            if e.code in LAUNCH_HINTS:
+                raise ExpError(f"{e}\n{LAUNCH_HINTS[e.code]}")
+            if e.code not in CAPACITY_ERRORS:
+                raise
+            warn(f"{itype} in {region}: {e.code}; trying next candidate")
+    raise ExpError(f"no Spot capacity for {a.type}: {last_err}")
+
+
+LAUNCH_HINTS = {
+    "AuthFailure.ServiceLinkedRoleCreationNotPermitted":
+        "The account has no EC2 Spot service-linked role yet and the runner key may not create it. An admin runs "
+        "once: aws iam create-service-linked-role --aws-service-name spot.amazonaws.com (or grants the runner "
+        "iam:CreateServiceLinkedRole with iam:AWSServiceName=spot.amazonaws.com).",
+    "MaxSpotInstanceCountExceeded": "Spot vCPU quota reached: request an increase in Service Quotas (L-34B43A08 "
+                                    "standard, L-3819A6DF GPU).",
+    "VcpuLimitExceeded": "vCPU quota reached: request an increase in Service Quotas (L-34B43A08 standard, "
+                         "L-3819A6DF GPU).",
+    "UnauthorizedOperation": "IAM denied the launch: compare with `aws-exp policy` (tag project=printpilot-exp, "
+                             "Spot, allowed types, iam:PassRole on the instance role).",
+}
 
 
 def job_meta(ctx, job_id):
@@ -617,36 +710,131 @@ def cmd_ls(ctx, a):
     return 0
 
 
-def cmd_cost(ctx, a):
+def month_start():
+    now = dt.datetime.now(dt.timezone.utc)
+    return dt.datetime(now.year, now.month, 1, tzinfo=dt.timezone.utc)
+
+
+def _ts(text):
+    try:
+        return dt.datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def running_estimate(ctx, rows=None):
+    """[(row, usd_per_h, hours)] for running printpilot-exp instances (not yet in the AWS Budgets figure)."""
+    res, prices = [], {}
+    for r in find_instances(ctx) if rows is None else rows:
+        meta = s3_get_json(ctx, f"jobs/{r['job']}/job.json") or {}
+        rate = meta.get("spot_price_usd_h")
+        if not rate:  # no job record: the type's current Spot price, else the cautious unpriced rate
+            key = (r["region"], r["type"])
+            if key not in prices:
+                prices[key] = spot_prices(ctx, r["region"], [r["type"]]).get(r["type"])
+            rate = prices[key] or float(ctx.cfg.get("unpriced_usd_h", 1.0))
+        start = _ts(r["launched"])
+        res.append((r, rate, max(0.0, (time.time() - start) / 3600) if start else 0.0))
+    return res
+
+
+JOB_MONTH_RE = re.compile(r"-(\d{2})\d{2}-\d{6}-[0-9a-f]{4}$")
+
+
+def recorded_spend(ctx, since, active):
+    """(usd, job_ids): Spot cost of every recorded job between `since` and now, from the job records in S3.
+
+    A job counts from launch to its final status; with no final status, to now while its instance is still active
+    (`active` = find_instances rows), else to its deadline + 20 min. Unpriced jobs count at unpriced_usd_h ($1/h).
+    Times 1.25 for disk, public IPv4 and S3.
+    """
+    now = time.time()
+    live = {r["job"] for r in active}
+    months = {dt.datetime.fromtimestamp(since, dt.timezone.utc).month, dt.datetime.now(dt.timezone.utc).month}
+    res = ctx.aws("s3api", "list-objects-v2", "--bucket", ctx.bucket, "--prefix", "jobs/", "--delimiter", "/",
+                  region=ctx.home) or {}
+    total, seen = 0.0, set()
+    for pre in res.get("CommonPrefixes", []):
+        job = pre["Prefix"].split("/")[1]
+        m = JOB_MONTH_RE.search(job)
+        if m and int(m.group(1)) not in months:
+            continue
+        meta = s3_get_json(ctx, f"jobs/{job}/job.json") or {}
+        launched = _ts(meta.get("launched", ""))
+        if not launched:
+            continue
+        seen.add(job)
+        st = s3_get_json(ctx, f"jobs/{job}/status.json") or {}
+        end = _ts(st.get("ts", "")) if st.get("state") in FINAL_STATES else None
+        if end is None:
+            end = now if job in live else min(now, (_ts(meta.get("deadline", "")) or now) + 1200)
+        rate = meta.get("spot_price_usd_h") or float(ctx.cfg.get("unpriced_usd_h", 1.0))
+        total += rate * max(0.0, min(end, now) - max(launched, since)) / 3600
+    return total * 1.25, seen
+
+
+def budget_check(ctx, trip=True):
+    """Compare month-to-date spend with the budget; at killswitch_pct trip the kill switch (if trip).
+
+    AWS Budgets (budgets:ViewBudget) lags by hours, so spend = Budgets actual + every recorded job in the last
+    budget_lag_hours (24) + active instances that have no job record. That double-counts on purpose: it errs
+    high. If the budget cannot be read, it fails open to the recorded spend for the whole month.
+    """
+    cfg = ctx.cfg
+    limit = float(cfg.get("budget_usd", 55))
+    pct = float(cfg.get("killswitch_pct", 100))
+    now = time.time()
+    active = find_instances(ctx, states=ACTIVE_STATES)
     try:
         b = ctx.aws("budgets", "describe-budget", "--account-id", ctx.account,
-                    "--budget-name", f"{ctx.p}-monthly", region=ctx.home)["Budget"]
+                    "--budget-name", cfg.get("budget_name", ctx.p), region="us-east-1")["Budget"]
         spend = b.get("CalculatedSpend", {})
         actual = float(spend.get("ActualSpend", {}).get("Amount", 0))
-        fc = float(spend.get("ForecastedSpend", {}).get("Amount", 0))
-        out(f"month to date: ${actual:.2f} of ${float(b['BudgetLimit']['Amount']):.2f} "
-            f"(forecast ${fc:.2f}; AWS Budgets refreshes a few times a day)")
+        forecast = float(spend.get("ForecastedSpend", {}).get("Amount", 0) or 0)
+        limit = min(limit, float(b["BudgetLimit"]["Amount"]))
+        since = max(month_start().timestamp(), now - float(cfg.get("budget_lag_hours", 24)) * 3600)
+        source = "AWS Budgets"
     except AwsError as e:
-        warn(f"budget not readable ({e.code}); run `aws-exp setup`")
-    rows = find_instances(ctx)
+        actual, forecast, since = 0.0, 0.0, month_start().timestamp()
+        source = f"local estimate (budget unreadable: {e.code or 'error'})"
+    recent, seen = recorded_spend(ctx, since, active)
+    unrecorded, prices = 0.0, {}
+    for r in active:  # e.g. job.json never written: count from launch (or `since`) at the higher of the type's
+        if r["job"] not in seen and (_ts(r["launched"]) or now) < now:  # current Spot price and unpriced_usd_h
+            key = (r["region"], r["type"])
+            if key not in prices:
+                prices[key] = spot_prices(ctx, r["region"], [r["type"]]).get(r["type"]) or 0.0
+            rate = max(float(cfg.get("unpriced_usd_h", 1.0)), prices[key])
+            unrecorded += rate * (now - max(_ts(r["launched"]), since)) / 3600
+    total = actual + recent + max(0.0, unrecorded)
+    st = {"actual": actual, "running": recent + unrecorded, "total": total, "forecast": forecast, "limit": limit,
+          "threshold": limit * pct / 100, "source": source, "tripped": total >= limit * pct / 100}
+    if st["tripped"] and trip:
+        trip_killswitch(ctx, f"budget: ${total:.2f} >= {pct:g}% of ${limit:g} ({source})")
+    return st
+
+
+def cmd_cost(ctx, a):
+    st = budget_check(ctx, trip=False)
+    out(f"month to date: ${st['actual']:.2f} of ${st['limit']:.2f} [{st['source']}]"
+        + (f" (forecast ${st['forecast']:.2f}; AWS Budgets refreshes a few times a day)" if st["forecast"] else ""))
     total = 0.0
-    for r in rows:
-        meta = s3_get_json(ctx, f"jobs/{r['job']}/job.json") or {}
-        rate = meta.get("spot_price_usd_h") or 0
-        try:
-            hrs = (time.time() - dt.datetime.fromisoformat(r["launched"].replace("Z", "+00:00")).timestamp()) / 3600
-        except ValueError:
-            hrs = 0
+    for r, rate, hrs in running_estimate(ctx):
         total += rate * hrs
         out(f"  running {r['job']}: {r['type']} {hrs:.1f} h x ${rate:.3f}/h = ${rate * hrs:.2f}")
     out(f"running instances so far: ~${total:.2f} (not yet in the budget figure)")
+    out(f"kill switch trips at ${st['threshold']:.2f}" + ("  <- REACHED" if st["tripped"] else ""))
     if a.by_service:
         today = dt.date.today()
         start = today.replace(day=1)
         end = today + dt.timedelta(days=1)
-        res = ctx.aws("ce", "get-cost-and-usage", "--time-period", f"Start={start},End={end}",
-                      "--granularity", "MONTHLY", "--metrics", "UnblendedCost",
-                      "--group-by", "Type=DIMENSION,Key=SERVICE", region="us-east-1")
+        try:
+            res = ctx.aws("ce", "get-cost-and-usage", "--time-period", f"Start={start},End={end}",
+                          "--granularity", "MONTHLY", "--metrics", "UnblendedCost",
+                          "--group-by", "Type=DIMENSION,Key=SERVICE", region="us-east-1")
+        except AwsError as e:
+            warn(f"Cost Explorer not readable ({e.code}); the runner key needs ce:GetCostAndUsage for --by-service")
+            return 0
         for g in (res.get("ResultsByTime") or [{}])[0].get("Groups", []):
             amt = float(g["Metrics"]["UnblendedCost"]["Amount"])
             if amt >= 0.005:
@@ -657,348 +845,226 @@ def cmd_cost(ctx, a):
 def cmd_kill(ctx, a):
     if not a.all and not a.jobs:
         raise ExpError("give job ids or --all")
+    ctx.account  # never look at or act on instances in an account other than config.account_id
     rows = find_instances(ctx, states="pending,running,stopping,stopped")
     if not a.all:
         rows = [r for r in rows if r["job"] in a.jobs]
     n = terminate(ctx, rows)
-    for r in rows:
-        ctx.aws.ok("scheduler", "delete-schedule", "--name", f"{ctx.p}-{r['job']}"[:64],
-                   ignore={"ResourceNotFoundException"}, region=r["region"])
     out(f"terminated {n} instance(s): {', '.join(r['job'] for r in rows) or '-'}")
     return 0
 
 
 def cmd_reap(ctx, a):
-    """Terminate printpilot-exp instances past their exp-deadline tag (safe to run from cron)."""
+    """Terminate printpilot-exp instances past their exp-deadline tag, then run the budget kill switch check.
+
+    Safe to run from cron (every 15 min). With no EventBridge or Lambda on this account, this plus the instance's
+    own power-off at its deadline is the hard max-hours limit and the budget kill switch. Each region is swept on
+    its own, and the budget check runs even if a sweep failed.
+    """
+    ctx.account  # wrong-account credentials stop here, before any sweep
     now = time.time()
-    late = []
-    for r in find_instances(ctx, states="pending,running,stopping,stopped"):
+    late, failed = [], []
+    for region in ctx.regions:
         try:
-            dl = dt.datetime.fromisoformat(r["deadline"].replace("Z", "+00:00")).timestamp()
-        except ValueError:
-            dl = 0  # untagged deadline = treat as overdue
-        if now > dl + a.grace_min * 60:
-            late.append(r)
-    n = terminate(ctx, late)
-    out(f"reaped {n} overdue instance(s)" + (": " + ", ".join(r["job"] for r in late) if late else ""))
+            rows = [r for r in find_instances(ctx, states="pending,running,stopping,stopped", regions=[region])
+                    if now > (_ts(r["deadline"]) or 0) + a.grace_min * 60]  # no deadline tag = overdue
+            terminate(ctx, rows)
+            late += rows
+        except AwsError as e:
+            failed.append(f"{region} ({e.code})")
+    out(f"reaped {len(late)} overdue instance(s)" + (": " + ", ".join(r["job"] for r in late) if late else ""))
+    if not a.no_budget:
+        try:
+            st = budget_check(ctx)
+            out(f"budget: ${st['total']:.2f} of ${st['limit']:.2f} [{st['source']}]"
+                + ("; KILL SWITCH TRIPPED" if st["tripped"] else ""))
+        except ExpError as e:
+            failed.append(f"budget check ({e})")
+    if failed:
+        raise ExpError("reap incomplete: " + "; ".join(failed))
     return 0
 
 
+def trip_killswitch(ctx, reason):
+    """Block launches (marker), then terminate every tagged instance. A failed marker write or a failing region
+    does not stop the sweep; failures are raised at the end."""
+    failed = []
+    try:
+        s3_put_text(ctx, "control/KILLSWITCH", json.dumps({"tripped_at": iso(time.time()), "reason": reason}))
+    except AwsError as e:
+        failed.append(f"marker write ({e.code}): launches are NOT blocked")
+    n = 0
+    for region in ctx.regions:
+        try:
+            n += terminate(ctx, find_instances(ctx, states="pending,running,stopping,stopped", regions=[region]))
+        except AwsError as e:
+            failed.append(f"{region} ({e.code})")
+    out(f"kill switch tripped ({reason}); terminated {n} instance(s)" + ("" if failed else "; launches are blocked"))
+    if failed:
+        raise ExpError("kill switch incomplete: " + ", ".join(failed) + "; re-run `aws-exp killswitch trip`")
+    return n
+
+
 def cmd_killswitch(ctx, a):
+    ctx.account  # every action reads or changes this account's marker and instances only
     if a.action == "status":
         m = killswitch_marker(ctx)
         out("kill switch: " + (f"TRIPPED {json.dumps(m)}" if m else "armed (not tripped)"))
+    elif a.action == "check":
+        st = budget_check(ctx)
+        out(f"budget: ${st['total']:.2f} of ${st['limit']:.2f} (trips at ${st['threshold']:.2f}) [{st['source']}]"
+            + ("; TRIPPED" if st["tripped"] else "; ok"))
     elif a.action == "trip":
-        s3_put_text(ctx, "control/KILLSWITCH", json.dumps({"tripped_at": iso(time.time()),
-                                                           "reason": a.reason or "manual trip"}))
-        n, failed = 0, []
-        for region in ctx.regions:
-            try:
-                n += terminate(ctx, find_instances(ctx, states="pending,running,stopping,stopped", regions=[region]))
-            except AwsError as e:
-                failed.append(f"{region} ({e.code})")
-        out(f"kill switch tripped; terminated {n} instance(s); launches are blocked")
-        if failed:
-            raise ExpError("could not sweep " + ", ".join(failed) + "; re-run `aws-exp killswitch trip`")
+        trip_killswitch(ctx, a.reason or "manual trip")
     elif a.action == "reset":
         ctx.aws("s3", "rm", ctx.s3("control/KILLSWITCH"), "--only-show-errors", region=ctx.home)
         out("kill switch reset; launches allowed")
     return 0
 
 
-# ---------------------------------------------------------------- setup
+# ---------------------------------------------------------------- doctor (setup is verify-only)
 
-def _doc(statements):
-    return json.dumps({"Version": "2012-10-17", "Statement": statements})
-
-
-def _trust(service, account):
-    return _doc([{"Effect": "Allow", "Principal": {"Service": service}, "Action": "sts:AssumeRole",
-                  **({"Condition": {"StringEquals": {"aws:SourceAccount": account}}}
-                     if service != "ec2.amazonaws.com" else {})}])
-
-
-def role_policies(ctx):
-    b, acct, tag, p = ctx.bucket, ctx.account, ctx.tag, ctx.p
-    term = {"Effect": "Allow", "Action": "ec2:TerminateInstances", "Resource": "arn:aws:ec2:*:*:instance/*",
-            "Condition": {"StringEquals": {f"aws:ResourceTag/{tag}": "true"}}}
-    return {
-        "instance": ("ec2.amazonaws.com", [
-            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": f"arn:aws:s3:::{b}/jobs/*"},
-            {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": f"arn:aws:s3:::{b}",
-             "Condition": {"StringLike": {"s3:prefix": ["jobs/*"]}}}]),
-        "scheduler": ("scheduler.amazonaws.com", [term]),
-        "killswitch": ("lambda.amazonaws.com", [
-            {"Effect": "Allow", "Action": "ec2:DescribeInstances", "Resource": "*"}, term,
-            {"Effect": "Allow", "Action": "s3:PutObject", "Resource": f"arn:aws:s3:::{b}/control/KILLSWITCH"},
-            {"Effect": "Allow", "Action": ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"],
-             "Resource": f"arn:aws:logs:*:{acct}:log-group:/aws/lambda/{p}-killswitch*"}]),
-    }
-
-
-def ensure_role(ctx, kind, service, statements):
-    name = ctx.role(kind)
-    trust = _trust(service, ctx.account)
-    try:
-        ctx.aws("iam", "create-role", "--role-name", name, "--assume-role-policy-document", trust,
-                "--tags", f"Key={ctx.tag},Value=true", "--description", f"aws-exp {kind} role")
-        out(f"  created role {name}")
-    except AwsError as e:
-        if e.code != "EntityAlreadyExists":
-            raise
-        ctx.aws("iam", "update-assume-role-policy", "--role-name", name, "--policy-document", trust)
-    ctx.aws("iam", "put-role-policy", "--role-name", name, "--policy-name", f"{name}-policy",
-            "--policy-document", _doc(statements))
-
-
-def retry(fn, codes, tries=12, delay=5):
-    for i in range(tries):
-        try:
-            return fn()
-        except AwsError as e:
-            if e.code not in codes or i == tries - 1:
-                raise
-            time.sleep(delay)
-
-
-def lambda_zip():
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        z.write(HERE / "killswitch.py", "killswitch.py")
-    return buf.getvalue()
-
-
-def cmd_setup(ctx, a):
-    cfg = ctx.cfg
-    email = a.email or cfg.get("alert_email")
-    if not email:
-        raise ExpError("no alert email: set alert_email in config.toml or pass --email")
-    limit = float(a.budget or cfg.get("budget_usd", 55))
-    home, acct, b, p = ctx.home, ctx.account, ctx.bucket, ctx.p
-    out(f"account {acct}, home region {home}, bucket {b}")
-
-    out("[1/5] S3 bucket")
-    args = ["s3api", "create-bucket", "--bucket", b]
-    if home != "us-east-1":
-        args += ["--create-bucket-configuration", f"LocationConstraint={home}"]
-    ctx.aws.ok(*args, ignore={"BucketAlreadyOwnedByYou"}, region=home)
-    ctx.aws("s3api", "put-public-access-block", "--bucket", b, "--public-access-block-configuration",
-            "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true", region=home)
-    ctx.aws("s3api", "put-bucket-lifecycle-configuration", "--bucket", b, "--lifecycle-configuration", json.dumps(
-        {"Rules": [{"ID": "expire-jobs", "Status": "Enabled", "Filter": {"Prefix": "jobs/"},
-                    "Expiration": {"Days": int(cfg.get("results_expire_days", 90))},
-                    "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7}}]}), region=home)
-    ctx.aws("s3api", "put-bucket-tagging", "--bucket", b, "--tagging",
-            json.dumps({"TagSet": [{"Key": ctx.tag, "Value": "true"}]}), region=home)
-
-    out("[2/5] IAM roles (instance, scheduler, killswitch)")
-    for kind, (service, stmts) in role_policies(ctx).items():
-        ensure_role(ctx, kind, service, stmts)
-    prof = ctx.role("instance")
-    ctx.aws.ok("iam", "create-instance-profile", "--instance-profile-name", prof, ignore={"EntityAlreadyExists"})
-    ctx.aws.ok("iam", "add-role-to-instance-profile", "--instance-profile-name", prof, "--role-name", prof,
-               ignore={"LimitExceeded", "EntityAlreadyExists"})
-
-    out("[3/5] kill switch (SNS topic -> Lambda)")
-    topic = ctx.aws("sns", "create-topic", "--name", f"{p}-budget", "--tags", f"Key={ctx.tag},Value=true",
-                    region=home)["TopicArn"]
-    ctx.aws("sns", "set-topic-attributes", "--topic-arn", topic, "--attribute-name", "Policy", "--attribute-value",
-            _doc([{"Sid": "budgets", "Effect": "Allow", "Principal": {"Service": "budgets.amazonaws.com"},
-                   "Action": "SNS:Publish", "Resource": topic,
-                   "Condition": {"StringEquals": {"aws:SourceAccount": acct}}}]), region=home)
-    fn = f"{p}-killswitch"
-    env = json.dumps({"Variables": {"REGIONS": ",".join(ctx.regions), "TAG_KEY": ctx.tag, "BUCKET": b}})
-    with tempfile.TemporaryDirectory() as td:
-        zp = Path(td, "ks.zip")
-        zp.write_bytes(lambda_zip())
-        try:
-            ctx.aws("lambda", "get-function", "--function-name", fn, region=home)
-            ctx.aws("lambda", "update-function-code", "--function-name", fn, "--zip-file", f"fileb://{zp}",
-                    region=home)
-            retry(lambda: ctx.aws("lambda", "update-function-configuration", "--function-name", fn,
-                                  "--environment", env, region=home), {"ResourceConflictException"})
-        except AwsError as e:
-            if e.code != "ResourceNotFoundException":
-                raise
-            retry(lambda: ctx.aws("lambda", "create-function", "--function-name", fn, "--runtime", "python3.13",
-                                  "--handler", "killswitch.handler", "--role", ctx.role_arn("killswitch"),
-                                  "--zip-file", f"fileb://{zp}", "--timeout", "120", "--environment", env,
-                                  "--tags", f"{ctx.tag}=true", region=home),
-                  {"InvalidParameterValueException"})  # new IAM roles take a few seconds to become assumable
-    fn_arn = f"arn:aws:lambda:{home}:{acct}:function:{fn}"
-    ctx.aws.ok("lambda", "add-permission", "--function-name", fn, "--statement-id", "budget-sns",
-               "--action", "lambda:InvokeFunction", "--principal", "sns.amazonaws.com", "--source-arn", topic,
-               ignore={"ResourceConflictException"}, region=home)
-    ctx.aws("sns", "subscribe", "--topic-arn", topic, "--protocol", "lambda", "--notification-endpoint", fn_arn,
-            region=home)
-
-    out(f"[4/5] budget ${limit:g}/month -> {email} + kill switch")
-    name = f"{p}-monthly"
-    budget = {"BudgetName": name, "BudgetLimit": {"Amount": f"{limit:g}", "Unit": "USD"},
-              "TimeUnit": "MONTHLY", "BudgetType": "COST"}
-    mail = {"SubscriptionType": "EMAIL", "Address": email}
-    notes = [
-        ({"NotificationType": "ACTUAL", "ComparisonOperator": "GREATER_THAN", "Threshold": 100,
-          "ThresholdType": "PERCENTAGE"}, [mail, {"SubscriptionType": "SNS", "Address": topic}]),
-        ({"NotificationType": "ACTUAL", "ComparisonOperator": "GREATER_THAN", "Threshold": 80,
-          "ThresholdType": "PERCENTAGE"}, [mail]),
-        ({"NotificationType": "FORECASTED", "ComparisonOperator": "GREATER_THAN", "Threshold": 100,
-          "ThresholdType": "PERCENTAGE"}, [mail]),
-    ]
-    try:
-        ctx.aws("budgets", "create-budget", "--account-id", acct, "--budget", json.dumps(budget),
-                region="us-east-1")
-    except AwsError as e:
-        if e.code != "DuplicateRecordException":
-            raise
-        ctx.aws("budgets", "update-budget", "--account-id", acct, "--new-budget", json.dumps(budget),
-                region="us-east-1")
-    existing = ctx.aws("budgets", "describe-notifications-for-budget", "--account-id", acct, "--budget-name", name,
-                       region="us-east-1").get("Notifications", [])
-    for n, subs in notes:
-        for e in existing:  # re-create so a changed --email or topic always takes effect
-            if all(float(e.get(k)) == float(n[k]) if k == "Threshold" else e.get(k) == n[k] for k in n):
-                ctx.aws("budgets", "delete-notification", "--account-id", acct, "--budget-name", name,
-                        "--notification", json.dumps(e), region="us-east-1")
-        ctx.aws("budgets", "create-notification", "--account-id", acct, "--budget-name", name,
-                "--notification", json.dumps(n), "--subscribers", json.dumps(subs), region="us-east-1")
-
-    out("[5/5] Spot quotas")
-    quota_report(ctx)
-    out("setup done. Run `aws-exp doctor`, then a smoke test: "
-        "aws-exp launch --repo https://github.com/octocat/Hello-World --cmd 'ls > $OUT_DIR/ls.txt' "
-        "--type cpu-small --max-hours 0.5 --wait")
-    return 0
-
-
-QUOTAS = {"L-34B43A08": "Standard (C/M/R/T) Spot vCPUs", "L-3819A6DF": "G and VT Spot vCPUs"}
+QUOTAS = {"L-34B43A08": ("Standard (C/M/R/T) Spot vCPUs", "standard_spot_vcpus"),
+          "L-3819A6DF": ("G and VT Spot vCPUs", "gpu_spot_vcpus")}
 
 
 def quota_report(ctx):
-    for code, label in QUOTAS.items():
+    for code, (label, cfg_key) in QUOTAS.items():
         try:
             v = ctx.aws("service-quotas", "get-service-quota", "--service-code", "ec2", "--quota-code", code,
                         region=ctx.cfg.get("region") if ctx.cfg.get("region") != "cheapest" else ctx.home)
             val = v["Quota"]["Value"]
             out(f"  {label}: {val:g}" + ("  <- request an increase in the Service Quotas console" if val < 8 else ""))
         except AwsError as e:
-            out(f"  {label}: unknown ({e.code})")
+            known = ctx.cfg.get(cfg_key)
+            out(f"  {label}: unknown ({e.code or 'error'}; the key has no servicequotas:GetServiceQuota)"
+                + (f"; config.toml {cfg_key} = {known:g}" if known is not None else ""))
+
+
+def launch_dry_run(ctx, itype="t3.micro"):
+    """ec2 run-instances --dry-run with the real tag, instance profile and Spot options: checks the IAM side of a
+    launch (tag condition, PassRole, Spot) without starting anything. Quota is not checked by a dry run."""
+    region = ctx.cfg.get("region") if ctx.cfg.get("region") != "cheapest" else ctx.home
+    ami, _ = resolve_ami(ctx, region, False)
+    tags = ctx.tags + [{"Key": "Name", "Value": f"{ctx.p}:doctor"}]
+    p = ctx.aws.run("ec2", "run-instances", "--dry-run", "--image-id", ami, "--instance-type", itype,
+                    "--count", "1", "--iam-instance-profile", f"Name={ctx.instance_profile}",
+                    "--instance-market-options", json.dumps({"MarketType": "spot", "SpotOptions": {
+                        "SpotInstanceType": "one-time", "InstanceInterruptionBehavior": "terminate"}}),
+                    "--instance-initiated-shutdown-behavior", "terminate",
+                    "--tag-specifications", json.dumps([{"ResourceType": rt, "Tags": tags}
+                                                        for rt in ("instance", "volume", "spot-instances-request")]),
+                    region=region)
+    if "DryRunOperation" in p.stderr:
+        return "a dry run does not cover quota or the one-time Spot service-linked role"
+    raise AwsError(["ec2", "run-instances"], redact(p.stderr.strip()) or "dry run unexpectedly succeeded")
 
 
 def cmd_doctor(ctx, a):
+    """Verify the existing account resources. Creates nothing (the runner key cannot create IAM, budgets,
+    security groups, key pairs, EventBridge schedules or Lambdas, and aws-exp never tries)."""
     ok = True
     p = ctx.aws.run("--version")
     out(f"aws cli: {(p.stdout or p.stderr).strip() or 'missing'}")
+    prof = os.environ.get("AWS_PROFILE") or ("env keys" if os.environ.get("AWS_ACCESS_KEY_ID")
+                                             else ctx.cfg.get("profile") or "default")
     try:
-        out(f"account: {ctx.account} (credentials ok)")
+        out(f"account: {ctx.account} (credentials ok, profile {prof})")
     except ExpError as e:
-        out(f"credentials: MISSING - {e}")
+        out(f"credentials: FAILED - {e}")
         return 1
+    region = ctx.cfg.get("region") if ctx.cfg.get("region") != "cheapest" else ctx.home
+    probe = f"control/doctor-probe-{uuid.uuid4().hex[:8]}"
+
+    def s3_rw():
+        s3_put_text(ctx, probe, "ok")
+        if (s3_get_text(ctx, probe) or "").strip() != "ok":
+            raise ExpError("wrote a probe object but could not read it back")
+        ctx.aws.ok("s3", "rm", ctx.s3(probe), "--only-show-errors", region=ctx.home, ignore={"AccessDenied", "403"})
+
+    def budget():
+        st = budget_check(ctx, trip=False)
+        if not st["source"].startswith("AWS Budgets"):
+            raise ExpError(st["source"])
+        return f"${st['actual']:.2f} of ${st['limit']:g} this month"
+
+    def default_sg():
+        g = ctx.aws("ec2", "describe-security-groups", "--group-names", "default", region=region)
+        return g["SecurityGroups"][0]["GroupId"]
+
     checks = [
-        ("bucket", lambda: ctx.aws("s3api", "head-bucket", "--bucket", ctx.bucket, region=ctx.home)),
-        ("instance profile", lambda: ctx.aws("iam", "get-instance-profile", "--instance-profile-name",
-                                             ctx.role("instance"))),
-        ("budget", lambda: ctx.aws("budgets", "describe-budget", "--account-id", ctx.account,
-                                   "--budget-name", f"{ctx.p}-monthly", region="us-east-1")),
-        ("kill switch lambda", lambda: ctx.aws("lambda", "get-function", "--function-name",
-                                               f"{ctx.p}-killswitch", region=ctx.home)),
+        (f"bucket {ctx.bucket}", lambda: ctx.aws("s3api", "head-bucket", "--bucket", ctx.bucket, region=ctx.home)
+         and None),
+        ("bucket read/write", s3_rw),
+        (f"budget {ctx.cfg.get('budget_name', ctx.p)}", budget),
+        (f"default security group ({region})", default_sg),
+        (f"launch permission (dry run: Spot, tag {ctx.tag}={ctx.tag_value}, profile {ctx.instance_profile})",
+         lambda: launch_dry_run(ctx)),
     ]
     for label, fn in checks:
         try:
-            fn()
-            out(f"{label}: ok")
-        except AwsError as e:
+            detail = fn()
+            out(f"{label}: ok" + (f" ({detail})" if detail else ""))
+        except ExpError as e:
             ok = False
-            out(f"{label}: MISSING ({e.code}) - run `aws-exp setup`")
+            out(f"{label}: FAILED ({getattr(e, 'code', '') or e})")
     out("kill switch: " + ("TRIPPED" if killswitch_marker(ctx) else "armed"))
     quota_report(ctx)
     return 0 if ok else 1
 
 
-def operator_policies(cfg):
-    """(runtime, setup) IAM policies for the operator access key, generated from config.
+def cmd_setup(ctx, a):
+    out("setup creates nothing: the bucket, instance profile, budget and default security group already exist "
+        "and the runner key may not create them. Verifying instead.")
+    return cmd_doctor(ctx, a)
 
-    Runtime is what bots use every day: no IAM writes (so no privilege escalation through the roles it may pass),
-    Spot only, instance types limited to the configured classes, terminate only printpilot-exp instances, and no
-    S3 deletes (so only Joshua's setup credentials can reset the kill switch). Setup is attached only while
-    running `aws-exp setup`, then detached.
-    """
-    p, tag = cfg.get("name_prefix", "printpilot-exp"), cfg.get("tag_key", "printpilot-exp")
+
+def operator_policies(cfg):
+    """Reference IAM policy for the runner key: exactly the calls aws-exp makes, nothing that creates IAM,
+    budgets, security groups, key pairs, schedules or Lambdas. The real policy is managed by Chief Of Staff;
+    `aws-exp policy` prints this to compare or to request a missing permission."""
+    tag, val = cfg.get("tag_key", "project"), cfg.get("tag_value", "printpilot-exp")
+    p = cfg.get("name_prefix", "printpilot-exp")
+    b = cfg.get("bucket") or f"{p}-*"
+    prof = cfg.get("instance_profile") or f"{p}-instance"
     types = sorted({t for v in cfg.get("types", {}).values() for t in v})
     tagged = [f"arn:aws:ec2:*:*:{r}/*" for r in ("instance", "volume", "spot-instances-request")]
     runtime = [
         {"Sid": "Identity", "Effect": "Allow", "Action": "sts:GetCallerIdentity", "Resource": "*"},
         {"Sid": "Read", "Effect": "Allow", "Resource": "*", "Action": [
-            "ec2:DescribeInstances", "ec2:DescribeImages", "ec2:DescribeSpotPriceHistory", "ec2:DescribeInstanceTypes",
-            "ec2:DescribeSubnets", "ec2:DescribeVpcs", "ec2:DescribeSecurityGroups", "ce:GetCostAndUsage",
-            "servicequotas:GetServiceQuota"]},
+            "ec2:DescribeInstances", "ec2:DescribeImages", "ec2:DescribeSpotPriceHistory",
+            "ec2:DescribeSecurityGroups", "servicequotas:GetServiceQuota", "ce:GetCostAndUsage"]},
         {"Sid": "RunSpotAllowedTypes", "Effect": "Allow", "Action": "ec2:RunInstances",
          "Resource": "arn:aws:ec2:*:*:instance/*", "Condition": {
-             "StringEquals": {f"aws:RequestTag/{tag}": "true", "ec2:InstanceMarketType": "spot"},
+             "StringEquals": {f"aws:RequestTag/{tag}": val, "ec2:InstanceMarketType": "spot"},
              "StringEqualsIfExists": {"ec2:InstanceType": types}}},
         {"Sid": "RunTaggedVolumesAndRequests", "Effect": "Allow", "Action": "ec2:RunInstances",
-         "Resource": tagged[1:], "Condition": {"StringEquals": {f"aws:RequestTag/{tag}": "true"}}},
+         "Resource": tagged[1:], "Condition": {"StringEquals": {f"aws:RequestTag/{tag}": val}}},
         {"Sid": "RunSupporting", "Effect": "Allow", "Action": "ec2:RunInstances", "Resource": [
             "arn:aws:ec2:*::image/*", "arn:aws:ec2:*:*:subnet/*", "arn:aws:ec2:*:*:network-interface/*",
             "arn:aws:ec2:*:*:security-group/*"]},
         {"Sid": "TagOnLaunch", "Effect": "Allow", "Action": "ec2:CreateTags", "Resource": tagged,
          "Condition": {"StringEquals": {"ec2:CreateAction": "RunInstances"}}},
         {"Sid": "TerminateTaggedOnly", "Effect": "Allow", "Action": "ec2:TerminateInstances",
-         "Resource": "arn:aws:ec2:*:*:instance/*", "Condition": {"StringEquals": {f"aws:ResourceTag/{tag}": "true"}}},
-        {"Sid": "SpotServiceLinkedRole", "Effect": "Allow", "Action": "iam:CreateServiceLinkedRole", "Resource": "*",
+         "Resource": "arn:aws:ec2:*:*:instance/*", "Condition": {"StringEquals": {f"aws:ResourceTag/{tag}": val}}},
+        {"Sid": "SpotServiceLinkedRole", "Effect": "Allow", "Action": "iam:CreateServiceLinkedRole",
+         "Resource": "arn:aws:iam::*:role/aws-service-role/spot.amazonaws.com/AWSServiceRoleForEC2Spot",
          "Condition": {"StringEquals": {"iam:AWSServiceName": "spot.amazonaws.com"}}},
         {"Sid": "PassInstanceRole", "Effect": "Allow", "Action": "iam:PassRole",
-         "Resource": f"arn:aws:iam::*:role/{p}-instance",
+         "Resource": f"arn:aws:iam::*:role/{prof}",
          "Condition": {"StringEquals": {"iam:PassedToService": "ec2.amazonaws.com"}}},
-        {"Sid": "PassSchedulerRole", "Effect": "Allow", "Action": "iam:PassRole",
-         "Resource": f"arn:aws:iam::*:role/{p}-scheduler",
-         "Condition": {"StringEquals": {"iam:PassedToService": "scheduler.amazonaws.com"}}},
-        {"Sid": "ReadProfiles", "Effect": "Allow", "Action": ["iam:GetInstanceProfile", "iam:GetRole"],
-         "Resource": [f"arn:aws:iam::*:instance-profile/{p}-*", f"arn:aws:iam::*:role/{p}-*"]},
-        {"Sid": "BucketRead", "Effect": "Allow", "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
-         "Resource": f"arn:aws:s3:::{p}-*"},
-        {"Sid": "Objects", "Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"],
-         "Resource": f"arn:aws:s3:::{p}-*/*"},
-        {"Sid": "DeadlineSchedules", "Effect": "Allow", "Action": [
-            "scheduler:CreateSchedule", "scheduler:DeleteSchedule", "scheduler:GetSchedule"],
-         "Resource": f"arn:aws:scheduler:*:*:schedule/default/{p}-*"},
-        {"Sid": "PublicAmiParams", "Effect": "Allow", "Action": ["ssm:GetParameter", "ssm:GetParameters"],
-         "Resource": "arn:aws:ssm:*::parameter/aws/service/*"},
+        {"Sid": "BucketList", "Effect": "Allow", "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
+         "Resource": f"arn:aws:s3:::{b}"},
+        {"Sid": "Objects", "Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+         "Resource": f"arn:aws:s3:::{b}/*"},
         {"Sid": "BudgetRead", "Effect": "Allow", "Action": "budgets:ViewBudget",
-         "Resource": f"arn:aws:budgets::*:budget/{p}-*"},
-        {"Sid": "KillSwitchRead", "Effect": "Allow", "Action": "lambda:GetFunction",
-         "Resource": f"arn:aws:lambda:*:*:function:{p}-*"},
+         "Resource": f"arn:aws:budgets::*:budget/{cfg.get('budget_name', p)}"},
     ]
-    setup = [
-        {"Sid": "SetupRoles", "Effect": "Allow", "Action": [
-            "iam:CreateRole", "iam:GetRole", "iam:UpdateAssumeRolePolicy", "iam:PutRolePolicy", "iam:TagRole",
-            "iam:CreateInstanceProfile", "iam:GetInstanceProfile", "iam:AddRoleToInstanceProfile"],
-         "Resource": [f"arn:aws:iam::*:role/{p}-*", f"arn:aws:iam::*:instance-profile/{p}-*"]},
-        {"Sid": "PassKillSwitchRole", "Effect": "Allow", "Action": "iam:PassRole",
-         "Resource": f"arn:aws:iam::*:role/{p}-killswitch",
-         "Condition": {"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}}},
-        {"Sid": "SetupBucket", "Effect": "Allow", "Action": [
-            "s3:CreateBucket", "s3:PutBucketPublicAccessBlock", "s3:PutLifecycleConfiguration", "s3:PutBucketTagging",
-            "s3:DeleteObject"], "Resource": [f"arn:aws:s3:::{p}-*", f"arn:aws:s3:::{p}-*/control/*"]},
-        {"Sid": "SetupBudget", "Effect": "Allow", "Action": ["budgets:ViewBudget", "budgets:ModifyBudget"],
-         "Resource": f"arn:aws:budgets::*:budget/{p}-*"},
-        {"Sid": "SetupTopic", "Effect": "Allow", "Action": [
-            "sns:CreateTopic", "sns:SetTopicAttributes", "sns:GetTopicAttributes", "sns:Subscribe", "sns:TagResource"],
-         "Resource": f"arn:aws:sns:*:*:{p}-*"},
-        {"Sid": "SetupLambda", "Effect": "Allow", "Action": [
-            "lambda:CreateFunction", "lambda:GetFunction", "lambda:UpdateFunctionCode",
-            "lambda:UpdateFunctionConfiguration", "lambda:AddPermission", "lambda:TagResource"],
-         "Resource": f"arn:aws:lambda:*:*:function:{p}-*"},
-        {"Sid": "QuotaRequests", "Effect": "Allow", "Action": "servicequotas:RequestServiceQuotaIncrease",
-         "Resource": "*"},
-    ]
-    doc = lambda st: {"Version": "2012-10-17", "Statement": st}  # noqa: E731
-    return doc(runtime), doc(setup)
+    return {"Version": "2012-10-17", "Statement": runtime}
 
 
 def cmd_policy(ctx, a):
-    runtime, setup = operator_policies(ctx.cfg)
-    out(json.dumps(setup if a.setup else runtime, indent=2))
+    out(json.dumps(operator_policies(ctx.cfg), indent=2))
     return 0
 
 
@@ -1010,7 +1076,8 @@ def build_parser():
 
     s = sub.add_parser("launch", help="start a job on a Spot instance")
     s.add_argument("--job-dir", help="self-contained dir with run_job.sh (Railway runner contract)")
-    s.add_argument("--repo", help="git URL to clone, or a local git repo path (committed files are uploaded)")
+    s.add_argument("--repo", help="git URL to clone, or a local git repo path (committed files are uploaded); "
+                                  "omit both --repo and --job-dir to run --cmd alone")
     s.add_argument("--ref", help="branch, tag or commit")
     s.add_argument("--cmd", help="shell command run in the checkout (default with --job-dir: bash run_job.sh)")
     s.add_argument("--type", default="cpu", help="instance class from config (cpu-small, cpu, cpu-big, gpu, "
@@ -1060,24 +1127,20 @@ def build_parser():
     s.add_argument("--all", action="store_true")
     s.set_defaults(fn=cmd_kill)
 
-    s = sub.add_parser("reap", help="terminate instances past their deadline (cron-safe)")
+    s = sub.add_parser("reap", help="terminate instances past their deadline, then the budget check (cron-safe)")
     s.add_argument("--grace-min", type=int, default=15)
+    s.add_argument("--no-budget", action="store_true", help="skip the budget kill switch check")
     s.set_defaults(fn=cmd_reap)
 
-    s = sub.add_parser("killswitch", help="budget kill switch: status | trip | reset")
-    s.add_argument("action", choices=["status", "trip", "reset"])
+    s = sub.add_parser("killswitch", help="budget kill switch: status | check | trip | reset")
+    s.add_argument("action", choices=["status", "check", "trip", "reset"])
     s.add_argument("--reason")
     s.set_defaults(fn=cmd_killswitch)
 
-    s = sub.add_parser("setup", help="one-time: bucket, IAM roles, budget alarm, kill switch")
-    s.add_argument("--email")
-    s.add_argument("--budget", type=float)
-    s.set_defaults(fn=cmd_setup)
-
-    sub.add_parser("doctor", help="check credentials, setup and Spot quotas").set_defaults(fn=cmd_doctor)
-    s = sub.add_parser("policy", help="print the IAM policy for the operator access key (--setup: one-time extra)")
-    s.add_argument("--setup", action="store_true")
-    s.set_defaults(fn=cmd_policy)
+    sub.add_parser("setup", help="verify only (creates nothing): same as doctor").set_defaults(fn=cmd_setup)
+    sub.add_parser("doctor", help="verify credentials, bucket, budget, launch permission, quotas"
+                   ).set_defaults(fn=cmd_doctor)
+    sub.add_parser("policy", help="print the reference IAM policy for the runner key").set_defaults(fn=cmd_policy)
     return ap
 
 

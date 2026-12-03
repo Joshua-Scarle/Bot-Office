@@ -1,38 +1,62 @@
-# aws-exp configuration. Override the path with AWS_EXP_CONFIG=/path/to/config.toml.
-# Credentials are never stored here: they come from AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY or ~/.aws.
+# aws-exp configuration TEMPLATE (public repo). The real account ID and bucket live in a machine-local
+# copy of this file outside the repo; bin/aws-exp uses ~/.config/aws-exp/config.toml when it exists,
+# or AWS_EXP_CONFIG=/path/to/config.toml. With account_id empty, aws-exp refuses to act.
+# Credentials are never stored here: they come from the AWS CLI chain. aws-exp uses `profile` below unless
+# AWS_PROFILE or AWS_ACCESS_KEY_ID is already set in the environment.
+#
+# The AWS account and its resources were created by Chief Of Staff (Dec 3 2026). The runner's IAM user
+# (printpilot-exp-runner) cannot create IAM roles/users, budgets, security groups, key pairs, EventBridge
+# schedules or Lambdas, so `aws-exp setup` only verifies what exists (same as `aws-exp doctor`).
+profile = "printpilot-exp"
+account_id = ""    # set in the machine-local config; aws-exp refuses to run while empty
 
-# Region for jobs. "cheapest" picks the lowest current Spot price among candidate_regions.
+# Region for jobs. Only us-east-1 is set up; "cheapest" picks among candidate_regions.
 region = "us-east-1"
-candidate_regions = ["us-east-1", "us-east-2", "us-west-2"]
-# Region that holds the bucket, budget kill switch, and SNS topic (Budgets alerts and Cost Explorer are global).
+candidate_regions = ["us-east-1"]
+# Region that holds the bucket (Budgets is global).
 home_region = "us-east-1"
 
-# Empty bucket = "printpilot-exp-<account-id>".
-bucket = ""
-tag_key = "printpilot-exp"
+bucket = ""                  # set in the machine-local config
+instance_profile = "printpilot-exp-instance"   # existing; the role can write objects to the bucket
+# Required on every instance, volume and Spot request (launches without it are denied by IAM).
+tag_key = "project"
+tag_value = "printpilot-exp"
 name_prefix = "printpilot-exp"
+# Security group: none given = the default VPC's default security group. No SSH key; logs go to S3.
 
 default_max_hours = 4
 hard_max_hours = 24          # no job may ask for more
 max_job_usd = 15             # refuse a launch whose spot price x max-hours exceeds this (override: --allow-cost)
 max_running = 4              # refuse a launch when this many printpilot-exp instances are already running
 default_disk_gb = 40
+
+# Spot vCPU quotas in us-east-1 (Chief Of Staff, Dec 3 2026). The runner key cannot read Service Quotas, so
+# `doctor` shows "unknown" plus these values. gpu_spot_vcpus = 0 makes every gpu launch fail fast, before any
+# AWS call; raise it once AWS grants a G and VT Spot quota (L-3819A6DF).
+standard_spot_vcpus = 32
+gpu_spot_vcpus = 0
 results_expire_days = 90     # S3 lifecycle on jobs/
 
-budget_usd = 55              # monthly; mirrors the Railway stop threshold
-alert_email = ""            # kept out of this public repo: run `aws-exp setup` from the box (its config
-                             # has the address) or pass --email
+# Existing AWS Budgets budget (email alerts set up by Chief Of Staff).
+# `aws-exp reap` / `killswitch check` read it (budgets:ViewBudget) and trip the kill switch at
+# killswitch_pct of budget_usd. If the budget is unreadable they fall back to a local estimate.
+budget_name = "printpilot-exp"
+budget_usd = 55
+killswitch_pct = 100
 
 # Instance classes. Each lists candidates; aws-exp tries them cheapest-first (current Spot price) and
 # falls back on capacity errors. Pass --type <class> or an explicit EC2 type such as --type c7a.2xlarge.
 [types]
+tiny      = ["t3.micro", "t3a.micro"]                                          # 2 vCPU burstable, smoke tests
 cpu-small = ["c7a.xlarge", "c6a.xlarge", "c7i.xlarge", "m7a.xlarge"]           # 4 vCPU
 cpu       = ["c7a.4xlarge", "c6a.4xlarge", "c7i.4xlarge", "c6i.4xlarge"]       # 16 vCPU
 cpu-big   = ["c7a.8xlarge", "c6a.8xlarge", "c7i.8xlarge", "c6i.8xlarge"]       # 32 vCPU (Railway mpg-job-worker was 24 vCPU / 16 GB)
 gpu       = ["g4dn.xlarge", "g6.xlarge", "g5.xlarge"]                          # 1 GPU (T4 / L4 / A10G)
 gpu-big   = ["g6e.xlarge", "g5.2xlarge", "g6.2xlarge"]                         # 1 bigger GPU / more host RAM
 
-# AMIs come from public SSM parameters (always the latest image). The GPU image has NVIDIA drivers + CUDA.
+# AMIs: the newest Amazon-owned image whose name matches (ec2:DescribeImages; the runner has no
+# ssm:GetParameter). A value starting with /aws/service/ is read as a public SSM parameter instead.
+# The GPU image has NVIDIA drivers + CUDA.
 [ami]
-cpu = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
-gpu = "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-amazon-linux-2023/latest/ami-id"
+cpu = "al2023-ami-2023.*-kernel-6.12-x86_64"
+gpu = "Deep Learning Base OSS Nvidia Driver GPU AMI (Amazon Linux 2023) *"
