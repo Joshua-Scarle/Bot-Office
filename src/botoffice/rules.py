@@ -1889,7 +1889,7 @@ class Rules:
         with closing(self.store._connect()) as db:
             changed = db.execute(
                 "UPDATE approvals SET status='approved', decided_at=?, grant_expires_at=? WHERE id=? "
-                "AND status IN ('pending','expired') AND resume_job_id IS NULL",
+                "AND status IN ('pending','expired') AND resume_job_id IS NULL AND source<>'machine'",
                 (stamp.isoformat(), (stamp + timedelta(hours=GRANT_HOURS)).isoformat(), approval_id)).rowcount
         item = self.get(approval_id)
         if item is None:
@@ -1991,6 +1991,9 @@ class Rules:
         item = self.get(approval_id)
         if item is None:
             raise LookupError("approval not found")
+        if item.get("source") == "machine":
+            # a computer card is decided only by the owner through machines.decide (never remote, YOLO or a batch)
+            raise RuleError("this card asks for your computer; decide it in Bot Office")
         if remote is not None:
             if remote not in REMOTE_CHANNELS:
                 raise RuleError(f"unknown approval channel {remote!r}")

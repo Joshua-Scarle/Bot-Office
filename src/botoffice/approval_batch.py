@@ -251,6 +251,9 @@ def _reask_due(item: dict, stamp: datetime) -> None:
 
 
 def _check_open(db: sqlite3.Connection, item: dict) -> None:
+    if item.get("source") == "machine":
+        # a computer card is decided only by the owner in its own flow (machines.py), never batched
+        raise BatchError(f"approval #{item['id']} asks for your computer; it cannot be in a batch")
     if item["status"] not in OPEN or item["resume_job_id"]:
         raise BatchError(f"approval #{item['id']} is {item['status']}")
     if item.get("batch_id"):
@@ -265,6 +268,8 @@ def reask(rules, job, approval_id: int, note: str | None = None) -> dict:
     item = rules.get(approval_id)
     if item is None or item["bot_id"] != bot:
         raise BatchError(f"approval #{approval_id} is not one of your cards", 404)
+    if item.get("source") == "machine":
+        raise BatchError(f"approval #{approval_id} asks for the owner's computer; `machine request` asks again")
     if item["status"] == "denied":
         raise BatchError(f"approval #{approval_id} was denied by the owner; a denied card is final and cannot be "
                          "re-asked. Carry on without it.")

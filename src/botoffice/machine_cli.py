@@ -33,7 +33,9 @@ USAGE = """usage: machine [--machine NAME] COMMAND ...
   machine shot LOCAL_DEST                         screenshot into this workspace
 Scopes: read = ls, read, pull, shot; files = read + push; shell = files + run.
 The first call of a task waits for the owner's one approval card for this task; later calls in
-that scope run at once. No answer in time means no. Exit 3: denied, expired or the grant ended."""
+that scope run at once. No answer in time means no. Exit 3: denied, expired or the grant ended.
+Use the owner's computer ONLY when the owner asks you to or the task needs something that exists only
+there; never to browse or explore it. Everything else runs on the server."""
 TRANSFER_MAX = 100 * 1024 * 1024
 POLL_SECONDS = 1.0
 EXIT_DENIED = 3

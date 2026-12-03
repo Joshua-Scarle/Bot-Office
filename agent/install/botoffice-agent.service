@@ -1,0 +1,17 @@
+# Bot Office device companion (user service, outbound only: it never listens on a port).
+# Installed by install.sh. Exit 3 = the pairing was revoked or never made: not restarted until you pair again.
+# It reconnects by itself after sleep or a network change (backoff up to 60 s; systemd restarts it if it dies).
+[Unit]
+Description=Bot Office device companion (outbound only)
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/.local/bin/botoffice-agent run
+Restart=always
+RestartSec=10
+RestartPreventExitStatus=3
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

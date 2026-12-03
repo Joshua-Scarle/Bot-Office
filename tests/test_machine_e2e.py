@@ -138,14 +138,15 @@ def desk(settings, tmp_path, monkeypatch):
     workspace = tmp_path / "job"
     workspace.mkdir()
     (workspace / "prompt.txt").write_text("work")
+    state = {"base": base, "store": store, "app": app, "home": home, "machine_id": machine_id, "cfg": cfg,
+             "agent_token": store.issue_agent_token(job), "job": job, "workspace": workspace, "agent": agent,
+             "device_token": token, "bot": bot, "server": server, "thread": thread}
     try:
-        yield {"base": base, "store": store, "app": app, "home": home, "machine_id": machine_id, "cfg": cfg,
-               "agent_token": store.issue_agent_token(job), "job": job, "workspace": workspace, "agent": agent,
-               "device_token": token, "bot": bot}
+        yield state
     finally:
         agent.stop()
-        server.should_exit = True
-        thread.join(timeout=10)
+        state["server"].should_exit = True
+        state["thread"].join(timeout=10)
 
 
 def request(desk, tool, args, token=None):
@@ -451,3 +452,44 @@ def test_revoke_disconnects_the_agent(desk):
     assert isinstance(agent.error, agent_client.Revoked)
     assert request(desk, "ls", {"path": "~/work"})[0] in (404, 409)
     assert http(desk["base"], "GET", "/v1/machine-grants", MASTER)[1] == []
+
+
+def test_yolo_does_not_cover_the_computer(desk):
+    """1.0.9: YOLO (office and bot) never stands in for the owner's grant: the first call still raises a card."""
+    store = desk["store"]
+    store.set_meta("approval_mode", "yolo")
+    with closing(store._connect()) as db:
+        db.execute("UPDATE bots SET approval_mode='yolo' WHERE id=?", (str(desk["bot"].id),))
+    status, item = request(desk, "ls", {"path": "~/work"})
+    assert status == 201 and item["status"] == "pending" and item["approval_id"]
+    # nothing runs before the owner decides
+    assert execute(desk, item["id"])[0] in (403, 409)
+    # and the generic approve paths cannot decide it (remote channel, batch)
+    assert http(desk["base"], "POST", f"/v1/approvals/{item['approval_id']}/approve-remote", MASTER,
+                {"channel": "sheets"})[0] == 409
+    assert decide(desk, item["approval_id"], "deny")[0] == 200
+    assert machines.get_request(store, item["id"])["status"] == "denied"
+
+
+def test_the_agent_reconnects_after_the_server_goes_away(desk):
+    """Sleep, a network change or a server restart: the agent keeps retrying and comes back by itself."""
+    import uvicorn
+
+    app, base = desk["app"], desk["base"]
+    port = int(base.rsplit(":", 1)[1])
+    hub = app.state.machine_hub
+    assert hub.is_online(desk["machine_id"])
+    desk["server"].should_exit = True
+    desk["thread"].join(timeout=15)
+    wait_for(lambda: not hub.is_online(desk["machine_id"]))
+    time.sleep(2)  # the server stays away for a while; the agent backs off and keeps trying
+    assert desk["agent"].error is None and desk["agent"].thread.is_alive()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", lifespan="off"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    desk["server"], desk["thread"] = server, thread
+    wait_for(lambda: hub.is_online(desk["machine_id"]), timeout=40)
+    item = allowed(desk, "ls", {"path": "~/work"})
+    status, out = execute(desk, item["id"])
+    assert status == 200, out
+    assert desk["agent"].error is None

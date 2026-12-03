@@ -226,6 +226,15 @@ def desktop_note(job: Job, own_desktop: bool) -> str:
     return DESKTOP_MD.format(slot=job.slot) if job.slot else NO_DESKTOP_MD
 
 
+# 1.0.9 (owner, Dec 3): the device companion (`machine`, docs/COMPUTERS.md). Every turn, in SELF.md.
+LAPTOP_RULE = ("`machine` reaches the owner's own paired computer (their laptop). Use it ONLY when the owner asks you "
+               "to, or when the task genuinely needs something that exists only on that computer; never to browse, "
+               "explore or look around it, and never as a spare place to work. Do everything else on this server "
+               "(the VPS). Each task asks the owner once (one card) and the access ends with the task; a deny or no "
+               "answer means no: carry on without it and never ask again in other words. `machine help` lists the "
+               "commands.")
+
+
 def build_self(bot: Bot, job: Job, timeout: int | None = None, *, extra: str = "", own_desktop: bool = False) -> str:
     """SELF.md: who and where the bot is this turn (regenerated every job)."""
     engine = ENGINE_LABELS.get(bot.default_provider, bot.default_provider)
@@ -254,6 +263,7 @@ def build_self(bot: Bot, job: Job, timeout: int | None = None, *, extra: str = "
 - Desktop: {desktop}
 - Commands: `bot-msg [--queue] <bot-name-or-id> "<message>"` messages another bot: it reaches the bot right away, even mid-task, or with --queue at its next turn (its answer arrives in your chat); `desk` (see DESKTOP.md); `bot-task` (assignments, wake-ups, your own routines; `bot-task help`). Ask the owner with `desk ask` or `bot-office-ask` and a JSON object with options, optional multiSelect and steps. Use `desk say "<short note>"` to message the owner mid-turn (rule 11). `desk compact` asks Bot Office to compact your conversation after this turn ends (only if nothing is queued, open or in progress for you then): use it when you just finished a task and no longer need its detail. Prefer deciding over asking; do not use your engine’s own question tool. Show an image in chat with `![description](path)` in your final reply. Send the owner a file of any type (PDF, CSV, zip, document, code, HTML...) with `desk attach <file>` / `bot-office-attach <file>` before you finish: it may be anywhere you can read except protected places (tokens, keys, .env files, Bot-Office's own data and other bots' files; refused), but a copy in this job workspace is the safest; up to 6 per reply, 50 MiB each; it appears as a download chip (HTML and SVG also get a sandboxed View button), and an image as a picture.
 - Limits: a turn stops after {minutes}; bot-to-bot: one message per bot pair per 10 seconds and no limit on back-and-forth, but a message repeating recent ones almost word for word (same numbers and ids), text going round several bots, or an acknowledgement answering an acknowledgement, is held (not delivered), and heavy use gets a warning in the send's reply, then a hold until the owner allows it; Grok bridge: 30 sends per day, one per minute per bot.
+- Owner's laptop: {LAPTOP_RULE}
 - Assignments: at most 20 turns / 120 minutes each unless the user sets more. {task_rules()}
 - Automatic continuation: {continuing}{admin_line(bot)}
 - Wake-ups: 5 minutes to 30 days ahead, at most 5 pending and 24 fired per day. Your own routines: at most 10, at least 15 minutes apart.

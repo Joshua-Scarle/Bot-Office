@@ -72,6 +72,11 @@ KEY_REFETCH_MIN_SECONDS = 60.0
 MAX_REMOTE_WEBSOCKET_SECONDS = 3600.0
 WEBSOCKET_RECHECK_SECONDS = 15.0
 WEBSOCKET_CLOSE_SECONDS = 2.0
+# device companion (botoffice-agent on the owner's computer): it connects out to the public URL. These two
+# endpoints carry their own credential (a one-time pairing code, rate limited; then a device token the owner
+# activated in Settings > Computers), so they pass without a sign-in. Nothing else does.
+DEVICE_WEBSOCKET_PATH = "/v1/machines/ws"
+DEVICE_PAIR_PATH = "/v1/machines/pair"
 REMOTE_WEBSOCKET_PATH = re.compile(r"^/v1/desktops/desktop-[1-9][0-9]?/vnc$")
 CLOCK_SKEW_SECONDS = 60
 MIN_RSA_BITS = 2048
@@ -636,6 +641,12 @@ def _observe(task: asyncio.Future) -> None:
         log.warning("remote request cleanup raised %s", type(task.exception()).__name__)
 
 
+def _without_cookies(scope: dict) -> dict:
+    scope = dict(scope)
+    scope["headers"] = [(n, v) for n, v in scope.get("headers", []) if n.lower() != b"cookie"]
+    return scope
+
+
 def _without_credentials(scope: dict) -> dict:
     scope = dict(scope)
     out = []
@@ -734,6 +745,18 @@ class RemoteAccessMiddleware:
         if host not in config.hostnames:
             log.warning("remote request refused: host not allowed (%s %s)", method, path)
             await self._deny(kind, send, 403, "remote access denied")
+            return
+        raw_path = scope.get("path", "")
+        if (kind == "websocket" and raw_path == DEVICE_WEBSOCKET_PATH) or \
+                (kind == "http" and method == "POST" and raw_path == DEVICE_PAIR_PATH):
+            # the device companion: its own credential, never a browser (the hub refuses any Origin); every
+            # owner credential is stripped so the app sees only the device's
+            if b"origin" in headers:
+                log.warning("remote device request refused: has an Origin (%s %s)", method, path)
+                await self._deny(kind, send, 403, "not allowed over remote access")
+                return
+            log.info("remote device %s %s", method, path)
+            await self.app(_without_credentials(_without_cookies(scope)), receive, send)
             return
         tokens = headers.get(JWT_HEADER, [])
         keys = headers.get(KEY_HEADER, [])

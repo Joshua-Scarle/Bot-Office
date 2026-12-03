@@ -154,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     pair = sub.add_parser("pair", help="pair with a code from Settings > Computers")
     pair.add_argument("code")
-    pair.add_argument("--server", help="default: ws://127.0.0.1:18787 (the SSH tunnel)")
+    pair.add_argument("--server", help="the Bot Office URL (https://...); default: server in config.toml")
     pair.add_argument("--force", action="store_true")
     sub.add_parser("run", help="connect and serve approved calls (the service)")
     sub.add_parser("status")
