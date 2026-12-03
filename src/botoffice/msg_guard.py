@@ -136,7 +136,12 @@ _REQUEST = re.compile(
     r"|make sure|let me know|lmk|tell me|send me|ask|check|review|approve|decide|confirm|urgent|asap"
     r"|block(?:ed|er|ing)?|todo|action item|must|should|wait(?:ing)? (?:on|for) you|errors?|fail(?:ed|ing|ure)?"
     r"|broken?|bugs?|issues?|problems?|wrong|help|instead|but|however|except|unless)\b", re.IGNORECASE)
+# an outcome or verdict is news the receiver may act on, so a message naming one is never queued as context
+_OUTCOME = re.compile(
+    r"\b(?:done|finished|ready|approved|rejected|declined|merged|deployed|shipped|complete|completed|failed|blocked"
+    r"|fixed|live)\b", re.IGNORECASE)
 CONTEXT_MAX_CHARS = 400
+ASK_WAIT_HOURS = 24  # how long an unanswered question of a bot to another counts as waiting on it
 
 
 def is_context_only(text: str) -> bool:
@@ -152,7 +157,43 @@ def is_context_only(text: str) -> bool:
         return False
     if not (_FYI_START.search(raw) or _NO_ACTION.search(raw)):
         return False
-    return not _REQUEST.search(_NO_ACTION.sub(" ", raw))
+    rest = _NO_ACTION.sub(" ", raw)
+    return not (_REQUEST.search(rest) or _OUTCOME.search(rest))
+
+
+def is_ask(text: str) -> bool:
+    """A question or a request (not an acknowledgement or FYI): its answer is something the asker waits for."""
+    raw = _STATUS_LINE.sub("", text.replace("’", "'")).strip()
+    return bool(raw) and not is_context_only(raw) and ("?" in raw or _REQUEST.search(raw) is not None)
+
+
+def waits_on(db: sqlite3.Connection, target: str, sender: str, stamp: datetime) -> str | None:
+    """Usage fixes: why *target* is waiting on *sender* (None: it is not), so a message from *sender* must wake
+    it even if it reads like an acknowledgement or FYI: an open task of *target* that sent *sender* a message,
+    or a question or request *target* sent *sender* in the last ASK_WAIT_HOURS that *sender* has not answered
+    yet (no later message back, and no finished turn of its own that answered it)."""
+    from .domain import CLOSED_STATUSES
+
+    closed = ",".join("?" for _ in CLOSED_STATUSES)
+    with_task = db.execute(
+        "SELECT 1 FROM agent_messages m JOIN agent_message_origin o ON o.message_id=m.id "
+        "JOIN jobs j ON j.id=o.origin_job JOIN assignments a ON a.id=j.assignment_id "
+        f"WHERE m.from_bot=? AND m.to_bot=? AND a.status NOT IN ({closed}) LIMIT 1",
+        (target, sender, *CLOSED_STATUSES)).fetchone()
+    if with_task is not None:
+        return "an open task waits on this bot"
+    since = (stamp - timedelta(hours=ASK_WAIT_HOURS)).isoformat()
+    for row in db.execute("SELECT m.body, m.created_at, j.status FROM agent_messages m LEFT JOIN jobs j ON j.id=m.job_id "
+                          "WHERE m.from_bot=? AND m.to_bot=? AND m.created_at>? ORDER BY m.created_at DESC LIMIT 5",
+                          (target, sender, since)).fetchall():
+        if not is_ask(row["body"]):
+            continue
+        if row["status"] in ("succeeded", "failed", "incomplete", "cancelled"):
+            continue  # a turn of its own answered it (that reply wakes through wake_for_replies)
+        if db.execute("SELECT 1 FROM agent_messages WHERE from_bot=? AND to_bot=? AND created_at>? LIMIT 1",
+                      (sender, target, row["created_at"])).fetchone() is None:
+            return "it asked this bot something not answered yet"
+    return None
 
 
 def similar(a: str, b: str, threshold: float) -> bool:

@@ -2689,7 +2689,9 @@ class JobStore:
                     _inbox_limit(db, (10**9, inbox_caps[1]), from_bot=str(sender.id))
                 msg_guard.record(db, str(sender.id), str(target.id), verdict, now(), limits)
                 running = None
-                context = context_ok and msg_guard.is_context_only(text)
+                # usage fixes: never as context when the target waits on the sender (an open task or ask)
+                context = context_ok and msg_guard.is_context_only(text) \
+                    and msg_guard.waits_on(db, str(target.id), str(sender.id), now()) is None
                 if mode == "steer" and getattr(target, "bot_steer", True) and not context:
                     row = db.execute(
                         "SELECT * FROM jobs WHERE bot_id=? AND status='running' AND source!='inbox' "
@@ -2755,11 +2757,17 @@ class JobStore:
 
     def take_queued_context(self, bot_id: UUID | str, job_id: UUID | str) -> list[str]:
         """Usage fixes: the context queued for *bot_id* (acknowledgements, FYIs, reply notices that did not wake it),
-        claimed for turn *job_id*; a retry of that turn gets the same notes again."""
+        claimed for turn *job_id*; a retry of that turn gets the same notes again. Notes claimed by an earlier turn
+        that then ended without succeeding (failed, incomplete, cancelled, needs a login) and was replaced by
+        another turn (a continuation, a new message) instead of retried are released first, so this turn gets them;
+        a note may then be shown twice, never not at all."""
         stamp = now().isoformat()
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
+                db.execute("UPDATE queued_context SET job_id=NULL, delivered_at=NULL WHERE bot_id=? AND job_id IS NOT NULL "
+                           "AND job_id!=? AND job_id IN (SELECT id FROM jobs WHERE bot_id=? AND status IN "
+                           "('failed','incomplete','cancelled','needs_login'))", (str(bot_id), str(job_id), str(bot_id)))
                 db.execute("UPDATE queued_context SET job_id=?, delivered_at=? WHERE bot_id=? AND job_id IS NULL",
                            (str(job_id), stamp, str(bot_id)))
                 rows = db.execute("SELECT text FROM queued_context WHERE job_id=? ORDER BY id", (str(job_id),)).fetchall()

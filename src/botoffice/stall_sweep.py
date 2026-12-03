@@ -52,6 +52,7 @@ SWEPT_JOB_STATUSES = ("incomplete", "failed")
 SKIPPED_SECTIONS = ("Retired", "Hidden")
 LOOKBACK_HOURS = 72  # an older stalled turn is history, not something to wake a bot for
 RECENT_JOB_DAYS = 7  # usage fixes: the turn workspaces a background job of the bot may run in
+BACKGROUND_SKIP_HOURS = 24  # usage fixes: a stall skipped this long for a live background job is woken anyway
 
 
 class StallSweepError(ValueError):
@@ -65,6 +66,10 @@ def _table(db: sqlite3.Connection) -> None:
                "woke INTEGER NOT NULL DEFAULT 0, wake_job TEXT, lead_job TEXT, lead_retried INTEGER NOT NULL DEFAULT 0)")
     db.execute("CREATE TABLE IF NOT EXISTS stall_wakes (at TEXT NOT NULL, subject TEXT NOT NULL, bot_id TEXT NOT NULL, "
                "job_id TEXT)")
+    # usage fixes: per stall (subject + marker), when the sweep first left it alone for a live background job and
+    # how many passes did; after BACKGROUND_SKIP_HOURS of that the bot is woken regardless
+    db.execute("CREATE TABLE IF NOT EXISTS stall_background_skips (subject TEXT PRIMARY KEY, marker TEXT NOT NULL, "
+               "first_at TEXT NOT NULL, skips INTEGER NOT NULL DEFAULT 0, last_at TEXT NOT NULL)")
 
 
 def config(store: JobStore) -> dict:
@@ -334,7 +339,7 @@ def _sweep(store: JobStore, assignments, hours: float, per_hour: int, stamp: dat
         items = _stalls(db, cutoff, stamp)
     live = live_background(store, {item["bot_id"] for item in items}, data_dir) if items else {}
     for item in sorted(items, key=lambda item: item["since"]):
-        if item["bot_id"] in live:  # waiting on its own background job: not stalled
+        if item["bot_id"] in live and _background_skip(store, item, stamp):  # waiting on its own background job
             log.info("stall sweep: %s not woken, its bot has a live background job: %s", item["subject"],
                      "; ".join(live[item["bot_id"]][:3]))
             counts["skipped"] += 1
@@ -357,6 +362,34 @@ def _sweep(store: JobStore, assignments, hours: float, per_hour: int, stamp: dat
             break
         counts[done] += 1
     return counts
+
+
+def _background_skip(store: JobStore, item: dict, stamp: datetime) -> bool:
+    """Usage fixes: count one more pass that leaves this stall alone for a live background job; False (wake it
+    anyway) once that has gone on for BACKGROUND_SKIP_HOURS. A new marker (progress, a new stall) starts over."""
+    with closing(store._connect()) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            row = db.execute("SELECT * FROM stall_background_skips WHERE subject=?", (item["subject"],)).fetchone()
+            if row is None or row["marker"] != item["marker"]:
+                db.execute("INSERT INTO stall_background_skips (subject,marker,first_at,skips,last_at) VALUES "
+                           "(?,?,?,1,?) ON CONFLICT(subject) DO UPDATE SET marker=excluded.marker, "
+                           "first_at=excluded.first_at, skips=1, last_at=excluded.last_at",
+                           (item["subject"], item["marker"], stamp.isoformat(), stamp.isoformat()))
+                db.commit()
+                return True
+            if stamp - datetime.fromisoformat(row["first_at"]) >= timedelta(hours=BACKGROUND_SKIP_HOURS):
+                db.commit()
+                log.info("stall sweep: %s left alone for a live background job for %d passes since %s; woken anyway",
+                         item["subject"], row["skips"], row["first_at"])
+                return False
+            db.execute("UPDATE stall_background_skips SET skips=skips+1, last_at=? WHERE subject=?",
+                       (stamp.isoformat(), item["subject"]))
+            db.commit()
+            return True
+        except BaseException:
+            db.rollback()
+            raise
 
 
 def _step(assignments, db: sqlite3.Connection, item: dict, cfg: dict, skipped: set[str], hours: float,

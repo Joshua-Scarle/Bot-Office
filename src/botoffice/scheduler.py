@@ -537,12 +537,17 @@ class Scheduler:
 
     def _precheck_skips(self, routine: Routine, bot: Bot, current: datetime, run: datetime, notice: str | None) -> bool:
         """Usage fixes: a pre-checked routine (routine_precheck.py) whose bot saw no change since the routine's last
-        run is skipped with no model call (counted on the routine). True when skipped."""
+        run is skipped with no model call (counted on the routine). True when skipped. A pre-check that fails
+        fails open: the routine runs, with a warning in the log."""
         from . import routine_precheck
 
-        with contextlib.closing(self.store._connect()) as db:
-            go, why = routine_precheck.decide(db, str(bot.id), self.store.routine_last_start(routine.id),
-                                              self.clock().astimezone(UTC))
+        try:
+            with contextlib.closing(self.store._connect()) as db:
+                go, why = routine_precheck.decide(db, str(bot.id), self.store.routine_last_start(routine.id),
+                                                  self.clock().astimezone(UTC), routine.prompt)
+        except Exception as exc:  # a broken pre-check must never stop the check itself
+            log.warning("routine %s pre-check failed, so it runs: %s", routine.id, exc, exc_info=True)
+            return False
         if go:
             log.info("routine %s pre-check: runs (%s)", routine.id, why)
             return False

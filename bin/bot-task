@@ -54,7 +54,8 @@ HELP = """bot-task: your assignments, wake-ups and routines (works only inside a
   bot-task routine add --cron "0 9 * * 1-5" --prompt TEXT [--name N] [--precheck]   (at most 10, at least 15 min apart)
   bot-task routine list | edit <id> [--cron C] [--prompt P] [--name N] [--on|--off] [--precheck|--no-precheck] | rm <id>
       --precheck: a progress/subordinate check runs only when something changed since its last run
-      (new messages, task or card changes, a finished watch); otherwise it is skipped with no model call
+      (new messages, task or card changes, a finished watch, a worker idle 45 min on an active task);
+      otherwise it is skipped with no model call (it still runs at least every 2 h)
 
   App admin only (the owner sets it; bot-task admin check tells you):
   bot-task admin check                            are you an app admin?

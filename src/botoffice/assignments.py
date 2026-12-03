@@ -1810,11 +1810,18 @@ class Assignments:
     def _reply_as_context(self, db: sqlite3.Connection, bot_id: str, reply: dict, assignment_id: str | None) -> bool:
         """Usage fixes: a reply that is only an acknowledgement or says there is nothing for the other bot to do
         (msg_guard.is_context_only), to a turn with no open task waiting on it, is attached to the bot's next real
-        turn instead of waking it. A failed or unfinished reply, or one a task waits on, still wakes."""
+        turn instead of waking it. A failed or unfinished reply, one a task waits on, or the answer to a question
+        or request the bot asked (msg_guard.is_ask), or to a turn that ended waiting on the other bot, still wakes."""
         if reply["status"] != "succeeded" or not msg_guard.is_context_only(reply["reply_text"] or ""):
             return False
         task = db.execute("SELECT status FROM assignments WHERE id=?", (assignment_id,)).fetchone() if assignment_id else None
         if task is not None and task["status"] not in CLOSED_STATUSES:
+            return False
+        asked = db.execute("SELECT body FROM agent_messages WHERE id=?", (reply["id"],)).fetchone()
+        if asked is not None and msg_guard.is_ask(asked["body"]):
+            return False  # it answers the bot's own question: the bot waits for it
+        origin = db.execute("SELECT outcome FROM jobs WHERE id=?", (reply["origin_job"],)).fetchone()
+        if origin is not None and (origin["outcome"] or "").startswith("waiting_on_bot"):
             return False
         who = reply["target"] or "another bot"
         add_queued_context(db, bot_id, f"{who} replied to the message you sent: {(reply['reply_text'] or '').strip()}")

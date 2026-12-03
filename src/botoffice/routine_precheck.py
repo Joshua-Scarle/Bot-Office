@@ -5,18 +5,24 @@ the routine API) is a progress or subordinate check: its turn starts only when s
 routine's last run (when that run started). Otherwise the run is skipped with no model call
 (``store.skip_routine_run``: counted in ``precheck_skips`` / ``last_skip_at``, and logged).
 
-What counts as a change, for the bot and for its subordinates (the bots whose section lead it is, by the stall
-sweep's ``lead_of``):
+What counts as a change, for the bot and its team: the bots whose section lead it is (by the stall sweep's
+``lead_of``) and the bots the routine's prompt names (a bot's full name, its name without "(BO)", or its id;
+whole words, any case). A check owned by a bot that is not the workers' lead must name them in its prompt to
+see them; a bot it neither leads nor names is not looked at.
 
 * a new message to the bot: the owner's chat, a bot message that started or steered a turn, a reply from a bot
   (not the routine's own prompt, not the bot's own outgoing messages, not an acknowledgement queued as context);
 * a task (assignment) event: a status change, progress, a stall flag, a new task;
 * a question or approval card opened, answered or decided;
 * a wake-up or background watch that fired (a watched process or unit finished);
-* a subordinate's turn that ended failed or incomplete.
+* a subordinate's turn that ended (succeeded, failed or incomplete) since the last run;
+* an idle worker: an active task of the team whose newest event, and its bot's newest turn, are older than
+  ``IDLE_MINUTES`` (and the bot has no turn queued or running). This is the case a check exists to catch, so it
+  runs the check every time until the worker moves again.
 
 New commits are not checked (out of scope). A run that has been skipped for ``MAX_SKIP_HOURS`` runs anyway, so a
-check never goes silent for good. Only an explicit opt-in applies: the routine's text is never guessed from.
+check never goes silent for long. Only an explicit opt-in applies: whether a routine is a check is never guessed
+from its name or text (the one-time migration only logs candidates, see ``migrate``).
 """
 from __future__ import annotations
 
@@ -27,9 +33,10 @@ from datetime import datetime, timedelta
 
 log = logging.getLogger(__name__)
 
-MAX_SKIP_HOURS = 6  # a pre-checked routine runs at least this often, changes or not
+MAX_SKIP_HOURS = 2  # a pre-checked routine runs at least this often, changes or not
+IDLE_MINUTES = 45  # an active task with no event and no turn of its bot for this long: an idle worker
 MIGRATION_KEY = "usage_fixes:routine_precheck_migrated"
-# the one-time migration opts in existing routines only by their *name*, and only these exact check names
+# the one-time migration *logs* existing routines with these exact check names as candidates (never opts them in)
 MIGRATION_NAMES = re.compile(r"^\s*(?:hourly\s+)?(?:progress|subordinate)s?\s+check\s*$|^\s*hourly\s+check\s*$",
                              re.IGNORECASE)
 
@@ -53,10 +60,30 @@ def subordinates(db: sqlite3.Connection, bot_id: str) -> list[str]:
     return out
 
 
-def changes(db: sqlite3.Connection, bot_id: str, since: str) -> list[str]:
-    """What changed for *bot_id* (and its subordinates) after *since* (ISO time); empty: nothing."""
+def named_bots(db: sqlite3.Connection, bot_id: str, text: str) -> list[str]:
+    """The bots (other than *bot_id*) that *text* names: full name, name without "(BO)", or id (whole words)."""
+    if not text:
+        return []
+    lowered = text.lower()
+    out = []
+    for row in db.execute("SELECT id, name FROM bots WHERE id!=?", (bot_id,)).fetchall():
+        name = (row["name"] or "").strip()
+        short = re.sub(r"\s*\(\s*bo\s*\)\s*$", "", name, flags=re.IGNORECASE).strip()
+        keys = {key.lower() for key in (name, short, row["id"]) if len(key) >= 3}
+        if any(re.search(rf"(?<![\w-]){re.escape(key)}(?![\w-])", lowered) for key in keys):
+            out.append(row["id"])
+    return out
+
+
+def changes(db: sqlite3.Connection, bot_id: str, since: str, current: datetime | None = None,
+            prompt: str = "") -> list[str]:
+    """What changed for *bot_id* and its team (subordinates, bots *prompt* names) after *since* (ISO time), and
+    whether a team member sits idle on an active task at *current*; empty: nothing."""
     found: list[str] = []
-    team = [bot_id, *subordinates(db, bot_id)]
+    team = [bot_id]
+    for other in (*subordinates(db, bot_id), *named_bots(db, bot_id, prompt)):
+        if other not in team:
+            team.append(other)
     marks = ",".join("?" for _ in team)
 
     def any_row(why: str, sql: str, args: tuple) -> None:
@@ -79,32 +106,46 @@ def changes(db: sqlite3.Connection, bot_id: str, since: str) -> list[str]:
             (*team, since))
     if len(team) > 1:
         others = team[1:]
-        any_row("a subordinate's turn failed or ended unfinished",
+        any_row("a subordinate's turn ended",
                 f"SELECT 1 FROM jobs WHERE bot_id IN ({','.join('?' for _ in others)}) AND finished_at>? AND "
-                "status IN ('failed','incomplete')", (*others, since))
+                "status IN ('succeeded','failed','incomplete')", (*others, since))
+    if current is not None:
+        idle_since = (current - timedelta(minutes=IDLE_MINUTES)).isoformat()
+        # an active task whose newest event is older than IDLE_MINUTES, of a bot whose newest turn is older
+        # too and that has nothing queued or running
+        any_row(f"a task has had no event or turn for {IDLE_MINUTES} min",
+                f"SELECT 1 FROM assignments a WHERE a.bot_id IN ({marks}) AND a.status='active' "
+                "AND COALESCE((SELECT MAX(e.created_at) FROM assignment_events e WHERE e.assignment_id=a.id), "
+                "a.updated_at, a.created_at)<? "
+                "AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.bot_id=a.bot_id AND (j.status IN ('queued','running') "
+                "OR COALESCE(j.finished_at, j.started_at, j.created_at)>=?))",
+                (*team, idle_since, idle_since))
     return found
 
 
-def decide(db: sqlite3.Connection, bot_id: str, last_start: datetime | None, current: datetime) -> tuple[bool, str]:
-    """(run, why) for a pre-checked routine whose previous run started at *last_start*."""
+def decide(db: sqlite3.Connection, bot_id: str, last_start: datetime | None, current: datetime,
+           prompt: str = "") -> tuple[bool, str]:
+    """(run, why) for a pre-checked routine (its *prompt* may name more bots) whose previous run started at
+    *last_start*."""
     if last_start is None:
         return True, "first run"
     if current - last_start >= timedelta(hours=MAX_SKIP_HOURS):
         return True, f"no run for {MAX_SKIP_HOURS} h"
-    found = changes(db, bot_id, last_start.isoformat())
+    found = changes(db, bot_id, last_start.isoformat(), current, prompt)
     return (True, ", ".join(found)) if found else (False, "nothing changed since the last run")
 
 
 def migrate(db: sqlite3.Connection) -> list[str]:
-    """One time: opt in the existing check routines, identified by their name only (MIGRATION_NAMES: "Progress
-    check", "Hourly check", "Subordinate check" ...). Returns the ids opted in; never runs twice."""
+    """One time: *log* (INFO) the existing routines whose name is exactly a check name (MIGRATION_NAMES: "Progress
+    check", "Hourly check", "Subordinate check" ...) as pre-check candidates. They stay opted out: a name says
+    nothing certain about what a routine does, so the owner or the bot's lead opts each one in with
+    ``bot-task routine edit <id> --precheck``. Returns the candidate ids; never runs twice."""
     if db.execute("SELECT 1 FROM meta WHERE key=?", (MIGRATION_KEY,)).fetchone():
         return []
     ids = [row["id"] for row in db.execute("SELECT id, name FROM routines WHERE precheck=0").fetchall()
            if row["name"] and MIGRATION_NAMES.match(row["name"])]
-    for routine_id in ids:
-        db.execute("UPDATE routines SET precheck=1, version=version+1 WHERE id=?", (routine_id,))
     db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (MIGRATION_KEY, ",".join(ids) or "-"))
     if ids:
-        log.info("routine pre-check turned on for existing check routines: %s", ", ".join(ids))
+        log.info("routine pre-check candidates (left off; opt in with `bot-task routine edit <id> --precheck`): %s",
+                 ", ".join(ids))
     return ids

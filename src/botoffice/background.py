@@ -9,10 +9,15 @@ Signals, each best effort (one that cannot be read says nothing):
   marker ``BOT_OFFICE_BOT_ID=<bot id>`` (every process a bot's turn starts inherits it, also ``nohup``/``setsid``
   children and ``railway`` CLI runs), or whose working directory is in the bot's own directory or in the
   workspace of one of its recent turns;
-* systemd ``--user`` units: a running service or scope whose name or description names the bot (its id, the
-  first 8 characters of it, or its name as a dash-separated slug such as ``mpg-worker-1``), or whose working
-  directory is in the bot's directory or one of its turn workspaces (one ``systemctl --user`` list and one
-  ``show`` per sweep pass, 5 s limit each).
+* systemd ``--user`` units: a running service or scope, active for at most ``MAX_AGE_HOURS`` (by
+  ``ActiveEnterTimestamp``; an unreadable time counts as recent), whose name or description names the bot (its
+  id, the first 8 characters of it, or its name as a dash-separated slug such as ``mpg-worker-1``), or whose
+  working directory is in the bot's directory or one of its turn workspaces (one ``systemctl --user`` list and
+  one ``show`` per sweep pass, 5 s limit each).
+
+Whatever this sees, the stall sweep wakes the bot anyway once the same stall has been skipped for a live
+background job for ``stall_sweep.BACKGROUND_SKIP_HOURS`` (24 h): a long-lived unit or a hung process never hides
+a stall for good.
 
 Pending background watches (``bot-task watch``) are checked by the sweep itself, in the database: such a watch
 wakes the bot when its job ends. There are no Railway lock or status files Bot-Office could read: a Railway job
@@ -118,30 +123,71 @@ def _systemctl(*args: str) -> str:
     return done.stdout if done.returncode == 0 else ""
 
 
+_MONTHS = {name: i for i, name in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct",
+                                               "nov", "dec"), 1)}
+
+
+def _unit_started(value: str) -> float | None:
+    """``ActiveEnterTimestamp`` ("Thu 2026-12-03 04:46:58 CET", or "@1764733618" with ``--timestamp=unix``) as epoch
+    seconds; None if empty or unreadable. The zone name is not resolved: systemctl prints the host's local zone,
+    which is the zone this process uses too."""
+    value = value.strip()
+    if not value or value == "n/a":
+        return None
+    if value.startswith("@"):
+        with contextlib.suppress(ValueError):
+            return float(value[1:])
+        return None
+    match = re.search(r"(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})", value)
+    if match is None:
+        return None
+    with contextlib.suppress(ValueError, OverflowError):
+        return time.mktime(tuple(int(part) for part in match.groups()) + (0, 0, -1))
+    return None
+
+
 def running_units(run=None) -> list[dict[str, str]]:
-    """Running ``systemd --user`` services and scopes: {"id", "description", "cwd"} each ([] if unreadable)."""
+    """Running ``systemd --user`` services and scopes: {"id", "description", "cwd", "started"} each ([] if
+    unreadable; "started": epoch seconds as text, "" if unknown)."""
     run = run or _systemctl
     listing = run("list-units", "--type=service", "--type=scope", "--state=running", "--plain", "--no-legend")
     units: dict[str, dict[str, str]] = {}
     for line in listing.splitlines():
         parts = line.split(None, 4)
         if len(parts) >= 4 and parts[0].endswith((".service", ".scope")):
-            units[parts[0]] = {"id": parts[0], "description": parts[4] if len(parts) > 4 else "", "cwd": ""}
+            units[parts[0]] = {"id": parts[0], "description": parts[4] if len(parts) > 4 else "", "cwd": "",
+                               "started": ""}
     if units:
         current: dict[str, str] = {}
-        for line in (run("show", "-p", "Id", "-p", "WorkingDirectory", *units) + "\n").splitlines():
+        for line in (run("show", "-p", "Id", "-p", "WorkingDirectory", "-p", "ActiveEnterTimestamp", *units)
+                     + "\n").splitlines():
             key, _, value = line.partition("=")
             if key == "Id":
                 current = units.get(value, {})
             elif key == "WorkingDirectory" and current:
                 current["cwd"] = value.lstrip("!-")
+            elif key == "ActiveEnterTimestamp" and current:
+                started = _unit_started(value)
+                current["started"] = "" if started is None else repr(started)
     return list(units.values())
 
 
-def units_of(bot_id: str, bot_name: str, dirs: list[Path], units: list[dict[str, str]]) -> list[str]:
+def _unit_age_ok(unit: dict[str, str], now: float) -> bool:
+    """Active for at most MAX_AGE_HOURS (an unknown start time: counted)."""
+    try:
+        started = float(unit.get("started") or "")
+    except ValueError:
+        return True
+    return now - started <= MAX_AGE_HOURS * 3600
+
+
+def units_of(bot_id: str, bot_name: str, dirs: list[Path], units: list[dict[str, str]],
+             now: float | None = None) -> list[str]:
+    stamp = time.time() if now is None else now
     return [f"unit {unit['id']}" for unit in units
-            if _names_bot(unit["id"], bot_id, bot_name) or _names_bot(unit.get("description", ""), bot_id, bot_name)
-            or (unit.get("cwd") and _in_dirs(unit["cwd"], dirs))]
+            if _unit_age_ok(unit, stamp)
+            and (_names_bot(unit["id"], bot_id, bot_name) or _names_bot(unit.get("description", ""), bot_id, bot_name)
+                 or (unit.get("cwd") and _in_dirs(unit["cwd"], dirs)))]
 
 
 class Probe:

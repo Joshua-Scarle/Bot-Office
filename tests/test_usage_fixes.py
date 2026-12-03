@@ -4,7 +4,8 @@
    bot's next queued turn (open cards, tasks in progress and queued turns no longer hold it back; only a running
    turn does, and then it runs when that turn ends); a wake after more than an hour idle with over 100k of
    context compacts first;
-2. a model-free pre-check before opted-in check routines: skipped (no model call) when nothing changed;
+2. a model-free pre-check before opted-in check routines: skipped (no model call) when nothing changed (an idle
+   worker or a subordinate's finished turn is a change; an error fails open; nothing is opted in by name);
 5. acknowledgement / FYI-only bot messages and replies go to the next real turn as context instead of waking;
 7. the stall sweep leaves a bot with a live background job (a systemd --user unit, a process, a watch) alone.
 """
@@ -187,16 +188,79 @@ def test_precheck_sees_a_subordinates_task_change_and_never_guesses_from_text(se
     assert plain.precheck is False and len(_fire(store, scheduler, plain)) == 1
 
 
-def test_one_time_migration_opts_in_existing_check_routines_by_name(settings):
+def test_one_time_migration_only_logs_candidates_and_opts_nothing_in(settings, caplog):
     store, _scheduler, bot = _setup(settings, ContextAdapter())
     names = ["Progress check", "hourly subordinate check", "Hourly check", "Daily report", None]
     made = {name: store.create_routine(bot.id, "0 * * * *", "check things", True, name=name) for name in names}
-    with closing(store._connect()) as db:
+    with closing(store._connect()) as db, caplog.at_level("INFO", logger="botoffice.routine_precheck"):
         db.execute("DELETE FROM meta WHERE key=?", (routine_precheck.MIGRATION_KEY,))
         ids = set(routine_precheck.migrate(db))
         assert routine_precheck.migrate(db) == []  # once only
     assert ids == {str(made[n].id) for n in ("Progress check", "hourly subordinate check", "Hourly check")}
-    assert store.get_routine(made["Daily report"].id).precheck is False
+    assert all(store.get_routine(routine.id).precheck is False for routine in made.values())  # left opted out
+    assert any("pre-check candidates" in r.getMessage() and str(made["Hourly check"].id) in r.getMessage()
+               for r in caplog.records)
+
+
+def _lead_and_worker(store, lead, routine_prompt_names=False):
+    worker = store.create_bot("Ada Worker", "", "claude", None)
+    if not routine_prompt_names:
+        with closing(store._connect()) as db:
+            db.execute("INSERT INTO meta (key, value) VALUES ('stall_sweep', ?) ON CONFLICT(key) DO UPDATE SET "
+                       "value=excluded.value", (json.dumps({"leads": {str(worker.id): str(lead.id)}}),))
+            db.commit()
+    return worker
+
+
+def test_precheck_runs_when_a_subordinate_turn_succeeded(settings):
+    store, _scheduler, lead, _routine = _routine_setup(settings)
+    worker = _lead_and_worker(store, lead)
+    since = (now() - timedelta(minutes=30)).isoformat()
+    with closing(store._connect()) as db:
+        assert routine_precheck.changes(db, str(lead.id), since) == []
+        stamp = (now() - timedelta(minutes=5)).isoformat()
+        db.execute("INSERT INTO jobs (id,prompt,status,provider,created_at,started_at,finished_at,bot_id,source,"
+                   "priority) VALUES (?,'work','succeeded','claude',?,?,?,?,'chat',3)",
+                   (str(uuid4()), stamp, stamp, stamp, str(worker.id)))
+        assert routine_precheck.changes(db, str(lead.id), since) == ["a subordinate's turn ended"]
+
+
+def test_precheck_runs_for_a_worker_idle_on_an_active_task_and_sees_bots_its_prompt_names(settings):
+    store, _scheduler, owner_bot, _routine = _routine_setup(settings)
+    # the check's bot is not the worker's lead: only the prompt names the worker
+    worker = _lead_and_worker(store, owner_bot, routine_prompt_names=True)
+    task = Assignments(store).create(worker.id, {"title": "Train the model", "goal": "g"})
+    old = (now() - timedelta(minutes=50)).isoformat()
+    with closing(store._connect()) as db:
+        db.execute("UPDATE assignments SET status='active', updated_at=?, created_at=? WHERE id=?",
+                   (old, old, str(task.id)))
+        db.execute("UPDATE assignment_events SET created_at=? WHERE assignment_id=?", (old, str(task.id)))
+        since, current = (now() - timedelta(minutes=30)).isoformat(), now()
+        assert routine_precheck.changes(db, str(owner_bot.id), since, current) == []  # not named: not looked at
+        prompt = "Hourly check: look at Ada Worker and nudge it if idle"
+        assert routine_precheck.changes(db, str(owner_bot.id), since, current, prompt) == [
+            "a task has had no event or turn for 45 min"]
+        # a turn of the worker 10 minutes ago: not idle
+        recent = (now() - timedelta(minutes=10)).isoformat()
+        db.execute("INSERT INTO jobs (id,prompt,status,provider,created_at,started_at,finished_at,bot_id,source,"
+                   "priority) VALUES (?,'w','succeeded','claude',?,?,?,?,'chat',3)",
+                   (str(uuid4()), recent, recent, recent, str(worker.id)))
+        assert "a task has had no event or turn for 45 min" not in routine_precheck.changes(
+            db, str(owner_bot.id), since, current, prompt)
+    assert routine_precheck.MAX_SKIP_HOURS == 2
+
+
+def test_a_precheck_error_fails_open_and_the_routine_runs(settings, monkeypatch, caplog):
+    store, scheduler, _bot, routine = _routine_setup(settings)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(routine_precheck, "decide", broken)
+    with caplog.at_level("WARNING"):
+        [queued] = _fire(store, scheduler, routine)
+    assert queued.source == "routine" and store.get_routine(routine.id).precheck_skips == 0
+    assert any("pre-check failed, so it runs" in r.getMessage() for r in caplog.records)
 
 
 # ---- 5. acknowledgements and FYIs as queued context ----
@@ -208,9 +272,46 @@ def test_ack_and_fyi_only_messages_are_context(text):
 
 @pytest.mark.parametrize("text", ["Can you check the log?", "Thanks! Could you rerun it", "FYI the deploy failed",
                                   "FYI build 12 is green", "Done, merged in abc1234", "ok, starting the migration now",
-                                  "FYI I finished, but please review it"])
-def test_questions_requests_and_new_data_still_wake(text):
+                                  "FYI I finished, but please review it", "FYI, the proposal was rejected",
+                                  "Merged and approved, no reply needed", "FYI: the fix is live, nothing for you to do",
+                                  "Heads-up: shipped. No action needed."])
+def test_questions_requests_new_data_and_outcomes_still_wake(text):
     assert not msg_guard.is_context_only(text)
+
+
+def test_fyi_rejected_wakes_the_bot(settings):
+    store, scheduler, bot = _setup(settings, ContextAdapter())
+    sender = store.create_bot("Peer Bot", "", "claude", None)
+    _m, job, item = scheduler.turns.post_agent_message(sender, bot, "FYI, the proposal was rejected")
+    assert item["delivery"] == "start" and job is not None
+
+
+def test_a_reply_to_the_targets_own_question_wakes_it(settings):
+    store, scheduler, bot = _setup(settings, ContextAdapter())
+    peer = store.create_bot("Peer Bot", "", "claude", None)
+    # the bot asked the peer a question; the peer answers with a message of its own that reads like an FYI
+    _m, asked_job, _i = scheduler.turns.post_agent_message(bot, peer, "Can you look whether my parser is right?")
+    with closing(store._connect()) as db:
+        db.execute("UPDATE jobs SET status='running', started_at=? WHERE id=?", (now().isoformat(), str(asked_job.id)))
+    text = "Looks correct, nothing for you to do."
+    assert msg_guard.is_context_only(text)
+    _m, job, item = scheduler.turns.post_agent_message(peer, bot, text)
+    assert item["delivery"] == "start" and job is not None
+    # an acknowledgement from a bot it asked nothing is still context
+    other = store.create_bot("Third Bot", "", "claude", None)
+    assert scheduler.turns.post_agent_message(other, bot, "Thanks!")[2]["delivery"] == "context"
+
+
+def test_an_open_task_waiting_on_the_sender_gets_woken_by_its_ack(settings):
+    store, scheduler, bot = _setup(settings, ContextAdapter())
+    peer = store.create_bot("Peer Bot", "", "claude", None)
+    task = Assignments(store).create(bot.id, {"title": "Hand over", "goal": "g"})
+    origin = store.create("task turn", "claude", bot_id=bot.id, source="chat")
+    with closing(store._connect()) as db:
+        db.execute("UPDATE jobs SET assignment_id=?, status='succeeded', outcome='done' WHERE id=?",
+                   (str(task.id), str(origin.id)))
+    scheduler.turns.post_agent_message(bot, peer, "FYI I handed the UI tests over to you.", str(origin.id))
+    assert scheduler.turns.post_agent_message(peer, bot, "Thanks!")[2]["delivery"] != "context"
 
 
 def test_an_ack_is_queued_for_the_next_turn_while_a_question_still_wakes(settings):
@@ -239,21 +340,54 @@ def test_a_send_that_waits_for_the_reply_is_never_deferred(settings):
     assert scheduler.turns.post_agent_message(sender, bot, "Thanks!", context_ok=False)[2]["delivery"] == "start"
 
 
-def test_an_ack_reply_is_queued_as_context_not_a_wake(settings):
-    store, scheduler, bot = _setup(settings, ContextAdapter())
-    peer = store.create_bot("Peer Bot", "", "claude", None)
+def _ack_reply(scheduler, store, bot, peer, sent):
     origin = store.create("asked", "claude", bot_id=bot.id, source="chat")
-    # the turn sent a question with bot-msg and ended done; the peer's inbox turn answered with an ack
-    _m, reply_job, _item = scheduler.turns.post_agent_message(bot, peer, "is the build green?", str(origin.id))
+    # the turn sent a message with bot-msg and ended done; the peer's inbox turn answered with an ack
+    _m, reply_job, _item = scheduler.turns.post_agent_message(bot, peer, sent, str(origin.id), mode="queue",
+                                                              context_ok=False)
     with closing(store._connect()) as db:
         db.execute("UPDATE jobs SET status='succeeded', outcome='done', finished_at=? WHERE id=?",
                    (now().isoformat(), str(origin.id)))
         db.execute("UPDATE jobs SET status='succeeded', reply_text='Thanks, nothing for me to do.', finished_at=? "
                    "WHERE id=?", (now().isoformat(), str(reply_job.id)))
+
+
+def test_an_ack_reply_to_the_bots_own_question_wakes_it(settings):
+    store, scheduler, bot = _setup(settings, ContextAdapter())
+    peer = store.create_bot("Peer Bot", "", "claude", None)
+    _ack_reply(scheduler, store, bot, peer, "is the build green?")
+    assert scheduler.assignments.wake_for_replies(bot.id) == 1
+    assert store.take_queued_context(bot.id, "next-job") == []
+
+
+def test_an_ack_reply_is_queued_as_context_not_a_wake(settings):
+    store, scheduler, bot = _setup(settings, ContextAdapter())
+    peer = store.create_bot("Peer Bot", "", "claude", None)
+    _ack_reply(scheduler, store, bot, peer, "FYI I took over the UI tests.")  # an FYI, not a question
     assert scheduler.assignments.wake_for_replies(bot.id) == 0
     assert not [j for j in store.list() if j.bot_id == bot.id and j.source == "wakeup"]
     assert store.take_queued_context(bot.id, "next-job") == [
         "Peer Bot replied to the message you sent: Thanks, nothing for me to do."]
+
+
+def test_a_note_of_a_replaced_failed_turn_goes_to_the_next_turn(settings):
+    store, _scheduler, bot = _setup(settings, ContextAdapter())
+    with closing(store._connect()) as db:
+        from botoffice.store import add_queued_context
+        add_queued_context(db, str(bot.id), "Message from bot Peer: thanks")
+    first = store.create("turn", "claude", bot_id=bot.id, source="chat")
+    assert store.take_queued_context(bot.id, first.id) == ["Message from bot Peer: thanks"]
+    assert store.take_queued_context(bot.id, first.id) == ["Message from bot Peer: thanks"]  # a retry: again
+    second = store.create("turn 2", "claude", bot_id=bot.id, source="chat")
+    assert store.take_queued_context(bot.id, second.id) == []  # still with the first turn while that runs
+    with closing(store._connect()) as db:
+        db.execute("UPDATE jobs SET status='failed' WHERE id=?", (str(first.id),))
+    # the failed turn was replaced (a new turn, not a retry): the note is released to it
+    replacement = store.create("continuation", "claude", bot_id=bot.id, source="chat")
+    assert store.take_queued_context(bot.id, replacement.id) == ["Message from bot Peer: thanks"]
+    with closing(store._connect()) as db:
+        db.execute("UPDATE jobs SET status='succeeded' WHERE id=?", (str(replacement.id),))
+    assert store.take_queued_context(bot.id, uuid4()) == []  # a succeeded turn keeps its notes
 
 
 # ---- 7. the stall sweep sees background jobs ----
@@ -296,6 +430,34 @@ def test_stall_sweep_leaves_a_bot_with_a_pending_watch_alone(tmp_path, monkeypat
         db.execute("INSERT INTO run_watches (id,bot_id,path,note,created_at,deadline) VALUES ('w1',?,'/tmp/x',"
                    "'railway job 7f3a',?,?)", (str(bot.id), now().isoformat(), (now() + timedelta(hours=2)).isoformat()))
     assert stall_sweep.sweep(store, asg, 3)["woken"] == 0
+
+
+def test_a_unit_older_than_24h_does_not_count_and_skips_end_after_24h(tmp_path, monkeypatch):
+    start = background._unit_started("Thu 2026-12-03 04:46:58 CET")
+    assert start is not None and background._unit_started("") is None and background._unit_started("@100") == 100.0
+    units = [{"id": "mpg-worker-1-old.service", "description": "", "cwd": "", "started": repr(1000.0)},
+             {"id": "mpg-worker-1-new.service", "description": "", "cwd": "", "started": repr(1000.0 + 30 * 3600)},
+             {"id": "mpg-worker-1-unknown.service", "description": "", "cwd": "", "started": ""}]
+    assert background.units_of("ffff", "MPG Worker 1 (BO)", [], units, now=1000.0 + 26 * 3600) == [
+        "unit mpg-worker-1-new.service", "unit mpg-worker-1-unknown.service"]
+
+    def run(*args):
+        if args[0] == "list-units":
+            return "mpg-worker-1-old.service loaded active running old\n"
+        assert "ActiveEnterTimestamp" in args
+        return "Id=mpg-worker-1-old.service\nWorkingDirectory=/home/x\nActiveEnterTimestamp=@1000\n\n"
+
+    assert background.running_units(run)[0]["started"] == repr(1000.0)
+    # a unit that names the bot and is recent: the stall is left alone, but only for 24 h of skips
+    store, asg, _bot = _stalled(tmp_path)
+    monkeypatch.setattr(background, "processes", lambda *a, **k: [])
+    monkeypatch.setattr(background, "_systemctl", _units("mpg-worker-1-ui-tests.service"))
+    first = now()
+    assert stall_sweep.sweep(store, asg, 3, stamp=first)["woken"] == 0
+    assert stall_sweep.sweep(store, asg, 3, stamp=first + timedelta(hours=12))["woken"] == 0
+    with closing(store._connect()) as db:
+        assert db.execute("SELECT skips FROM stall_background_skips").fetchone()["skips"] == 2
+    assert stall_sweep.sweep(store, asg, 3, stamp=first + timedelta(hours=24, minutes=1))["woken"] == 1
 
 
 def test_background_processes_by_marker_or_working_directory(tmp_path):
