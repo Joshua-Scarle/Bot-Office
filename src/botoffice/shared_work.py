@@ -17,8 +17,9 @@ What is copied (``admit``): an allow-listed text/figure type (md, txt, csv, json
 ``MAX_FILE_BYTES``; never a secret-looking name (.env, keys, tokens, credentials), a database, a log or a run
 transcript (those can carry tokens), a symlink, or anything under venvs, site-packages, caches or worktrees. A
 bigger file gets ``<name>.pointer.md`` (local path, size, sha256) instead; a folder with more than
-``MAX_DIR_FILES`` such files (bulk raw output) gets one ``_BULK-POINTER.md``. Nothing is ever deleted from the
-repo: a file removed at the source stays (history is the point).
+``MAX_DIR_FILES`` such files (bulk raw output) gets one ``_BULK-POINTER.md``. A file removed at the source stays
+in the repo (history is the point); the one exception is a tracked file whose new version gitleaks flags: it is
+removed from the tree (its clean earlier version stays in history).
 
 Every sync (``sync``): verify the GitHub repo is private (fail closed), fast-forward the clone, copy, rebuild
 the index, then commit in batches of at most ``BATCH_BYTES``; each batch is scanned with gitleaks (staged,
@@ -599,8 +600,8 @@ def _export_committed(clone: Path, since: str | None, dest: Path) -> int:
     else:
         out = _git(clone, "ls-tree", "-r", "-z", "--name-only", "HEAD", check=False).stdout
     paths = [p for p in out.split("\0") if p and p != ".gitignore"]
-    for i in range(0, len(paths), 500):
-        chunk = paths[i:i + 500]
+    for i in range(0, len(paths), 100):  # bounded memory: at most 100 files of <= MAX_FILE_BYTES per archive
+        chunk = paths[i:i + 100]
         archive = subprocess.run([GIT, "-C", str(clone), "archive", "--format=tar", "HEAD", "--", *chunk],
                                  capture_output=True, timeout=CMD_TIMEOUT, check=True,
                                  env={**os.environ, "GIT_LITERAL_PATHSPECS": "1"})
