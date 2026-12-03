@@ -112,20 +112,20 @@ def test_both_paths_ask_the_one_decide_function(settings, tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("path", ["chat", "task"])
-def test_one_consecutive_setting_governs_both_paths(settings, path):
-    """Behaviour, not wiring: the same setting (2 automatic turns) stops either path after the owner's turn + 2."""
+def test_the_retired_consecutive_setting_stops_neither_path(settings, path):
+    """1.0.5: a saved "consecutive" of 2 is ignored on both paths; the chat stops at its own max (10)."""
     if path == "chat":
         store, scheduler, _, bot = chat_setup(settings, fresh(20, "not_done"))
         save(store, consecutive=2)
         jobs = chat_run_all(store, scheduler)
+        assert len(jobs) == 11  # the owner's turn + max continuations
+        assert "10 continuations in a row (the chat limit)" in system_lines(store, bot)[-1]
     else:
         store, scheduler, _, bot, item = task_setup(settings, *fresh(20))
         save(store, consecutive=2)
         jobs = run_all(store, scheduler)
-        after = scheduler.assignments.get(item.id)
-        assert after.status == "waiting_on_user" and after.status_note.startswith("paused, not blocked: 2 automatic")
-    assert len(jobs) == 3
-    assert any("2 automatic turns in a row without a reply from you" in line for line in system_lines(store, bot))
+        assert len(jobs) > 11
+    assert not any("without a reply from you" in line for line in system_lines(store, bot))
 
 
 def test_the_real_loop_replayed_stops_in_the_chat_path_too(settings):
@@ -231,7 +231,7 @@ def test_unlimited_caps_through_the_settings_api(settings):
     with TestClient(app) as client:
         got = client.get("/v1/settings", headers=OWNER).json()["auto_continue"]
         assert got["per_bot_day"] == 80 and got["per_hour"] == 80 and got["evidence"] is True
-        assert got["no_progress"] == 3 and got["consecutive"] == 10
+        assert got["no_progress"] == 3 and "consecutive" not in got  # 1.0.5: retired
         put = client.put("/v1/settings", headers=OWNER, json={"auto_continue": {"per_bot_day": "unlimited",
                                                                                 "per_hour": None}}).json()
         assert put["auto_continue"]["per_bot_day"] is None and put["auto_continue"]["per_hour"] is None
@@ -244,9 +244,9 @@ def test_unlimited_caps_through_the_settings_api(settings):
 
 def test_unlimited_caps_let_the_loop_run_past_20(settings):
     store, scheduler, _, _, item = task_setup(settings, *fresh(40))
-    save(store, per_bot_day=None, per_hour=None, consecutive=30)
-    assert len(run_all(store, scheduler)) == 31
-    assert "30 automatic turns" in scheduler.assignments.get(item.id).status_note
+    save(store, per_bot_day=None, per_hour=None)
+    assert len(run_all(store, scheduler)) == 40  # 1.0.5: on to the task's own budget (40 turns)
+    assert "budget used" in scheduler.assignments.get(item.id).status_note
 
 
 def test_env_defaults_for_the_caps(monkeypatch):
@@ -305,9 +305,9 @@ def test_a_continue_counts_only_from_the_tasks_current_turn(settings):
     """bot-task start / status continue: accepted only from the task's own running turn while the task
     is active; from a chat or routine turn, from an old turn, or on a task that is open, paused or
     blocked it is refused (409) and the task stays as it was (no revival the owner did not ask for)."""
-    store, scheduler, _, bot, item = task_setup(settings, *fresh(20))
+    store, scheduler, _, bot, item = task_setup(
+        settings, *fresh(1), "I need you to send the photos.\nBOT-OFFICE-STATUS: continue — wait")
     book = scheduler.assignments
-    save(store, consecutive=2)
     first = run_all(store, scheduler)[0]
     assert book.get(item.id).status == "waiting_on_user"
     routine = store.create("routine: check in", "codex", bot_id=bot.id, source="routine")
@@ -407,7 +407,7 @@ def test_task_settle_twice_queues_one_turn(settings):
 
 # --- the owner speaking resets the chain, and claim order ---
 
-def test_owner_steer_into_a_task_turn_resets_the_count(settings):
+def test_owner_steer_into_a_task_turn_does_not_stop_the_loop(settings):
     holder = {"n": 0}
 
     def steer_on_second_auto(job):
@@ -421,21 +421,22 @@ def test_owner_steer_into_a_task_turn_resets_the_count(settings):
 
     store, scheduler, _, _, item = task_setup(settings, steer_on_second_auto)
     holder["store"] = store
-    save(store, consecutive=2)
+    save(store, consecutive=2)  # 1.0.5: retired, ignored
     jobs = run_all(store, scheduler)
-    # Start, auto 1, auto 2 (steered: a fresh run starts there), auto 1, auto 2, then the pause
-    assert len(jobs) == 5
-    assert scheduler.assignments.get(item.id).status == "waiting_on_user"
+    # every reply is fresh: the loop runs on past the steer to the task's own budget (40 turns)
+    assert len(jobs) == 40
+    after = scheduler.assignments.get(item.id)
+    assert after.status == "blocked" and "budget used" in after.status_note
 
 
-def test_owner_chat_between_task_turns_resets_the_count(settings):
+def test_owner_chat_between_task_turns_runs_first(settings):
     store, scheduler, _, bot, _item = task_setup(settings, *fresh(20))
-    save(store, consecutive=2)
     run_next(store, scheduler)
     run_next(store, scheduler)  # auto 1
-    scheduler.turns.post_message(bot, "keep going")  # runs first (claim order), and resets the count
+    scheduler.turns.post_message(bot, "keep going")  # runs first (claim order)
     jobs = run_all(store, scheduler)
-    assert jobs[0].source == "chat" and len([j for j in jobs if j.assignment_id]) == 2
+    # 1.0.5: the loop then carries on (no pause after 2 or 10 automatic turns without a reply)
+    assert jobs[0].source == "chat" and len([j for j in jobs if j.assignment_id]) > 10
 
 
 def test_claim_order_owner_chat_then_urgent_task_then_normal(settings):

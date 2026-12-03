@@ -97,14 +97,15 @@ def test_productive_continues_are_not_capped_early(settings):
     assert len(jobs) == 6 and scheduler.assignments.get(item.id).status == "done"
 
 
-def test_consecutive_continue_ceiling_even_when_every_reply_is_fresh(settings):
+def test_fresh_continues_run_to_the_budget_without_an_owner_reply(settings):
+    """1.0.5: no pause after 10 automatic turns without a reply; the task's own budget still ends it."""
     fresh = [f"Completed unit {n}: wrote module{n} covering topic{n}{CONT}next" for n in range(30)]
     store, scheduler, _, _, item = setup(settings, *fresh, budget_turns=30)
     jobs = run_all(store, scheduler)
-    # 0.11.10 one continuation system: the owner's Start plus 10 automatic turns (the limit counts automatic ones)
-    assert len(jobs) == ac.MAX_CONSECUTIVE_CONTINUES + 1
+    assert len(jobs) == 30  # the owner's Start plus 29 automatic turns
     after = scheduler.assignments.get(item.id)
-    assert after.status == "waiting_on_user" and "in a row without a reply" in after.status_note
+    assert after.status == "blocked" and "budget used" in after.status_note
+    assert "without a reply" not in after.status_note
 
 
 def test_a_user_reply_resets_the_count_and_the_loop_resumes(settings):

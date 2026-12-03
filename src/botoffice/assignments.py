@@ -1313,6 +1313,54 @@ class Assignments:
                 raise
         return decision
 
+    # the pause note the retired "consecutive" guard left (continuation.task_pause_note of its stop)
+    CONSECUTIVE_NOTE_GLOB = "paused, not blocked: * automatic turns in a row without a reply from you. Reply to resume."
+
+    def resume_consecutive_paused(self) -> list[str]:
+        """1.0.5, one time (``continuation.NO_CONSECUTIVE_MIGRATION``), in one transaction with its meta
+        key: a task the retired "consecutive" guard paused, and nothing else, gets its next automatic turn.
+        Only when that guard is clearly the only reason: the task is waiting_on_user with that guard's
+        note, its newest finished turn's decision was "consecutive", no turn is queued or running, and
+        nothing else would stop it now (auto-continue off, chat-only or missing bot, budget used, an open
+        question or pending approval). Any other paused task is left alone. Returns the resumed ids."""
+        resumed: list[str] = []
+        with closing(self._tx()) as db:
+            try:
+                if db.execute("SELECT 1 FROM meta WHERE key=?", (continuation.NO_CONSECUTIVE_MIGRATION,)).fetchone():
+                    db.rollback()
+                    return []
+                enabled = bool(continuation.read(db)["enabled"])
+                rows = db.execute("SELECT * FROM assignments WHERE status='waiting_on_user' AND status_note GLOB ? "
+                                  "ORDER BY created_at, id", (self.CONSECUTIVE_NOTE_GLOB,)).fetchall() if enabled else []
+                for row in rows:
+                    last = db.execute("SELECT id, auto_decision FROM jobs WHERE assignment_id=? AND assignment_turn IS "
+                                      "NOT NULL AND status NOT IN ('queued','running') ORDER BY assignment_turn DESC "
+                                      "LIMIT 1", (row["id"],)).fetchone()
+                    bot = db.execute("SELECT chat_only FROM bots WHERE id=?", (row["bot_id"],)).fetchone()
+                    if (last is None or last["auto_decision"] != "consecutive" or bot is None or bot["chat_only"]
+                            or not self._budget_left(row) or self._has_open_job(db, row["id"])
+                            or db.execute("SELECT 1 FROM questions WHERE bot_id=? AND status='open' AND blocking=1 "
+                                          "LIMIT 1", (row["bot_id"],)).fetchone()
+                            or db.execute("SELECT 1 FROM approvals WHERE job_id=? AND status='pending' LIMIT 1",
+                                          (last["id"],)).fetchone()):
+                        continue
+                    self._set_status(db, row, "active", "resumed: 1.0.5 removed the pause after automatic turns "
+                                     "without a reply from you", job_id=last["id"])
+                    row = self._row(db, row["id"])
+                    self._enqueue_turn(db, row, f'Continue assignment {_quoted(row)} (next step).',
+                                       f'Continue "{row["title"]}"', sender="Bot-Office", priority=LOOP_PRIORITY,
+                                       hidden=True, auto_kind="loop")
+                    resumed.append(row["id"])
+                db.execute("INSERT INTO meta (key, value) VALUES (?,?)",
+                           (continuation.NO_CONSECUTIVE_MIGRATION, now().isoformat()))
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+        continuation.log.info("no-consecutive (1.0.5): %d task(s) paused only by the retired guard resumed%s",
+                              len(resumed), f": {', '.join(resumed)}" if resumed else "")
+        return resumed
+
     def settle_pending(self) -> int:
         """Settle finished assignment turns that were not settled yet (e.g. a crash after the
         job finished); idempotent."""
@@ -1508,7 +1556,9 @@ class Assignments:
                            "AND source IN ('chat','api')", (row["bot_id"],)).fetchone()[0]
         run: list[tuple[str, str]] = []  # newest first while collecting
         automatic, collecting = 0, True
-        limit = int(settings["consecutive"]) + int(settings["no_progress"]) + 2
+        # how far back the run is read: enough for the no-progress check (1.0.5: no longer tied to the
+        # retired "consecutive" setting; 12 keeps the old default lookback of 10 + no_progress + 2)
+        limit = int(settings["no_progress"]) + 12
         for turn in db.execute("SELECT id,priority,outcome,reply_text,COALESCE(started_at,created_at) AS began "
                                "FROM jobs WHERE assignment_id=? AND "
                                "assignment_turn IS NOT NULL AND status NOT IN ('queued','running') "
@@ -1683,8 +1733,8 @@ class Assignments:
         out of budget, or ``continuation.decide`` stops it: chat-only bot, auto-continue off, task
         waiting on the owner or blocked) with a chat line. Runs inside the caller's transaction. A *reply*
         wake-up (0.11.12, ``wake_for_replies``) is (prompt, chat text): the other bot's reply, not a note.
-        A *custom* one (0.12.39, stall_sweep) is (prompt, chat text) as well, but it does not count the
-        automatic turns in a row (it fires at most once per stall strike; the caps still apply)."""
+        A *custom* one (0.12.39, stall_sweep) is (prompt, chat text) as well. 1.0.5: no wake-up counts the
+        automatic turns in a row any more (the retired "consecutive" guard); the caps still apply."""
         stamp = now()
 
         def cancel(reason: str) -> int:
@@ -1709,8 +1759,7 @@ class Assignments:
         # a wake-up is an automatic turn: the one continuation rule decides (chat-only, off, paused task)
         decision = continuation.decide(continuation.read(db), continuation.Turn(
             path="task" if row else "chat", kind="wakeup", state=row["status"] if row else "continue",
-            chat_only=bool(bot["chat_only"]),
-            automatic=self._automatic_since_owner(db, wakeup["bot_id"]) if reply else 0))
+            chat_only=bool(bot["chat_only"])))
         if not decision.go:
             if decision.code == "chat_only":
                 return cancel(f"{bot['name']} is chat-only, so it does not wake itself")
@@ -1750,15 +1799,6 @@ class Assignments:
 
     REPLY_WAKE_WINDOW = timedelta(hours=24)  # an older reply is left in the chat, not woken
     REPLY_WAKE_AFTER = ("done", "unverified", "waiting_on_bot")  # how the asking turn ended: waiting is fine
-
-    @staticmethod
-    def _automatic_since_owner(db: sqlite3.Connection, bot_id: str) -> int:
-        """The automatic turns *bot_id* got since the owner last wrote to it (at most the last day)."""
-        since = (now() - timedelta(days=1)).isoformat()
-        spoke = db.execute("SELECT MAX(created_at) FROM messages WHERE bot_id=? AND role='user' AND sender IS NULL "
-                           "AND source IN ('chat','api')", (bot_id,)).fetchone()[0]
-        return db.execute("SELECT COUNT(*) FROM jobs WHERE bot_id=? AND auto_kind IS NOT NULL AND created_at>?",
-                          (bot_id, max(since, spoke or ""))).fetchone()[0]
 
     def wake_for_replies(self, bot_id: UUID | str) -> int:
         """Queue a turn for *bot_id* for each reply to a bot-to-bot message it sent (from a turn that ended

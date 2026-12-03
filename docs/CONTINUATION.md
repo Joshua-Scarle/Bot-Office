@@ -17,8 +17,9 @@ Both paths ask one function, `continuation.decide(settings, turn)`. `scheduler._
 6. An **owner message is waiting**. Chat: the owner's turn is the continuation. Task loop: the next step queues behind the owner's turn (claim order), so the owner always goes first.
 7. The reply or its status reason **says it is blocked or needs the owner** (`needs_user_phrase`).
 8. **No progress** in `no_progress` turns in a row (default 3, `made_progress`).
-9. **Consecutive automatic turns** since the owner last spoke exceed `consecutive` (default 10). The owner speaking means a chat message, an assignment reply/start, or a message steered into the running turn.
-10. Chat only: the chain exceeds `max` (default 10, 1..50; the 0.11.10 setting).
+9. Chat only: the chain exceeds `max` (default 10, 1..50; the 0.11.10 setting).
+
+1.0.5: the former rule "consecutive automatic turns since the owner last spoke exceed `consecutive` (default 10)" is removed (owner's request, Dec 2 2026). Automatic turns are no longer paused for lack of an owner reply, on the task loop, chat wake-ups or bot-reply wakes. The caps, `no_progress`, the needs-you/blocked phrases, budgets, `hold_hours` and the message guard still apply.
 
 A stop always leaves a visible line:
 - Chat: "Stopped continuing automatically: <why>. Reply to keep it going."
@@ -70,14 +71,13 @@ All of these are in `GET/PUT /v1/settings` under `auto_continue`. A value saved 
 | enabled | true | - |
 | max | 10 (1..50) | - |
 | no_progress | 3 | BOT_OFFICE_AUTO_NO_PROGRESS |
-| consecutive | 10 | BOT_OFFICE_AUTO_CONSECUTIVE |
 | per_bot_day | 80 (or null = unlimited) | BOT_OFFICE_AUTO_TURNS_PER_BOT_DAY |
 | per_hour | 80 (or null = unlimited) | BOT_OFFICE_AUTO_TURNS_PER_HOUR |
 | evidence | true | BOT_OFFICE_DONE_NEEDS_EVIDENCE (on/off) |
 | evidence_min | 12 (1..1000 characters) | BOT_OFFICE_DONE_EVIDENCE_MIN_CHARS |
 | hold_hours | 12 (1..720) | BOT_OFFICE_AUTO_HOLD_HOURS |
 
-`max` cannot be saved above `consecutive` (422): the chat chain stops at whichever comes first. If `consecutive` is later lowered below it (a save or an env default), `GET /v1/settings` returns the limit that applies as `auto_continue_chat_limit`, Settings shows it, and the chat bubble counts against it.
+`consecutive` (and `BOT_OFFICE_AUTO_CONSECUTIVE`) is retired in 1.0.5: a saved value or one sent by an older client is accepted and ignored, and is no longer returned. `auto_continue_chat_limit` in `GET /v1/settings` is kept for older clients and always equals `max`.
 
 Not built: quiet hours, a physical/irreversible done gate, and a pick-up loop that starts open tasks by itself.
 
@@ -102,7 +102,7 @@ A pending reply to a `bot-msg` is not a blocker. Three parts:
 
 - **Rules.** The rules, the task brief and the `bot-msg` note tell the bot to finish the turn (`done`, on a task `waiting_on_bot`) and that the reply wakes it.
 - **Classification** (`Scheduler._waiting_for_bot`). When a turn ends `not_done`, `waiting_on_user` or `waiting_on_bot` while a message it sent in that turn is still unanswered, and the status names the wait (or is `waiting_on_bot`), and nothing asks the owner (no needs-you phrase, no question card, no pending approval), it is a normal finish: `done` for a chat turn, `waiting_on_bot` for a task turn. It is then not incomplete and not in Needs you. `blocked`, a real question to the owner, and a `waiting_on_user` with nothing pending stay as the bot said.
-- **The wake** (`Assignments.wake_for_replies`). When the other bot's turn finishes and its reply is copied back, and again when the asking bot's own turn ends (a reply that came while it was running), each reply wakes the asker once, if the asking turn ended done / unverified / waiting on a bot. It is a wake-up (`source=wakeup`, `auto_kind=wakeup`) fired through `_fire`, so `continuation.decide` applies (auto-continue off, chat-only bots, a task paused by the guard, the owner's stop) together with the consecutive limit (counting the automatic turns since the owner last wrote), the daily wake-up limit and, at claim, the caps with their hold and chat line. The reply text is in the turn's prompt as untrusted data. Replies are tracked in `agent_message_origin` (the turn a message was sent from, and the once-only claim). Steered messages are answered by a message of the other bot, which reaches the asker as an inbox turn as before (hop and inbox limits).
+- **The wake** (`Assignments.wake_for_replies`). When the other bot's turn finishes and its reply is copied back, and again when the asking bot's own turn ends (a reply that came while it was running), each reply wakes the asker once, if the asking turn ended done / unverified / waiting on a bot. It is a wake-up (`source=wakeup`, `auto_kind=wakeup`) fired through `_fire`, so `continuation.decide` applies (auto-continue off, chat-only bots, a task paused by the guard, the owner's stop) together with the daily wake-up limit and, at claim, the caps with their hold and chat line. The reply text is in the turn's prompt as untrusted data. Replies are tracked in `agent_message_origin` (the turn a message was sent from, and the once-only claim). Steered messages are answered by a message of the other bot, which reaches the asker as an inbox turn as before (hop and inbox limits).
 
 ## Loop guard fixes (0.11.12)
 

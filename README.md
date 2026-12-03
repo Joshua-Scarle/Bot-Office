@@ -147,6 +147,14 @@ In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS u
 
 ## What changed in 1.0.5
 
+**No more pause after 10 automatic turns without a reply from you.** Joshua, Dec 2 2026: "Tell bot office lead to remove this guard rail." The `consecutive` guard is removed. It paused a bot after N (default 10) automatic turns in a row without an owner reply, with "paused, not blocked: N automatic turns in a row without a reply from you". Task loop turns, check and evidence turns, wake-ups and bot-reply wakes now keep going. Everything else still stops them as before: the per-bot daily and all-bots hourly caps (80/80, with their hold and `hold_hours`), the chat continuation limit `max`, `no_progress`, the blocked/needs-you phrases, open questions and approvals, task budgets and the message guard.
+
+- **Settings.** The "Stop after N automatic turns in a row without a reply from you" control is gone. The `consecutive` key (and `BOT_OFFICE_AUTO_CONSECUTIVE`) is retired: a saved value, or one an older client sends in `PUT /v1/settings`, is accepted and ignored, and a later save drops it from the stored row. `max` is no longer capped by it, and `auto_continue_chat_limit` (kept for older clients) always equals `max`.
+- **Paused tasks.** A one-time startup step (meta key `auto_continue.no-consecutive-1.0.5`, one transaction) resumes a task paused only by this guard: it is `waiting_on_user` with that guard's note, the decision on its newest finished turn was `consecutive`, no turn is queued, and nothing else would stop it now (auto-continue off, chat-only bot, budget used, an open question or pending approval). Such a task goes back to active and gets its next loop turn (an automatic turn, so the caps apply at claim). Other paused tasks are left alone, and wake-ups cancelled at the pause are not restored. One INFO line in the log names the resumed tasks.
+- Rollback: no schema change. Older code would apply its default `consecutive` of 10 again.
+
+## What changed in 1.0.5
+
 **Image uploads work again on a busy office.** Dec 2 2026, 8:24 PM ET: pasted and attached images failed on the public site with "No answer from the server after 30 s", and the service log showed a `ClientDisconnect` traceback in `upload_attachment`. No release changed the upload code. The cause was the controller's event loop, which was about 90% busy:
 - Each running turn checks for pending steers every 50 ms, on the event loop. That query had no index, so every check scanned the whole `messages` table. Messages went from about 450 a day to about 5,400 a day between Nov 29 and Dec 2 (bots starting their own tasks, YOLO by default, more automatic turns since 1.0.4), and more turns ran at the same time.
 - `GET /v1/bots`, which every open page asks for every few seconds, read and parsed every job ever run (4,400), on the event loop, about 0.5 to 1.5 s each time.
@@ -1030,7 +1038,7 @@ Deployed 2026-11-19 9:38 AM ET (the ship was planned as 0.11.11; 0.11.12 was alr
 
 ## What changed in 0.11.12
 
-**Waiting for another bot is not a blocker.** A bot that messages another bot (`bot-msg`) and has nothing else to do now finishes its turn as `done` (on a task, `waiting_on_bot`) instead of `waiting_on_user`/incomplete, so it no longer counts as blocked or shows up in Needs you. The rules, the task brief and the `bot-msg` note say so, and Bot-Office also rewrites the turn when the bot still says `waiting_on_user — reply arrives asynchronously` (only when a message it sent is still unanswered, the status names the wait, and nothing asks the owner: a real question, a question card, an approval or a "please send ..." still waits on you). When the other bot's reply arrives, Bot-Office wakes the asking bot once with the reply (as untrusted data) through the same rule that decides every automatic turn (`continuation.decide`): auto-continue off, chat-only bots, a task paused by the guard, the consecutive limit, the wake-up limit and the per-bot and all-bots caps all still apply. Details: `docs/CONTINUATION.md`. The only data change is the table `agent_message_origin` (additive; 0.11.10 ignores it).
+**Waiting for another bot is not a blocker.** A bot that messages another bot (`bot-msg`) and has nothing else to do now finishes its turn as `done` (on a task, `waiting_on_bot`) instead of `waiting_on_user`/incomplete, so it no longer counts as blocked or shows up in Needs you. The rules, the task brief and the `bot-msg` note say so, and Bot-Office also rewrites the turn when the bot still says `waiting_on_user — reply arrives asynchronously` (only when a message it sent is still unanswered, the status names the wait, and nothing asks the owner: a real question, a question card, an approval or a "please send ..." still waits on you). When the other bot's reply arrives, Bot-Office wakes the asking bot once with the reply (as untrusted data) through the same rule that decides every automatic turn (`continuation.decide`): auto-continue off, chat-only bots, a task paused by the guard, the wake-up limit and the per-bot and all-bots caps all still apply (1.0.5: the consecutive limit is removed). Details: `docs/CONTINUATION.md`. The only data change is the table `agent_message_origin` (additive; 0.11.10 ignores it).
 
 **Loop-guard fixes** (from the review of the task-loop guard): the guard's text checks ignore fenced and inline code, quoted lines and quoted strings, and do not read "Fixed the failed test" as unresolved, so productive turns keep going; a `bot-task status continue` report's note ("need a photo") now reaches the guard and pauses the task; and a guard pause stays paused (status-change, scheduled and reply wake-ups and a bot's out-of-turn `continue` do not resume it; this already held on 0.11.10 and is now tested).
 
@@ -1104,14 +1112,13 @@ Settings (Settings → Bot behavior, or `PUT /v1/settings` with `{"auto_continue
 | `enabled` | true | |
 | `max` | 10 (chat chain, 1 to 50) | |
 | `no_progress` | 3 | `BOT_OFFICE_AUTO_NO_PROGRESS` |
-| `consecutive` | 10 | `BOT_OFFICE_AUTO_CONSECUTIVE` |
 | `per_bot_day` | 80, or `"unlimited"` | `BOT_OFFICE_AUTO_TURNS_PER_BOT_DAY` |
 | `per_hour` | 80 (all bots), or `"unlimited"` | `BOT_OFFICE_AUTO_TURNS_PER_HOUR` |
 | `evidence` | true | `BOT_OFFICE_DONE_NEEDS_EVIDENCE` = on/off |
 | `evidence_min` | 12 characters | `BOT_OFFICE_DONE_EVIDENCE_MIN_CHARS` |
 | `hold_hours` | 12 | `BOT_OFFICE_AUTO_HOLD_HOURS` |
 
-`max` cannot be saved above `consecutive`, since the chat stops at whichever comes first; Settings shows the limit that applies.
+`consecutive` (`BOT_OFFICE_AUTO_CONSECUTIVE`) is retired in 1.0.5: accepted and ignored (see "What changed in 1.0.5").
 
 To raise a cap, edit it in Settings → Bot behavior, or for example `PUT /v1/settings {"auto_continue": {"per_bot_day": 160}}`.
 

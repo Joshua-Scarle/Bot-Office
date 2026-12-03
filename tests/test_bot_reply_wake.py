@@ -145,16 +145,20 @@ def test_a_chat_only_bot_is_not_woken(settings):
     assert not desk.jobs_of(desk.asker_bot, source="wakeup")
 
 
-def test_the_consecutive_limit_stops_a_reply_wake(settings):
+def test_automatic_turns_without_a_reply_no_longer_stop_a_reply_wake(settings):
+    """1.0.5: the retired "consecutive" limit (even saved at 1) does not stop a reply wake after many
+    automatic turns since the owner spoke."""
     desk = Desk(settings, lambda job: (desk.ask(job), ASYNC)[1])
     save(desk.store, consecutive=1)
     desk.start_chat()
-    with closing(desk.store._connect()) as db:  # one automatic turn since the owner spoke
-        db.execute("INSERT INTO jobs (id,prompt,status,provider,created_at,bot_id,source,auto_kind) "
-                   "VALUES (?,'x','succeeded','codex',?,?,'chat','chat')", (str(uuid4()), now().isoformat(), str(desk.asker_bot.id)))
+    with closing(desk.store._connect()) as db:  # 12 automatic turns since the owner spoke
+        for _ in range(12):
+            db.execute("INSERT INTO jobs (id,prompt,status,provider,created_at,bot_id,source,auto_kind) "
+                       "VALUES (?,'x','succeeded','codex',?,?,'chat','chat')",
+                       (str(uuid4()), now().isoformat(), str(desk.asker_bot.id)))
     desk.all()
-    assert not desk.jobs_of(desk.asker_bot, source="wakeup")
-    assert any("automatic turns in a row" in line for line in system_lines(desk.store, desk.asker_bot))
+    assert desk.jobs_of(desk.asker_bot, source="wakeup")
+    assert not any("automatic turns in a row" in line for line in system_lines(desk.store, desk.asker_bot))
 
 
 # --- the owner is still asked when the bot really needs them ---

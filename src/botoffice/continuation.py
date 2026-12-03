@@ -25,6 +25,8 @@ from .cron import to_cron_time
 KEY = "auto_continue"
 CAP_RAISE_MIGRATION = "auto_continue.cap-raise-1.0.4"  # meta key: the 1.0.4 cap raise ran
 OLD_CAP, NEW_CAP = 20, 80  # 1.0.4: a cap saved at the old default is raised with it
+# meta key: the 1.0.5 one-time resume of tasks paused only by the retired "consecutive" guard ran
+NO_CONSECUTIVE_MIGRATION = "auto_continue.no-consecutive-1.0.5"
 log = logging.getLogger("botoffice.continuation")
 CHAIN_MAX_LIMIT = 50
 # jobs.auto_kind: the automatic turns the caps count (owner chat, Start/Reply, routines and bot
@@ -37,18 +39,21 @@ DEFAULTS: dict[str, object] = {
     "enabled": True,
     "max": 10,  # chat: continuations in a row (the 0.11.10 setting)
     "no_progress": autocontinue.NO_PROGRESS_LIMIT,
-    "consecutive": autocontinue.MAX_CONSECUTIVE_CONTINUES,
     "per_bot_day": 80,  # 1.0.4: raised 4x from 20. None = unlimited
     "per_hour": 80,  # all bots together; 1.0.4: raised 4x from 20. None = unlimited
     "evidence": True,  # a task counts as done only with evidence of how it was verified
     "evidence_min": 12,  # the shortest evidence text (characters) that counts
     "hold_hours": 12,  # an automatic turn a cap held longer than this is dropped with a line, not run late
 }
-ENV = {"no_progress": "BOT_OFFICE_AUTO_NO_PROGRESS", "consecutive": "BOT_OFFICE_AUTO_CONSECUTIVE",
+# 1.0.5: settings that are no longer used. A saved value (or an old client sending one) is accepted
+# and ignored; BOT_OFFICE_AUTO_CONSECUTIVE is ignored too. "consecutive" paused automatic turns after
+# N in a row without a reply from the owner; the owner had it removed (Dec 2 2026).
+RETIRED = ("consecutive",)
+ENV = {"no_progress": "BOT_OFFICE_AUTO_NO_PROGRESS",
        "per_bot_day": "BOT_OFFICE_AUTO_TURNS_PER_BOT_DAY", "per_hour": "BOT_OFFICE_AUTO_TURNS_PER_HOUR",
        "evidence": "BOT_OFFICE_DONE_NEEDS_EVIDENCE", "evidence_min": "BOT_OFFICE_DONE_EVIDENCE_MIN_CHARS",
        "hold_hours": "BOT_OFFICE_AUTO_HOLD_HOURS"}
-BOUNDS = {"max": (1, CHAIN_MAX_LIMIT), "no_progress": (1, 100), "consecutive": (1, 1000),
+BOUNDS = {"max": (1, CHAIN_MAX_LIMIT), "no_progress": (1, 100),
           "per_bot_day": (1, 100_000), "per_hour": (1, 100_000), "evidence_min": (1, 1000), "hold_hours": (1, 720)}
 CAPS = ("per_bot_day", "per_hour")
 WINDOWS = {"per_bot_day": timedelta(hours=24), "per_hour": timedelta(hours=1)}
@@ -119,13 +124,14 @@ def get(store) -> dict[str, object]:
 
 
 def chat_limit(settings: dict[str, object]) -> int:
-    """The continuations in a row a chat really gets: ``max``, or ``consecutive`` if that is lower
-    (an env default can make it so after ``max`` was saved)."""
-    return min(int(settings["max"]), int(settings["consecutive"]))
+    """The continuations in a row a chat really gets: ``max`` (1.0.5: the retired ``consecutive``
+    no longer lowers it)."""
+    return int(settings["max"])
 
 
 def update(store, changes: dict[str, object]) -> dict[str, object]:
     """Save the given keys (others keep their saved value or default); ValueError names a bad one.
+    A retired key (``RETIRED``) is accepted and ignored, and dropped from the saved row.
     Held turns are released for a re-check, so a raised cap applies at once."""
     checked = {key: _check(key, value) for key, value in changes.items() if key in DEFAULTS}
     try:
@@ -134,12 +140,6 @@ def update(store, changes: dict[str, object]) -> dict[str, object]:
         saved = {}
     saved = {key: value for key, value in (saved if isinstance(saved, dict) else {}).items() if key in DEFAULTS}
     saved.update(checked)
-    after = load(json.dumps(saved))
-    if "max" in checked and int(after["max"]) > int(after["consecutive"]):
-        # the chat chain also stops at "consecutive": a larger max would never be reached (lowering
-        # consecutive alone is fine: GET /v1/settings shows the effective chat limit)
-        raise ValueError(f"max ({after['max']}) cannot be more than consecutive ({after['consecutive']}): "
-                         "the chat stops at whichever comes first; raise consecutive too")
     store.set_meta(KEY, json.dumps(saved))
     if any(key in CAPS for key in checked):
         release_held(store)
@@ -157,7 +157,7 @@ class Turn:
     # (reply, status reason) of the turns in a row since the owner last spoke that reported
     # continue / not_done, oldest first, the finished turn last (the owner's own turn included)
     run: list[tuple[str, str]] = field(default_factory=list)
-    automatic: int = 0  # automatic turns since the owner last spoke; the next one is automatic + 1
+    automatic: int = 0  # automatic turns since the owner last spoke; the next one is automatic + 1 (chat: chain_max)
     chat_only: bool = False
     question_open: bool = False
     approval_pending: bool = False
@@ -172,7 +172,8 @@ class Turn:
 class Decision:
     go: bool
     code: str  # continue | chat_only | off | status | budget | question | approval | owner | needs_user |
-    #            no_progress | chain_max | consecutive | external (0.12.74: the task waits on a job or bot)
+    #            no_progress | chain_max | external (0.12.74: the task waits on a job or bot)
+    #            (1.0.5: "consecutive" is retired; older jobs may still carry it as auto_decision)
     why: str = ""
 
 
@@ -224,8 +225,8 @@ def decide(settings: dict[str, object], turn: Turn) -> Decision:
     number = turn.automatic + 1
     if turn.path == "chat" and number > int(settings["max"]):
         return stop("chain_max", f"{settings['max']} continuations in a row (the chat limit)")
-    if number > int(settings["consecutive"]):
-        return stop("consecutive", f"{turn.automatic} automatic turns in a row without a reply from you")
+    # 1.0.5: no pause after N automatic turns in a row without a reply from the owner (retired
+    # "consecutive"); the caps, no_progress, needs_user and budgets above still stop the loop
     return Decision(True, "continue")
 
 

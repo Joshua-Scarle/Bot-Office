@@ -218,30 +218,31 @@ def test_a_crash_while_deciding_leaves_a_line_not_silence(settings, monkeypatch)
     assert len(lines) == before + 1 and lines[-1] == "Could not continue automatically. Reply to keep it going."
 
 
-def test_max_above_consecutive_is_refused_and_the_effective_limit_shown(settings, monkeypatch):
+def test_max_is_the_chat_limit_and_the_retired_consecutive_is_ignored(settings, monkeypatch):
     from fastapi.testclient import TestClient
 
     from botoffice import continuation
     from botoffice.api import create_app
     client = TestClient(create_app(settings, {"codex": FakeAdapter()}))
     owner = {"Authorization": "Bearer test-token"}
-    refused = client.put("/v1/settings", headers=owner, json={"auto_continue": {"max": 50}})
-    assert refused.status_code == 422 and "consecutive" in refused.json()["detail"]
-    both = client.put("/v1/settings", headers=owner, json={"auto_continue": {"max": 50, "consecutive": 50}}).json()
-    assert both["auto_continue"]["max"] == 50 and both["auto_continue_chat_limit"] == 50
-    # lowering consecutive alone is allowed: the effective limit is shown
-    client.put("/v1/settings", headers=owner, json={"auto_continue": {"max": 8, "consecutive": 8}})
-    shown = client.put("/v1/settings", headers=owner, json={"auto_continue": {"consecutive": 5}}).json()
-    assert shown["auto_continue"]["max"] == 8 and shown["auto_continue_chat_limit"] == 5
-    assert continuation.chat_limit(shown["auto_continue"]) == 5
+    # 1.0.5: max alone may be raised to 50 (no longer capped by "consecutive")
+    alone = client.put("/v1/settings", headers=owner, json={"auto_continue": {"max": 50}})
+    assert alone.status_code == 200 and alone.json()["auto_continue"]["max"] == 50
+    assert alone.json()["auto_continue_chat_limit"] == 50
+    # an old client still sending consecutive: accepted, ignored, not returned
+    old = client.put("/v1/settings", headers=owner, json={"auto_continue": {"max": 8, "consecutive": 5}})
+    assert old.status_code == 200
+    shown = old.json()
+    assert shown["auto_continue"]["max"] == 8 and shown["auto_continue_chat_limit"] == 8
+    assert "consecutive" not in shown["auto_continue"] and continuation.chat_limit(shown["auto_continue"]) == 8
     html = (Path(__file__).parents[1] / "src" / "botoffice" / "static" / "bot-office.html").read_text()
-    assert "auto_continue_chat_limit" in html and "auto-continue-effective" in html
+    assert "auto-consecutive" not in html and "auto-continue-effective" not in html
 
 
-def test_the_continuing_bubble_counts_against_the_effective_limit(settings):
+def test_the_continuing_bubble_counts_against_max(settings):
     from botoffice import continuation
     store, scheduler, _, bot = _setup(settings, [NOT_DONE])
-    continuation.update(store, {"consecutive": 3})  # max stays 10
+    continuation.update(store, {"consecutive": 3})  # 1.0.5: retired, ignored; max stays 10
     _run_one(store, scheduler)
     [queued] = _queued(store, bot)
-    assert "Automatic continuation 1 of 3" in queued["prompt"]
+    assert "Automatic continuation 1 of 10" in queued["prompt"]

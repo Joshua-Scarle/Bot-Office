@@ -11,8 +11,6 @@ The text lists are deliberately short and conservative; a hit pauses the assignm
 """
 import re
 
-# Consecutive "continue" turns with no user message in between, whatever they say.
-MAX_CONSECUTIVE_CONTINUES = 10
 # Consecutive "continue" turns that made no progress (see ``made_progress``).
 NO_PROGRESS_LIMIT = 3
 
@@ -212,8 +210,6 @@ def stop_reason(replies: list[tuple[str, str]]) -> str | None:
     reply, reason = replies[-1]
     if phrase := needs_user_phrase(reply, reason):
         return f"the reply says it is blocked or needs you (\"{phrase}\")"
-    if len(replies) >= MAX_CONSECUTIVE_CONTINUES:
-        return f"{len(replies)} continues in a row without a reply from you"
     stalled = no_progress_run(replies)
     if stalled >= NO_PROGRESS_LIMIT:
         return f"{stalled} continues in a row with no progress"
