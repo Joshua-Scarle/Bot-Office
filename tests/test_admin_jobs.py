@@ -55,7 +55,7 @@ def dump(store):
 
 
 def why(store, bot, providers=ENABLED):
-    return {item["id"]: item["why"] for item in store.claim_blockers(bot.id, providers)}
+    return {item["id"]: item["why"] for item in store.claim_blockers(bot.id, providers)[0]}
 
 
 def test_reasons_follow_claims_checks_and_change_nothing(settings):
@@ -290,6 +290,34 @@ def test_running_job_with_a_live_lane(settings):
 def test_error_is_clipped(settings):
     client, store, (_lead, eng, _ops) = setup(settings)
     job = queued(store, eng, error="x" * 5000)
-    item = next(i for i in store.claim_blockers(eng.id, ENABLED) if i["id"] == job)
+    item = next(i for i in store.claim_blockers(eng.id, ENABLED)[0] if i["id"] == job)
     assert item["error"] == failures.clip("x" * 5000) and len(item["error"]) < 5000
+    client.__exit__(None, None, None)
+
+
+def test_only_the_newest_queued_jobs_are_checked_and_the_output_says_so(settings, monkeypatch):
+    # review P3: a long queue would take the write lock once per job; the view gates the 20 newest only
+    from botoffice import store as store_module
+    client, store, (lead, eng, _ops) = setup(settings)
+    _, token = running_token(store, lead)
+    base = now() - timedelta(hours=1)
+    ids = [queued(store, eng, created_at=(base + timedelta(seconds=i)).isoformat()) for i in range(23)]
+    gates = []
+    real = store_module.continuation.stale_hold
+    monkeypatch.setattr(store_module.continuation, "stale_hold",
+                        lambda db, job_id, stamp: gates.append(job_id) or real(db, job_id, stamp))
+    jobs, total = store.claim_blockers(eng.id, ENABLED)
+    assert total == 23 and [item["id"] for item in jobs] == ids[3:]  # the 20 newest, in claim's order
+    assert len(gates) == 20 and set(gates) == set(ids[3:])
+    data = client.get("/v1/agent/bots/Eng/jobs", headers=token).json()
+    assert data["queued"] == {"total": 23, "shown": 20, "limit": 20}
+    with _CliServer(client, token) as cli:
+        out = cli.run("admin", "jobs", "Eng")
+        assert out.returncode == 0, out.stderr
+        assert "showing the 20 newest of 23 queued jobs" in out.stdout and "3 older ones are not listed" in out.stdout
+        assert ids[0] not in out.stdout and ids[-1] in out.stdout
+    assert len(store.claim_blockers(eng.id, ENABLED, limit=50)[0]) == 23
+    with _CliServer(client, token) as cli:
+        out = cli.run("admin", "jobs", "Ops")  # a short queue: no note
+        assert out.returncode == 0 and "newest of" not in out.stdout
     client.__exit__(None, None, None)

@@ -526,6 +526,11 @@ def admin_jobs(parser, rest):
           f"(running rows in the database: {lanes['running_rows']}); "
           f"paused: {'yes' if data['paused'] else 'no'}; run loop: {'alive' if data['loop_alive'] else 'NOT RUNNING'}; "
           f"enabled providers: {', '.join(data['enabled_providers']) or 'none'}")
+    queued = data.get("queued") or {}
+    if queued.get("total", 0) > queued.get("shown", 0):
+        print(f"showing the {queued['shown']} newest of {queued['total']} queued jobs (at most {queued['limit']} are "
+              f"checked per view); the {queued['total'] - queued['shown']} older ones are not listed or checked, and "
+              "one of them may be the job claim takes first")
     if not data["jobs"]:
         print("no queued or running jobs")
     for item in data["jobs"]:

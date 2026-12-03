@@ -211,3 +211,120 @@ def test_a_claim_error_never_ends_the_run_loop(settings, monkeypatch, caplog):
     assert done and alive and failures["left"] == 0
     claims = [r for r in caplog.records if r.levelno == logging.ERROR and "claim failed" in r.getMessage()]
     assert len(claims) == 2 and all(r.exc_info for r in claims)
+
+
+def test_leftover_processes_are_stopped_before_an_orphan_is_failed(settings, monkeypatch):
+    # review P2: the bot's next job must not start while the old CLI may still run
+    store, scheduler = make(settings)
+    order = []
+    monkeypatch.setattr(procs, "stop_job_processes", lambda job_id: order.append(("stop", job_id)) or True)
+    real = store.fail_orphan
+
+    def fail_orphan(job_id, error):
+        order.append(("fail", job_id))
+        return real(job_id, error)
+
+    monkeypatch.setattr(store, "fail_orphan", fail_orphan)
+
+    async def scenario():
+        job = store.create("p", "codex")
+        store.claim(["desktop-1"], {"codex"})
+
+        async def broken():
+            raise RuntimeError("boom")
+
+        task = asyncio.create_task(broken())
+        await asyncio.sleep(0)
+        scheduler._tasks[0], scheduler._job_ids[0] = task, str(job.id)
+        scheduler._reap_tasks()
+        assert await wait_for(lambda: not scheduler._finishing)
+        return job
+
+    job = asyncio.run(scenario())
+    assert order == [("stop", str(job.id)), ("fail", str(job.id))]
+    assert store.get(job.id).status == JobStatus.FAILED
+
+
+def test_an_orphan_whose_processes_cannot_be_stopped_is_still_failed_and_logged(settings, monkeypatch, caplog):
+    store, scheduler = make(settings)
+
+    def cannot(job_id):
+        raise PermissionError("no access to /proc")
+
+    monkeypatch.setattr(procs, "stop_job_processes", cannot)
+
+    async def scenario():
+        job = store.create("p", "codex")
+        store.claim(["desktop-1"], {"codex"})
+        await scheduler._finish_orphan(str(job.id), "Bot-Office internal error: test")
+        return job
+
+    with caplog.at_level(logging.ERROR, logger="botoffice.scheduler"):
+        job = asyncio.run(scenario())
+    assert store.get(job.id).status == JobStatus.FAILED  # never replayed, so failing it is safe
+    assert any("could not be proven stopped" in r.getMessage() for r in caplog.records)
+
+
+def test_a_reap_error_never_ends_the_run_loop(settings, monkeypatch, caplog):
+    # review P3: _reap_tasks reads the database; an error there is logged and the loop goes on
+    store, scheduler = make(settings, delay=0.01)
+    real = scheduler._reap_tasks
+    failures = {"left": 2}
+
+    def flaky():
+        if failures["left"]:
+            failures["left"] -= 1
+            raise sqlite3.OperationalError("database is locked")
+        real()
+
+    monkeypatch.setattr(scheduler, "_reap_tasks", flaky)
+
+    async def scenario():
+        job = store.create("p", "codex")
+        await scheduler.start()
+        try:
+            done = await wait_for(lambda: store.get(job.id).status == JobStatus.SUCCEEDED)
+            await asyncio.sleep(0.1)
+            return done, scheduler.liveness()["alive"]
+        finally:
+            await scheduler.stop()
+
+    with caplog.at_level(logging.ERROR, logger="botoffice.scheduler"):
+        done, alive = asyncio.run(scenario())
+    assert done and alive and failures["left"] == 0
+    reaps = [r for r in caplog.records
+             if r.levelno == logging.ERROR and "reaping finished run tasks failed" in r.getMessage()]
+    assert len(reaps) == 2 and all(r.exc_info for r in reaps)
+
+
+def test_the_recovery_thread_hands_orphan_discards_to_the_loop(settings, monkeypatch):
+    # review P3: _orphans is changed on the loop thread only
+    import threading
+    store, scheduler = make(settings, delay=0.01)
+    monkeypatch.setattr(procs, "recovery_proof", lambda ids: set(ids))
+    seen = {}
+
+    async def scenario():
+        await scheduler.start()
+        try:
+            job = store.create("p", "codex")
+            claimed = store.claim(["desktop-1"], {"codex"})
+            assert claimed.id == job.id
+            scheduler._orphans.add(str(job.id))
+            loop_thread = threading.get_ident()
+
+            class Watched(set):
+                def discard(self, item):
+                    seen.setdefault("threads", []).append(threading.get_ident() == loop_thread)
+                    super().discard(item)
+
+            scheduler._orphans = Watched(scheduler._orphans)
+            await asyncio.to_thread(scheduler.recover_orphans, [str(job.id)])
+            assert await wait_for(lambda: not scheduler._orphans)
+            return job
+        finally:
+            await scheduler.stop()
+
+    job = asyncio.run(scenario())
+    assert seen["threads"] and all(seen["threads"])  # discarded on the loop thread, not the recovery thread
+    assert store.get(job.id).restart_attempts == 1

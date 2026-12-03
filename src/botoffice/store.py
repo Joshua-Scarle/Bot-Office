@@ -740,6 +740,7 @@ def _model(cls, row: sqlite3.Row | None, dates: tuple[str, ...]):
 
 
 POLL_BUSY_SECONDS = 0.1  # 1.0.5: the steer poll on the event loop waits at most this long for a writer
+VIEW_QUEUED_LIMIT = 20  # review P3: bot-task admin jobs gates at most this many (the newest) queued jobs
 VIEW_BUSY_MS = 250  # draft: bot-task admin jobs waits at most this long for the write lock, then fails
 CLAIMABLE = "claimable (waiting for a lane)"
 # recover_interrupted's wording: after a controller restart, or (draft) for a watchdog orphan, a RUNNING row
@@ -2043,7 +2044,8 @@ class JobStore:
             db.commit()
         return self.get(job_id)
 
-    def claim_blockers(self, bot_id: UUID | str, enabled_providers: set[str] | frozenset[str]) -> list[dict]:
+    def claim_blockers(self, bot_id: UUID | str, enabled_providers: set[str] | frozenset[str],
+                       limit: int = VIEW_QUEUED_LIMIT) -> tuple[list[dict], int]:
         """bot-task admin jobs: the bot's queued and running jobs, each with why ``claim`` would skip it
         right now. Read-only, and it never stalls ``claim`` (review fix): the rows are read with plain autocommit
         reads (WAL snapshots, no transaction, no lock), and only the gates, which write (_assignment_gate charges
@@ -2052,7 +2054,9 @@ class JobStore:
         The view's own busy timeout is VIEW_BUSY_MS: if a writer holds the lock longer, the view fails
         (sqlite3.OperationalError, a 503 at the route) instead of queuing behind it. Queued jobs come in claim's
         order; a job that would pass every gate only gets its turn after an earlier claimable one of the same bot
-        (claim takes one job per bot), so its answer says "(if picked; another job of this bot is ahead)"."""
+        (claim takes one job per bot), so its answer says "(if picked; another job of this bot is ahead)".
+        Review P3: only the *limit* newest queued jobs are gated (each takes the write lock once); the second value
+        returned is how many jobs are queued in all, so the caller can say how many were left out."""
         stamp = now()
         fields = ("id", "source", "status", "created_at", "not_before", "auto_kind", "failure_kind", "error",
                   "assignment_id", "provider")
@@ -2061,10 +2065,13 @@ class JobStore:
             db.execute(f"PRAGMA busy_timeout={VIEW_BUSY_MS}")
             running = db.execute("SELECT * FROM jobs WHERE bot_id=? AND status=? ORDER BY started_at, id",
                                  (str(bot_id), JobStatus.RUNNING.value)).fetchall()
+            # the newest *limit* queued jobs (queued_total counts them all, before the LIMIT), in claim's order
             queued = db.execute(
-                "SELECT * FROM jobs AS queued WHERE bot_id=? AND status=? ORDER BY MAX(priority, 0), COALESCE((SELECT "
+                "SELECT * FROM (SELECT *, COUNT(*) OVER () AS queued_total FROM jobs WHERE bot_id=? AND status=? "
+                "ORDER BY created_at DESC, id DESC LIMIT ?) AS queued ORDER BY MAX(priority, 0), COALESCE((SELECT "
                 + PRIORITY_RANK.format("a.") + " FROM assignments AS a WHERE a.id=queued.assignment_id), 2), "
-                "created_at, id", (str(bot_id), JobStatus.QUEUED.value)).fetchall()  # claim's order
+                "created_at, id", (str(bot_id), JobStatus.QUEUED.value, max(limit, 1))).fetchall()
+            queued_total = queued[0]["queued_total"] if queued else 0
             running_ids = [row["id"] for row in running]
             ahead = False  # an earlier queued job of the bot passes every gate: claim would take that one
             for row in [*running, *queued]:
@@ -2076,7 +2083,7 @@ class JobStore:
                 ahead = ahead or why == [CLAIMABLE]
                 item["why"] = why
                 out.append(item)
-        return out
+        return out, queued_total
 
     @staticmethod
     def _claim_why(db: sqlite3.Connection, row: sqlite3.Row, running: list[str],

@@ -33,7 +33,7 @@ from .memory import MAX_MEMORY_BYTES, Memory, Merge
 from .providers.base import ProviderAdapter, RunResult
 from .providers.cli import REPO_BIN, SESSION_ENGINES, CliAdapter, archive_session
 from .rules import Rules, gate_state, github_token, github_token_path, helpers_reachable, is_unattended
-from .store import JobStore, RoutineChanged, now
+from .store import VIEW_QUEUED_LIMIT, JobStore, RoutineChanged, now
 from .streaming import EventSink
 from .turns import InboxLimitError, MessageHeldError, TurnError, Turns
 from .watchers import Watchers
@@ -147,7 +147,8 @@ class Scheduler:
         # draft: jobs whose lane task ended with the row still RUNNING. _finishing: _finish_orphan is on it;
         # _orphans: it could not, so the next watchdog pass recovers them (no grace period)
         self._finishing: set[str] = set()
-        self._orphans: set[str] = set()
+        self._orphans: set[str] = set()  # changed on the loop thread only (see _discard_orphan)
+        self._loop: asyncio.AbstractEventLoop | None = None  # the loop start() runs on
         self._orphan_tasks: set[asyncio.Task[None]] = set()
         self._orphan_thread: threading.Thread | None = None
         self.orphan_runner: Callable[[Callable[[], None]], None] = self._orphan_thread_runner
@@ -179,6 +180,7 @@ class Scheduler:
             from . import run_watch
             run_watch.after_restart(self.assignments)  # the restart stopped the watched processes
         self._stopping = False
+        self._loop = asyncio.get_running_loop()
         self._loop_task = asyncio.create_task(self._run_loop(), name="botoffice-scheduler")
 
     def _cleanup_stale_attachments(self) -> None:
@@ -220,7 +222,11 @@ class Scheduler:
             # the acknowledgement (see pause_acknowledged) is only given for a pass that claims nothing
             self._pause_seen = self.paused()
             self._pause_seen_at = time.monotonic()
-            self._reap_tasks()
+            try:
+                self._reap_tasks()
+            except Exception:
+                # review P3: reaping reads the database and starts finishers; an error there must not end the loop
+                log.exception("reaping finished run tasks failed; the next pass retries")
             for lane in range(self.settings.run_lanes):
                 task = self._tasks.get(lane)
                 if task and not task.done():
@@ -713,8 +719,18 @@ class Scheduler:
 
     async def _finish_orphan(self, job_id: str, error: str) -> None:
         """Fail a RUNNING job its lane task left behind, retrying with backoff while the database is
-        locked; if that never works, mark it for the watchdog (self._orphans)."""
+        locked; if that never works, mark it for the watchdog (self._orphans).
+        Review P2: leftover processes of the job are stopped first (as the watchdog's recovery_proof does), so
+        the bot's next job cannot start in the same workspace and session while the old CLI still runs. A job
+        whose processes could not be proven stopped is still failed (nothing replays it); that is logged."""
         try:
+            try:
+                stopped = await asyncio.to_thread(procs.stop_job_processes, job_id)
+            except Exception:
+                log.exception("job %s: stopping the orphaned job's processes failed", job_id)
+                stopped = False
+            if not stopped:
+                log.error("job %s: the orphaned job's processes could not be proven stopped", job_id)
             for delay in (*ORPHAN_FINISH_DELAYS, None):
                 try:
                     if await asyncio.to_thread(self.store.fail_orphan, job_id, error):
@@ -764,10 +780,26 @@ class Scheduler:
             self._log_steer_turn(message_id)
         for item in affected:
             log.error("job %s: orphaned running job (no lane task) %s by the watchdog", item["id"], item["outcome"])
-            self._orphans.discard(item["id"])
+            self._discard_orphan(item["id"])
         with contextlib.suppress(Exception):
             self.assignments.settle_pending()
         return affected
+
+    def _discard_orphan(self, job_id: str) -> None:
+        """Review P3: self._orphans is only changed on the loop thread. recover_orphans runs on a worker thread,
+        so from there the discard is handed to the loop (call_soon_threadsafe); with no running loop (tests,
+        after stop) it is done inline."""
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            try:
+                on_loop = asyncio.get_running_loop() is loop
+            except RuntimeError:
+                on_loop = False
+            if not on_loop:
+                with contextlib.suppress(RuntimeError):  # the loop closed meanwhile: the set is gone with it
+                    loop.call_soon_threadsafe(lambda: self._orphans.discard(job_id))  # late-bound: orphaned_jobs rebinds the set
+                return
+        self._orphans.discard(job_id)
 
     def _orphan_thread_runner(self, fn: Callable[[], None]) -> None:
         running = self._orphan_thread
@@ -1730,7 +1762,8 @@ class Scheduler:
         """bot-task admin jobs, read-only: the bot's queued and running jobs with why claim skips
         each now (store.claim_blockers), plus the run lanes as this process sees them. ``busy`` counts lane
         tasks still running; ``running_rows`` counts RUNNING rows in the database (what /healthz shows).
-        A running job with ``lane`` None has no lane task here: nothing will finish it before a restart."""
+        A running job with ``lane`` None has no lane task here: nothing will finish it before a restart.
+        ``queued``: only the VIEW_QUEUED_LIMIT newest queued jobs are listed; total says how many there are."""
         def live() -> dict[str, int]:
             return {job_id: lane for lane, job_id in self._job_ids.items()
                     if (task := self._tasks.get(lane)) is not None and not task.done()}
@@ -1738,7 +1771,7 @@ class Scheduler:
         # lanes are read on the loop, the database off it (claim_blockers may wait briefly for the write lock); read before
         # and after, so a job claimed or finished meanwhile is not mistaken for an orphan
         before = live()
-        jobs = await asyncio.to_thread(self.store.claim_blockers, bot_id, self._enabled_providers())
+        jobs, queued_total = await asyncio.to_thread(self.store.claim_blockers, bot_id, self._enabled_providers())
         lanes = live()
         for item in jobs:
             if item["status"] == JobStatus.RUNNING.value:
@@ -1750,7 +1783,9 @@ class Scheduler:
         return {"bot_id": str(bot_id), "paused": self.paused(), "loop_alive": self.liveness()["alive"],
                 "lanes": {"total": self.settings.run_lanes, "busy": len(lanes),
                           "running_rows": len(await asyncio.to_thread(self.store.running_job_ids))},
-                "enabled_providers": sorted(self._enabled_providers()), "jobs": jobs}
+                "enabled_providers": sorted(self._enabled_providers()), "jobs": jobs,
+                "queued": {"total": queued_total, "shown": sum(item["status"] == JobStatus.QUEUED.value for item in jobs),
+                           "limit": VIEW_QUEUED_LIMIT}}
 
     def slots(self) -> list[dict[str, object]]:
         leased = {job.slot: job for job in self.store.list() if job.status == JobStatus.RUNNING and job.slot}
