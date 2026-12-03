@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import sqlite3
+import tempfile
 import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -40,7 +41,7 @@ from . import slash as slash_mod
 from . import rules as action_rules
 from . import usage as budgets
 from . import passkey, remote_access
-from . import rules_sync, smart_compact, stall_sweep
+from . import rules_sync, shared_work, smart_compact, stall_sweep
 from .auth import auth_dependency, bearer, require_owner_role
 from .catalog import (
     ENGINE_LABELS,
@@ -329,6 +330,12 @@ class AgentTaskDrop(BaseModel):
 
 class AgentTaskReorder(BaseModel):
     order: list[str] = Field(min_length=1, max_length=500)
+
+
+class SharedWorkSave(BaseModel):
+    """1.0.10 `bot-work save`: files or folders to put in the shared work repo, under the calling bot's folder."""
+    paths: list[str] = Field(min_length=1, max_length=50)
+    project: str = Field(default="", max_length=80)
 
 
 class AgentStatus(BaseModel):
@@ -2526,8 +2533,50 @@ def create_app(
 
     @app.post("/v1/agent/assignments/{ref}/status", response_model=Assignment)
     async def agent_assignment_status(ref: str, body: AgentStatus, job: Job = Depends(agent_scope)) -> Assignment:  # noqa: B008
-        return _assignment_call(assignments.report, _agent_assignment_id(job, ref), job.bot_id, job.id,
+        item = _assignment_call(assignments.report, _agent_assignment_id(job, ref), job.bot_id, job.id,
                                 body.state.strip().lower(), body.note.strip(), body.evidence.strip())
+        _work_done(body.state, job)
+        return item
+
+    def _work_done(state: str, job: Job) -> None:
+        """1.0.10: a finished task syncs the shared work repo soon (the bot's mirrored folders and saves)."""
+        if state.strip().lower() == "done" and settings.shared_work_dir is not None:
+            shared_work.request(settings.data_dir, f"task done by bot {job.bot_id}")
+
+    def _work_roots(job: Job) -> list[Path]:
+        home = Path.home()
+        return [settings.data_dir / "workspaces" / str(job.id), home / "bot-office-work", home / "bot-office-reports",
+                home / "bo-work", Path(tempfile.gettempdir())]
+
+    @app.post("/v1/agent/shared-work/save")
+    async def agent_shared_work_save(body: SharedWorkSave, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        """1.0.10 `bot-work save`: copy work into the shared work repo under the calling bot's own folder (from the
+        token, never an argument). Same filters as the periodic sync; pushed (after gitleaks) within minutes."""
+        if settings.shared_work_dir is None:
+            raise HTTPException(status_code=409, detail="the shared work repo is turned off on this server")
+        bot = store.get_bot(job.bot_id)
+        if bot is None:
+            raise HTTPException(status_code=404, detail="bot not found")
+        try:
+            return await asyncio.to_thread(shared_work.save, settings.shared_work_dir, bot.name, body.paths,
+                                           body.project, settings.data_dir, allowed_roots=_work_roots(job))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/v1/shared-work", dependencies=[Depends(auth)])
+    async def shared_work_status() -> dict:
+        return {**shared_work.status(settings.data_dir), "health": shared_work.health(
+            settings.data_dir, settings.shared_work_dir, settings.shared_work_minutes),
+            "drive_remote": shared_work.DRIVE_REMOTE, "drive_folder": shared_work.DRIVE_FOLDER}
+
+    @app.post("/v1/shared-work/sync", dependencies=[Depends(auth)])
+    async def shared_work_sync() -> dict:
+        if settings.shared_work_dir is None:
+            raise HTTPException(status_code=409, detail="the shared work repo is turned off on this server")
+        if shared_work.busy():
+            raise HTTPException(status_code=409, detail="a sync is running")
+        result = await asyncio.to_thread(shared_work.sync, settings.shared_work_dir, settings.data_dir)
+        return result.__dict__
 
     @app.post("/v1/agent/assignments/{ref}/checkpoint", response_model=Assignment)
     async def agent_assignment_checkpoint(ref: str, body: AgentText, job: Job = Depends(agent_scope)) -> Assignment:  # noqa: B008
@@ -2611,6 +2660,7 @@ def create_app(
     async def agent_task_status(ref: str, body: AgentStatus, job: Job = Depends(agent_scope)) -> Task:  # noqa: B008
         item = assignments.report(_agent_task_id(job, ref), job.bot_id, job.id, body.state.strip().lower(),
                                   body.note.strip(), body.evidence.strip())
+        _work_done(body.state, job)
         return assignments.task(item.id)
 
     @app.post("/v1/agent/tasks/{ref}/drop", response_model=Task)

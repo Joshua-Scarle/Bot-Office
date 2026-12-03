@@ -267,8 +267,21 @@ def build_self(bot: Bot, job: Job, timeout: int | None = None, *, extra: str = "
 - Assignments: at most 20 turns / 120 minutes each unless the user sets more. {task_rules()}
 - Automatic continuation: {continuing}{admin_line(bot)}
 - Wake-ups: 5 minutes to 30 days ahead, at most 5 pending and 24 fired per day. Your own routines: at most 10, at least 15 minutes apart.
+- Shared work: {SHARED_WORK_LINE}
 - Files here: RULES-FOR-ALL-BOTS.md and SYSTEM-PROMPT.md (how every bot works, set by the user), instructions.md (your profile, set by the user), memory.md, shared-memory.md, WORKING.md, worklog.md (your recent turns, one line each, newest last), history.md.
 {extra}"""
+
+
+# 1.0.10 (Joshua, Dec 3 2026): every bot's work goes where other bots can reach it
+SHARED_WORK_LINE = (
+    "put all your work in the shared work repo (or Drive) so other bots can access it; check it before redoing work. "
+    "The repo is the private GitHub repo Joshua-Scarle/printpilot-bot-work, kept current on this server at "
+    "~/printpilot-bot-work (README.md is the index; `bot-work find <words>` searches it). When you finish a task, "
+    "save its work products (reports, research notes, plans, data summaries, experiment results, drafts) with "
+    "`bot-work save <file-or-folder> --project <name>`: they land in bots/<you>/saved/<name>/ and are pushed after a "
+    "secret scan within minutes; your ~/bot-office-work and ~/bot-office-reports folders are mirrored too. Code still "
+    "goes to its project's repo through branches and PRs. Never save secrets, tokens, .env files, databases or run "
+    "logs; files over 1 MiB get a pointer file instead.")
 
 
 def admin_line(bot: Bot) -> str:

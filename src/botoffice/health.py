@@ -130,6 +130,17 @@ def read_status_file(path: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _shared_work(settings: Any) -> dict[str, Any]:
+    """1.0.10: the shared work repo sync and the Drive mirror (enums and numbers only)."""
+    from . import shared_work
+
+    try:
+        return shared_work.health(settings.data_dir, getattr(settings, "shared_work_dir", None),
+                                  getattr(settings, "shared_work_minutes", 0))
+    except Exception:  # noqa: BLE001 - never a reason for /healthz to fail
+        return {"state": "unknown"}
+
+
 def backup_status(path: Path | None = None, now: datetime | None = None) -> dict[str, Any]:
     """state: ok | failed | not_configured | unknown (file missing, unreadable, not a regular file, malformed,
     or finished in the future) | unjudged (the file system did not answer in time); stale: not ok, or the last finish is older than BACKUP_STALE_HOURS or unknown."""
@@ -204,6 +215,7 @@ def build(app_state: Any, backup_path: Path | None = None) -> dict[str, Any]:
         "paused": acked,
         "notify_backlog": queued,
         "backup": backup_status(backup_path),
+        "shared_work": _shared_work(settings),
         "disk_free_pct": free,
     }
 

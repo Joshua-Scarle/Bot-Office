@@ -1,0 +1,751 @@
+"""1.0.10 shared work: every bot's work products in ONE private GitHub repo (and, once Joshua signs in, a
+Google Drive folder), so other bots can find and reuse them.
+
+Layout of the local clone (``Settings.shared_work_dir``, default ``~/printpilot-bot-work``)::
+
+    README.md                       generated index: per bot, file count, last update, newest files
+    bots/<bot>/saved/<project>/...  what a bot saved with ``bot-work save`` (or the controller on its behalf)
+    bots/<bot>/work/...             mirror of ~/bot-office-work/<bot>[-bo]/ (filtered, see below)
+    bots/<bot>/reports/...          mirror of ~/bot-office-reports/<bot>/ (filtered)
+    bots/_shared/<label>/...        loose files at the top of a source folder
+
+Code is NOT here: it goes to its project's repo (branches/PRs as usual). Git checkouts and source trees
+(a folder with .git, pyproject.toml, setup.py or package.json) are skipped.
+
+What is copied (``admit``): an allow-listed text/figure type (md, txt, csv, json, py, ipynb, png...), at most
+``MAX_FILE_BYTES``; never a secret-looking name (.env, keys, tokens, credentials), a database, a log or a run
+transcript (those can carry tokens), a symlink, or anything under venvs, site-packages, caches or worktrees. A
+bigger file gets ``<name>.pointer.md`` (local path, size, sha256) instead; a folder with more than
+``MAX_DIR_FILES`` such files (bulk raw output) gets one ``_BULK-POINTER.md``. Nothing is ever deleted from the
+repo: a file removed at the source stays (history is the point).
+
+Every sync (``sync``): verify the GitHub repo is private (fail closed), fast-forward the clone, copy, rebuild
+the index, then commit in batches of at most ``BATCH_BYTES``; each batch is scanned with gitleaks (staged,
+--redact) and a flagged file is unstaged, deleted from the clone and quarantined (never copied again while it
+is unchanged; the log names the file and rule, never the value); before each plain push (never forced) the
+outgoing commits are scanned again. Commits use the noreply identity. Runs from the scheduler sweep every
+``interval`` minutes, soon after a bot saves or finishes a task (``request``), and on demand.
+
+Drive (``drive_status``/``_drive_mirror``): ``rclone copy`` of the clone (no .git) into the folder
+``DRIVE_FOLDER`` of the rclone remote ``DRIVE_REMOTE``. Off until that remote exists (Joshua's one-time
+``rclone config`` sign-in; docs/SHARED-WORK.md). Never deletes anything on Drive.
+
+Status (``status``) is a small JSON file in the data dir; /healthz shows only enums and numbers from it.
+"""
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+REPO = os.environ.get("BOT_OFFICE_WORK_REPO", "Joshua-Scarle/printpilot-bot-work")
+BRANCH = "main"
+MAX_FILE_BYTES = int(float(os.environ.get("BOT_OFFICE_WORK_MAX_FILE_MB") or "1") * 1024 * 1024)
+MAX_DIR_FILES = int(os.environ.get("BOT_OFFICE_WORK_MAX_DIR_FILES") or "300")
+BATCH_BYTES = 150 * 1024 * 1024
+SAVE_MAX_FILES = 500
+DRIVE_REMOTE = os.environ.get("BOT_OFFICE_DRIVE_REMOTE", "bo-drive")
+DRIVE_FOLDER = os.environ.get("BOT_OFFICE_DRIVE_FOLDER", "Bot Office Work")
+DRIVE_MAX_LARGE_BYTES = 500 * 1024 * 1024
+IDENTITY = ("Bot Office", "bot-office@users.noreply.github.com")
+STATUS_FILE = "shared-work-status.json"
+QUARANTINE_FILE = "shared-work-quarantine.json"
+PENDING_FILE = "shared-work.pending"
+SOON_SECONDS = 120  # a save or a finished task syncs within about this long
+GIT = os.environ.get("BOT_OFFICE_WORK_GIT", "/usr/bin/git")  # never the bin/ guard shim on the controller PATH
+CMD_TIMEOUT = 900
+
+ALLOWED_SUFFIXES = frozenset({
+    ".md", ".txt", ".csv", ".tsv", ".json", ".yaml", ".yml", ".toml", ".py", ".ipynb", ".r", ".sql",
+    ".sh", ".html", ".svg", ".png", ".jpg", ".jpeg", ".tex", ".bib", ".rst"})  # never .jsonl/.log (transcripts)
+# names that may hold secrets or private state: never copied, whatever the suffix
+SECRET_NAME = re.compile(
+    r"(^\.env|\.env$|\.env\.|secret|token|passw|credential|cookie|api[-_]?key|private[-_]?key|id_rsa|id_ed25519|"
+    r"\.pem$|\.key$|\.p12$|\.pfx$|\.netrc|htpasswd|auth\.json$|hosts\.yml$)", re.IGNORECASE)
+SKIP_DIR = re.compile(
+    r"^(\.git|\.venv|venv.*|\.?env|node_modules|__pycache__|\.cache|site-packages|dist-packages|\.tox|build|dist|"
+    r".*\.egg-info|\.mypy_cache|\.pytest_cache|\.ruff_cache|\.ipynb_checkpoints|pydeps|_wt|wt|wt-.*|worktrees?|"
+    r"lib|lib64|include|bin|share|logs?|tmp|\.claude|\.codex|\.grok|\.opencode|\.config|\.ssh|\.gnupg)$", re.IGNORECASE)
+CODE_MARKERS = (".git", "pyproject.toml", "setup.py", "setup.cfg", "package.json")
+# log-like names that can carry tokens or transcripts even with an allowed suffix
+LOG_NAME = re.compile(r"(\.log\.|transcript|stream-json|run\.log|session.*\.jsonl$|\.jsonl$)", re.IGNORECASE)
+
+_lock = threading.Lock()
+_busy = threading.Event()
+
+
+@dataclass
+class Result:
+    state: str = "ok"  # ok | failed | off | not_private
+    copied: int = 0
+    pointers: int = 0
+    quarantined: int = 0
+    commits: int = 0
+    pushed: bool = False
+    drive: str = "not_configured"
+    detail: str = ""
+    notes: list[str] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------- paths, status
+
+def bot_folder(name: str) -> str:
+    """A bot's folder name in the repo: its name as a slug, without the ``-bo`` suffix."""
+    slug = re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")
+    slug = re.sub(r"-bo$", "", slug)
+    return slug or "unknown"
+
+
+def _now() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def _write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    with os.fdopen(fd, "w") as handle:
+        json.dump(data, handle, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def status(data_dir: Path) -> dict:
+    return _read_json(Path(data_dir) / STATUS_FILE, {})
+
+
+def request(data_dir: Path | None, reason: str = "") -> None:
+    """Ask for a sync soon (a bot saved work or finished a task). Cheap; never raises."""
+    if data_dir is None:
+        return
+    with contextlib.suppress(OSError):
+        (Path(data_dir) / PENDING_FILE).write_text(f"{_now()} {reason[:200]}\n")
+
+
+def due(data_dir: Path, clone: Path | None, interval_minutes: int) -> bool:
+    if clone is None or interval_minutes <= 0 or _busy.is_set() or not (Path(clone) / ".git").exists():
+        return False
+    data_dir = Path(data_dir)
+    last = status(data_dir).get("finished_epoch") or 0
+    pending = data_dir / PENDING_FILE
+    with contextlib.suppress(OSError):
+        if pending.exists() and time.time() - max(last, 0) >= SOON_SECONDS:
+            return True
+    return time.time() - last >= interval_minutes * 60
+
+
+def busy() -> bool:
+    return _busy.is_set()
+
+
+def health(data_dir: Path | None, clone: Path | None, interval_minutes: int) -> dict:
+    """/healthz: enums and numbers only."""
+    if clone is None or interval_minutes <= 0:
+        return {"state": "off", "drive": "off"}
+    if not (Path(clone) / ".git").exists():
+        return {"state": "not_set_up", "drive": "not_configured"}
+    data = status(data_dir) if data_dir else {}
+    state = data.get("state") if data.get("state") in {"ok", "failed", "not_private"} else "never_run"
+    finished = data.get("finished_epoch")
+    age = round((time.time() - finished) / 60, 1) if isinstance(finished, (int, float)) else None
+    drive = data.get("drive") if data.get("drive") in {"ok", "failed", "not_configured"} else "not_configured"
+    return {"state": state, "age_minutes": age, "drive": drive,
+            "stale": state != "ok" or age is None or age > max(3 * interval_minutes, 90)}
+
+
+# ---------------------------------------------------------------- admission
+
+def admit(path: Path) -> str:
+    """'copy', 'pointer' (allowed type but too big) or 'skip'."""
+    name = path.name
+    if path.is_symlink() or not path.is_file():
+        return "skip"
+    if SECRET_NAME.search(name) or LOG_NAME.search(name) or name.endswith((".pointer.md",)):
+        return "skip"
+    if path.suffix.lower() not in ALLOWED_SUFFIXES:
+        return "skip"
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return "skip"
+    return "pointer" if size > MAX_FILE_BYTES else "copy"
+
+
+def _is_code_tree(directory: Path, names: list[str]) -> bool:
+    return any(marker in names for marker in CODE_MARKERS)
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _same(src: Path, dest: Path) -> bool:
+    try:
+        a, b = src.stat(), dest.stat()
+    except OSError:
+        return False
+    return a.st_size == b.st_size and int(a.st_mtime) == int(b.st_mtime)
+
+
+def _pointer_text(src: Path, why: str, drive_rel: str | None = None) -> str:
+    st = src.stat()
+    lines = [f"# Pointer: {src.name}", "", f"- Why not in git: {why}",
+             f"- Local path on the Bot-Office VPS: `{src}`", f"- Size: {st.st_size} bytes",
+             f"- Modified: {datetime.fromtimestamp(st.st_mtime, UTC).strftime('%Y-%m-%d %H:%M UTC')}"]
+    if st.st_size <= 2 * 1024 ** 3:
+        lines.append(f"- sha256: {_sha256(src)}")
+    if drive_rel:
+        lines.append(f"- Google Drive copy (when the Drive mirror is on): `{DRIVE_FOLDER}/{drive_rel}`")
+    return "\n".join(lines) + "\n"
+
+
+class _Copier:
+    def __init__(self, clone: Path, quarantine: dict) -> None:
+        self.clone = clone
+        self.quarantine = quarantine
+        self.copied = 0
+        self.pointers = 0
+        self.large: list[tuple[Path, str]] = []  # (source, repo-relative path) for the Drive mirror
+
+    def _quarantined(self, src: Path, rel: str) -> bool:
+        entry = self.quarantine.get(rel)
+        if not entry:
+            return False
+        with contextlib.suppress(OSError):
+            st = src.stat()
+            if entry.get("size") == st.st_size and int(entry.get("mtime", -1)) == int(st.st_mtime):
+                return True
+        self.quarantine.pop(rel, None)  # changed since: scan it again
+        return False
+
+    def file(self, src: Path, rel: str) -> str:
+        verdict = admit(src)
+        if verdict == "skip" or self._quarantined(src, rel):
+            return "skip"
+        dest = self.clone / rel
+        if verdict == "pointer":
+            pointer = dest.with_name(dest.name + ".pointer.md")
+            self.large.append((src, rel))
+            if pointer.exists() and int(pointer.stat().st_mtime) >= int(src.stat().st_mtime):
+                return "pointer"
+            pointer.parent.mkdir(parents=True, exist_ok=True)
+            pointer.write_text(_pointer_text(src, f"over the {MAX_FILE_BYTES // (1024 * 1024)} MiB per-file cap", rel))
+            self.pointers += 1
+            return "pointer"
+        if _same(src, dest):
+            return "same"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+        self.copied += 1
+        return "copy"
+
+    def tree(self, root: Path, rel_root: str) -> None:
+        """Mirror *root* under *rel_root* with the filters in the module docstring."""
+        for current, dirs, files in os.walk(root):
+            here = Path(current)
+            names = dirs + files
+            if here != root and _is_code_tree(here, names):
+                dirs[:] = []
+                continue
+            dirs[:] = sorted(d for d in dirs if not SKIP_DIR.match(d) and not (here / d).is_symlink())
+            rel_dir = (Path(rel_root) / here.relative_to(root)).as_posix()
+            wanted = [f for f in sorted(files) if admit(here / f) != "skip"]
+            if len(wanted) > MAX_DIR_FILES:
+                self._bulk_pointer(here, rel_dir, wanted)
+                continue
+            for name in wanted:
+                with contextlib.suppress(OSError):
+                    self.file(here / name, f"{rel_dir}/{name}")
+
+    def _bulk_pointer(self, here: Path, rel_dir: str, wanted: list[str]) -> None:
+        dest = self.clone / rel_dir / "_BULK-POINTER.md"
+        total = 0
+        for name in wanted:
+            with contextlib.suppress(OSError):
+                total += (here / name).stat().st_size
+        text = (f"# Bulk folder (not copied file by file)\n\n- Local path on the Bot-Office VPS: `{here}`\n"
+                f"- {len(wanted)} files, {total} bytes (over the {MAX_DIR_FILES}-files-per-folder cap)\n"
+                f"- Examples: {', '.join(wanted[:10])}\n- Put a summary of this output in the shared work repo "
+                f"instead (`bot-work save`).\n")
+        if dest.exists() and dest.read_text() == text:
+            return
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(text)
+        self.pointers += 1
+
+
+# ---------------------------------------------------------------- sources
+
+def default_sources() -> list[tuple[Path, str]]:
+    raw = os.environ.get("BOT_OFFICE_WORK_SOURCES")
+    if raw is not None:
+        out = []
+        for item in raw.split(","):
+            if ":" in item:
+                path, label = item.rsplit(":", 1)
+                out.append((Path(path).expanduser(), label.strip()))
+        return out
+    home = Path.home()
+    return [(home / "bot-office-work", "work"), (home / "bot-office-reports", "reports")]
+
+
+def mirror_sources(copier: _Copier, sources: list[tuple[Path, str]]) -> None:
+    for root, label in sources:
+        if not root.is_dir():
+            continue
+        for entry in sorted(root.iterdir()):
+            if entry.is_symlink():
+                continue
+            if entry.is_dir():
+                if SKIP_DIR.match(entry.name):
+                    continue
+                with contextlib.suppress(OSError):
+                    copier.tree(entry, f"bots/{bot_folder(entry.name)}/{label}")
+            elif entry.is_file():
+                with contextlib.suppress(OSError):
+                    copier.file(entry, f"bots/_shared/{label}/{entry.name}")
+
+
+# ---------------------------------------------------------------- save (bot-work save)
+
+def save(clone: Path, bot_name: str, paths: list[str], project: str = "", data_dir: Path | None = None,
+         *, allowed_roots: list[Path] | None = None) -> dict:
+    """Copy files/folders a bot names into bots/<bot>/saved/<project>/; returns what happened per path."""
+    if not (Path(clone) / ".git").exists():
+        raise FileNotFoundError("the shared work clone is not set up on this server")
+    project = re.sub(r"[^A-Za-z0-9._-]+", "-", project or "").strip("-.") or datetime.now(UTC).strftime("%Y-%m")
+    base = f"bots/{bot_folder(bot_name)}/saved/{project}"
+    copier = _Copier(Path(clone), _read_json(Path(data_dir) / QUARANTINE_FILE, {}) if data_dir else {})
+    report: dict[str, str] = {}
+    files_seen = 0
+    for raw in paths[:50]:
+        src = Path(raw).expanduser()
+        try:
+            src = src.resolve(strict=True)
+        except OSError:
+            report[raw] = "not found"
+            continue
+        if allowed_roots and not any(src == r or r in src.parents for r in allowed_roots):
+            report[raw] = "refused: outside the places a bot's work lives"
+            continue
+        if any(part.startswith(".") for part in src.parts[1:]):
+            report[raw] = "refused: hidden file or folder"
+            continue
+        if src.is_dir():
+            before = copier.copied + copier.pointers
+            count = sum(len(f) for _, _, f in os.walk(src))
+            if count > SAVE_MAX_FILES * 4:
+                report[raw] = f"refused: {count} files; save the summary files, not the whole tree"
+                continue
+            copier.tree(src, f"{base}/{src.name}")
+            files_seen += count
+            report[raw] = f"folder: {copier.copied + copier.pointers - before} new or changed files"
+        else:
+            outcome = copier.file(src, f"{base}/{src.name}")
+            report[raw] = {"copy": "saved", "same": "already saved (unchanged)", "pointer": "too big: pointer saved",
+                           "skip": "skipped (type not allowed, secret-looking name, log, or quarantined)"}[outcome]
+    request(data_dir, f"save by {bot_name}")
+    return {"folder": base, "results": report, "repo": f"https://github.com/{REPO}/tree/{BRANCH}/{base}",
+            "local": str(Path(clone) / base)}
+
+
+# ---------------------------------------------------------------- git
+
+def _git(clone: Path, *args: str, check: bool = True, timeout: int = CMD_TIMEOUT) -> subprocess.CompletedProcess:
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_LITERAL_PATHSPECS": "1", "GIT_AUTHOR_NAME": IDENTITY[0], "GIT_AUTHOR_EMAIL": IDENTITY[1],
+           "GIT_COMMITTER_NAME": IDENTITY[0], "GIT_COMMITTER_EMAIL": IDENTITY[1]}
+    return subprocess.run([GIT, "-C", str(clone), *args], capture_output=True, text=True, check=check,
+                          timeout=timeout, env=env)
+
+
+def _gh() -> str:
+    for candidate in (os.environ.get("BOT_OFFICE_WORK_GH"), str(Path.home() / ".local/bin/gh"), "/usr/local/bin/gh",
+                      "/usr/bin/gh"):
+        if candidate and Path(candidate).is_file():
+            return candidate
+    return "gh"
+
+
+def _gitleaks() -> str | None:
+    for candidate in (os.environ.get("GITLEAKS"), str(Path.home() / ".local/bin/gitleaks"), shutil.which("gitleaks")):
+        if candidate and Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def repo_is_private(repo: str = REPO) -> bool | None:
+    """True / False from the GitHub API; None when it could not be checked (treated as not private)."""
+    try:
+        out = subprocess.run([_gh(), "api", f"repos/{repo}", "--jq", ".private"], capture_output=True, text=True,
+                             timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    value = out.stdout.strip()
+    return True if value == "true" else False if value == "false" else None
+
+
+def _scan_staged(clone: Path, gitleaks: str) -> list[dict] | None:
+    """gitleaks findings in the staged changes ([] = clean); None if the scan itself failed."""
+    with tempfile.TemporaryDirectory() as tmp:
+        report = Path(tmp) / "r.json"
+        run = subprocess.run([gitleaks, "git", "--pre-commit", "--staged", "--redact", "--no-banner", "-l", "error",
+                              "-f", "json", "-r", str(report), str(clone)], capture_output=True, text=True,
+                             timeout=CMD_TIMEOUT, check=False)
+        if run.returncode not in (0, 1):
+            return None
+        data = _read_json(report, [])
+        return [{"file": f.get("File", ""), "rule": f.get("RuleID", "")} for f in data] if run.returncode == 1 else []
+
+
+def _scan_outgoing(clone: Path, gitleaks: str, base: str | None) -> bool:
+    opts = f"{base}..HEAD" if base else "HEAD"
+    run = subprocess.run([gitleaks, "git", f"--log-opts={opts}", "--redact", "--no-banner", "-l", "error",
+                          str(clone)], capture_output=True, text=True, timeout=CMD_TIMEOUT, check=False)
+    return run.returncode == 0
+
+
+def _changed(clone: Path) -> list[tuple[str, int]]:
+    out = _git(clone, "status", "--porcelain", "-z", "--untracked-files=all").stdout
+    paths = []
+    for item in out.split("\0"):
+        if len(item) > 3:
+            rel = item[3:]
+            try:
+                size = (clone / rel).stat().st_size
+            except OSError:
+                size = 0
+            paths.append((rel, size))
+    return paths
+
+
+def _batches(items: list[tuple[str, int]]) -> list[list[str]]:
+    out: list[list[str]] = []
+    current: list[str] = []
+    total = 0
+    for rel, size in sorted(items):
+        if current and (total + size > BATCH_BYTES or len(current) >= 5000):
+            out.append(current)
+            current, total = [], 0
+        current.append(rel)
+        total += size
+    if current:
+        out.append(current)
+    return out
+
+
+def _remote_head(clone: Path) -> str | None:
+    found = _git(clone, "rev-parse", "-q", "--verify", f"refs/remotes/origin/{BRANCH}", check=False)
+    return found.stdout.strip() or None
+
+
+# ---------------------------------------------------------------- index
+
+def build_index(clone: Path) -> str:
+    bots = clone / "bots"
+    rows = []
+    if bots.is_dir():
+        for folder in sorted(p for p in bots.iterdir() if p.is_dir()):
+            files = [p for p in folder.rglob("*") if p.is_file()]
+            if not files:
+                continue
+            files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            newest = datetime.fromtimestamp(files[0].stat().st_mtime, UTC).strftime("%Y-%m-%d")
+            kinds = sorted({p.relative_to(folder).parts[0] for p in files})
+            recent = ", ".join(f"[{p.name}]({p.relative_to(clone).as_posix().replace(' ', '%20')})"
+                               for p in files[:8])
+            rows.append(f"| `{folder.name}` | {len(files)} | {newest} | {', '.join(kinds)} | {recent} |")
+    return "\n".join([
+        "# Bot Office shared work (private)",
+        "",
+        ("Every Bot-Office bot's work products: reports, research, plans, data summaries, experiment results and "
+        "drafts. Code is not here: it lives in its project's repo. Generated by Bot-Office; do not edit this file "
+        "by hand (it is rebuilt on every sync)."),
+        "",
+        ("**Before you redo work, search here.** On the Bot-Office VPS the clone is kept current at "
+        "`~/printpilot-bot-work`: `bot-work find <words>` (or `grep -ril <words> ~/printpilot-bot-work/bots`)."),
+        "**Save your work here** when you finish a task: `bot-work save <file-or-folder> --project <name>`.",
+        "",
+        ("Layout: `bots/<bot>/saved/<project>/` (saved by the bot), `bots/<bot>/work/` and `bots/<bot>/reports/` "
+        "(mirrors of the bot's work folders on the VPS), `bots/_shared/`. A `*.pointer.md` or `_BULK-POINTER.md` "
+        "stands in for a file or folder too big for git: it names the VPS path (and the Drive copy when the Drive "
+        "mirror is on)."),
+        "",
+        f"Last index: {_now()}",
+        "",
+        "| Bot folder | Files | Last update (UTC) | Kinds | Newest files |",
+        "|---|---|---|---|---|",
+        *rows,
+        "",
+    ])
+
+
+GITIGNORE = """# Bot-Office shared work: never commit these (the sync filters them too)
+.env*
+*.env
+*.pem
+*.key
+*.sqlite*
+*.db
+*.log
+*.jsonl
+id_rsa*
+id_ed25519*
+__pycache__/
+.venv/
+venv*/
+node_modules/
+"""
+
+
+# ---------------------------------------------------------------- drive
+
+def drive_configured(remote: str = DRIVE_REMOTE) -> bool:
+    rclone = shutil.which("rclone") or "/usr/bin/rclone"
+    try:
+        out = subprocess.run([rclone, "listremotes"], capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return f"{remote}:" in out.stdout.split()
+
+
+def _drive_mirror(clone: Path, large: list[tuple[Path, str]], notes: list[str]) -> str:
+    if not drive_configured():
+        return "not_configured"
+    rclone = shutil.which("rclone") or "/usr/bin/rclone"
+    target = f"{DRIVE_REMOTE}:{DRIVE_FOLDER}"
+    run = subprocess.run([rclone, "copy", str(clone), target, "--exclude", "/.git/**", "--exclude", ".gitignore"],
+                         capture_output=True, text=True, timeout=3600, check=False)
+    if run.returncode != 0:
+        notes.append(f"drive copy failed (rclone exit {run.returncode})")
+        return "failed"
+    state = "ok"
+    for src, rel in large:
+        with contextlib.suppress(OSError):
+            if src.stat().st_size > DRIVE_MAX_LARGE_BYTES:
+                continue
+        one = subprocess.run([rclone, "copyto", "--update", str(src), f"{target}/{rel}"], capture_output=True,
+                             text=True, timeout=3600, check=False)
+        if one.returncode != 0:
+            state = "failed"
+            notes.append(f"drive copy of a large file failed: {rel}")
+    return state
+
+
+# ---------------------------------------------------------------- sync
+
+def ensure_clone(clone: Path, repo: str = REPO) -> None:
+    """Clone the repo (or start an empty one tracking it) at *clone* if it is not there yet."""
+    if (clone / ".git").exists():
+        return
+    clone.parent.mkdir(parents=True, exist_ok=True)
+    url = f"https://github.com/{repo}.git"
+    run = subprocess.run([GIT, "clone", "-q", url, str(clone)], capture_output=True, text=True, timeout=CMD_TIMEOUT,
+                         check=False)
+    if run.returncode != 0:
+        raise RuntimeError("clone failed")
+    if not _git(clone, "rev-parse", "-q", "--verify", "HEAD", check=False).stdout.strip():
+        _git(clone, "checkout", "-q", "-B", BRANCH)
+
+
+def sync(clone: Path, data_dir: Path, sources: list[tuple[Path, str]] | None = None, *, push: bool = True,
+         check_private=repo_is_private, drive: bool = True) -> Result:
+    """One sync pass (see the module docstring). Never raises; the outcome is in the status file."""
+    clone, data_dir = Path(clone), Path(data_dir)
+    result = Result()
+    if not _lock.acquire(blocking=False):
+        result.state, result.detail = "failed", "another sync is running"
+        return result
+    _busy.set()
+    started = time.time()
+    lock_file = None
+    try:
+        lock_file = open(data_dir / ".shared-work.lock", "w")  # noqa: SIM115 - held for the whole pass
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            result.state, result.detail = "failed", "another sync process is running"
+            return result
+        with contextlib.suppress(OSError):
+            (data_dir / PENDING_FILE).unlink()
+        _sync(clone, data_dir, sources if sources is not None else default_sources(), push, check_private, drive,
+              result)
+    except Exception as exc:  # recorded, never raised into the scheduler
+        log.exception("shared work sync failed")
+        result.state, result.detail = "failed", type(exc).__name__
+    finally:
+        if lock_file:
+            lock_file.close()
+        _busy.clear()
+        _lock.release()
+        record = {"state": result.state, "finished": _now(), "finished_epoch": time.time(),
+                  "seconds": round(time.time() - started, 1), "copied": result.copied, "pointers": result.pointers,
+                  "quarantined": result.quarantined, "commits": result.commits, "pushed": result.pushed,
+                  "drive": result.drive, "detail": result.detail, "notes": result.notes[-20:], "repo": REPO}
+        with contextlib.suppress(OSError):
+            _write_json(data_dir / STATUS_FILE, record)
+        with contextlib.suppress(OSError):
+            (data_dir / "logs").mkdir(exist_ok=True)
+            with (data_dir / "logs" / "shared-work.log").open("a") as handle:
+                handle.write(json.dumps(record, sort_keys=True) + "\n")
+    return result
+
+
+def _sync(clone: Path, data_dir: Path, sources, push: bool, check_private, drive: bool, result: Result) -> None:
+    if not (clone / ".git").exists():
+        result.state, result.detail = "failed", "clone missing"
+        return
+    if push and check_private() is not True:
+        result.state, result.detail = "not_private", "the work repo is not verified private: nothing copied or pushed"
+        return
+    gitleaks = _gitleaks()
+    if gitleaks is None:
+        result.state, result.detail = "failed", "gitleaks not found: nothing committed"
+        return
+    if push:
+        _git(clone, "fetch", "-q", "origin", check=False, timeout=600)
+        remote = _remote_head(clone)
+        if remote:
+            merged = _git(clone, "merge", "-q", "--ff-only", remote, check=False)
+            if merged.returncode != 0:
+                result.state, result.detail = "failed", "the clone has diverged from GitHub (not forced; needs a look)"
+                return
+    quarantine = _read_json(data_dir / QUARANTINE_FILE, {})
+    copier = _Copier(clone, quarantine)
+    mirror_sources(copier, sources)
+    if not (clone / ".gitignore").exists():
+        (clone / ".gitignore").write_text(GITIGNORE)
+    (clone / "README.md").write_text(build_index(clone))
+    result.copied, result.pointers = copier.copied, copier.pointers
+    for batch in _batches(_changed(clone)):
+        for i in range(0, len(batch), 500):
+            _git(clone, "add", "-A", "--", *batch[i:i + 500])
+        findings = _scan_staged(clone, gitleaks)
+        if findings is None:
+            _git(clone, "reset", "-q", check=False)
+            result.state, result.detail = "failed", "gitleaks scan failed: nothing committed"
+            return
+        for finding in findings:
+            rel = finding["file"]
+            path = clone / rel
+            _git(clone, "rm", "-q", "--cached", "--ignore-unmatch", "--", rel, check=False)
+            src_stat = None
+            with contextlib.suppress(OSError):
+                src_stat = path.stat()
+                path.unlink()
+            quarantine[rel] = {"rule": finding["rule"], "at": _now(),
+                               "size": src_stat.st_size if src_stat else None,
+                               "mtime": int(src_stat.st_mtime) if src_stat else None}
+            result.quarantined += 1
+            result.notes.append(f"quarantined {rel} (gitleaks rule {finding['rule']})")
+        if findings and _scan_staged(clone, gitleaks):
+            _git(clone, "reset", "-q", check=False)
+            result.state, result.detail = "failed", "gitleaks still flags staged files: nothing committed"
+            return
+        if not _git(clone, "diff", "--cached", "--quiet", check=False).returncode:
+            continue
+        _git(clone, "commit", "-q", "--no-verify", "-m", f"Bot Office work sync {_now()} ({len(batch)} paths)")
+        result.commits += 1
+        _write_json(data_dir / QUARANTINE_FILE, quarantine)
+        if push and not _push(clone, gitleaks, result):
+            return
+    _write_json(data_dir / QUARANTINE_FILE, quarantine)
+    if push and not _push(clone, gitleaks, result):  # commits left from an earlier pass that could not push
+        return
+    if drive:
+        result.drive = _drive_mirror(clone, copier.large, result.notes)
+
+
+def _push(clone: Path, gitleaks: str, result: Result) -> bool:
+    """Scan the commits GitHub does not have yet, then a plain push (never forced). False = stop the pass."""
+    if not _git(clone, "rev-parse", "-q", "--verify", "HEAD", check=False).stdout.strip():
+        return True
+    base = _remote_head(clone)
+    ahead = _git(clone, "rev-list", "--count", f"{base}..HEAD" if base else "HEAD", check=False).stdout.strip()
+    if not ahead or ahead == "0":
+        return True
+    if not _scan_outgoing(clone, gitleaks, base):
+        result.state, result.detail = "failed", "gitleaks flags outgoing commits: not pushed"
+        return False
+    pushed = _git(clone, "push", "-q", "origin", f"HEAD:refs/heads/{BRANCH}", check=False, timeout=3600)
+    if pushed.returncode != 0:
+        result.state, result.detail = "failed", "push failed (never forced)"
+        return False
+    result.pushed = True
+    return True
+
+
+def drive_status() -> str:
+    return "ok" if drive_configured() else "not_configured"
+
+
+# ---------------------------------------------------------------- find (bot-work find)
+
+def find(clone: Path, words: list[str], limit: int = 40) -> list[str]:
+    """Repo-relative paths under bots/ whose path or text contains every word (case-insensitive), newest first.
+    Uses git grep (tracked and not-yet-synced files)."""
+    words = [w.lower() for w in words if w.strip()]
+    clone = Path(clone)
+    if not words or not (clone / "bots").is_dir():
+        return []
+    listed = _git(clone, "ls-files", "--cached", "--others", "--exclude-standard", "--", "bots", check=False)
+    in_text = {word: set(_git(clone, "grep", "-l", "-I", "-i", "-F", "--untracked", "-e", word, "--", "bots",
+                              check=False, timeout=300).stdout.splitlines()) for word in words}
+    found = {rel for rel in listed.stdout.splitlines()
+             if all(w in rel.lower() or rel in in_text[w] for w in words)}
+    dated = []
+    for rel in found:
+        with contextlib.suppress(OSError):
+            dated.append(((clone / rel).stat().st_mtime, rel))
+    dated.sort(reverse=True)
+    return [rel for _, rel in dated[:limit]]
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Operator CLI: python -m botoffice.shared_work sync|status|index [--no-push] [--no-drive]."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="python -m botoffice.shared_work")
+    parser.add_argument("command", choices=["sync", "status", "drive-status"])
+    parser.add_argument("--clone", default=os.environ.get("BOT_OFFICE_WORK_DIR") or str(Path.home() / "printpilot-bot-work"))
+    parser.add_argument("--data-dir", default=os.environ.get("BOT_OFFICE_DATA_DIR") or
+                        str(Path.home() / "printpilot-agentdesk/data"))
+    parser.add_argument("--no-push", action="store_true")
+    parser.add_argument("--no-drive", action="store_true")
+    args = parser.parse_args(argv)
+    if args.command == "status":
+        print(json.dumps(status(Path(args.data_dir)), indent=1))
+        return 0
+    if args.command == "drive-status":
+        print(drive_status())
+        return 0
+    ensure_clone(Path(args.clone))
+    out = sync(Path(args.clone), Path(args.data_dir), push=not args.no_push, drive=not args.no_drive)
+    print(json.dumps({k: v for k, v in out.__dict__.items()}, indent=1))
+    return 0 if out.state == "ok" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

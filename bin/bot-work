@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""bot-work: the shared work repo every bot saves its work products to and reads other bots' work from."""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+CLONE = Path(os.environ.get("BOT_OFFICE_WORK_DIR") or Path.home() / "printpilot-bot-work")
+REPO_URL = "https://github.com/Joshua-Scarle/printpilot-bot-work"
+HELP = f"""bot-work: shared work for all bots (private repo {REPO_URL}; clone {CLONE})
+
+  bot-work save PATH [PATH ...] [--project NAME]   put your work products under bots/<you>/saved/NAME/
+        (inside a Bot-Office turn only; pushed after a secret scan within minutes; >1 MiB gets a pointer file)
+  bot-work find WORD [WORD ...]                     files in the shared work whose path or text has every word
+  bot-work where                                    the clone path, the repo URL and the index file
+Read anything in {CLONE} directly; README.md there is the index. Check it before redoing work.
+"""
+
+
+def save(args) -> int:
+    url, token = os.environ.get("BOT_OFFICE_API_URL"), os.environ.get("BOT_OFFICE_AGENT_TOKEN")
+    if not url or not token:
+        print("bot-work save works only inside a Bot-Office turn", file=sys.stderr)
+        return 2
+    paths = [str(Path(p).expanduser().resolve()) for p in args.paths]
+    body = json.dumps({"paths": paths, "project": args.project or ""}).encode()
+    request = urllib.request.Request(url + "/v1/agent/shared-work/save", data=body, method="POST",
+                                     headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=300) as response:
+            data = json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:500]
+        print(f"refused ({exc.code}): {detail}", file=sys.stderr)
+        return 1
+    except urllib.error.URLError as exc:
+        print(f"Bot-Office did not answer: {exc.reason}", file=sys.stderr)
+        return 1
+    for path, outcome in data.get("results", {}).items():
+        print(f"{outcome}: {path}")
+    print(f"folder: {data.get('folder')}\nlocal: {data.get('local')}\nGitHub (after the next sync): {data.get('repo')}")
+    return 0
+
+
+def find(args) -> int:
+    if not (CLONE / ".git").exists():
+        print(f"no shared work clone at {CLONE}", file=sys.stderr)
+        return 1
+    words = [w.lower() for w in args.words if w.strip()]
+    git = "/usr/bin/git" if Path("/usr/bin/git").exists() else "git"
+    env = {**os.environ, "GIT_LITERAL_PATHSPECS": "1"}
+    listed = subprocess.run([git, "-C", str(CLONE), "ls-files", "--cached", "--others", "--exclude-standard", "--",
+                             "bots"], capture_output=True, text=True, env=env, check=False).stdout.splitlines()
+    in_text = {w: set(subprocess.run([git, "-C", str(CLONE), "grep", "-l", "-I", "-i", "-F", "--untracked", "-e", w,
+                                      "--", "bots"], capture_output=True, text=True, env=env,
+                                     check=False).stdout.splitlines()) for w in words}
+    found = {rel for rel in listed if all(w in rel.lower() or rel in in_text[w] for w in words)}
+    dated = sorted(((CLONE / rel).stat().st_mtime, rel) for rel in found if (CLONE / rel).exists())
+    for _, rel in reversed(dated[-args.limit:]):
+        print(CLONE / rel)
+    if not dated:
+        print("nothing found", file=sys.stderr)
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) < 2 or sys.argv[1] in {"help", "-h", "--help"}:
+        print(HELP)
+        return 0
+    parser = argparse.ArgumentParser(prog="bot-work", add_help=False)
+    sub = parser.add_subparsers(dest="command", required=True)
+    p_save = sub.add_parser("save")
+    p_save.add_argument("paths", nargs="+")
+    p_save.add_argument("--project", default="")
+    p_find = sub.add_parser("find")
+    p_find.add_argument("words", nargs="+")
+    p_find.add_argument("--limit", type=int, default=40)
+    sub.add_parser("where")
+    args = parser.parse_args()
+    if args.command == "save":
+        return save(args)
+    if args.command == "find":
+        return find(args)
+    print(f"clone: {CLONE}\nrepo: {REPO_URL} (private)\nindex: {CLONE / 'README.md'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

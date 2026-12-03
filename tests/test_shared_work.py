@@ -1,0 +1,307 @@
+"""1.0.10 shared work repo: filters, sync (gitleaks, batches, plain push), save, find, health and SELF.md."""
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from botoffice import shared_work as sw
+
+GIT = "/usr/bin/git"
+needs_gitleaks = pytest.mark.skipif(sw._gitleaks() is None, reason="gitleaks not installed")
+
+
+def git(cwd: Path, *args: str) -> str:
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+    return subprocess.run([GIT, "-C", str(cwd), *args], capture_output=True, text=True, check=True, env=env).stdout
+
+
+@pytest.fixture
+def remote(tmp_path: Path) -> tuple[Path, Path]:
+    """A bare 'GitHub' repo and an empty clone of it on branch main."""
+    bare = tmp_path / "remote.git"
+    subprocess.run([GIT, "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    clone = tmp_path / "clone"
+    subprocess.run([GIT, "clone", "-q", str(bare), str(clone)], check=True, capture_output=True)
+    git(clone, "checkout", "-q", "-B", "main")
+    return bare, clone
+
+
+def fake_pat() -> str:
+    return "ghp_" + secrets.token_hex(18)  # built at runtime: no token-shaped literal in this public file
+
+
+def write(path: Path, text: str = "x\n", size: int | None = None) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if size is not None:
+        path.write_bytes(b"a" * size)
+    else:
+        path.write_text(text)
+    return path
+
+
+def test_bot_folder_slug() -> None:
+    assert sw.bot_folder("MS Lead (BO)") == "ms-lead"
+    assert sw.bot_folder("ms-lead-bo") == "ms-lead"
+    assert sw.bot_folder("ms-lead") == "ms-lead"
+    assert sw.bot_folder("") == "unknown"
+
+
+@pytest.mark.parametrize("name,verdict", [
+    ("report.md", "copy"), ("results.csv", "copy"), ("fig.png", "copy"), ("notes.txt", "copy"),
+    (".env", "skip"), ("prod.env", "skip"), ("github-token", "skip"), ("api_key.txt", "skip"),
+    ("server.pem", "skip"), ("agentdesk.sqlite3", "skip"), ("run.log", "skip"), ("events.jsonl", "skip"),
+    ("model.joblib", "skip"), ("passwords.csv", "skip"), ("transcript.md", "skip"),
+])
+def test_admit(tmp_path: Path, name: str, verdict: str) -> None:
+    assert sw.admit(write(tmp_path / name)) == verdict
+
+
+def test_admit_size_cap_and_symlink(tmp_path: Path) -> None:
+    big = write(tmp_path / "big.csv", size=sw.MAX_FILE_BYTES + 1)
+    assert sw.admit(big) == "pointer"
+    link = tmp_path / "link.md"
+    link.symlink_to(write(tmp_path / "real.md"))
+    assert sw.admit(link) == "skip"
+
+
+def test_mirror_filters_code_trees_venvs_and_bulk(tmp_path: Path) -> None:
+    src = tmp_path / "work"
+    write(src / "ms-lead-bo" / "study" / "summary.md", "# result\n")
+    write(src / "ms-lead-bo" / "wt-feature" / "x.md")  # worktree folder
+    write(src / "ms-lead-bo" / "repo-copy" / "pyproject.toml")  # a source tree: code goes to its repo
+    write(src / "ms-lead-bo" / "repo-copy" / "notes.md")
+    (src / "ms-lead-bo" / "checkout" / ".git").mkdir(parents=True)
+    write(src / "ms-lead-bo" / "checkout" / "README.md")
+    write(src / "ms-lead-bo" / "venv-stats" / "lib.py")
+    write(src / "ms-lead-bo" / "secrets" / ".env", "A=1\n")
+    write(src / "ms-lead-bo" / "big.csv", size=sw.MAX_FILE_BYTES + 10)
+    bulk = src / "mpg-dpe" / "raw"
+    for i in range(sw.MAX_DIR_FILES + 1):
+        write(bulk / f"r{i}.json", "{}")
+    write(src / "loose.md")
+    clone = tmp_path / "clone"
+    copier = sw._Copier(clone, {})
+    sw.mirror_sources(copier, [(src, "work")])
+    files = sorted(p.relative_to(clone).as_posix() for p in clone.rglob("*") if p.is_file())
+    assert files == [
+        "bots/_shared/work/loose.md",
+        "bots/mpg-dpe/work/raw/_BULK-POINTER.md",
+        "bots/ms-lead/work/big.csv.pointer.md",
+        "bots/ms-lead/work/study/summary.md",
+    ]
+    pointer = (clone / "bots/ms-lead/work/big.csv.pointer.md").read_text()
+    assert str(src / "ms-lead-bo" / "big.csv") in pointer and "sha256" in pointer
+    assert copier.large == [(src / "ms-lead-bo" / "big.csv", "bots/ms-lead/work/big.csv")]
+    # a second pass copies nothing new
+    again = sw._Copier(clone, {})
+    sw.mirror_sources(again, [(src, "work")])
+    assert again.copied == 0 and again.pointers == 0
+
+
+@needs_gitleaks
+def test_sync_commits_pushes_and_quarantines_secrets(tmp_path: Path, remote) -> None:
+    bare, clone = remote
+    data = tmp_path / "data"
+    data.mkdir()
+    src = tmp_path / "reports"
+    write(src / "ms-lead" / "audit" / "findings.md", "# Findings\nheld-out gain 0.4 pt\n")
+    write(src / "ms-lead" / "audit" / "oops.md", f"token = \"{fake_pat()}\"\n")
+    result = sw.sync(clone, data, [(src, "reports")], check_private=lambda: True, drive=False)
+    assert result.state == "ok", result.detail
+    assert result.pushed and result.commits >= 1 and result.quarantined == 1
+    pushed = git(bare, "ls-tree", "-r", "--name-only", "main").split()
+    assert "bots/ms-lead/reports/audit/findings.md" in pushed
+    assert "bots/ms-lead/reports/audit/oops.md" not in pushed
+    assert "README.md" in pushed and ".gitignore" in pushed
+    assert not (clone / "bots/ms-lead/reports/audit/oops.md").exists()
+    author = git(bare, "log", "-1", "--format=%an <%ae>", "main").strip()
+    assert author == "Bot Office <bot-office@users.noreply.github.com>"
+    readme = git(bare, "show", "main:README.md")
+    assert "`ms-lead`" in readme and "bot-work save" in readme
+    status = json.loads((data / sw.STATUS_FILE).read_text())
+    assert status["state"] == "ok" and status["quarantined"] == 1
+    assert "ghp_" not in (data / sw.STATUS_FILE).read_text() and "ghp_" not in (data / "logs/shared-work.log").read_text()
+    # the unchanged secret file is not copied (or flagged) again; a new clean file is
+    write(src / "ms-lead" / "audit" / "next.md", "follow-up\n")
+    again = sw.sync(clone, data, [(src, "reports")], check_private=lambda: True, drive=False)
+    assert again.state == "ok" and again.quarantined == 0 and again.pushed
+    assert "bots/ms-lead/reports/audit/next.md" in git(bare, "ls-tree", "-r", "--name-only", "main").split()
+
+
+@needs_gitleaks
+def test_sync_refuses_unless_repo_verified_private(tmp_path: Path, remote) -> None:
+    bare, clone = remote
+    src = tmp_path / "work"
+    write(src / "bot" / "a.md")
+    for answer in (False, None):
+        result = sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda a=answer: a, drive=False)
+        assert result.state == "not_private"
+        assert not (clone / "bots").exists()
+    assert git(bare, "branch", "--list").strip() == ""
+
+
+@needs_gitleaks
+def test_sync_never_forces_on_diverged_clone(tmp_path: Path, remote) -> None:
+    bare, clone = remote
+    src = tmp_path / "work"
+    write(src / "bot" / "a.md")
+    assert sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False).state == "ok"
+    other = tmp_path / "other"
+    subprocess.run([GIT, "clone", "-q", str(bare), str(other)], check=True, capture_output=True)
+    write(other / "x.md")
+    git(other, "add", "x.md")
+    git(other, "commit", "-qm", "elsewhere")
+    git(other, "push", "-q", "origin", "main")
+    write(clone / "local.md")
+    git(clone, "add", "local.md")
+    git(clone, "commit", "-qm", "local")
+    before = git(bare, "rev-parse", "main")
+    result = sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False)
+    assert result.state == "failed" and "diverged" in result.detail
+    assert git(bare, "rev-parse", "main") == before
+
+
+@needs_gitleaks
+def test_batches_split_large_syncs(tmp_path: Path, remote, monkeypatch) -> None:
+    bare, clone = remote
+    monkeypatch.setattr(sw, "BATCH_BYTES", 10)
+    src = tmp_path / "work"
+    for i in range(3):
+        write(src / "bot" / f"f{i}.md", "0123456789\n")
+    result = sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False)
+    assert result.state == "ok" and result.commits >= 3
+    assert int(git(bare, "rev-list", "--count", "main")) == result.commits
+
+
+def test_save_puts_files_under_the_bot_and_requests_a_sync(tmp_path: Path, remote) -> None:
+    _, clone = remote
+    data = tmp_path / "data"
+    data.mkdir()
+    ws = tmp_path / "ws"
+    report = write(ws / "report.md", "# done\n")
+    write(ws / "out" / "table.csv", "a,b\n")
+    write(ws / "out" / ".env", "SECRET=1\n")
+    outside = write(tmp_path / "elsewhere" / "x.md")
+    out = sw.save(clone, "MPG Lead (BO)", [str(report), str(ws / "out"), str(outside), str(ws / "missing.md")],
+                  "band coverage", data, allowed_roots=[ws])
+    assert out["folder"] == "bots/mpg-lead/saved/band-coverage"
+    assert (clone / "bots/mpg-lead/saved/band-coverage/report.md").read_text() == "# done\n"
+    assert (clone / "bots/mpg-lead/saved/band-coverage/out/table.csv").exists()
+    assert not (clone / "bots/mpg-lead/saved/band-coverage/out/.env").exists()
+    assert out["results"][str(report)] == "saved"
+    assert out["results"][str(outside)].startswith("refused")
+    assert out["results"][str(ws / "missing.md")] == "not found"
+    assert (data / sw.PENDING_FILE).exists()
+    assert sw.save(clone, "MPG Lead (BO)", [str(report)], "band coverage", data,
+                   allowed_roots=[ws])["results"][str(report)] == "already saved (unchanged)"
+
+
+def test_save_refuses_hidden_paths(tmp_path: Path, remote) -> None:
+    _, clone = remote
+    hidden = write(tmp_path / ".config" / "notes.md")
+    out = sw.save(clone, "bot", [str(hidden)], "p", None, allowed_roots=[tmp_path])
+    assert out["results"][str(hidden)].startswith("refused")
+
+
+def test_find_matches_path_and_text(tmp_path: Path, remote) -> None:
+    _, clone = remote
+    write(clone / "bots/ms-lead/saved/x/ranking-study.md", "tie-half accuracy\n")
+    write(clone / "bots/mpg-dpe/reports/y/notes.md", "Ranking with tie-half\n")
+    write(clone / "bots/mpg-dpe/reports/y/other.md", "nothing\n")
+    hits = sw.find(clone, ["tie-half", "ranking"])
+    assert sorted(hits) == ["bots/mpg-dpe/reports/y/notes.md", "bots/ms-lead/saved/x/ranking-study.md"]
+    assert sw.find(clone, ["absent-word"]) == []
+
+
+def test_bot_work_cli_find_and_where(tmp_path: Path, remote) -> None:
+    _, clone = remote
+    write(clone / "bots/ms-lead/saved/x/study.md", "variance decomposition\n")
+    script = Path(__file__).resolve().parents[1] / "bin" / "bot-work"
+    env = {**os.environ, "BOT_OFFICE_WORK_DIR": str(clone)}
+    out = subprocess.run([str(script), "find", "variance"], capture_output=True, text=True, env=env, check=True)
+    assert out.stdout.strip() == str(clone / "bots/ms-lead/saved/x/study.md")
+    where = subprocess.run([str(script), "where"], capture_output=True, text=True, env=env, check=True).stdout
+    assert "printpilot-bot-work" in where and "private" in where
+    env.pop("BOT_OFFICE_AGENT_TOKEN", None)
+    env.pop("BOT_OFFICE_API_URL", None)
+    refused = subprocess.run([str(script), "save", "x.md"], capture_output=True, text=True, env=env, check=False)
+    assert refused.returncode == 2
+
+
+def test_due_and_health(tmp_path: Path, remote) -> None:
+    _, clone = remote
+    data = tmp_path / "data"
+    data.mkdir()
+    assert not sw.due(data, None, 30)
+    assert not sw.due(data, clone, 0)
+    assert sw.due(data, clone, 30)  # never synced
+    assert sw.health(data, None, 30) == {"state": "off", "drive": "off"}
+    assert sw.health(data, tmp_path / "nope", 30)["state"] == "not_set_up"
+    assert sw.health(data, clone, 30)["state"] == "never_run"
+    sw._write_json(data / sw.STATUS_FILE, {"state": "ok", "finished_epoch": __import__("time").time(),
+                                           "drive": "not_configured"})
+    assert not sw.due(data, clone, 30)
+    sw.request(data, "task done")
+    assert not sw.due(data, clone, 30)  # just synced: waits SOON_SECONDS
+    health = sw.health(data, clone, 30)
+    assert health["state"] == "ok" and health["drive"] == "not_configured" and health["stale"] is False
+    assert set(health) == {"state", "age_minutes", "drive", "stale"}
+
+
+def test_drive_off_without_remote(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: False)
+    notes: list[str] = []
+    assert sw._drive_mirror(tmp_path, [], notes) == "not_configured" and notes == []
+
+
+def test_drive_mirror_copies_without_git(monkeypatch, tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(sw.subprocess, "run", fake_run)
+    big = write(tmp_path / "big.csv", size=10)
+    assert sw._drive_mirror(tmp_path, [(big, "bots/b/work/big.csv")], []) == "ok"
+    assert calls[0][1] == "copy" and "/.git/**" in calls[0] and calls[0][3] == f"{sw.DRIVE_REMOTE}:{sw.DRIVE_FOLDER}"
+    assert calls[1][1] == "copyto" and calls[1][-1].endswith("/bots/b/work/big.csv")
+    assert not any(part in ("sync", "delete", "purge") for cmd in calls for part in cmd)
+
+
+def test_self_md_carries_the_shared_work_rule() -> None:
+    from botoffice import workspace
+
+    assert "put all your work in the shared work repo (or Drive) so other bots can access it; check it before " \
+           "redoing work" in workspace.SHARED_WORK_LINE
+    assert "{SHARED_WORK_LINE}" in Path(workspace.__file__).read_text()
+
+
+def test_settings_default_and_off(monkeypatch) -> None:
+    from botoffice.config import Settings
+
+    monkeypatch.delenv("BOT_OFFICE_WORK_DIR", raising=False)
+    assert Settings.from_env().shared_work_dir == Path("~/printpilot-bot-work").expanduser()
+    monkeypatch.setenv("BOT_OFFICE_WORK_DIR", "off")
+    assert Settings.from_env().shared_work_dir is None
+    assert Settings.__dataclass_fields__["shared_work_dir"].default is None
+
+
+def test_ensure_clone_skips_existing(tmp_path: Path, remote) -> None:
+    _, clone = remote
+    sw.ensure_clone(clone)  # already a clone: no network
+    assert (clone / ".git").exists()
+
+
+def test_gitleaks_binary_path_is_absolute_or_missing() -> None:
+    found = sw._gitleaks()
+    assert found is None or Path(found).is_file()
+    assert shutil.which("git") or Path(GIT).exists()

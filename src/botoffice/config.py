@@ -78,6 +78,9 @@ class Settings:
     stall_sweep_per_hour: int = 6
     # 0.12.39 rules sync (rules_sync.py): drop folder of rule files re-imported into bots' memory daily
     rules_sync_dir: Path | None = None
+    # 1.0.10 shared work (shared_work.py): local clone of the private work repo (None = off) and the sync period
+    shared_work_dir: Path | None = None
+    shared_work_minutes: int = 30
     # upper bound of a bot's own turn timeout (bots.job_timeout, 60 s .. this)
     max_turn_timeout: int = 3600
     # 0.11.0: unattended approval requests expire after this many minutes
@@ -213,6 +216,9 @@ class Settings:
             stall_sweep_per_hour=int(os.environ.get("BOT_OFFICE_STALL_SWEEP_PER_HOUR") or "6"),
             rules_sync_dir=Path(rules_dir).expanduser() if (rules_dir := os.environ.get("BOT_OFFICE_RULES_SYNC_DIR"))
             else Path("~/bo-sync/rules").expanduser(),
+            shared_work_dir=None if (work_dir := (os.environ.get("BOT_OFFICE_WORK_DIR") or "").strip()).lower() == "off"
+            else Path(work_dir or "~/printpilot-bot-work").expanduser(),
+            shared_work_minutes=int(os.environ.get("BOT_OFFICE_WORK_MINUTES") or "30"),
             max_turn_timeout=int(os.environ.get("BOT_OFFICE_MAX_TURN_TIMEOUT") or "3600"),
             approval_ttl_min=int(os.environ.get("BOT_OFFICE_APPROVAL_TTL_MIN") or "1440"),  # 0.12.45: a day
             trigger_runs_per_hour=int(os.environ.get("BOT_OFFICE_TRIGGER_RUNS_PER_HOUR") or "60"),
