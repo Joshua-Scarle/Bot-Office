@@ -2573,7 +2573,8 @@ def create_app(
         return {**shared_work.status(settings.data_dir), "health": shared_work.health(
             settings.data_dir, settings.shared_work_dir, settings.shared_work_minutes),
             "drive_remote": shared_work.DRIVE_REMOTE, "drive_folder": shared_work.DRIVE_FOLDER,
-            "repo_name": shared_work.REPO}
+            "repo_name": shared_work.REPO,
+            "repo_url": f"https://github.com/{shared_work.REPO}" if shared_work.REPO else ""}
 
     @app.post("/v1/shared-work/sync", dependencies=[Depends(auth)])
     async def shared_work_sync() -> dict:
