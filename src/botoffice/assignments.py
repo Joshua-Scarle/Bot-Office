@@ -1746,6 +1746,43 @@ class Assignments:
         return db.execute("SELECT COUNT(*) FROM wakeups WHERE bot_id=? AND status='fired' AND fired_at>=?",
                           (str(bot_id), since)).fetchone()[0] >= MAX_WAKEUPS_PER_DAY
 
+    def _wake_block(self, db: sqlite3.Connection, bot: sqlite3.Row, assignment_id: str | None,
+                    row: sqlite3.Row | None) -> str | None:
+        """Why ``_fire`` would cancel a wake-up for *bot* (on assignment *row*, read by the caller) before the
+        reply and daily limits, else None: the task is closed or owner-stopped, or ``continuation.decide`` stops
+        it (chat-only, auto-continue off, task blocked or waiting on the owner)."""
+        if assignment_id:
+            if row is None or row["status"] in CLOSED_STATUSES:
+                return "its assignment is closed"
+            # never a task the owner stopped (paused and blocked ones: continuation.decide below)
+            if self._owner_stopped(db, row):
+                return "its task was stopped by you; Start it to resume"
+        # a wake-up is an automatic turn: the one continuation rule decides (chat-only, off, paused task)
+        decision = continuation.decide(continuation.read(db), continuation.Turn(
+            path="task" if row else "chat", kind="wakeup", state=row["status"] if row else "continue",
+            chat_only=bool(bot["chat_only"])))
+        if not decision.go:
+            if decision.code == "chat_only":
+                return f"{bot['name']} is chat-only, so it does not wake itself"
+            return decision.why
+        return None
+
+    def wake_skip_reason(self, db: sqlite3.Connection, bot_id: str, assignment_id: str | None) -> str | None:
+        """1.0.12 review: why a wake-up for *bot_id* (on *assignment_id*) would be cancelled whatever the daily
+        limit says (``_fire``'s own checks, budget included), else None. run_watch asks before it defers a
+        wake-up at the limit, so a wake-up that could never fire ends now with its real reason."""
+        bot = db.execute("SELECT * FROM bots WHERE id=?", (str(bot_id),)).fetchone()
+        if bot is None:
+            return "the bot is gone"
+        row = (db.execute("SELECT * FROM assignments WHERE id=?", (str(assignment_id),)).fetchone()
+               if assignment_id else None)
+        blocked = self._wake_block(db, bot, assignment_id, row)
+        if blocked:
+            return blocked
+        if row is not None and not self._budget_left(row):
+            return f'the budget of "{row["title"]}" is used up'
+        return None
+
     def _fire(self, db: sqlite3.Connection, wakeup: sqlite3.Row, *, change: tuple[str, str, str] | None = None,
               reply: tuple[str, str] | None = None, custom: tuple[str, str] | None = None,
               why: list[str] | None = None) -> int:
@@ -1775,20 +1812,10 @@ class Assignments:
         row = None
         if wakeup["assignment_id"]:
             row = db.execute("SELECT * FROM assignments WHERE id=?", (wakeup["assignment_id"],)).fetchone()
-            if row is None or row["status"] in CLOSED_STATUSES:
-                return cancel("its assignment is closed")
-            # never a task the owner stopped (paused and blocked ones: continuation.decide below)
-            if self._owner_stopped(db, row):
-                return cancel("its task was stopped by you; Start it to resume")
-        # a wake-up is an automatic turn: the one continuation rule decides (chat-only, off, paused task)
+        blocked = self._wake_block(db, bot, wakeup["assignment_id"], row)
+        if blocked:
+            return cancel(blocked)
         settings = continuation.read(db)
-        decision = continuation.decide(settings, continuation.Turn(
-            path="task" if row else "chat", kind="wakeup", state=row["status"] if row else "continue",
-            chat_only=bool(bot["chat_only"])))
-        if not decision.go:
-            if decision.code == "chat_only":
-                return cancel(f"{bot['name']} is chat-only, so it does not wake itself")
-            return cancel(decision.why)
         # 1.0.6 review: the chat limit "max" bounds a bot-to-bot reply ping-pong (on a task too). It counts
         # only this bot's reply wake-ups since the owner last wrote to it, not its loop turns (the retired
         # "consecutive" pause stays removed)
