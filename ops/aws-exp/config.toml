@@ -1,0 +1,38 @@
+# aws-exp configuration. Override the path with AWS_EXP_CONFIG=/path/to/config.toml.
+# Credentials are never stored here: they come from AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY or ~/.aws.
+
+# Region for jobs. "cheapest" picks the lowest current Spot price among candidate_regions.
+region = "us-east-1"
+candidate_regions = ["us-east-1", "us-east-2", "us-west-2"]
+# Region that holds the bucket, budget kill switch, and SNS topic (Budgets alerts and Cost Explorer are global).
+home_region = "us-east-1"
+
+# Empty bucket = "printpilot-exp-<account-id>".
+bucket = ""
+tag_key = "printpilot-exp"
+name_prefix = "printpilot-exp"
+
+default_max_hours = 4
+hard_max_hours = 24          # no job may ask for more
+max_job_usd = 15             # refuse a launch whose spot price x max-hours exceeds this (override: --allow-cost)
+max_running = 4              # refuse a launch when this many printpilot-exp instances are already running
+default_disk_gb = 40
+results_expire_days = 90     # S3 lifecycle on jobs/
+
+budget_usd = 55              # monthly; mirrors the Railway stop threshold
+alert_email = ""            # kept out of this public repo: run `aws-exp setup` from the box (its config
+                             # has the address) or pass --email
+
+# Instance classes. Each lists candidates; aws-exp tries them cheapest-first (current Spot price) and
+# falls back on capacity errors. Pass --type <class> or an explicit EC2 type such as --type c7a.2xlarge.
+[types]
+cpu-small = ["c7a.xlarge", "c6a.xlarge", "c7i.xlarge", "m7a.xlarge"]           # 4 vCPU
+cpu       = ["c7a.4xlarge", "c6a.4xlarge", "c7i.4xlarge", "c6i.4xlarge"]       # 16 vCPU
+cpu-big   = ["c7a.8xlarge", "c6a.8xlarge", "c7i.8xlarge", "c6i.8xlarge"]       # 32 vCPU (Railway mpg-job-worker was 24 vCPU / 16 GB)
+gpu       = ["g4dn.xlarge", "g6.xlarge", "g5.xlarge"]                          # 1 GPU (T4 / L4 / A10G)
+gpu-big   = ["g6e.xlarge", "g5.2xlarge", "g6.2xlarge"]                         # 1 bigger GPU / more host RAM
+
+# AMIs come from public SSM parameters (always the latest image). The GPU image has NVIDIA drivers + CUDA.
+[ami]
+cpu = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
+gpu = "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-amazon-linux-2023/latest/ami-id"

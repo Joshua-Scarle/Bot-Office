@@ -37,11 +37,12 @@ _ASKS_OWNER_RE = [re.compile(p, re.IGNORECASE) for p in _ASKS_OWNER]
 _NEEDS_INPUT_RE = _BLOCKED_RE + _ASKS_OWNER_RE
 
 # 0.12.74: a wait on an external job or another bot (Railway, CI, a build/review/deploy, a watch, a bot's
-# reply). A sentence counts when it has a wait word and a job word and does not name the owner.
+# reply; aws-exp Dec 3 2026: AWS and Kaggle jobs too). A sentence counts when it has a wait word and a job
+# word and does not name the owner.
 _WAIT_WORDS = re.compile(r"\b(?:wait\w*|await\w*|pending|until|in progress|still running|queued|"
                          r"to (?:finish|complete|land|return|come back)|(?:finishes|completes|lands)|blocked (?:on|by))\b",
                          re.IGNORECASE)
-_JOB_WORDS = re.compile(r"\b(?:railway|ci|github actions?|workflows?|pipelines?|builds?|deploy\w*|reviews?|reviewer|"
+_JOB_WORDS = re.compile(r"\b(?:railway|aws-exp|aws|ec2|kaggle|ci|github actions?|workflows?|pipelines?|builds?|deploy\w*|reviews?|reviewer|"
                         r"watch(?:es|ed|ing)?|jobs?|training|experiments?|another bot|other bot|bot-msg|bots?|"
                         r"\w+ lead|dpe)\b", re.IGNORECASE)
 OWNER_WORDS = re.compile(r"\?|\b(?:you|your|owner|user|joshua|approv\w*|permission\w*|credential\w*|decid\w*|"

@@ -7,6 +7,10 @@ blocked". Bots keep full CLI access; this module judges what they do, by the com
 patterns, commit messages, report text and bot-to-bot messages are data).
 
 0.12.67: GitHub repository deletion, archival and transfer are never allowed and never raise a card.
+aws-exp (Dec 3 2026): experiments run on AWS EC2 Spot through `aws-exp` (docs/aws-experiments.md). Its
+day-to-day commands run without a card (its own guards cap time, cost and running jobs); `aws-exp setup`,
+`aws-exp killswitch reset`, `--allow-cost` and `--allow-secret-env` ask, and so does any raw `aws` call
+that is not a read.
 
 Order in rules.Rules.evaluate (strictest first): the secrets tripwire (never) > repo deletion (never) > never rules > the git
 guard (git_guard.py: default-branch pushes, merges, force-push, deletes outside the bot's scope, repo
@@ -57,7 +61,8 @@ ASK_CLASSES: dict[str, tuple[str, str]] = {
     "remote": ("Other computers", "ssh, scp, sftp and rsync to another machine"),
     "publish": ("Publishing", "npm/pypi/cargo/gem publish, docker/podman push, GitHub releases and gists"),
     "deploy": ("Deploys and services", "deploy scripts, railway up, kubectl apply, terraform apply, gh workflow run, "
-                                       "systemctl start/stop/restart, systemd-run, crontab edits (a saved allow rule "
+                                       "systemctl start/stop/restart, systemd-run, crontab edits, aws-exp setup, "
+                                       "killswitch reset and --allow-*, raw aws writes (a saved allow rule "
                                        "for the exact command lets a routine deploy run)"),
     "devices": ("Desktop and printers", ("typing what may be a secret or password with desk type, desk input on a "
                                          "shared pool desktop (--slot), and 3D printer control")),
@@ -688,7 +693,7 @@ def _command(cmd: Cmd, scope: Scope, notes: list[str]) -> Verdict | None:
     if allowed:
         notes.append(allowed)
         return None
-    found = _publish(program, args) or _deploy(program, args) or _system(program, args)
+    found = _publish(program, args) or _deploy(program, args) or _aws_cli(program, args) or _system(program, args)
     if found:
         return found
     if deploy_dry_run(program, args):
@@ -1557,6 +1562,80 @@ def grok_allow(cmd: Cmd, scope: Scope) -> str | None:
     if call is None or "--dry-run" in call[1]:
         return None
     return _deploy_live_allow(call[0] or cmd.words[0], call[1], cmd, scope)
+
+
+# --- aws-exp (Dec 3 2026): AWS experiments ---------------------------------------------------------
+# aws-exp launches, watches, fetches and kills Spot jobs under its own limits (max-hours, $/job, running jobs,
+# the $55/month budget kill switch), so those run without a card. What can raise spend or change the account
+# asks: one-time setup, reopening launches after the budget stop, --allow-cost and --allow-secret-env (argparse
+# also takes an abbreviation such as --allow-c; `--all` on ls/kill is its own option). Raw `aws` calls run when
+# they only read; anything else asks (launch with aws-exp, not `aws ec2 run-instances`).
+_AWS_EXP_ASKS = {"setup": "aws-exp setup (one-time AWS account setup)"}
+_AWS_GLOBAL_VALUE_OPTS = frozenset({"--region", "--profile", "--output", "--query", "--endpoint-url", "--color",
+                                    "--cli-read-timeout", "--cli-connect-timeout", "--ca-bundle", "--cli-binary-format"})
+_AWS_READ_OP = re.compile(r"^(?:describe|list|get|head|lookup|search|filter|batch-get|validate|estimate)-[a-z0-9-]+$"
+                          r"|^(?:wait|help)$")
+_AWS_S3_READS = frozenset({"ls", "presign", "help"})
+
+
+def _aws_exp_args(program: str, args: list[str]) -> list[str] | None:
+    """The aws-exp arguments when this runs aws-exp directly or by python/bash/sh, else None."""
+    if program == "aws-exp":
+        return args
+    if _PYTHON.match(program) or program in ("bash", "sh"):
+        rest = [a for a in args if a not in _PYTHON_FLAGS]
+        if rest and git_guard._base(rest[0]) == "aws-exp":
+            return rest[1:]
+    return None
+
+
+def _aws_cli(program: str, args: list[str]) -> Verdict | None:
+    exp_args = _aws_exp_args(program, args)
+    if exp_args is not None:
+        verb = exp_args[0] if exp_args else ""
+        if "$" in verb or "`" in verb:
+            return _ask("deploy", "aws-exp with a command word filled in at run time")
+        if verb in _AWS_EXP_ASKS:
+            return _ask("deploy", _AWS_EXP_ASKS[verb])
+        if verb == "killswitch" and "reset" in exp_args[1:]:
+            return _ask("deploy", "aws-exp killswitch reset (reopens launches after the budget stop)")
+        for flag, why in (("--allow-cost", "past the per-job cost guard"),
+                          ("--allow-secret-env", "secret-looking --env values")):
+            if any(len(w) >= 6 and flag.startswith(w) for w in (a.split("=", 1)[0] for a in exp_args)):
+                return _ask("deploy", f"aws-exp {flag} ({why})")
+        return None
+    if program != "aws":
+        return None
+    words: list[str] = []
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if word.startswith("--") and "=" not in word and word in _AWS_GLOBAL_VALUE_OPTS:
+            index += 2
+            continue
+        if not word.startswith("-"):
+            words.append(word)
+        index += 1
+    if len(words) < 2:
+        return None  # aws --version, aws help
+    service, op = words[0].lower(), words[1].lower()
+    if "$" in service + op or "`" in service + op:
+        return _ask("deploy", "aws with a command word filled in at run time")
+    if service == "configure":
+        if op in ("list", "get", "list-profiles", "help"):
+            return None
+        return _ask("credentials", f"aws configure {op} (writes the AWS credentials)")
+    if service == "s3":
+        if op in _AWS_S3_READS:
+            return None
+        # a download: the source is in S3 and no later word is (option values such as --exclude PATTERN follow)
+        if op in ("cp", "sync") and len(words) >= 4 and words[2].lower().startswith("s3://") \
+                and not any(w.lower().startswith("s3://") for w in words[3:]):
+            return None
+        return _ask("deploy", f"aws s3 {op} (an S3 write)")
+    if _AWS_READ_OP.match(op):
+        return None
+    return _ask("deploy", f"aws {service} {op} (an AWS change; run experiments with aws-exp)")
 
 
 def _system(program: str, args: list[str]) -> Verdict | None:
