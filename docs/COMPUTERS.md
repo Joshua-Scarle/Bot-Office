@@ -3,18 +3,34 @@
 Bots can work on your own computers: list folders, read files, copy files in and out of their job
 workspace, run commands and take a screenshot. A bot asks **once per task** with one card. After
 you allow it, its calls in that scope run without more cards until the task ends. The computer
-runs `botoffice-agent` (see `agent/`). The agent connects out through an SSH tunnel and never
-opens a port. The computer's own deny-list always wins, whatever you allowed.
+runs `botoffice-agent` (see `agent/`). The agent connects out to Bot Office's public URL (`wss://`, through
+Caddy; 1.0.10) or an SSH tunnel, and never opens a port. It reconnects by itself after sleep or a network change. The computer's own deny-list always wins, whatever you allowed.
 
 ## Setting up
 
-1. On the computer, install the agent and the tunnel (`agent/README.md`).
+1. Build the laptop bundle on the server (`agent/install/build_bundle.sh OUT https://HOST websockets-15.0.1.tar.gz`)
+   and copy the folder to the computer. On the computer, as your own user (no sudo), run `./install.sh`. It needs
+   Python 3.10 or newer and nothing else: no pip, no network during the install, no root. It installs into
+   `~/.local/share/botoffice-agent`, `~/.local/bin/botoffice-agent` and a systemd **user** unit.
 2. In Settings > Computers, press **Add computer** to get a pairing code. The code works once and
-   lasts 10 minutes. On the computer, run `botoffice-agent pair ABCD-EFGH`.
+   lasts 10 minutes. On the computer, run `./install.sh --pair ABCD-EFGH` (or `botoffice-agent pair ABCD-EFGH`).
 3. Compare the fingerprint the agent printed with the one in Settings > Computers, then press
    **Activate**. Until you activate it, the device token is useless.
    Bot Office serves only agents 0.2 or newer (their hello says they keep their own deny-list and
    obey End grant). An older agent is turned away, and the audit shows `outdated_agent`.
+4. To remove it: `./uninstall.sh` (`--purge` also removes its config and audit log), then **Revoke** it here.
+
+Over the public URL, exactly two endpoints pass without your sign-in: `POST /v1/machines/pair` (needs a live
+one-time code, rate limited) and the agent's WebSocket `/v1/machines/ws` (needs a device token you activated).
+Neither accepts a browser (any `Origin` is refused). Everything else still needs your password or passkey.
+
+## When bots use it (1.0.10)
+
+Every bot's SELF.md says: use the computer **only** when you ask, or when the task genuinely needs something
+that exists only on it; never browse or explore it; do everything else on the server. The card is the check:
+**YOLO never covers it**. Neither the office nor a bot in YOLO, nor a batch card, a re-ask, the Sheets remote
+approval or any other approval path can allow a computer card; only your click on that card (or the per-computer
+prompt setting below, which you change yourself) does.
 
 ## What a bot can do
 

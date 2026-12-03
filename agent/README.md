@@ -6,8 +6,9 @@ every grant. It is MIT licensed and uses the Python standard library plus `webso
 
 ## How it is safe
 
-- **No open port.** The agent never listens. It connects out to `ws://127.0.0.1:18787`, which is
-  the local end of an SSH tunnel to the Bot Office server (`botoffice-tunnel.service`). Before it
+- **No open port.** The agent never listens. It connects out to Bot Office's public `https://` URL
+  (`wss://`, certificate checked), or to `ws://127.0.0.1:18787`, the local end of an SSH tunnel to the
+  Bot Office server (`botoffice-tunnel.service`). Before it
   sends its token there, it checks that the tunnel port belongs to your own user, so another
   account on this computer cannot catch it. Run the agent as your own user: as root it refuses.
 - **Pairing, then Activate.** `botoffice-agent pair CODE` turns a one-time code from Settings >
@@ -49,7 +50,21 @@ every grant. It is MIT licensed and uses the Python standard library plus `webso
   with its bot, grant, job and outcome, refused calls, and every End grant. It never stores file
   contents or command output. It does keep the command text: the card, the request record and both audits keep the command *text* (argv / `sh`, paths, sizes, hashes) so the owner can see what was asked and what ran; they do not store file *contents* or command *output*. A secret a bot puts on a command line (for example `--sh 'printf %s SECRET > file'`) will appear there, so do not pass secrets as arguments if you do not want them in the log. This is by design, like the documented `rm -r "$f"` refusal.
 
-## Install (Linux laptop, from the release files)
+## Install (Linux laptop, the bundle: recommended)
+
+Copy the bundle folder (install.sh, uninstall.sh, botoffice-agent.service, server.txt, payload/) to the laptop, then
+as your own user (no sudo):
+
+```sh
+cd ~/Downloads/laptop && sha256sum -c SHA256SUMS
+./install.sh --pair ABCD-EFGH      # the code from Bot Office, Settings > Computers > Add computer
+```
+
+It needs Python 3.10+ only (the bundle carries the agent and the pure-Python `websockets`). The agent talks to the
+URL in `server.txt` over `wss://` (outbound only). Compare the fingerprint it prints, press **Activate** in Bot Office,
+and check `systemctl --user status botoffice-agent`. Remove it with `./uninstall.sh [--purge]`, then press Revoke.
+
+## Install through an SSH tunnel (older way, from the release files)
 
 You need Python 3.11 or newer, `ssh`, and optionally `bubblewrap` (sandbox) and `zenity`
 (confirm pop-up). Copy the two release files to the laptop, for example to `~/Downloads`:
