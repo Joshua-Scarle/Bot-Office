@@ -492,6 +492,8 @@ dialog textarea { min-height: 90px; resize: vertical; }
 .question-option { display: block; text-align: left; }
 .question-option small { display: block; opacity: .75; }
 .question-prompt { white-space: pre-wrap; }
+.question-option[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.question-nav { display: flex; flex-wrap: wrap; gap: 8px; }
 .msg.progress { font-size: .88em; }   /* 0.12.59: not faded (the grey "who" line fell below AA); tagged "progress" */
 
 /* live turn indicator (0.11.6): animated dots, a shimmering status line and the elapsed time */
@@ -3188,6 +3190,7 @@ function renderUsageNotice(notice) {
 }
 
 const questionUi = new Map();  // open card id -> {index, answers, selected, custom}; survives re-renders
+// answers[i] is the owner's pick for question i; Back keeps every pick, and nothing is sent before the last question
 
 /* 0.11.10: an action that waits for the owner's yes (Settings > Approvals), shown in the chat */
 function approvalState(a) {
@@ -3371,16 +3374,28 @@ function renderQuestion(question, botId) {
     card.replaceChildren();
     if (step.header) card.append(el("strong", "", step.header));
     card.append(el("div", "question-prompt", step.prompt));
-    if (steps.length > 1) card.append(el("small", "", (ui.index + 1) + " / " + steps.length));
+    if (steps.length > 1) card.append(el("small", "question-step", "Question " + (ui.index + 1) + " of " + steps.length));
     const selected = ui.selected;
     let custom;
+    function go(index) {  // move to another question, restoring the answer picked there before
+      const saved = answers[index];
+      ui.index = index;
+      ui.selected = new Set(saved ? saved.selected : []); ui.custom = saved ? saved.custom : "";
+      draw();
+      const focus = ['.question-option[aria-pressed="true"]', ".question-option input:checked", "button.question-option", ".question-option input", "input", "button"]
+        .map((sel) => card.querySelector(sel)).find(Boolean);
+      if (focus) focus.focus({preventScroll: true});
+    }
     function next() {
       const value = custom ? custom.value.trim() : "";
       if (!selected.size && !value) { setStatus("Choose or enter an answer", true); return; }
       if (!step.multiSelect && selected.size && value) { setStatus("Choose one answer", true); return; }
-      answers.push({selected: [...selected], custom: value});
-      ui.selected = new Set(); ui.custom = "";
-      if (++ui.index < steps.length) draw(); else send({steps: answers});
+      answers[ui.index] = {selected: [...selected], custom: value};
+      if (ui.index + 1 < steps.length) go(ui.index + 1); else send({steps: answers.slice(0, steps.length)});
+    }
+    function back() {  // keeps what is picked here (checked again on the way forward) and shows the earlier pick
+      answers[ui.index] = {selected: [...selected], custom: custom ? custom.value.trim() : ""};
+      go(ui.index - 1);
     }
     for (const option of step.options) {
       if (step.multiSelect) {
@@ -3393,6 +3408,7 @@ function renderQuestion(question, botId) {
       } else {
         const button = el("button", "question-option", option.label);
         button.type = "button"; button.title = option.description;
+        button.setAttribute("aria-pressed", String(selected.has(option.value)));
         button.onclick = () => { selected.clear(); selected.add(option.value); if (custom) custom.value = ""; next(); };
         card.append(button);
       }
@@ -3404,12 +3420,22 @@ function renderQuestion(question, botId) {
       custom.onkeydown = (event) => { if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); next(); } };
       card.append(custom);
     }
+    const nav = el("div", "question-nav");
+    if (ui.index > 0) {
+      const prev = el("button", "question-back", "← Back"); prev.type = "button";
+      prev.title = "Back to question " + ui.index + " (Alt+←)"; prev.setAttribute("aria-keyshortcuts", "Alt+ArrowLeft");
+      prev.onclick = back; nav.append(prev);
+    }
     if (step.multiSelect || step.allowCustom) {
       const submit = el("button", "", step.multiSelect ? "Submit" : "Use answer");
-      submit.type = "button"; submit.onclick = next; card.append(submit);
+      submit.type = "button"; submit.onclick = next; nav.append(submit);
     }
     const skip = el("button", "", "Skip"); skip.type = "button";
-    skip.onclick = () => send({skip: true}); card.append(skip);
+    skip.onclick = () => send({skip: true}); nav.append(skip);
+    card.append(nav);
+    card.onkeydown = (event) => {
+      if (event.altKey && event.key === "ArrowLeft" && ui.index > 0) { event.preventDefault(); back(); }
+    };
   }
   draw(); return card;
 }

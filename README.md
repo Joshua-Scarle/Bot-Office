@@ -145,6 +145,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.0.18
+
+- **Back in question cards.** When a bot asks several questions in one card, a **← Back** button (next to Submit / Skip, from question 2 on) returns to the previous question, and a **"Question 2 of 4"** line shows where you are. Your earlier answer is shown again (the picked option is outlined, ticked boxes stay ticked, typed text stays), and you can change it. Going forward again keeps your later answers too. Nothing is sent until you answer the last question, so the bot gets the corrected answers in one go. Once that final answer is sent it cannot be changed (the server keeps the first answer, as before). Keyboard: Tab to Back and press Enter, or press Alt+← while the card has focus. Only the question card changed. Approval cards and the server API are unchanged.
+
 ## What changed in 1.0.17
 
 **Red "needs you" badge, and bots no longer forget an ask you have not answered.** The owner, Dec 4 2026 (8:46 AM ET): "I want the unread thing for bots to be colored red when they need something from me like a decision, approval, etc. and I don't want bots to just forget about stuff if they ask me and I don't respond."

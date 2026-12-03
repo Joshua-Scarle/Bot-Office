@@ -271,3 +271,129 @@ def test_only_last_ask_fence_makes_a_card(setup, tmp_path):
     cards = [m.question for m in store.list_messages(bot.id) if m.question]
     assert len(cards) == 1 and cards[0]["status"] == "open"
     assert cards[0]["payload"]["steps"][0]["prompt"] == "Second?"
+
+
+def test_final_answer_is_the_corrected_one_and_cannot_change_after_submit(setup):
+    """Back works in the page only: nothing reaches the server until the last question, so the server
+    stores the corrected picks once; a later submit is a no-op (already_decided)."""
+    client, store, bot, _job, agent = setup
+    steps = [PAYLOAD, {**PAYLOAD, "multiSelect": True}]
+    item = create(client, agent, {"steps": steps}, blocking=False).json()
+    assert questions.get(store, item["id"])["status"] == "open"
+    body = {"steps": [{"selected": ["Two"]}, {"selected": ["1"]}]}
+    assert respond(client, bot, item, body).status_code == 200
+    stored = questions.get(store, item["id"])
+    assert stored["status"] == "answered"
+    assert [s["selected"] for s in stored["answer"]["steps"]] == [["Two"], ["1"]]
+    again = respond(client, bot, item, {"steps": [{"selected": ["1"]}, {"selected": ["Two"]}]})
+    assert again.status_code == 200 and again.json()["already_decided"]
+    assert [s["selected"] for s in questions.get(store, item["id"])["answer"]["steps"]] == [["Two"], ["1"]]
+
+
+def _node():
+    import shutil
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is unavailable")
+    return node
+
+
+def test_back_restores_earlier_picks_and_sends_once_at_the_end():
+    """The real renderQuestion under node with a tiny fake DOM: Back keeps every pick, shows it again,
+    lets it change, and the answers go to the server in one request after the last question."""
+    import subprocess
+    html = Path("src/botoffice/static/bot-office.html").read_text()
+    start = html.index("function renderQuestion(")
+    code = html[start:html.index("/* a steering message", start)]
+    script = r'''
+const assert = require('assert');
+class Node {
+  constructor(tag) { this.tagName = tag.toUpperCase(); this.children = []; this.attrs = {}; this.className = "";
+    this._text = ""; this.value = ""; this.checked = false; }
+  set textContent(v) { this._text = String(v); this.children = []; }
+  get textContent() { return this._text + this.children.map((c) => c.textContent).join(""); }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren() { this.children = []; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+  querySelector() { return null; }
+  all() { return this.children.flatMap((c) => [c, ...c.all()]); }
+}
+const document = { createElement: (tag) => new Node(tag) };
+function el(tag, cls, text) { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; }
+const state = { msgSig: "x" };
+const calls = [];
+async function api(path, options) { calls.push({path, body: JSON.parse(options.body)}); return {}; }
+async function loadMessages() {}
+const statuses = [];
+function setStatus(m) { statuses.push(m); }
+const questionUi = new Map();
+''' + code + r'''
+const opts = [{label: "One", value: "1"}, {label: "Two", value: "2"}];
+const question = { id: 7, status: "open", payload: { steps: [
+  {prompt: "First?", options: opts},
+  {prompt: "Second?", options: opts, multiSelect: true},
+  {prompt: "Third?", options: opts, allowCustom: true},
+]}};
+const card = renderQuestion(question, "b");
+const nodes = () => card.all();
+const step = () => nodes().find((n) => n.className === "question-step").textContent;
+const back = () => nodes().find((n) => n.className === "question-back");
+const button = (text) => nodes().find((n) => n.tagName === "BUTTON" && n.textContent.includes(text));
+const option = (text) => nodes().find((n) => n.className === "question-option" && n.textContent.includes(text));
+const checkbox = (text) => option(text).children.find((n) => n.tagName === "INPUT");
+const customBox = () => nodes().find((n) => n.tagName === "INPUT" && n.type === "text");
+
+(async () => {
+  assert.strictEqual(step(), "Question 1 of 3");
+  assert.strictEqual(back(), undefined, "no Back on the first question");
+  option("One").onclick();
+  assert.strictEqual(step(), "Question 2 of 3");
+  assert(back(), "Back from question 2");
+  assert.strictEqual(back().getAttribute("aria-keyshortcuts"), "Alt+ArrowLeft");
+  checkbox("Two").checked = true; checkbox("Two").onchange();
+  button("Submit").onclick();
+  assert.strictEqual(step(), "Question 3 of 3");
+  customBox().value = "half typed"; customBox().oninput();
+
+  back().onclick();                       // to 2: the earlier pick is shown
+  assert.strictEqual(step(), "Question 2 of 3");
+  assert.strictEqual(checkbox("Two").checked, true);
+  assert.strictEqual(checkbox("One").checked, false);
+  // keyboard: Alt+Left inside the card goes back once more
+  let prevented = false;
+  card.onkeydown({altKey: true, key: "ArrowLeft", preventDefault() { prevented = true; }});
+  assert(prevented);
+  assert.strictEqual(step(), "Question 1 of 3");
+  assert.strictEqual(option("One").getAttribute("aria-pressed"), "true");
+  assert.strictEqual(option("Two").getAttribute("aria-pressed"), "false");
+  card.onkeydown({altKey: true, key: "ArrowLeft", preventDefault() { throw new Error("nothing before 1"); }});
+  assert.strictEqual(calls.length, 0, "nothing is sent while stepping");
+
+  option("Two").onclick();                // change the first answer
+  assert.strictEqual(step(), "Question 2 of 3");
+  assert.strictEqual(checkbox("Two").checked, true, "later picks are kept");
+  checkbox("One").checked = true; checkbox("One").onchange();
+  button("Submit").onclick();
+  assert.strictEqual(customBox().value, "half typed", "text typed before Back is kept");
+  customBox().value = "my own";
+  customBox().onkeydown({key: "Enter", isComposing: false, keyCode: 13, preventDefault() {}});
+  await new Promise((r) => setTimeout(r, 0));
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].path, "/v1/bots/b/questions/7/answer");
+  assert.deepStrictEqual(calls[0].body, {steps: [
+    {selected: ["2"], custom: ""}, {selected: ["2", "1"], custom: ""}, {selected: [], custom: "my own"}]});
+  assert(!questionUi.has(7));
+
+  // a re-render (poll) mid-way keeps the position and the picks
+  const q2 = {...question, id: 8};
+  let c2 = renderQuestion(q2, "b");
+  c2.all().find((n) => n.className === "question-option" && n.textContent.includes("Two")).onclick();
+  c2 = renderQuestion(q2, "b");
+  assert.strictEqual(c2.all().find((n) => n.className === "question-step").textContent, "Question 2 of 3");
+  c2.all().find((n) => n.className === "question-back").onclick();
+  assert.strictEqual(c2.all().find((n) => n.className === "question-option" && n.textContent.includes("Two")).getAttribute("aria-pressed"), "true");
+})().catch((err) => { console.error(err); process.exit(1); });
+'''
+    result = subprocess.run([_node(), "-e", script], capture_output=True, text=True, check=False, timeout=60)
+    assert result.returncode == 0, result.stderr + result.stdout
