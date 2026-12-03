@@ -19,6 +19,20 @@ commits = [
     '''df4305e0c5792f31f3fae85e2b3d166a02ea3bfe''',
 ]
 
+# Reviewed 2026-12-03: two commits from 0.12.64 (yolo mode, 2026-11-30) add dummy redaction fixtures to
+# tests/test_yolo_mode.py: a github-pat-shaped "ghp_" + repeated 1234567890, and a curl -u me:<dummy> whose
+# password is asserted absent from the audit line. Narrow on purpose: these two commits AND this one file AND
+# only these two rules. The fixtures are built by concatenation from 1.0.5 on, so they no longer match.
+[[allowlists]]
+description = "0.12.64 yolo redaction fixtures reviewed as non-secrets"
+condition = "AND"
+targetRules = ["github-pat", "curl-auth-user"]
+commits = [
+    '''3e9834d195ac8e66c9696673c6461f246be0d6c4''',
+    '''a8e89762a1c96ff09f27a28316618371019e24aa''',
+]
+paths = ['''^tests/test_yolo_mode\.py$''']
+
 # ---- Custom rules (added 2026-11-22 after the history rewrite) ----
 # Generic shapes only: the concrete personal values are in an out-of-repo denylist checked by
 # scripts/check_denylist.sh, so this public file never names them.
