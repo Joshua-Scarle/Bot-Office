@@ -219,6 +219,22 @@ def test_save_puts_files_under_the_bot_and_requests_a_sync(tmp_path: Path, remot
                    allowed_roots=[ws])["results"][str(report)] == "already saved (unchanged)"
 
 
+def test_save_and_mirror_refuse_bot_office_data_dirs(tmp_path: Path, remote) -> None:
+    _, clone = remote
+    data = tmp_path / "wt" / "data"
+    write(data / "agentdesk.sqlite3", "")
+    memory = write(data / "bots" / "other" / "memory.md", "private\n")
+    own = write(data / "workspaces" / "job1" / "report.md", "mine\n")
+    out = sw.save(clone, "bot", [str(memory), str(own), str(data)], "p", None, allowed_roots=[tmp_path],
+                  workspace=data / "workspaces" / "job1")
+    assert out["results"][str(memory)].startswith("refused")
+    assert out["results"][str(data)].startswith("refused")
+    assert out["results"][str(own)] == "saved"
+    copier = sw._Copier(tmp_path / "mirror", {})
+    sw.mirror_sources(copier, [(tmp_path, "work")])
+    assert not any(p.name == "memory.md" for p in (tmp_path / "mirror").rglob("*"))
+
+
 def test_save_refuses_hidden_paths(tmp_path: Path, remote) -> None:
     _, clone = remote
     hidden = write(tmp_path / ".config" / "notes.md")

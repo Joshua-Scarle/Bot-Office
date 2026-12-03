@@ -82,6 +82,8 @@ SKIP_DIR = re.compile(
     r"lib|lib64|include|bin|share|logs?|tmp|\.claude|\.codex|\.grok|\.opencode|\.config|\.ssh|\.gnupg)$", re.IGNORECASE)
 CODE_MARKERS = (".git", "pyproject.toml", "setup.py", "setup.cfg", "package.json", "requirements.txt", "Dockerfile",
                 "Makefile")
+# a Bot-Office data dir (other bots' memory, inboxes, tokens): never mirrored or saved from
+DATA_MARKERS = ("agentdesk.sqlite3", "passkeys.sqlite3")
 # the periodic mirror takes documents and data only; scripts reach the repo only when a bot saves them on purpose
 # (code itself belongs in its project's repo)
 CODE_SUFFIXES = frozenset({".py", ".sh", ".r", ".sql", ".toml"})
@@ -274,7 +276,7 @@ class _Copier:
         for current, dirs, files in os.walk(root):
             here = Path(current)
             names = dirs + files
-            if here != root and _is_code_tree(here, names):
+            if (here != root and _is_code_tree(here, names)) or any(m in names for m in DATA_MARKERS):
                 dirs[:] = []
                 continue
             dirs[:] = sorted(d for d in dirs if not SKIP_DIR.match(d) and not (here / d).is_symlink())
@@ -338,9 +340,17 @@ def mirror_sources(copier: _Copier, sources: list[tuple[Path, str]]) -> None:
 
 # ---------------------------------------------------------------- save (bot-work save)
 
+def _in_data_dir(path: Path, workspace: Path | None) -> bool:
+    """True when *path* is inside (or is) a Bot-Office data dir, other than the calling job's own workspace."""
+    if workspace is not None and (path == workspace or workspace in path.parents):
+        return False
+    return any((folder / marker).exists() for folder in (path, *path.parents) for marker in DATA_MARKERS)
+
+
 def save(clone: Path, bot_name: str, paths: list[str], project: str = "", data_dir: Path | None = None,
-         *, allowed_roots: list[Path] | None = None) -> dict:
-    """Copy files/folders a bot names into bots/<bot>/saved/<project>/; returns what happened per path."""
+         *, allowed_roots: list[Path] | None = None, workspace: Path | None = None) -> dict:
+    """Copy files/folders a bot names into bots/<bot>/saved/<project>/; returns what happened per path.
+    *workspace* is the calling job's own workspace (inside the data dir, but the bot's own)."""
     if not (Path(clone) / ".git").exists():
         raise FileNotFoundError("the shared work clone is not set up on this server")
     project = re.sub(r"[^A-Za-z0-9._-]+", "-", project or "").strip("-.") or datetime.now(UTC).strftime("%Y-%m")
@@ -357,6 +367,9 @@ def save(clone: Path, bot_name: str, paths: list[str], project: str = "", data_d
             continue
         if allowed_roots and not any(src == r or r in src.parents for r in allowed_roots):
             report[raw] = "refused: outside the places a bot's work lives"
+            continue
+        if _in_data_dir(src, workspace.resolve() if workspace else None):
+            report[raw] = "refused: inside Bot-Office's own data (protected)"
             continue
         if any(part.startswith(".") for part in src.parts[1:]):
             report[raw] = "refused: hidden file or folder"

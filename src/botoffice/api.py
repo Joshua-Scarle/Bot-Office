@@ -2559,7 +2559,8 @@ def create_app(
             raise HTTPException(status_code=404, detail="bot not found")
         try:
             return await asyncio.to_thread(shared_work.save, settings.shared_work_dir, bot.name, body.paths,
-                                           body.project, settings.data_dir, allowed_roots=_work_roots(job))
+                                           body.project, settings.data_dir, allowed_roots=_work_roots(job),
+                                           workspace=settings.data_dir / "workspaces" / str(job.id))
         except FileNotFoundError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
