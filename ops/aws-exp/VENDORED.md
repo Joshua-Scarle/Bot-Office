@@ -10,4 +10,5 @@ real account ID and bucket; this repo is public, so `config.toml` here is a temp
 
 Not yet ported back: the Dec 4 2026 follow-up review fixes made here first (launch lock and atomic approval claim,
 owner-only `control/` IAM policy, sudo posture check, `sbin/aws-exp-approve`, `--grace-min` clamp, approval upper
-bounds, alerts fixes). Copy them to the aws-runner repo before the next re-vendor, or the re-vendor will undo them.
+bounds, alerts fixes; and review 2: approvals off until user separation, IAM region/type/disk
+limits, fixed state dir, reap setup alerts and `reap-heartbeat`, claim after launch, per-recipient alerts). Copy them to the aws-runner repo before the next re-vendor, or the re-vendor will undo them.

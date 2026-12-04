@@ -237,3 +237,7 @@ release retires them.
   other raw `aws` call (`ec2 run-instances`, `terminate-instances`, `iam`, `budgets`, `lambda`, S3 uploads and
   deletes).
 - **Asks (`credentials`):** `aws configure set/import/...` (writes the AWS key files).
+- **Off for now (Dec 4 2026):** over-cap jobs (`--approval`/`--allow-cost`) and `aws-exp killswitch reset`.
+  aws-exp itself refuses them while bots share a Unix user with passwordless sudo, because any bot could forge
+  the approval file. A card approval does not change that. They come back after the user separation
+  (ops/aws-exp/README.md "Owner approvals and sudo").

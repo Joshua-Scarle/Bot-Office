@@ -28,9 +28,104 @@
       "Condition": {
         "StringEquals": {
           "aws:RequestTag/project": "printpilot-exp",
-          "ec2:InstanceMarketType": "spot"
+          "ec2:InstanceMarketType": "spot",
+          "ec2:InstanceType": [
+            "c6a.4xlarge",
+            "c6a.8xlarge",
+            "c6a.xlarge",
+            "c6i.4xlarge",
+            "c6i.8xlarge",
+            "c7a.4xlarge",
+            "c7a.8xlarge",
+            "c7a.xlarge",
+            "c7i.4xlarge",
+            "c7i.8xlarge",
+            "c7i.xlarge",
+            "g4dn.xlarge",
+            "g5.2xlarge",
+            "g5.xlarge",
+            "g6.2xlarge",
+            "g6.xlarge",
+            "g6e.xlarge",
+            "m7a.xlarge",
+            "t3.micro",
+            "t3a.micro"
+          ],
+          "aws:RequestedRegion": [
+            "us-east-1"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "RunTaggedVolumesUpToDiskCap",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:*:*:volume/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/project": "printpilot-exp",
+          "aws:RequestedRegion": [
+            "us-east-1"
+          ]
         },
-        "StringEqualsIfExists": {
+        "NumericLessThanEquals": {
+          "ec2:VolumeSize": 200
+        }
+      }
+    },
+    {
+      "Sid": "RunTaggedSpotRequests",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:*:*:spot-instances-request/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/project": "printpilot-exp",
+          "aws:RequestedRegion": [
+            "us-east-1"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "RunSupporting",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": [
+        "arn:aws:ec2:*::image/*",
+        "arn:aws:ec2:*:*:subnet/*",
+        "arn:aws:ec2:*:*:network-interface/*",
+        "arn:aws:ec2:*:*:security-group/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": [
+            "us-east-1"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "DenyRunOutsideRegions",
+      "Effect": "Deny",
+      "Action": "ec2:RunInstances",
+      "Resource": "*",
+      "Condition": {
+        "StringNotEquals": {
+          "aws:RequestedRegion": [
+            "us-east-1"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "DenyOtherInstanceTypes",
+      "Effect": "Deny",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:*:*:instance/*",
+      "Condition": {
+        "StringNotEquals": {
           "ec2:InstanceType": [
             "c6a.4xlarge",
             "c6a.8xlarge",
@@ -57,29 +152,15 @@
       }
     },
     {
-      "Sid": "RunTaggedVolumesAndRequests",
-      "Effect": "Allow",
+      "Sid": "DenyVolumesAboveDiskCap",
+      "Effect": "Deny",
       "Action": "ec2:RunInstances",
-      "Resource": [
-        "arn:aws:ec2:*:*:volume/*",
-        "arn:aws:ec2:*:*:spot-instances-request/*"
-      ],
+      "Resource": "arn:aws:ec2:*:*:volume/*",
       "Condition": {
-        "StringEquals": {
-          "aws:RequestTag/project": "printpilot-exp"
+        "NumericGreaterThan": {
+          "ec2:VolumeSize": 200
         }
       }
-    },
-    {
-      "Sid": "RunSupporting",
-      "Effect": "Allow",
-      "Action": "ec2:RunInstances",
-      "Resource": [
-        "arn:aws:ec2:*::image/*",
-        "arn:aws:ec2:*:*:subnet/*",
-        "arn:aws:ec2:*:*:network-interface/*",
-        "arn:aws:ec2:*:*:security-group/*"
-      ]
     },
     {
       "Sid": "TagOnLaunch",

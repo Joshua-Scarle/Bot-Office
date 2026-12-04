@@ -6,12 +6,18 @@ BOT_OFFICE_API_URL; from cron, config `notify_token_file` (a 0600 file holding a
 `notify_from` (the bot the line is sent as) and `notify_api_url` (default http://127.0.0.1:8787). With neither,
 nothing is sent and the reap log says so.
 
-One line per failure streak: state in <state dir>/reap-alert.json; a successful reap clears it.
+One line per failure streak and recipient: state in <state dir>/reap-alert.json; a recipient whose send failed
+is retried on the next failing reap, one that got the line is not. A successful reap clears it and writes
+<state dir>/reap-heartbeat.json, which `aws-exp reap-heartbeat` checks (no good reap for too long = an alert).
+The state dir is fixed: ~/.local/state/aws-exp of the Unix user running aws-exp, from the passwd entry, never
+from $HOME or another environment variable, so every process of that user shares the launch lock and records
+(two bots with different HOME values must not get two locks). Only tests move it (set_state_dir_for_tests).
 Launches are recorded in <state dir>/jobs.json (job -> owner bot, deadline) so the alert still knows whose jobs
 may be running when AWS itself cannot be read (expired key, IAM change).
 """
 import json
 import os
+import pwd
 import stat
 import tempfile
 import time
@@ -21,8 +27,22 @@ import urllib.request
 from pathlib import Path
 
 
+def _fixed_state_dir():
+    return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local" / "state" / "aws-exp"
+
+
+STATE_DIR = _fixed_state_dir()
+_test_state_dir = None
+
+
+def set_state_dir_for_tests(path):
+    """Test hook only: point the state dir (launch lock, jobs.json, alert state) at *path*; None restores it."""
+    global _test_state_dir
+    _test_state_dir = Path(path) if path is not None else None
+
+
 def state_dir():
-    return Path(os.environ.get("AWS_EXP_STATE_DIR") or Path.home() / ".local/state/aws-exp")
+    return _test_state_dir or STATE_DIR
 
 
 def _load(name):
@@ -116,25 +136,39 @@ def _post(url, token, body):
 
 
 def reap_failed(cfg, failure, extra_owners=(), post=None):
-    """Alert once per failure streak (retried until one line is delivered). Returns the send result, or None
-    when this streak was already alerted."""
+    """Alert once per failure streak and recipient: a recipient who got the line ("sent", or skipped as the
+    sender) is not sent it again until a good reap clears the streak; one whose send failed is retried on the
+    next failing reap. Returns the send result, or None when every recipient already has the line."""
     st = _load("reap-alert.json")
-    if st.get("alerted"):
-        st["last_failure"] = failure
-        _save("reap-alert.json", st)
-        return None
     hod = cfg.get("notify_hod", "Head of DevOps (Web)")
     owners = [*recent_owners(), *extra_owners]
+    delivered = {str(n).lower() for n in st.get("delivered") or []}
+    pending = [n for n in dict.fromkeys([*owners, hod]) if n and n.lower() not in delivered]
+    if not pending:
+        _save("reap-alert.json", {**st, "last_failure": failure})
+        return None
     text = (f"aws-exp reap FAILED ({time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}): {failure[:300]}. "
             "Overdue Spot instances may keep running and the budget kill switch may not act until it works again. "
             "Check `aws-exp doctor` and the reap log; `aws-exp kill JOB` stops a job by hand.")
-    res = send(cfg, [*owners, hod], text, post=post)
-    # alerted only when someone got the line; otherwise the next failing reap tries again
+    res = send(cfg, pending, text, post=post)
+    got = sorted({*(st.get("delivered") or []),
+                  *(n for n, v in res.items() if n != "*" and (v == "sent" or v.startswith("skipped")))})
     _save("reap-alert.json", {"failing_since": st.get("failing_since") or time.time(), "last_failure": failure,
-                              "sent": res, "alerted": any(v == "sent" for v in res.values())})
+                              "sent": {**(st.get("sent") or {}), **res}, "delivered": got,
+                              "alerted": any(v == "sent" for v in res.values()) or bool(st.get("alerted"))})
     return res
 
 
-def reap_ok():
+def reap_ok(now=None):
+    """A good reap: end the failure streak and write the heartbeat."""
     if _load("reap-alert.json"):
         _save("reap-alert.json", {})
+    _save("reap-heartbeat.json", {"ok_at": time.time() if now is None else now})
+
+
+def last_reap_ok():
+    """Epoch of the last good reap on this machine, or None."""
+    try:
+        return float(_load("reap-heartbeat.json")["ok_at"])
+    except (KeyError, TypeError, ValueError):
+        return None

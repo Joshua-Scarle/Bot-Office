@@ -73,7 +73,8 @@ def test_launch_waits_for_the_lock_then_fails_closed(fake, run_cli, job_dir, mon
 
 
 def test_concurrent_launches_share_no_approval(fake, run_cli, job_dir, monkeypatch):
-    """Two launches race on one approval: the second blocks on the lock, then finds the approval used."""
+    """Two launches race on one approval: the second blocks on the lock, then finds the approval used (the first
+    claims it right after its run-instances, still under the lock)."""
     write_approval("cost-race", {"action": "launch", "max_usd": 15, "max_hours": 16, "expires": iso_in(24)})
     order = []
     real_claim = cli.claim_approval
@@ -94,7 +95,7 @@ def test_concurrent_launches_share_no_approval(fake, run_cli, job_dir, monkeypat
     t2 = threading.Thread(target=lambda: results.append(cli.main(argv)))
     t2.start()
     time.sleep(0.3)
-    assert len(fake.ran("ec2", "run-instances")) == 0 and len(results) == 0  # second waits on the lock
+    assert len(fake.ran("ec2", "run-instances")) == 1 and len(results) == 0  # second waits on the lock
     gate.set()
     t.join(5)
     t2.join(5)
@@ -133,7 +134,7 @@ def test_lagging_job_adds_remaining_worst_case(fake):
 def test_unusable_state_dir_fails_closed(fake, run_cli, job_dir, monkeypatch, tmp_path):
     blocker = tmp_path / "not-a-dir"
     blocker.write_text("")
-    monkeypatch.setenv("AWS_EXP_STATE_DIR", str(blocker / "state"))
+    alerts.set_state_dir_for_tests(blocker / "state")
     rc, _out, err = run_cli("launch", "--job-dir", job_dir, "--type", "cpu", "--max-hours", "1")
     assert rc == 2 and "cannot open the launch lock" in err
     assert not fake.ran("ec2", "run-instances")
@@ -183,15 +184,22 @@ def test_reset_with_owner_only_policy_points_at_the_owner_login(fake, run_cli):
     rc, _out, err = run_cli("killswitch", "reset", "--approval", "ks-reset-2")
     assert rc == 2 and "owner's own AWS login" in err and "control/KILLSWITCH" in err
     assert "control/KILLSWITCH" in fake.objects
+    assert "was not used" in err and "control/approvals-used/ks-reset-2" not in fake.objects  # delete first
 
 
-def test_failed_launch_under_owner_only_policy_keeps_approval_used(fake, run_cli, job_dir):
+def test_failed_launch_under_owner_only_policy_does_not_burn_the_approval(fake, run_cli, job_dir):
+    """Review 2 P2 #5: the claim comes after run_spot, so a failed launch never needs a delete under control/."""
     fake.deny_delete = ["control/"]
     write_approval("cost-kept", {"action": "launch", "max_usd": 15, "max_hours": 16, "expires": iso_in(24)})
     fake.fail["ec2 run-instances"] = "An error occurred (UnauthorizedOperation) when calling RunInstances: no"
     rc, _out, err = run_cli("launch", "--job-dir", job_dir, "--type", "cpu", "--max-hours", "16",
                            "--approval", "cost-kept")
-    assert rc == 2 and "stays used" in err
+    assert rc == 2 and "stays used" not in err
+    assert "control/approvals-used/cost-kept" not in fake.objects
+    del fake.fail["ec2 run-instances"]
+    rc, _out, err = run_cli("launch", "--job-dir", job_dir, "--type", "cpu", "--max-hours", "16",
+                           "--approval", "cost-kept")
+    assert rc == 0, err
     assert "control/approvals-used/cost-kept" in fake.objects
 
 
@@ -215,18 +223,22 @@ def test_sudo_posture(monkeypatch, listing, state):
     assert approvals.sudo_posture()[0] == state
 
 
-def test_approval_use_warns_when_approvals_are_forgeable(fake, run_cli, job_dir, monkeypatch):
+def test_approval_refused_when_approvals_are_forgeable(fake, run_cli, job_dir, monkeypatch):
+    """Even with the flag on, passwordless sudo for everything coming back refuses the approval (no launch)."""
     monkeypatch.setattr(approvals, "_sudo_list", lambda: NOPASSWD_ALL)
     write_approval("cost-w", {"action": "launch", "max_usd": 15, "max_hours": 16, "expires": iso_in(24)})
     rc, _out, err = run_cli("launch", "--job-dir", job_dir, "--type", "cpu", "--max-hours", "16",
                            "--approval", "cost-w")
-    assert rc == 0 and "approval trust" in err and "not a hard stop" in err
+    assert rc == 2 and "passwordless sudo" in err
+    assert not fake.ran("ec2", "run-instances")
 
 
 def test_strict_mode_refuses_approvals_while_sudo_is_open(monkeypatch):
     write_approval("cost-s", {"action": "launch", "max_usd": 9, "max_hours": 4, "expires": iso_in(2)})
     monkeypatch.setattr(approvals, "_sudo_list", lambda: NOPASSWD_ALL)
-    assert approvals.read("cost-s", "launch")  # default: allowed, with the warning
+    monkeypatch.setattr(approvals, "REQUIRE_SUDO_SEPARATION", False)
+    with pytest.raises(approvals.ApprovalError, match="separate Unix user"):  # today: off (fail closed)
+        approvals.read("cost-s", "launch")
     monkeypatch.setattr(approvals, "REQUIRE_SUDO_SEPARATION", True)
     with pytest.raises(approvals.ApprovalError, match="passwordless sudo"):
         approvals.read("cost-s", "launch")

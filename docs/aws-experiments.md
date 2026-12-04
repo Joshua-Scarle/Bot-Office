@@ -42,15 +42,21 @@ download link (the instance itself may only write results).
 - At most **$5 per job** and 4 jobs running at once. The worst case counts Spot MaxPrice (always set to
   min(on-demand, what $5 leaves per hour)), the disk (`--disk` at most 200 GB), the public IPv4 address and
   0.5 h of reaper grace past max-hours. A config file can lower these limits, never raise them.
-- Above $5 only with the owner's approval: aws-exp refuses the launch and prints a `sudo tee` line into
-  `/etc/bot-office/aws-exp/approvals/`; running it raises the owner's card (a sudo hard stop, also in YOLO).
-  Once he approves, re-run with `--approval ID`. Each approval is used once and expires.
+- **Nothing above $5 for now.** Over-cap jobs and `aws-exp killswitch reset` are off until bots run as a separate
+  Unix user without sudo. Today any bot could forge the owner's approval file, so aws-exp refuses every
+  `--approval` and prints no approval line. Fit the job under $5 (lower `--max-hours`, `--disk` or `--type`), or
+  ask the owner. The approval path, a root-owned file written on the owner's card and used once, comes back when
+  the owner has separated the users and the flag is turned on (ops/aws-exp/README.md "Owner approvals and
+  sudo").
 - Budget kill switch: the AWS budget is **$55/month** (the same stop line as Railway's spend guard); the
   kill switch trips at 85% ($46.75). A launch is refused when spend + running jobs' remaining worst case + the
   new job's worst case would pass that line. `aws-exp reap` and `aws-exp killswitch check` compare the
   budget's spend plus recent job runtime with it; when it trips, aws-exp terminates every
-  `project=printpilot-exp` instance and blocks launches until the owner resets it (owner approval, as above).
-- A failing reap sends one chat line to the job's bot and the Head of DevOps bot.
+  `project=printpilot-exp` instance and blocks launches until the owner resets it. For now the owner does that by
+  deleting `control/KILLSWITCH` with the owner's own AWS login; `killswitch reset` is off (see above).
+- A failing reap, including one that cannot load its config, sends one chat line to the job's bot and the Head
+  of DevOps bot. `aws-exp reap-heartbeat --max-age-min 45` exits 1 and alerts when no reap has succeeded for
+  45 minutes.
 - Everything carries the tag `project=printpilot-exp`.
 ## Approval policy (Dec 3 2026)
 Runs without a card: every `aws-exp` command except the ones below, and raw `aws` reads (`describe-*`,

@@ -18,7 +18,8 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setenv("AWS_CONFIG_FILE", "/nonexistent/aws-exp-test-config")
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", "/nonexistent/aws-exp-test-credentials")
     monkeypatch.setenv("AWS_EXP_AWS_BIN", "/nonexistent/aws")
-    monkeypatch.setenv("AWS_EXP_STATE_DIR", str(tmp_path / "state"))
+    alerts.set_state_dir_for_tests(tmp_path / "state")  # the only way to move the fixed state dir
+    monkeypatch.setattr(alerts, "STATE_DIR", tmp_path / "no-such-real-state")  # belt and braces
     for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_EXP_OWNER",
               "BOT_OFFICE_AGENT_TOKEN", "BOT_OFFICE_BOT_NAME", "BOT_OFFICE_API_URL"):
         monkeypatch.delenv(k, raising=False)
@@ -37,6 +38,11 @@ def isolated(monkeypatch, tmp_path):
     # a launch with no free Spot slot exits at once in tests unless a test sets a wait (and never sleeps long)
     monkeypatch.setattr(cli, "DEFAULT_QUOTA_WAIT_MIN", 0)
     monkeypatch.setattr(cli, "QUOTA_POLL_SECS", 0.01)
+    # Most tests exercise approvals as they work after bots move to their own Unix user without sudo (the flag
+    # flipped, posture "no sudo" above). Tests of today's fail-closed default set it back to False.
+    monkeypatch.setattr(approvals, "REQUIRE_SUDO_SEPARATION", True)
+    yield
+    alerts.set_state_dir_for_tests(None)
 
 
 @pytest.fixture

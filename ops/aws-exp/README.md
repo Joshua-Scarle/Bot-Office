@@ -45,7 +45,8 @@ aws-exp fetch JOB --out DIR
 aws-exp cost [--by-service]
 aws-exp kill JOB... | --all
 aws-exp reap              # terminate anything past its deadline, then the budget check (cron, every 15 min)
-aws-exp killswitch status|check|trip|reset --approval ID   # reset: owner only
+aws-exp reap-heartbeat --max-age-min 45   # exit 1 and alert if no reap succeeded recently (HoD routine)
+aws-exp killswitch status|check|trip      # reset: OFF for now (see "Owner approvals and sudo")
 ```
 
 `--cmd` alone (no `--job-dir`/`--repo`) runs a command in an empty directory. `--type` takes a class from
@@ -88,21 +89,36 @@ would end up in the URL. Results still upload with the instance role.
   sets Spot `MaxPrice` = min(on-demand, cap / (max-hours + 0.5) - disk - IPv4, `--max-price`), so a Spot price
   rise cannot take a job past its cap; a candidate already priced above that is skipped. `--disk` is 8..200 GB.
   `--dry-run` prints the dollar worst case per candidate.
+- **Over-cap jobs and `killswitch reset` are OFF today.** Bots share a Unix user with passwordless sudo, so
+  any bot can forge an approval file. Until bots run as a separate Unix user without sudo,
+  `approvals.REQUIRE_SUDO_SEPARATION` stays False and aws-exp refuses every `--approval` and every
+  `killswitch reset`. It does not print the `sudo tee` line either. The message is: "over-cap jobs and
+  killswitch reset are off until bots run as a separate Unix user without sudo; ask the owner". The $5
+  per-job cap is the only per-job limit. The owner reopens launches after a budget stop by deleting
+  `control/KILLSWITCH` with the owner's own AWS login. The rest of this item describes the code path that comes
+  back once the flag is set to True after the separation.
 - Above the cap needs the owner: `launch --approval ID` (alias `--allow-cost ID`) reads
   `/etc/bot-office/aws-exp/approvals/ID.json`, which must be root-owned and not group/world-writable all the
   way up from `/`, not a symlink, `{"action": "launch", "max_usd" (at most $46.75), "max_hours" (at most 24),
   "type"?, "expires"}`, unexpired (at most 14 days) and unused. Use is recorded by an S3 conditional put
-  (`If-None-Match: *`) of `control/approvals-used/ID`, so two launches can never share one approval. Without an
+  (`If-None-Match: *`) of `control/approvals-used/ID`, so two launches can never share one approval. The claim
+  happens only after `run-instances` succeeds (an instance whose claim loses is terminated), so a failed launch
+  or a slot wait that runs out leaves the approval unused. `killswitch reset` deletes the marker first and
+  claims after; if the claim loses, it writes the marker back. Without an
   approval, an over-cap launch is refused and aws-exp prints the exact `sudo tee` line that asks the owner:
   writing under `/etc/bot-office` is a Bot-Office sudo hard stop, so it is the owner's card even in YOLO.
-  **This is not a hard gate on the VPS today**: see "Owner approvals and sudo" below.
+  It would not be a hard gate on the VPS today, so it is off: see "Owner approvals and sudo" below.
 - At launch: month spend + the remaining worst case of running jobs (to deadline + 0.5 h) + the new job's worst
   case must stay under the kill switch line (85% of $55 = $46.75), or the launch is refused.
-- One launch at a time per machine: `flock` on `<state dir>/launch.lock` (`~/.local/state/aws-exp`) from the
+- One launch at a time per machine: `flock` on `<state dir>/launch.lock` from the
   budget check through `job.json` and the local launch record; a launch that waits 120 s fails closed. The job
   source is packed and uploaded before the lock. A job launched from this machine in the last 10 minutes counts
-  as running (for `max_running` and the remaining worst case) even if describe-instances has not shown it yet.
-  Two different machines or Unix users do not share the lock; run aws-exp from one place.
+  as running (for `max_running` and the remaining worst case) even if describe-instances has not shown it yet,
+  unless its `status.json` already shows a final state. The state dir (lock, `jobs.json`, alert state, reap
+  heartbeat) is fixed: `~/.local/state/aws-exp` of the Unix user, taken from the passwd entry. `$HOME` and other
+  environment variables do not change it, so bots with different `HOME` values share one lock. Only the tests
+  move it (`alerts.set_state_dir_for_tests`). Two different machines or Unix users still do not share the lock;
+  run aws-exp from one place.
 - Budget kill switch, run by `aws-exp reap` / `aws-exp killswitch check` (and before every launch): spend =
   the `printpilot-exp` budget's actual (budgets:ViewBudget) + every recorded job in the last 48 h (Budgets lags)
   + active tagged instances with no job record. That double-counts on purpose. At `killswitch_pct` (85%) of
@@ -112,15 +128,20 @@ would end up in the URL. Results still upload with the instance role.
   key cannot delete the marker at all, and the reset is the owner deleting `control/KILLSWITCH` with the
   owner's own AWS login; `killswitch reset` then says so. If the budget cannot be read it fails open
   to the month's recorded jobs (Spot price x hours x 1.25). A launch whose `job.json` cannot be written is
-  terminated, so no job escapes the estimate. Budgets also sends email alerts.
+  terminated, so no job escapes the estimate. If that terminate itself fails, the error prints the instance ID
+  and the command to stop it by hand. Budgets also sends email alerts.
   No Lambda (the account grants none); `aws_exp/killswitch.py` is the Lambda variant for later, not deployed.
 - A failing `reap` (expired key, IAM change, any error) sends one Bot-Office chat line per failure streak to the
   bots whose jobs may still run (recorded at launch from `AWS_EXP_OWNER` or `BOT_OFFICE_BOT_NAME`) and to
   `notify_hod`, through the agent message API (`aws_exp/alerts.py`). From cron it needs `notify_token_file` and
   `notify_from` in the machine-local config; without them the reap log says "not sent" (the live cron does
-  this until they are set). Use a minimal-scope agent token for one bot, never the master or owner token: any
+  this until they are set). Every reap failure alerts, including a config that is missing or invalid, a failing
+  `Ctx()` or rejected arguments. A recipient whose send failed is retried on the next failing reap; a
+  recipient who already got the line is not sent it again. Use a minimal-scope agent token for one bot, never the master or owner token: any
   process of the same Unix user can read it. Each alert is a `steer` wake and counts against the 24-a-day wake
-  cap. A stale or missing reap log raises no alert yet.
+  cap. Each good reap writes `<state dir>/reap-heartbeat.json`. `aws-exp reap-heartbeat --max-age-min 45` exits 1
+  and alerts (once per streak) when that heartbeat is missing or older than the limit. This catches a removed
+  cron line, a broken venv or a hung reap. Run it from the HoD routine, or from a second cron line.
 - `reap --grace-min` is clamped to 0..15: the 0.5 h pad in every worst case is 15 min of grace plus one 15-min
   cron period.
 - Spot interruption: the instance polls the interruption notice and uploads partial results.
@@ -143,9 +164,11 @@ passwordless sudo for every command (`NOPASSWD: ALL`). So:
   listed types, tagged resources; no deletes under `control/` once the policy below is applied), the instance's
   own power-off, the cron reaper and the AWS budget.
 
-Until that changes, approvals are a deterrent with an audit trail (the card, `job.json` `approval`, S3
-`control/approvals-used/`), not a hard stop. `aws-exp doctor` prints the sudo posture ("owner approvals: NOT a
-hard gate") and every use of an approval prints an `approval trust` warning while it holds.
+So aws-exp fails closed. While `approvals.REQUIRE_SUDO_SEPARATION` is False (today), over-cap jobs and the
+approval-gated `killswitch reset` are off. aws-exp refuses them with "over-cap jobs and killswitch reset are off
+until bots run as a separate Unix user without sudo; ask the owner". `aws-exp doctor` prints "owner approvals:
+OFF". The code path stays in place. After step 1 below, setting the flag to True turns it back on. Even then,
+`approvals.read` refuses every approval if this user ever has passwordless sudo for everything again.
 
 Recommended design (needs root and the owner):
 
@@ -173,11 +196,14 @@ Recommended design (needs root and the owner):
    whose Approve, pressed in the owner session (not YOLO, a relay, a batch card or the sudo auto-reviewer), runs
    `sudo -n /usr/local/sbin/aws-exp-approve write ID` with the body on stdin. Not built yet (controller change).
    Until then the owner's card on the printed `sudo tee` line remains the path.
-4. **Then turn on the strict check**: set `approvals.REQUIRE_SUDO_SEPARATION = True` so `approvals.read`
-   refuses every approval if passwordless sudo for everything ever comes back.
+4. **Then turn approvals back on**: set `approvals.REQUIRE_SUDO_SEPARATION = True`. Over-cap jobs and
+   `killswitch reset --approval` work again, and `approvals.read` still refuses every approval if passwordless
+   sudo for everything ever comes back.
 5. **For a gate that also covers raw `aws` calls and edits to aws-exp**: a dedicated `aws-exp` Unix user owns
    `~/.aws` (0600) and a root-owned install of this code, and bots run it with
-   `sudo -u aws-exp /usr/local/bin/aws-exp ...`. Larger change; only needed if bots must not hold the runner key.
+   `sudo -u aws-exp /usr/local/bin/aws-exp ...`. This is the real fix for the client-side caps (next section):
+   as long as a bot can read the runner key, it can call `aws ec2 run-instances` directly and skip every
+   aws-exp check. It is a larger change and **the owner's decision**.
 
 The used markers need no root helper: with the reference IAM policy the runner key can create
 `control/approvals-used/ID` but never delete it, so an approval cannot be replayed.
@@ -192,6 +218,25 @@ replay an approval by deleting its used marker. Consequences: a launch that clai
 started nothing keeps the approval used (ask the owner again), and resetting the kill switch is the owner
 deleting the marker with the owner's own AWS login. **The live runner policy is managed by Chief Of Staff and
 has not been changed**; until it is, the old whole-bucket delete still applies.
+
+## IAM: launch limits AWS itself enforces
+
+Every cap above (per-job dollars, Spot `MaxPrice`, `max_running`, vCPUs, the month check, the lock, approvals)
+is enforced by aws-exp, on the client. A bot holding the runner key can call `aws ec2 run-instances` directly and
+skip them all. The reference policy (`iam/operator-policy.json`, `aws-exp policy`) now limits what IAM can limit:
+
+- Region: `aws:RequestedRegion` must be one of the configured regions (`region` and `candidate_regions`, today
+  us-east-1). This applies to every RunInstances allow, plus an explicit Deny outside them.
+- Instance type: `ec2:InstanceType` must be one of the `[types]` in config. It is `StringEquals` (no longer
+  `IfExists`), plus an explicit Deny for any other type.
+- Disk: a volume is allowed only with `ec2:VolumeSize` <= `max_disk_gb` (200, never above the ceiling), plus an
+  explicit Deny above it.
+- Still Spot only, tagged `project=printpilot-exp`.
+
+IAM cannot cap Spot price, instance count or vCPUs, so a bot with the key can still overspend within these
+limits until the budget kill switch acts. The real fix is step 5 above: a separate `aws-exp` Unix user owns the
+credentials and bots run aws-exp through it. That is the owner's decision. **Only the file was changed. The live
+runner policy is managed by Chief Of Staff and nothing was applied to AWS.**
 
 ## Layout
 

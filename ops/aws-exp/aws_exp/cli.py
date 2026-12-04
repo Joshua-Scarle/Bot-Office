@@ -680,6 +680,9 @@ def cmd_launch(ctx, a):
         if approval is not None:
             raise ExpError(msg + f" The owner approved up to ${cap:g}; lower --max-hours, --disk or --type.")
         need = needed_usd(cfg, cands, hours, disk)
+        if not approvals.enabled():
+            raise ExpError(msg + " Lower --max-hours, --disk or use a smaller --type. Owner approvals are off: "
+                           + approvals.DISABLED_MSG + ".")
         aid = approvals.new_id(f"cost-{job_id.rsplit('-', 3)[0]}")
         body = approvals.request_body("launch", max_usd=need or round(cap * 2, 2), max_hours=hours, type=a.type)
         raise ExpError(msg + " Lower --max-hours, --disk or use a smaller --type; or, only if the owner wants this "
@@ -711,7 +714,7 @@ def cmd_launch(ctx, a):
     if payload is not None and len(payload) > 2 * 1024 ** 3:
         raise ExpError("job source is over 2 GB; keep data in S3 and fetch it from the job")
     src_key, src_url = f"jobs/{job_id}/in.tar.gz", ""
-    claimed, inst = False, None
+    inst = None
     wait_min = a.quota_wait_min if a.quota_wait_min is not None else float(
         cfg.get("quota_wait_min", DEFAULT_QUOTA_WAIT_MIN))
     wait_end = time.monotonic() + max(0.0, float(wait_min)) * 60
@@ -737,7 +740,7 @@ def cmd_launch(ctx, a):
                                    "(see `aws-exp cost`)")
                 running = find_instances(ctx, regions=ctx.regions + [c[0] for c in plans
                                                                      if c[0] not in ctx.regions])
-                lagging = lagging_rows(running)  # launched here moments ago, not yet in describe-instances
+                lagging = lagging_rows(running, ctx=ctx)  # launched here moments ago, not yet visible
                 active = running + lagging
                 use_type, (use_plans, could_fit, why_quota) = a.type, quota_fit(cfg, plans, active)
                 if not use_plans and can_step:
@@ -782,9 +785,9 @@ def cmd_launch(ctx, a):
                         if len(ud.encode()) > USERDATA_LIMIT:
                             raise ExpError(f"user-data is {len(ud.encode())} bytes (limit 16 KB); put the command "
                                            "in a script")
-                        if approval is not None and not claimed:
-                            claim_approval(ctx, a.approval)  # single use (atomic); refuses one already used
-                            claimed = True
+                        if approval is not None and approval_used(ctx, a.approval):  # cheap early refusal
+                            raise ExpError(f"approval {a.approval} was already used; each owner approval is good "
+                                           "for one action")
                         with tempfile.TemporaryDirectory() as td:
                             Path(td, "ud.sh").write_text(ud)
                             inst, region, itype, iprice, maxp, worst = run_spot(
@@ -793,6 +796,13 @@ def cmd_launch(ctx, a):
                         wait_reason = str(e)
                     else:
                         payload = None  # launched: the instance reads the uploaded source
+                        if approval is not None:
+                            # Claimed only now, so a failed or waiting launch never burns the approval. Single use
+                            # (atomic): if another launch won it, this instance goes.
+                            try:
+                                claim_approval(ctx, a.approval)
+                            except ExpError as e:
+                                terminate_or_report(ctx, inst, region, job_id, str(e))
                         _record_launch(ctx, a, cfg, job_id, inst, region, itype, iprice, maxp, worst, disk,
                                        deadline, hours, cmd, use_type)
             if wait_reason is None:
@@ -813,8 +823,6 @@ def cmd_launch(ctx, a):
     except (ExpError, AwsError):
         if payload is not None:  # nothing will read the uploaded source
             ctx.aws.run("s3", "rm", ctx.s3(src_key), "--only-show-errors", region=ctx.home)
-        if claimed and inst is None:  # nothing launched: try to give the approval back
-            release_approval(ctx, a.approval)
         raise
     out(f"launched {job_id}: {itype} spot in {region} ({inst}), "
         f"${iprice or 0:.3f}/h now, max ${maxp:.4f}/h; worst case ${worst:.2f} incl. disk, IPv4 and "
@@ -834,9 +842,7 @@ def _record_launch(ctx, a, cfg, job_id, inst, region, itype, iprice, maxp, worst
         if killswitch_marker(ctx):
             raise ExpError("kill switch tripped during launch")
     except Exception as e:
-        ctx.aws.ok("ec2", "terminate-instances", "--instance-ids", inst, region=region,
-                   ignore={"InvalidInstanceID.NotFound"})
-        raise ExpError(f"launch protection failed, instance {inst} terminated: {e}")
+        terminate_or_report(ctx, inst, region, job_id, f"launch protection failed: {e}")
 
     owner, owner_bot = job_owner()
     fixed = fixed_usd_h(cfg, disk)
@@ -850,13 +856,25 @@ def _record_launch(ctx, a, cfg, job_id, inst, region, itype, iprice, maxp, worst
     try:
         s3_put_text(ctx, f"jobs/{job_id}/job.json", json.dumps(meta, indent=1))
     except AwsError as e:  # without the record the job is invisible to the spend estimate: fail closed
-        ctx.aws.ok("ec2", "terminate-instances", "--instance-ids", inst, region=region,
-                   ignore={"InvalidInstanceID.NotFound"})
-        raise ExpError(f"could not write jobs/{job_id}/job.json ({e.code}); instance {inst} terminated")
+        terminate_or_report(ctx, inst, region, job_id, f"could not write jobs/{job_id}/job.json ({e.code})")
     try:  # who to alert if the reaper fails while this job may still run; also the lag guard and vCPU count
         alerts.record_launch(job_id, owner_bot, deadline, itype=itype)
     except OSError as e:
         warn(f"could not record the launch locally for reap alerts: {e}")
+
+
+def terminate_or_report(ctx, inst, region, job_id, why):
+    """Fail closed after a launch: terminate *inst*, then raise ExpError naming it. If the terminate itself fails,
+    the error says so and prints the instance ID, so whoever reads it can stop it by hand."""
+    try:
+        ctx.aws.ok("ec2", "terminate-instances", "--instance-ids", inst, region=region,
+                   ignore={"InvalidInstanceID.NotFound"})
+    except Exception as te:  # AwsError, or the AWS CLI gone: never hide the instance
+        raise ExpError(f"{why}; instance {inst} in {region} could NOT be terminated "
+                       f"({redact(str(te))}). It is still running: stop it with `aws-exp kill {job_id}` or "
+                       f"`aws ec2 terminate-instances --instance-ids {inst} --region {region}`; the reaper ends it "
+                       "at its deadline otherwise")
+    raise ExpError(f"{why}; instance {inst} in {region} terminated")
 
 
 def run_spot(ctx, a, plans, job_id, deadline, hours, disk, ud_path):
@@ -1147,7 +1165,8 @@ def remaining_worst(ctx, rows, now=None):
 @contextlib.contextmanager
 def launch_lock(timeout=None):
     """Exclusive flock on <state dir>/launch.lock; fails closed (ExpError) after *timeout* seconds or if the
-    state dir is unusable. Serialises launches on this machine only (state dirs are per user and machine)."""
+    state dir is unusable. The state dir is fixed per Unix user (alerts.state_dir: the passwd home, never $HOME
+    or an env override), so every process of that user shares it; another machine or Unix user does not."""
     timeout = LAUNCH_LOCK_TIMEOUT if timeout is None else timeout
     try:
         d = alerts.state_dir()
@@ -1171,17 +1190,30 @@ def launch_lock(timeout=None):
         os.close(fd)  # releases the lock
 
 
-def lagging_rows(running, now=None):
+def lagging_rows(running, now=None, ctx=None):
     """Rows for jobs launched from this machine in the last LAG_WINDOW_SECS that describe-instances does not show
-    yet (it is eventually consistent), so a launch right after another one still counts it."""
+    yet (it is eventually consistent), so a launch right after another one still counts it. With *ctx*, a job
+    whose status.json already shows a final state has ended and is dropped (it holds no slot or vCPUs)."""
     now = time.time() if now is None else now
     seen = {r["job"] for r in running}
     try:
         recent = alerts.recent_launches(now - LAG_WINDOW_SECS)
     except OSError:
         return []
-    return [{"job": j, "type": v.get("type", ""), "region": "", "deadline": iso(float(v.get("deadline", now))),
-             "launched": iso(float(v.get("launched", now)))} for j, v in sorted(recent.items()) if j not in seen]
+    rows = []
+    for j, v in sorted(recent.items()):
+        if j in seen:
+            continue
+        if ctx is not None:
+            try:
+                st = s3_get_json(ctx, f"jobs/{j}/status.json") or {}
+            except ExpError:  # unreadable: keep counting it (fail closed)
+                st = {}
+            if isinstance(st, dict) and st.get("state") in FINAL_STATES:
+                continue
+        rows.append({"job": j, "type": v.get("type", ""), "region": "", "deadline": iso(float(v.get("deadline", now))),
+                     "launched": iso(float(v.get("launched", now)))})
+    return rows
 
 
 def claim_approval(ctx, approval_id):
@@ -1201,14 +1233,15 @@ def claim_approval(ctx, approval_id):
     raise ExpError(f"cannot mark approval {approval_id} used: {redact(err.strip())}")
 
 
-def release_approval(ctx, approval_id):
-    """Undo claim_approval after a launch that started nothing. The owner-only reference policy denies the runner
-    key any delete under control/, so there the approval stays used and the owner approves again."""
-    p = ctx.aws.run("s3", "rm", ctx.s3(f"control/approvals-used/{approval_id}"), "--only-show-errors",
-                    region=ctx.home)
-    if p.returncode:
-        warn(f"approval {approval_id} stays used (this key cannot delete control/ markers); ask the owner again "
-             "if the job is still wanted")
+def approval_used(ctx, approval_id):
+    """True if control/approvals-used/ID exists. Only an early refusal: claim_approval is the atomic check."""
+    p = ctx.aws.run("s3api", "head-object", "--bucket", ctx.bucket, "--key",
+                    f"control/approvals-used/{approval_id}", region=ctx.home)
+    if p.returncode == 0:
+        return True
+    if re.search(r"\(404\)|Not Found|NoSuchKey", p.stderr or ""):
+        return False
+    raise ExpError(f"cannot check approval {approval_id}: {redact((p.stderr or '').strip())}")
 
 
 def cmd_cost(ctx, a):
@@ -1264,12 +1297,54 @@ def cmd_reap(ctx, a):
                 out("reap alert: " + "; ".join(f"{k}: {v}" for k, v in res.items()))
         except OSError as ae:
             warn(f"reap alert state unusable: {ae}")
+        e.reap_alerted = True  # main() must not alert again
         raise
     try:
         alerts.reap_ok()
     except OSError as e:
         warn(f"reap alert state unusable: {e}")
     return rc
+
+
+def reap_setup_failed(failure):
+    """A reap that failed before cmd_reap could run (config load, Ctx, arguments): alert as for any failed reap.
+    The machine-local config may be what failed, so it is read again best effort for the notify settings."""
+    try:
+        cfg = load_config()
+    except Exception:
+        cfg = {}
+    try:
+        res = alerts.reap_failed(cfg, redact(failure))
+        if res is not None:
+            out("reap alert: " + "; ".join(f"{k}: {v}" for k, v in res.items()))
+    except Exception as ae:  # never let the alert path hide the original failure
+        warn(f"reap alert not sent: {ae}")
+
+
+DEFAULT_HEARTBEAT_MAX_AGE_MIN = 45
+
+
+def cmd_reap_heartbeat(a):
+    """Exit 1 (and alert, once per streak) when no reap succeeded on this machine in the last --max-age-min
+    minutes: catches a cron line that was removed, a broken venv or a reap that hangs. Needs no AWS call."""
+    max_age = float(a.max_age_min)
+    if not max_age > 0:
+        raise ExpError("--max-age-min must be > 0")
+    try:
+        last = alerts.last_reap_ok()
+    except OSError as e:
+        last, why = None, f"heartbeat unreadable ({e})"
+    else:
+        why = "no successful reap recorded on this machine"
+    now = time.time()
+    if last is not None and now - last <= max_age * 60:
+        out(f"reap heartbeat ok: last good reap {iso(last)} ({(now - last) / 60:.0f} min ago)")
+        return 0
+    if last is not None:
+        why = f"no successful reap for {(now - last) / 60:.0f} min (last {iso(last)}; limit {max_age:g} min)"
+    warn(f"reap heartbeat STALE: {why}")
+    reap_setup_failed(f"reap heartbeat stale: {why}; is the reap cron running?")
+    return 1
 
 
 def _reap(ctx, a):
@@ -1339,6 +1414,9 @@ def cmd_killswitch(ctx, a):
     elif a.action == "trip":
         trip_killswitch(ctx, a.reason or "manual trip")
     elif a.action == "reset":
+        if not approvals.enabled():
+            raise ExpError("refusing killswitch reset: " + approvals.DISABLED_MSG + ". The owner can delete "
+                           f"s3://{ctx.bucket}/control/KILLSWITCH with the owner's own AWS login.")
         if not a.approval:
             aid = approvals.new_id("ks-reset")
             body = approvals.request_body("killswitch-reset")
@@ -1351,18 +1429,30 @@ def cmd_killswitch(ctx, a):
             raise ExpError(f"--approval {a.approval}: {e}")
         if w := approvals.trust_warning():
             warn(w)
-        if not killswitch_marker(ctx):
+        marker = killswitch_marker(ctx)
+        if not marker:
             out("kill switch is not tripped; nothing to reset (the approval was not used)")
             return 0
-        claim_approval(ctx, a.approval)
+        if approval_used(ctx, a.approval):
+            raise ExpError(f"approval {a.approval} was already used; each owner approval is good for one action")
+        # Same order as launch: act first, claim after, so a failed delete never burns the approval.
         p = ctx.aws.run("s3", "rm", ctx.s3("control/KILLSWITCH"), "--only-show-errors", region=ctx.home)
         if p.returncode:
             if re.search(r"AccessDenied|\(403\)|Forbidden", p.stderr or ""):
                 raise ExpError("this key may not delete control/KILLSWITCH (the owner-only reference policy: "
                                "`aws-exp policy`). The owner deletes it with the owner's own AWS login (S3 console, or "
                                f"`aws s3 rm s3://{ctx.bucket}/control/KILLSWITCH` from the owner's machine); approval "
-                               f"{a.approval} is now used")
+                               f"{a.approval} was not used")
             raise ExpError(f"could not delete control/KILLSWITCH: {redact((p.stderr or '').strip())}")
+        try:
+            claim_approval(ctx, a.approval)
+        except ExpError as e:  # lost the claim (or could not record it): put the stop back
+            try:
+                s3_put_text(ctx, "control/KILLSWITCH", json.dumps(marker))
+            except AwsError as pe:
+                raise ExpError(f"{e}; and could NOT restore control/KILLSWITCH ({pe.code}): launches are open, "
+                               "run `aws-exp killswitch trip` now")
+            raise ExpError(f"{e}; control/KILLSWITCH restored, launches stay blocked")
         out(f"kill switch reset with owner approval {a.approval}; launches allowed")
     return 0
 
@@ -1455,8 +1545,13 @@ def cmd_doctor(ctx, a):
             out(f"{label}: FAILED ({getattr(e, 'code', '') or e})")
     out("kill switch: " + ("TRIPPED" if killswitch_marker(ctx) else "armed"))
     state, detail = approvals.sudo_posture()
-    out(f"owner approvals: {'NOT a hard gate - ' if state == 'nopasswd-all' else ''}{detail} [{state}]"
-        + (" (README: Owner approvals and sudo)" if state == "nopasswd-all" else ""))
+    if not approvals.enabled():
+        out(f"owner approvals: OFF - {approvals.DISABLED_MSG} (sudo: {detail} [{state}])")
+    else:
+        out(f"owner approvals: {'REFUSED - ' if state == 'nopasswd-all' else 'on - '}{detail} [{state}]"
+            + (" (README: Owner approvals and sudo)" if state == "nopasswd-all" else ""))
+    last = alerts.last_reap_ok()
+    out("reap heartbeat: " + (f"last good reap {iso(last)}" if last else "no good reap recorded on this machine"))
     quota_report(ctx)
     return 0 if ok else 1
 
@@ -1477,6 +1572,12 @@ def operator_policies(cfg):
     prof = cfg.get("instance_profile") or f"{p}-instance"
     types = sorted({t for v in cfg.get("types", {}).values() for t in v})
     tagged = [f"arn:aws:ec2:*:*:{r}/*" for r in ("instance", "volume", "spot-instances-request")]
+    # Launch limits IAM itself can hold (a bot calling `aws ec2 run-instances` directly skips aws-exp): region,
+    # instance type and root volume size. Spot price, instance count and vCPUs cannot be limited in IAM.
+    regions = sorted({*cfg.get("candidate_regions", []), *([cfg["region"]] if cfg.get("region", "cheapest")
+                                                             != "cheapest" else [])} or {"us-east-1"})
+    disk_cap = int(min(float(cfg.get("max_disk_gb") or CEILINGS["max_disk_gb"]), CEILINGS["max_disk_gb"]))
+    in_regions = {"aws:RequestedRegion": regions}
     runtime = [
         {"Sid": "Identity", "Effect": "Allow", "Action": "sts:GetCallerIdentity", "Resource": "*"},
         {"Sid": "Read", "Effect": "Allow", "Resource": "*", "Action": [
@@ -1484,13 +1585,24 @@ def operator_policies(cfg):
             "ec2:DescribeSecurityGroups", "servicequotas:GetServiceQuota", "ce:GetCostAndUsage"]},
         {"Sid": "RunSpotAllowedTypes", "Effect": "Allow", "Action": "ec2:RunInstances",
          "Resource": "arn:aws:ec2:*:*:instance/*", "Condition": {
-             "StringEquals": {f"aws:RequestTag/{tag}": val, "ec2:InstanceMarketType": "spot"},
-             "StringEqualsIfExists": {"ec2:InstanceType": types}}},
-        {"Sid": "RunTaggedVolumesAndRequests", "Effect": "Allow", "Action": "ec2:RunInstances",
-         "Resource": tagged[1:], "Condition": {"StringEquals": {f"aws:RequestTag/{tag}": val}}},
+             "StringEquals": {f"aws:RequestTag/{tag}": val, "ec2:InstanceMarketType": "spot",
+                              "ec2:InstanceType": types, **in_regions}}},
+        {"Sid": "RunTaggedVolumesUpToDiskCap", "Effect": "Allow", "Action": "ec2:RunInstances",
+         "Resource": tagged[1], "Condition": {
+             "StringEquals": {f"aws:RequestTag/{tag}": val, **in_regions},
+             "NumericLessThanEquals": {"ec2:VolumeSize": disk_cap}}},
+        {"Sid": "RunTaggedSpotRequests", "Effect": "Allow", "Action": "ec2:RunInstances",
+         "Resource": tagged[2], "Condition": {"StringEquals": {f"aws:RequestTag/{tag}": val, **in_regions}}},
         {"Sid": "RunSupporting", "Effect": "Allow", "Action": "ec2:RunInstances", "Resource": [
             "arn:aws:ec2:*::image/*", "arn:aws:ec2:*:*:subnet/*", "arn:aws:ec2:*:*:network-interface/*",
-            "arn:aws:ec2:*:*:security-group/*"]},
+            "arn:aws:ec2:*:*:security-group/*"], "Condition": {"StringEquals": in_regions}},
+        # Explicit denies: hold even if another policy on the key allows more.
+        {"Sid": "DenyRunOutsideRegions", "Effect": "Deny", "Action": "ec2:RunInstances", "Resource": "*",
+         "Condition": {"StringNotEquals": in_regions}},
+        {"Sid": "DenyOtherInstanceTypes", "Effect": "Deny", "Action": "ec2:RunInstances",
+         "Resource": tagged[0], "Condition": {"StringNotEquals": {"ec2:InstanceType": types}}},
+        {"Sid": "DenyVolumesAboveDiskCap", "Effect": "Deny", "Action": "ec2:RunInstances",
+         "Resource": tagged[1], "Condition": {"NumericGreaterThan": {"ec2:VolumeSize": disk_cap}}},
         {"Sid": "TagOnLaunch", "Effect": "Allow", "Action": "ec2:CreateTags", "Resource": tagged,
          "Condition": {"StringEquals": {"ec2:CreateAction": "RunInstances"}}},
         {"Sid": "TerminateTaggedOnly", "Effect": "Allow", "Action": "ec2:TerminateInstances",
@@ -1600,6 +1712,12 @@ def build_parser():
     s.add_argument("--no-budget", action="store_true", help="skip the budget kill switch check")
     s.set_defaults(fn=cmd_reap)
 
+    s = sub.add_parser("reap-heartbeat", help="exit 1 and alert if no reap succeeded recently (cron/routine check)")
+    s.add_argument("--max-age-min", type=float, default=DEFAULT_HEARTBEAT_MAX_AGE_MIN,
+                   help=f"minutes since the last good reap before it counts as stale "
+                        f"(default {DEFAULT_HEARTBEAT_MAX_AGE_MIN})")
+    s.set_defaults(fn=cmd_reap_heartbeat, needs_ctx=False)
+
     s = sub.add_parser("killswitch", help="budget kill switch: status | check | trip | reset")
     s.add_argument("action", choices=["status", "check", "trip", "reset"])
     s.add_argument("--reason")
@@ -1614,12 +1732,43 @@ def build_parser():
 
 
 def main(argv=None):
-    a = build_parser().parse_args(argv)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    is_reap = bool(argv) and argv[0] == "reap"
     try:
+        a = build_parser().parse_args(argv)
+    except SystemExit as e:
+        if is_reap and e.code not in (0, None):  # a cron line argparse rejects never reaps: alert
+            reap_setup_failed(f"reap arguments rejected (exit {e.code}): {' '.join(argv)[:120]}")
+        raise
+    if is_reap:
+        return _main_reap(a)
+    try:
+        if not getattr(a, "needs_ctx", True):
+            return a.fn(a) or 0
         return a.fn(Ctx(), a) or 0
     except ExpError as e:
         warn(str(e))
         return e.rc
+    except KeyboardInterrupt:
+        return 130
+
+
+def _main_reap(a):
+    """reap from cron: every failure alerts, including config load and Ctx() before cmd_reap runs."""
+    try:
+        ctx = Ctx()
+    except Exception as e:
+        failure = str(e) if isinstance(e, ExpError) else f"{type(e).__name__}: {e}"
+        warn(f"reap could not start: {redact(failure)}")
+        reap_setup_failed(f"reap could not start: {failure}")
+        return e.rc if isinstance(e, ExpError) else 1
+    try:
+        return a.fn(ctx, a) or 0
+    except Exception as e:
+        if not getattr(e, "reap_alerted", False):
+            reap_setup_failed(f"{type(e).__name__}: {e}")
+        warn(str(e) if isinstance(e, ExpError) else f"reap failed: {type(e).__name__}: {e}")
+        return e.rc if isinstance(e, ExpError) else 1
     except KeyboardInterrupt:
         return 130
 

@@ -19,9 +19,11 @@ the file is not a symlink, it names this action, it has not expired, and S3 has 
 Limits (README "Owner approvals and sudo"):
 - The gate assumes the bot's Unix user has no passwordless sudo. Checked Dec 4 2026 on the VPS: the user every
   bot, the controller and aws-exp run as has `NOPASSWD: ALL`, so any process of that user, e.g. a script
-  that runs `sudo tee` without the literal command in a bot's Bash line, can write a root-owned approval. Until
-  that changes this is a deterrent with an audit trail, not a hard gate. `sudo_posture()` reports it (`aws-exp
-  doctor`, and a warning whenever an approval is used); REQUIRE_SUDO_SEPARATION = True makes read() refuse then.
+  that runs `sudo tee` without the literal command in a bot's Bash line, can write a root-owned approval.
+  So approvals are OFF (fail closed): while REQUIRE_SUDO_SEPARATION is False, read() refuses every approval and
+  aws-exp refuses over-cap jobs and the approval-gated kill switch reset (DISABLED_MSG). After bots run as a
+  separate Unix user without sudo, set REQUIRE_SUDO_SEPARATION = True: read() then accepts valid approvals, and
+  still refuses them all if this user ever has passwordless sudo for everything again (`sudo_posture()`).
 - A bot running as the same user can still edit aws-exp's own code. This gate closes the flag path
   (`--allow-cost`, `killswitch reset`), not a bot that rewrites the runner.
 The fix for both is the root-owned helper `sbin/aws-exp-approve` with a narrowed sudoers file (README).
@@ -43,15 +45,24 @@ TRUST_TOP = Path("/")           # every directory from here down to APPROVAL_DIR
 MAX_VALID_DAYS = 14             # an approval with a later expiry is refused (no standing approvals)
 MAX_USD = 46.75                 # 85% of the $55 month: a job above the kill switch line could never launch anyway
 MAX_HOURS = 24.0                # cli.CEILINGS hard_max_hours
-# True = refuse every approval while this user has passwordless sudo for everything (approvals forgeable).
-# Off until the owner narrows sudoers (README), because today it would block the owner's only approval path.
+# False (today) = bots share this Unix user, which has passwordless sudo, so any bot can forge an approval file:
+# every approval is refused (fail closed) and over-cap jobs and the kill switch reset are off.
+# True = only after bots run as a separate Unix user without sudo (README step 1): approvals work again, and are
+# still refused whenever this user has passwordless sudo for everything.
 REQUIRE_SUDO_SEPARATION = False
+DISABLED_MSG = ("over-cap jobs and killswitch reset are off until bots run as a separate Unix user without sudo; "
+                "ask the owner")
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{3,63}$")
 ACTIONS = ("launch", "killswitch-reset")
 
 
 class ApprovalError(Exception):
     pass
+
+
+def enabled():
+    """True when owner approvals can be trusted at all (bots no longer share this user's sudo)."""
+    return bool(REQUIRE_SUDO_SEPARATION)
 
 
 def new_id(prefix):
@@ -103,6 +114,8 @@ def read(approval_id, action, now=None):
     """The approval dict for *approval_id* if it is a valid, unexpired owner approval of *action*."""
     if action not in ACTIONS:
         raise ValueError(action)
+    if not enabled():  # fail closed: an approval file proves nothing while any bot can become root
+        raise ApprovalError(DISABLED_MSG)
     if not ID_RE.match(approval_id or ""):
         raise ApprovalError(f"bad approval id {approval_id!r} (lowercase letters, digits and dashes)")
     _check_dirs(APPROVAL_DIR)
