@@ -130,6 +130,14 @@ would end up in the URL. Results still upload with the instance role.
   to the month's recorded jobs (Spot price x hours x 1.25). A launch whose `job.json` cannot be written is
   terminated, so no job escapes the estimate. If that terminate itself fails, the error prints the instance ID
   and the command to stop it by hand. Budgets also sends email alerts.
+- Recorded-job reads stay fast as jobs pile up (`reap` has a 400 s timeout): a job whose `status.json` is final
+  never changes, so its launch, end and Spot price go into `<state dir>/spend-cache.json` (temp file + rename
+  under a short `flock`) and are not read from S3 again; unfinished jobs are read every time. A cache that is
+  unreadable, for another bucket or has any bad entry is ignored whole and rebuilt. A job whose id time
+  (`MMDD-HHMMSS`) proves it ended before the window (id time + 48 h launch lag + 24 h + 0.5 h + 20 min + 1 h
+  margin) is skipped unread unless its instance is still active; an id that does not parse is always read. A
+  launch refuses to start more than 48 h after its job id was made (long slot waits), which is what makes that
+  skip safe. The remaining reads run 8 at a time.
   No Lambda (the account grants none); `aws_exp/killswitch.py` is the Lambda variant for later, not deployed.
 - A failing `reap` (expired key, IAM change, any error) sends one Bot-Office chat line per failure streak to the
   bots whose jobs may still run (recorded at launch from `AWS_EXP_OWNER` or `BOT_OFFICE_BOT_NAME`) and to
