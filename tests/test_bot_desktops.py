@@ -23,6 +23,7 @@ class FakePodman:
     def add(self, name, running=True, labels=None, host_ip="127.0.0.1"):
         self.serial = getattr(self, "serial", 0) + 1
         self.containers[name] = {"running": running, "labels": labels or {}, "id": f"c{self.serial:04d}{name[8:]}",
+                                 "shm": 1 << 30,
                                  "ports": [{"host_ip": host_ip, "host_port": 5900, "container_port": 5900}]}
 
     async def __call__(self, argv, timeout):
@@ -40,6 +41,15 @@ class FakePodman:
             publish = argv[argv.index("--publish") + 1]
             self.add(name, True, labels, publish.split(":")[0])
             return 0, self.containers[name]["id"].encode() + b"\n", b""
+        if verb == "inspect":
+            found = next((c for c in self.containers.values() if c["id"] == argv[-1]), None)
+            return (0, f"{found['shm']}\n".encode(), b"") if found else (125, b"", b"no such container")
+        if verb == "rm":
+            name = next((n for n, c in self.containers.items() if c["id"] == argv[-1]), None)
+            if name is None:
+                return 125, b"", b"no such container"
+            del self.containers[name]
+            return 0, b"", b""
         if verb in ("start", "stop"):
             found = next((c for c in self.containers.values() if c["id"] == argv[-1]), None)
             if found is None:
@@ -100,6 +110,33 @@ def test_mapping_is_stable_and_persisted(tmp_path):
     assert again.number(BOT_A) == 10 and again.number(BOT_B) == 11
     assert again.bot("desktop-11") == BOT_B and again.bot("desktop-1") is None
     assert oct((tmp_path / "desktops.json").stat().st_mode & 0o777) == "0o600"
+
+
+def test_stopped_desktop_with_small_shm_is_recreated_keeping_its_volume(tmp_path):
+    manager, podman, *_ = make(tmp_path)
+    run(manager.ensure(BOT_A))
+    old = podman.containers["desktop-10"]
+    old["running"], old["shm"] = False, 256 * 1024 * 1024
+    assert run(manager.ensure(BOT_A)) == "desktop-10"
+    assert ["rm", old["id"]] in podman.calls
+    new = podman.containers["desktop-10"]
+    assert new["id"] != old["id"] and new["running"] and new["shm"] == 1 << 30
+    runs = [a for a in podman.calls if a[0] == "run"]
+    assert len(runs) == 2 and f"{bd.volume_name(BOT_A)}:/root" in runs[-1]
+    assert not any(a[0] == "start" for a in podman.calls)
+    # the new container is the one Bot-Office manages from now on
+    new["running"] = False
+    assert run(manager.ensure(BOT_A)) == "desktop-10" and podman.calls[-1] == ["start", new["id"]]
+
+
+def test_small_shm_desktop_that_cannot_be_removed_is_started_as_before(tmp_path):
+    manager, podman, *_ = make(tmp_path)
+    run(manager.ensure(BOT_A))
+    old = podman.containers["desktop-10"]
+    old["running"], old["shm"] = False, 256 * 1024 * 1024
+    podman.fail.add("rm")
+    assert run(manager.ensure(BOT_A)) == "desktop-10"
+    assert podman.calls[-1] == ["start", old["id"]]
 
 
 def test_stopped_desktop_is_started_not_recreated(tmp_path):
