@@ -145,6 +145,16 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed (draft)
+
+**Red "needs you" badge, and bots no longer forget an ask you have not answered.** The owner, Dec 4 2026 (8:46 AM ET): "I want the unread thing for bots to be colored red when they need something from me like a decision, approval, etc. and I don't want bots to just forget about stuff if they ask me and I don't respond."
+
+- **The badge turns red** while a bot is waiting on you: a pending approval card, an open question card, a task waiting on you (or blocked and set to ask you), or its last turn ended "waiting on you" and you have not written to it since. It shows "!" when nothing is unread, and hovering it (or a screen reader) says why, e.g. "needs you: approval". Plain unread messages keep the blue badge. A collapsed section's badge turns red if any bot in it needs you, and the tab title starts with "!" (for example "! (3) Bot-Office").
+- **Opening the chat does not clear the red.** Only resolving the ask does: answering the card, approving or denying, replying to the bot, the bot finishing or changing the task, or a later turn of the bot ending in another state. Dismissing a task in Needs you also clears it.
+- **Every turn reminds the bot** of what it is still waiting on you for (at most 5 items with their age): keep tracking them, do not drop the work that depends on them, do not ask again in new words, act on your answer when it comes. The reminder disappears once each item is resolved. A bot can list them with `bot-task asks`; it cannot clear an approval or question card (only you can), so there is no `resolve` command.
+- For integrations: each bot in `GET /v1/bots` (and the read/unread responses) has `needs_owner` and `needs_owner_reason` ("approval", "question", "decision", "waiting on you", plus "+N" when more are open). Computed live on each request (`src/botoffice/owner_asks.py`), nothing stored, so rollback is just the code.
+- **Needs the owner's visual review before shipping**: the red badge colour, the "!" and the section badge have not been looked at in a browser yet.
+
 ## What changed in 1.0.14
 
 **Smart limits: no more hard caps on bot activity; a bot is slowed only when it makes no progress.** The owner, Dec 3 2026 (7:45 PM ET), on the 24 wake-ups a day: "No, I don't want a hard cap as that hurts productivity"; on the daily unattended budget: "Remove the hard cap and instead use some kind of smarter limit, but any sort of hard cap is too restrictive".

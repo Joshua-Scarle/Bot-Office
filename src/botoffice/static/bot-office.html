@@ -12,6 +12,8 @@
   --bg: #0f1115; --side: #14171c; --panel: #1a1e25; --raised: #222731;
   --line: #2a303b; --text: #e4e7ec; --muted: #8b94a3; --accent: #8ab4f8;
   --accent-ink: #0f1115; --danger: #f28b82; --ok: #81c995; --warn: #fdd663;
+  /* Dec 4: the red "needs you" badge: white on #c5221f is 5.6:1 (WCAG AA), on any page background */
+  --needs: #c5221f; --needs-ink: #ffffff;
   /* 0.12.59: chat bubbles: white text on both sides; bot replies on dark grey */
   --bubble-ink: #ffffff; --bubble-bot: #2a2a2a;
 }
@@ -74,6 +76,7 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 @media (prefers-reduced-motion: reduce) { .dot.running { animation: none; } }
 .unread { font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 999px; background: var(--accent); color: var(--accent-ink); white-space: nowrap; }
 .bot-item.has-unread .name { font-weight: 800; }
+.unread.needs-owner { background: var(--needs); color: var(--needs-ink); }
 .row-menu, .sec-menu { all: unset; box-sizing: border-box; cursor: pointer; width: 26px; height: 26px; display: grid; place-items: center; border-radius: 8px; color: var(--muted); font-size: 16px; line-height: 1; opacity: 0; }
 .row-menu { position: absolute; right: 6px; top: 13px; background: var(--raised); }
 .bot-row:hover .row-menu, .bot-row:focus-within .row-menu, .sec-head:hover .sec-menu, .sec-head:focus-within .sec-menu { opacity: 1; }
@@ -1458,7 +1461,15 @@ function sectionHead(lay, sec, open, filtering) {
   toggle.append(chev, el("span", "sec-name", sec.name), el("span", "sec-count", String(sec.bots.length)));
   toggle.title = sec.name + " (" + sec.bots.length + ")";
   const unread = sec.bots.reduce((n, b) => n + (b.unread_count || (b.marked_unread ? 1 : 0)), 0);
-  if (!open && unread) { const badge = el("span", "unread", String(unread)); badge.setAttribute("aria-label", unread + " unread in " + sec.name); toggle.append(badge); }
+  const needing = sec.bots.filter((b) => b.needs_owner).length;
+  if (!open && (unread || needing)) {
+    // Dec 4: red when any bot in it needs the owner ("!" when nothing is unread)
+    const badge = el("span", needing ? "unread needs-owner" : "unread", unread ? String(unread) : "!");
+    badge.setAttribute("aria-label", (unread ? unread + " unread" : "") + (unread && needing ? ", " : "")
+      + (needing ? needing + (needing === 1 ? " bot needs you" : " bots need you") : "") + " in " + sec.name);
+    badge.title = badge.getAttribute("aria-label");
+    toggle.append(badge);
+  }
   toggle.onclick = () => toggleSection(sec);
   toggle.addEventListener("keydown", (event) => {
     if (fixed || !event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
@@ -1890,24 +1901,31 @@ function ageText(since) {
   const days = Math.floor(hours / 24);
   return [days + "d", days + (days === 1 ? " day" : " days")];
 }
+// Dec 4: red (class needs-owner) while the bot waits on the owner (server field needs_owner: an approval or
+// question card, a task waiting on him, an unanswered waiting_on_user). Shown even with nothing unread ("!");
+// opening the chat does not clear it, only resolving the ask does (the server recomputes it on every poll).
 function unreadBadge(bot) {
-  if (!bot.unread_count && !bot.marked_unread) return null;
-  const [short, long] = bot.unread_since ? ageText(bot.unread_since) : ["", ""];
-  const count = bot.unread_count ? String(bot.unread_count) : "●";
-  const badge = el("span", "unread", short ? count + " · " + short : count);
-  const what = bot.unread_count ? bot.unread_count + (bot.unread_count === 1 ? " unread message" : " unread messages") : "marked as unread";
+  const needs = Boolean(bot.needs_owner);
+  if (!bot.unread_count && !bot.marked_unread && !needs) return null;
+  const [short, long] = (bot.unread_count || bot.marked_unread) && bot.unread_since ? ageText(bot.unread_since) : ["", ""];
+  const count = bot.unread_count ? String(bot.unread_count) : bot.marked_unread ? "●" : "!";
+  const badge = el("span", needs ? "unread needs-owner" : "unread", short ? count + " · " + short : count);
+  const unread = bot.unread_count ? bot.unread_count + (bot.unread_count === 1 ? " unread message" : " unread messages")
+    : bot.marked_unread ? "marked as unread" : "";
+  const what = (needs ? "needs you: " + (bot.needs_owner_reason || "waiting on you") + (unread ? ", " : "") : "") + unread;
   badge.setAttribute("aria-label", what + (long ? ", oldest " + long + " ago" : ""));
   badge.title = badge.getAttribute("aria-label");
   return badge;
 }
 function updateTitle() {
   const total = state.bots.reduce((n, b) => n + (b.unread_count || (b.marked_unread ? 1 : 0)), 0);
-  document.title = total ? "(" + total + ") Bot-Office" : "Bot-Office";
+  const needs = state.bots.some((b) => b.needs_owner);   // Dec 4: "!" marks the count when a bot needs the owner
+  document.title = (needs ? "! " : "") + (total ? "(" + total + ") " : "") + "Bot-Office";
 }
 function applyUnread(fresh) {
   const bot = state.bots.find((b) => b.id === fresh.id);
   if (!bot) return;
-  for (const key of ["unread_count", "unread_since", "marked_unread", "read_revision"]) bot[key] = fresh[key];
+  for (const key of ["unread_count", "unread_since", "marked_unread", "read_revision", "needs_owner", "needs_owner_reason"]) bot[key] = fresh[key];
   renderBots();
   updateTitle();
 }

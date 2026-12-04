@@ -2660,7 +2660,17 @@ class JobStore:
                 " FROM bots LEFT JOIN bot_reads r ON r.bot_id = bots.id"
                 " ORDER BY name COLLATE NOCASE, name"
             ).fetchall()
-        return [self._bot_with_unread(row) for row in rows]
+            asks = self._owner_asks(db)
+        return [self._bot_with_unread(row, asks) for row in rows]
+
+    @staticmethod
+    def _owner_asks(db: sqlite3.Connection, bot_id: UUID | str | None = None) -> dict[str, list[dict]]:
+        """Dec 4: {bot id: open asks waiting on the owner} for the red badge (owner_asks.py); never breaks a read."""
+        from . import owner_asks
+        try:
+            return owner_asks.open_asks(db, str(bot_id) if bot_id else None)
+        except sqlite3.Error:
+            return {}
 
     def self_peers(self, bot_id, limit: int = 20):
         """Bounded peer details for SELF.md, without unread-message subqueries."""
@@ -2705,8 +2715,10 @@ class JobStore:
     )
 
     @staticmethod
-    def _bot_with_unread(row: sqlite3.Row) -> Bot:
+    def _bot_with_unread(row: sqlite3.Row, asks: dict[str, list[dict]] | None = None) -> Bot:
+        from . import owner_asks
         values = dict(row)
+        values["needs_owner"], values["needs_owner_reason"] = owner_asks.badge((asks or {}).get(str(values["id"]), []))
         first, manual = values.pop("unread_first"), values.pop("manual_unread_at")
         values["marked_unread"] = bool(manual)
         since = first or manual
@@ -2722,7 +2734,8 @@ class JobStore:
                 " LEFT JOIN bot_reads r ON r.bot_id = bots.id WHERE bots.id=?",
                 (str(bot_id),),
             ).fetchone()
-        return self._bot_with_unread(row) if row else None
+            asks = self._owner_asks(db, bot_id) if row else {}
+        return self._bot_with_unread(row, asks) if row else None
 
     def mark_read(
         self, bot_id: UUID | str, up_to: int | None = None, revision: int | None = None,
