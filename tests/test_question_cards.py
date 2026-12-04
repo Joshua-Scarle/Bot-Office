@@ -545,3 +545,133 @@ const option = (text) => nodes().find((n) => n.className === "question-option" &
 '''
     result = subprocess.run([_node(), "-e", script], capture_output=True, text=True, check=False, timeout=60)
     assert result.returncode == 0, result.stderr + result.stdout
+
+
+def test_card_progress_survives_a_reload_and_alt_left_is_left_to_text_boxes():
+    """A full page reload (a fresh in-page Map, same sessionStorage) resumes the card at the same question with
+    its picks and typed text; Alt+Left in the text box is the cursor's, not Back; a double click sends once;
+    the stored progress is cleared on submit, skip, an answered card, a gone card (404) and when stale."""
+    import subprocess
+    html = Path("src/botoffice/static/bot-office.html").read_text()
+    start = html.index("function renderQuestion(")
+    code = html[start:html.index("/* a steering message", start)]
+    script = r'''
+const assert = require('assert');
+class Node {
+  constructor(tag) { this.tagName = tag.toUpperCase(); this.children = []; this.attrs = {}; this.className = "";
+    this._text = ""; this.value = ""; this.checked = false; }
+  set textContent(v) { this._text = String(v); this.children = []; }
+  get textContent() { return this._text + this.children.map((c) => c.textContent).join(""); }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren() { this.children = []; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+  querySelector() { return null; }
+  all() { return this.children.flatMap((c) => [c, ...c.all()]); }
+}
+const document = { createElement: (tag) => new Node(tag) };
+function el(tag, cls, text) { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; }
+const data = new Map();
+const sessionStorage = { get length() { return data.size; }, key: (i) => [...data.keys()][i] ?? null,
+  getItem: (k) => data.has(k) ? data.get(k) : null, setItem: (k, v) => data.set(k, String(v)), removeItem: (k) => data.delete(k) };
+const state = { msgSig: "x" };
+const calls = [];
+let release, fail = null;
+async function api(path, options) {
+  calls.push({path, body: JSON.parse(options.body)});
+  if (fail) { const e = new Error("question not found"); e.status = fail; throw e; }
+  await new Promise((r) => { release = r; });
+  return {};
+}
+async function loadMessages() {}
+const statuses = [];
+function setStatus(m) { statuses.push(m); }
+let questionUi = new Map();
+''' + code + r'''
+const opts = [{label: "One", value: "1"}, {label: "Two", value: "2"}];
+const question = { id: "q7", status: "open", payload: { steps: [
+  {prompt: "First?", options: opts},
+  {prompt: "Second?", options: opts, multiSelect: true},
+  {prompt: "Third?", options: opts, allowCustom: true},
+]}};
+const KEY = "bot-office-question:q7";
+const find = (card) => ({
+  step: () => card.all().find((n) => n.className === "question-step").textContent,
+  button: (text) => card.all().find((n) => n.tagName === "BUTTON" && n.textContent.includes(text)),
+  option: (text) => card.all().find((n) => n.className === "question-option" && n.textContent.includes(text)),
+  checkbox: (text) => card.all().find((n) => n.className === "question-option" && n.textContent.includes(text)).children.find((n) => n.tagName === "INPUT"),
+  custom: () => card.all().find((n) => n.tagName === "INPUT" && n.type === "text"),
+});
+const reload = () => { questionUi = new Map(); };   // a full page reload: the page's Map is new, the tab's storage stays
+
+(async () => {
+  let card = renderQuestion(question, "b"), f = find(card);
+  f.option("Two").onclick();
+  f.checkbox("One").checked = true; f.checkbox("One").onchange();
+  assert(data.has(KEY), "progress is stored");
+  reload(); card = renderQuestion(question, "b"); f = find(card);
+  assert.strictEqual(f.step(), "Question 2 of 3", "the reload resumes at question 2");
+  assert.strictEqual(f.checkbox("One").checked, true, "the unsent tick survives the reload");
+  f.button("Submit").onclick();
+  f.custom().value = "half typed"; f.custom().oninput();
+  reload(); card = renderQuestion(question, "b"); f = find(card);
+  assert.strictEqual(f.step(), "Question 3 of 3");
+  assert.strictEqual(f.custom().value, "half typed", "typed text survives the reload");
+  assert(f.button("Send answers"), "the last question's button says it sends");
+  assert(!f.button("Use answer"));
+
+  // Alt+Left in the text box moves the cursor: no Back, no preventDefault
+  card.onkeydown({altKey: true, key: "ArrowLeft", target: f.custom(), preventDefault() { throw new Error("not in a text box"); }});
+  assert.strictEqual(f.step(), "Question 3 of 3");
+  card.onkeydown({altKey: true, key: "ArrowLeft", target: {tagName: "TEXTAREA"}, preventDefault() { throw new Error("not in a textarea"); }});
+  let prevented = false;   // from a button it is Back
+  card.onkeydown({altKey: true, key: "ArrowLeft", target: f.button("Back"), preventDefault() { prevented = true; }});
+  assert(prevented); assert.strictEqual(f.step(), "Question 2 of 3");
+  f.checkbox("One").onchange();   // still ticked; a checkbox target is Back too
+  prevented = false;
+  card.onkeydown({altKey: true, key: "ArrowLeft", target: f.checkbox("One"), preventDefault() { prevented = true; }});
+  assert(prevented); assert.strictEqual(f.step(), "Question 1 of 3");
+  assert.strictEqual(f.option("Two").getAttribute("aria-pressed"), "true");
+  f.option("Two").onclick(); f.button("Submit").onclick();
+
+  // a double click / held Enter on the last question posts once; the storage is cleared after it
+  f.custom().value = "mine";
+  f.button("Send answers").onclick(); f.button("Send answers").onclick();
+  f.custom().onkeydown({key: "Enter", isComposing: false, keyCode: 13, preventDefault() {}});
+  assert.strictEqual(calls.length, 1, "one request");
+  assert.deepStrictEqual(calls[0].body, {steps: [
+    {selected: ["2"], custom: ""}, {selected: ["1"], custom: ""}, {selected: [], custom: "mine"}]});
+  release(); await new Promise((r) => setTimeout(r, 0));
+  assert(!data.has(KEY), "cleared on submit"); assert(!questionUi.has("q7"));
+
+  // skip clears it
+  card = renderQuestion(question, "b"); f = find(card);
+  f.option("One").onclick(); assert(data.has(KEY));
+  f.button("Skip").onclick(); release(); await new Promise((r) => setTimeout(r, 0));
+  assert.deepStrictEqual(calls[1].body, {skip: true});
+  assert(!data.has(KEY), "cleared on skip");
+
+  // answered elsewhere (another tab): rendering the closed card clears it
+  card = renderQuestion(question, "b"); find(card).option("One").onclick(); assert(data.has(KEY));
+  reload(); renderQuestion({...question, status: "answered", answer: {steps: [{selected: ["1"], custom: ""}]}}, "b");
+  assert(!data.has(KEY), "cleared once the card is answered");
+
+  // the card is gone (404) on submit: cleared, the error is shown
+  card = renderQuestion(question, "b"); find(card).option("One").onclick(); assert(data.has(KEY));
+  fail = 404; find(card).button("Skip").onclick(); await new Promise((r) => setTimeout(r, 0));
+  assert(!data.has(KEY), "cleared when the card is gone"); assert.strictEqual(statuses.at(-1), "question not found");
+  fail = null;
+
+  // bad or stale stored data starts fresh; stale leftovers of other cards are pruned
+  reload();
+  data.set(KEY, JSON.stringify({index: 9, answers: [], selected: [], custom: "", at: Date.now()}));
+  data.set("bot-office-question:old", JSON.stringify({index: 0, answers: [], selected: [], custom: "", at: Date.now() - 8 * 24 * 3600 * 1000}));
+  data.set("other-key", "kept");
+  assert.strictEqual(find(renderQuestion(question, "b")).step(), "Question 1 of 3");
+  assert(!data.has("bot-office-question:old")); assert(data.has("other-key"));
+  reload(); data.set(KEY, "{not json");
+  assert.strictEqual(find(renderQuestion(question, "b")).step(), "Question 1 of 3");
+})().catch((err) => { console.error(err); process.exit(1); });
+'''
+    result = subprocess.run([_node(), "-e", script], capture_output=True, text=True, check=False, timeout=60)
+    assert result.returncode == 0, result.stderr + result.stdout

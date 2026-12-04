@@ -3358,20 +3358,27 @@ function renderQuestion(question, botId) {
       card.append(el("div", "", steps[i].prompt + ": " +
         [...choice.selected, ...(choice.custom ? [choice.custom] : [])].join(", ")));
     });
-    questionUi.delete(question.id);
+    questionUiDrop(question.id);
     return card;
   }
-  if (!questionUi.has(question.id)) questionUi.set(question.id, {index: 0, answers: [], selected: new Set(), custom: ""});
+  if (!questionUi.has(question.id)) questionUi.set(question.id, questionUiRestore(question.id, steps.length));
   const ui = questionUi.get(question.id);
   const answers = ui.answers;
+  const persist = () => questionUiSave(question.id, ui);
   async function send(body) {
+    if (ui.sending) return;  // a double click or a held Enter posts once
+    ui.sending = true;
     try {
       await api("/v1/bots/" + botId + "/questions/" + question.id + "/answer", {
         method: "POST", body: JSON.stringify(body)
       });
-      questionUi.delete(question.id);
+      questionUiDrop(question.id);
       state.msgSig = ""; await loadMessages();
-    } catch (err) { setStatus(err.message, true); }
+    } catch (err) {
+      ui.sending = false;
+      if (err.status === 404 || err.status === 409) questionUiDrop(question.id);  // the card is gone or closed
+      setStatus(err.message, true);
+    }
   }
   function draw() {
     const step = steps[ui.index];
@@ -3392,7 +3399,7 @@ function renderQuestion(question, botId) {
       const saved = answers[index];
       ui.index = index;
       ui.selected = new Set(saved ? saved.selected : []); ui.custom = saved ? saved.custom : "";
-      draw();
+      persist(); draw();
       // a long card on a phone: the next question's top may sit above the screen after the redraw
       if (card.getBoundingClientRect && card.getBoundingClientRect().top < 0) card.scrollIntoView({block: "start"});
       const focus = ['.question-option[aria-pressed="true"]', ".question-option input:checked", "button.question-option", ".question-option input", "input", "button"]
@@ -3404,7 +3411,7 @@ function renderQuestion(question, botId) {
       if (!selected.size && !value) { setStatus("Choose or enter an answer", true); return; }
       if (!step.multiSelect && selected.size && value) { setStatus("Choose one answer", true); return; }
       answers[ui.index] = {selected: [...selected], custom: value};
-      if (ui.index + 1 < steps.length) go(ui.index + 1); else send({steps: answers.slice(0, steps.length)});
+      if (ui.index + 1 < steps.length) go(ui.index + 1); else { persist(); send({steps: answers.slice(0, steps.length)}); }
     }
     function back() {  // keeps what is picked here (checked again on the way forward) and shows the earlier pick
       answers[ui.index] = {selected: [...selected], custom: custom ? custom.value.trim() : ""};
@@ -3414,7 +3421,7 @@ function renderQuestion(question, botId) {
       if (step.multiSelect) {
         const label = el("label", "question-option");
         const check = document.createElement("input"); check.type = "checkbox"; check.checked = selected.has(option.value);
-        check.onchange = () => check.checked ? selected.add(option.value) : selected.delete(option.value);
+        check.onchange = () => { if (check.checked) selected.add(option.value); else selected.delete(option.value); persist(); };
         label.append(check, el("span", "", option.label));
         if (option.description) label.append(el("small", "", option.description));
         card.append(label);
@@ -3429,7 +3436,7 @@ function renderQuestion(question, botId) {
     if (step.allowCustom) {
       custom = document.createElement("input"); custom.type = "text";
       custom.placeholder = "Something else"; custom.maxLength = 2000; custom.value = ui.custom;
-      custom.oninput = () => { ui.custom = custom.value; };
+      custom.oninput = () => { ui.custom = custom.value; persist(); };
       custom.onkeydown = (event) => { if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); next(); } };
       card.append(custom);
     }
@@ -3440,17 +3447,62 @@ function renderQuestion(question, botId) {
       prev.onclick = back; nav.append(prev);
     }
     if (step.multiSelect || step.allowCustom) {
-      const submit = el("button", "", step.multiSelect ? "Submit" : "Use answer");
+      // the last question of a multi-question card sends every answer, so the button says so
+      const last = steps.length > 1 && ui.index + 1 === steps.length;
+      const submit = el("button", "", last ? "Send answers" : step.multiSelect ? "Submit" : "Use answer");
       submit.type = "button"; submit.onclick = next; nav.append(submit);
     }
     const skip = el("button", "", "Skip"); skip.type = "button";
     skip.onclick = () => send({skip: true}); nav.append(skip);
     card.append(nav);
     card.onkeydown = (event) => {
-      if (event.altKey && event.key === "ArrowLeft" && ui.index > 0) { event.preventDefault(); back(); }
+      // in a text box Alt/Option+Left moves the cursor (by word on macOS), so it is not Back there
+      const target = event.target, tag = target && target.tagName;
+      const typing = tag === "TEXTAREA" || (tag === "INPUT" && !["checkbox", "radio", "button", "submit"].includes(target.type))
+        || Boolean(target && target.isContentEditable);
+      if (event.altKey && event.key === "ArrowLeft" && ui.index > 0 && !typing) { event.preventDefault(); back(); }
     };
   }
   draw(); return card;
+}
+/* an open card's progress (question, picks, typed text) also lives in this tab's sessionStorage, so a
+   full page reload resumes it; it is dropped on submit, skip, or once the card is answered or gone */
+const QUESTION_UI_PREFIX = "bot-office-question:", QUESTION_UI_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
+function questionUiStorage() {
+  try { return typeof sessionStorage !== "undefined" ? sessionStorage : null; } catch (e) { return null; }
+}
+function questionUiSave(id, ui) {
+  const store = questionUiStorage();
+  if (!store) return;
+  try {
+    store.setItem(QUESTION_UI_PREFIX + id, JSON.stringify({index: ui.index, answers: ui.answers,
+      selected: [...ui.selected], custom: ui.custom, at: Date.now()}));
+  } catch (e) { /* storage full or blocked: the in-page state still works */ }
+}
+function questionUiDrop(id) {
+  questionUi.delete(id);
+  const store = questionUiStorage();
+  if (store) try { store.removeItem(QUESTION_UI_PREFIX + id); } catch (e) { /* ignore */ }
+}
+function questionUiRestore(id, count) {
+  const fresh = {index: 0, answers: [], selected: new Set(), custom: ""};
+  const store = questionUiStorage();
+  if (!store) return fresh;
+  try {
+    for (let i = store.length - 1; i >= 0; i--) {  // old leftovers (a card that vanished from the chat)
+      const key = store.key(i);
+      if (!key || !key.startsWith(QUESTION_UI_PREFIX)) continue;
+      let at = 0; try { at = JSON.parse(store.getItem(key)).at || 0; } catch (e) { /* bad entry */ }
+      if (Date.now() - at > QUESTION_UI_MAX_AGE_MS) store.removeItem(key);
+    }
+    const saved = JSON.parse(store.getItem(QUESTION_UI_PREFIX + id) || "null");
+    const pick = (a) => a && typeof a === "object" && Array.isArray(a.selected) && a.selected.every((v) => typeof v === "string")
+      && typeof a.custom === "string";
+    if (!saved || !Number.isInteger(saved.index) || saved.index < 0 || saved.index >= count || !Array.isArray(saved.answers)
+      || saved.answers.length > count || !saved.answers.every((a) => a === null || pick(a))
+      || !pick({selected: saved.selected, custom: saved.custom})) return fresh;
+    return {index: saved.index, answers: saved.answers.map((a) => a || undefined), selected: new Set(saved.selected), custom: saved.custom};
+  } catch (e) { return fresh; }
 }
 
 /* a steering message is an ordinary user message; this is its delivery mark */
