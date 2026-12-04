@@ -8,6 +8,7 @@ WORKING_FILE = "WORKING.md"
 WORKING_LIMIT = 6000  # characters; hard cap enforced by Bot-Office after every turn
 WORKING_HEAD = 1500  # most characters of the file's first section kept when it is cut
 WORKING_CUT_MARK = "[Bot-Office cut "  # start of the marker line cap_working leaves where it cut
+WORKING_CUT_RE = re.compile(r"(?m)^\[Bot-Office cut \d+ older characters here to keep WORKING\.md under \d+; prune finished items\]$")
 RECENT_MESSAGES = 6  # injected into the prompt only when a fresh session starts
 
 
@@ -89,7 +90,7 @@ def cap_working(text: str) -> str:
     if len(text) <= WORKING_LIMIT:
         return text
     # an earlier cut's marker would only mislead once the file is cut again
-    text = "".join(line for line in text.splitlines(keepends=True) if WORKING_CUT_MARK not in line)
+    text = "".join(line for line in text.splitlines(keepends=True) if not WORKING_CUT_RE.fullmatch(line.rstrip("\n")))
     if len(text) <= WORKING_LIMIT:
         return text
     sections = [m.start() for m in re.finditer(r"(?m)^## ", text)]
@@ -97,12 +98,12 @@ def cap_working(text: str) -> str:
     if not head.endswith("\n") and "\n" in head:
         head = head[: head.rindex("\n") + 1]  # end the head on a line boundary when there is one
     # the count in the marker never has more digits than the text's length
-    budget = WORKING_LIMIT - len(head) - len(_cut_line(len(text))) - 2
+    budget = WORKING_LIMIT - len(head) - len(_cut_line(len(text))) - 4
     tail = text[len(text) - budget:] if budget > 0 else ""
     if tail and text[len(text) - len(tail) - 1] != "\n" and "\n" in tail:
         rest = tail[tail.index("\n") + 1:]
         if rest.strip():  # a newest line longer than the budget is still kept, cut mid-line
             tail = rest
     cut = len(text) - len(head) - len(tail)
-    sep = "" if head.endswith("\n") else "\n"
-    return head + sep + _cut_line(cut) + "\n" + tail
+    sep = "\n" if head.endswith("\n") else "\n\n"  # blank lines keep the marker its own note
+    return head + sep + _cut_line(cut) + "\n\n" + tail

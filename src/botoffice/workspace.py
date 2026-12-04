@@ -13,7 +13,7 @@ from . import attachments, baseline as baseline_mod, context, continuation, fail
 from .assignments import BOT_BUDGET_MINUTES, BOT_BUDGET_TURNS, Assignments, drop_rule
 from .cron import _matches, parse_cron, to_cron_time
 from .catalog import ENGINE_LABELS
-from .compaction import RECENT_MESSAGES, WORKING_CUT_MARK, WORKING_FILE, WORKING_LIMIT, cap_working
+from .compaction import RECENT_MESSAGES, WORKING_CUT_RE, WORKING_FILE, WORKING_LIMIT, cap_working
 from .domain import Bot, Job
 from .memory import Memory, _atomic_write
 from .store import EditError, JobStore
@@ -1069,7 +1069,7 @@ def prepare_bot_workspace(
     queued = queued_context_note(store, bot, job)  # usage fixes: acks and FYIs that did not wake the bot
     prompt += queued
     resume_prompt += queued
-    if WORKING_CUT_MARK in working_raw:  # Bot-Office cut the file after an earlier turn (cap_working)
+    if WORKING_CUT_RE.search(working_raw):  # Bot-Office cut the file after an earlier turn (cap_working)
         cut = (f"\nBot-Office cut older middle sections of your WORKING.md to keep it under {WORKING_LIMIT} characters "
                "(see the marker line): prune finished items and delete the marker line.\n")
         prompt += cut

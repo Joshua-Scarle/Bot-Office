@@ -246,3 +246,12 @@ def test_repeated_transient_resume_failure_keeps_the_session_and_fails_as_transi
     bot_dir = ws.parent.parent / "bots" / str(job.bot_id)
     assert not (bot_dir / "codex-session.resume-failed").exists()
     assert "keeping the session" in (tmp_path / "j.log").read_text()
+
+
+def test_cap_working_quoted_marker_text_is_kept():
+    from botoffice.compaction import WORKING_CUT_RE
+    note = "- ignore the [Bot-Office cut 12 older chars] mention in my notes\n"
+    text = "## Head\n" + note + ("x" * 80 + "\n") * 100
+    capped = cap_working(text)
+    assert len(capped) <= WORKING_LIMIT and note in capped and len(WORKING_CUT_RE.findall(capped)) == 1
+    assert len(WORKING_CUT_RE.findall(cap_working(capped + ("y" * 80 + "\n") * 30))) == 1
