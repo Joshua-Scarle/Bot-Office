@@ -100,8 +100,7 @@ def interim_reply(db, job_id: str) -> list[int]:
     """0.12.24: hide the chat reply of *job_id*, a turn whose work carries on in a queued next turn: it is
     a step, not a message to the owner, and stays on the job (Activity). Kept in the chat: a reply that
     asks anything (a "?" in its own prose, or a question card), one with images or files, a desk say note
-    and an inbox copy (another bot's reply, sender "from <bot>"). 1.0.16: the bot's own reply to an inbox
-    turn (no sender) is a step like any other. *db* is the caller's open transaction. Returns the ids hidden."""
+    and an inbox copy. *db* is the caller's open transaction. Returns the ids hidden."""
     if db.execute("SELECT 1 FROM questions WHERE job_id=? LIMIT 1", (job_id,)).fetchone():
         return []
     full = db.execute("SELECT reply_text FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -111,7 +110,7 @@ def interim_reply(db, job_id: str) -> list[int]:
     # before a steer of theirs (scheduler._post_steered_reply) and stays
     ids = [row[0] for row in db.execute(
         "SELECT m.id, m.text FROM messages m JOIN jobs j ON j.id=m.job_id WHERE m.job_id=? AND m.role='assistant'"
-        " AND m.kind='message' AND m.hidden=0 AND (m.source IS NULL OR m.source!='inbox' OR m.sender IS NULL)"
+        " AND m.kind='message' AND m.hidden=0 AND (m.source IS NULL OR m.source!='inbox')"
         " AND (m.attachments IS NULL OR m.attachments IN ('', '[]'))"
         " AND (j.finished_at IS NULL OR m.created_at>=j.finished_at)",
         (job_id,)).fetchall() if "?" not in prose(row[1] or "")]

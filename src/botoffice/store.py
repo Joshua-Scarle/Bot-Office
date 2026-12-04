@@ -143,8 +143,7 @@ def _inbox_limit(db: sqlite3.Connection, caps: tuple[int, int], *, sender: str |
     per_sender, overall = caps
     since = (now() - timedelta(hours=1)).isoformat()
     # 0.11.10: bot messages steered into a running turn count like inbox turns (until one becomes a turn)
-    # 1.0.16: an inbox turn's automatic continuation (auto_kind) is not an arriving message and is not counted
-    turns = db.execute("SELECT (SELECT count(*) FROM jobs WHERE source='inbox' AND auto_kind IS NULL AND created_at>=?) + "
+    turns = db.execute("SELECT (SELECT count(*) FROM jobs WHERE source='inbox' AND created_at>=?) + "
                        "(SELECT count(*) FROM agent_messages WHERE job_id LIKE 'steer:%' AND created_at>=?)",
                        (since, since)).fetchone()[0]
     if turns >= overall:
@@ -2237,17 +2236,13 @@ class JobStore:
         outcome: str | None = None,
         verified: int | None = None,
         evidence: str | None = None,
-        auto_decision: str | None = None,
     ) -> Job | None:
-        """*auto_decision* (1.0.16): stored in the same write (``deciding`` for an inbox turn that ended not_done,
-        so nothing reads it as the bot message's answer before scheduler._auto_continue decides)."""
         if status in {JobStatus.QUEUED, JobStatus.RUNNING}:
             raise ValueError("finish requires a terminal status")
         with closing(self._connect()) as db:
             db.execute(
                 "UPDATE jobs SET status=?, finished_at=?, exit_code=?, log_path=?, error=?, reply_path=?, "
-                "reply_text=?, failure_kind=?, usage_json=?, outcome=?, verified=?, evidence=?, "
-                "auto_decision=COALESCE(?, auto_decision) WHERE id=? AND status=?",
+                "reply_text=?, failure_kind=?, usage_json=?, outcome=?, verified=?, evidence=? WHERE id=? AND status=?",
                 (
                     status.value,
                     now().isoformat(),
@@ -2261,7 +2256,6 @@ class JobStore:
                     outcome,
                     verified,
                     clip_error(evidence) if evidence else None,
-                    auto_decision,
                     str(job_id),
                     JobStatus.RUNNING.value,
                 ),
@@ -3123,9 +3117,7 @@ class JobStore:
                 "FROM agent_message_origin o JOIN agent_messages m ON m.id=o.message_id "
                 "JOIN jobs j ON j.id=m.job_id LEFT JOIN bots b ON b.id=m.to_bot "
                 "WHERE m.from_bot=? AND o.woke_at IS NULL AND m.created_at>? "
-                # 1.0.16: an inbox turn still deciding whether to continue is not the answer yet
-                "AND j.status NOT IN ('queued','running') AND COALESCE(j.auto_decision,'')!='deciding' "
-                "ORDER BY m.created_at", (str(bot_id), since)).fetchall()
+                "AND j.status NOT IN ('queued','running') ORDER BY m.created_at", (str(bot_id), since)).fetchall()
         return [dict(row) for row in rows]
 
     def claim_reply_wake(self, message_id: str, decision: str | None = None) -> bool:
@@ -3141,11 +3133,7 @@ class JobStore:
 
     # a message steered into a running turn has no job of its own: "sent" until that turn reads it,
     # then "delivered"; its reply is never the receiver's turn's reply (that turn is the receiver's task)
-    # 1.0.16: an inbox turn that ended not_done and is still deciding whether to continue reads as running (a
-    # continued one hands the message to its continuation: m.job_id then names the chain's newest turn)
-    _AGENT_SELECT = ("SELECT m.*, CASE WHEN j.auto_decision='deciding' AND j.status='incomplete' THEN 'running' "
-                     "ELSE j.status END AS job_status, CASE WHEN j.id IS NULL OR (j.auto_decision='deciding' AND "
-                     "j.status='incomplete') THEN NULL ELSE j.reply_text END AS reply, "
+    _AGENT_SELECT = ("SELECT m.*, j.status AS job_status, CASE WHEN j.id IS NULL THEN NULL ELSE j.reply_text END AS reply, "
                      "j.finished_at, (SELECT t.steer_status FROM messages t WHERE t.id=m.target_message_id) AS steer_status "
                      "FROM agent_messages_x m LEFT JOIN jobs j ON j.id=m.job_id")
 
@@ -3251,11 +3239,9 @@ class JobStore:
                                     (str(bot.id), "user", sender, source, text, str(job.id), now().isoformat(),
                                      json.dumps(attachment_ids or []), *(reply or (None, None))))
                 if sender is None and source in ("chat", "api"):
-                    # 0.11.10: the owner's message supersedes a queued (or cap-held) chat continuation. 1.0.16: not an
-                    # inbox one: it is another bot's request, whose reply that bot still waits for (it runs after)
+                    # 0.11.10: the owner's message supersedes a queued (or cap-held) chat continuation
                     db.execute("UPDATE jobs SET status='cancelled', finished_at=?, error='superseded by your message' "
-                               "WHERE bot_id=? AND status='queued' AND auto_kind='chat' AND source!='inbox'",
-                               (now().isoformat(), str(bot.id)))
+                               "WHERE bot_id=? AND status='queued' AND auto_kind='chat'", (now().isoformat(), str(bot.id)))
                 row = db.execute("SELECT * FROM messages WHERE id=?", (cursor.lastrowid,)).fetchone()
                 if hook:
                     hook(db, job)

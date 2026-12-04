@@ -137,20 +137,18 @@ class Turns:
         hook: Callable[[sqlite3.Connection, Job], None] | None = None,
         urgent: bool = False,
         reply: tuple[int, str] | None = None,
-        inbox_caps: bool = True,
     ) -> tuple[Message, Job]:
         """*prompt* (default: *text*) is what the bot gets when it differs from the chat line;
         *hook* runs inside the enqueue transaction (JobStore.enqueue_message). *urgent* (0.12.39, a
         priority inbox message): claimed before every other queued turn, past the hourly inbox caps and
-        the daily-budget hold (store.URGENT_PRIORITY). *inbox_caps* False (1.0.16, an inbox turn's automatic
-        continuation, which pacing.py paces): not counted against the hourly inbox caps."""
+        the daily-budget hold (store.URGENT_PRIORITY)."""
         provider, reason = self._validate(bot.default_provider, reason, bot)
         prompt = prompt or (f"(from {sender}) {text}" if sender else with_reply(reply[1] if reply else None, text))
         try:
             message, job = self.store.enqueue_message(
                 bot, prompt, text, reason, source, sender, routine_id, attachments,
                 routine_scan=routine_scan, notice=notice, bridge_hop=bridge_hop, hook=hook,
-                inbox_caps=self._inbox_caps() if source == "inbox" and not urgent and inbox_caps else None,
+                inbox_caps=self._inbox_caps() if source == "inbox" and not urgent else None,
                 priority=URGENT_PRIORITY if urgent else None, reply=reply if sender is None else None)
         except InboxLimit as exc:
             raise InboxLimitError(str(exc)) from exc

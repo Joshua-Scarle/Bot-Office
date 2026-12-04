@@ -86,11 +86,9 @@ def _mark_handoff_pending(bot_dir: Path) -> None:
 
 
 # 0.11.10 auto-continue: turns of these sources that end not_done are continued (assignment turns have
-# their own loop; watcher runs have their own quotas). The continuation keeps the source, so it runs under the
-# same attended/unattended rules as the turn it continues. 1.0.16: "inbox" too (another bot's message, how most
-# lead work arrives); it is paced like every automatic turn (pacing.py). The bot message moves to the
-# continuation (agent_messages.job_id), so the sender gets one reply, the chain's last (_auto_continue).
-AUTO_CONTINUE_SOURCES = ("chat", "api", "routine", "wakeup", "inbox")
+# their own loop; bot-to-bot replies go back to the sender; watcher runs have their own quotas). The
+# continuation keeps the source, so it runs under the same attended/unattended rules as the turn it continues.
+AUTO_CONTINUE_SOURCES = ("chat", "api", "routine", "wakeup")
 AUTO_CONTINUE_FAILED = "Could not continue automatically. Reply to keep it going."
 AUTO_CONTINUE_LINE = "Continuing automatically ({n})"
 AUTO_CONTINUE_PROMPT = (
@@ -1435,11 +1433,6 @@ class Scheduler:
                          "login-status re-queues per hour reached)")
             else:
                 error = f"{error or kind} (not retried: limit of {cap} automatic retries per hour reached)"
-        # 1.0.16: an inbox turn that ended not_done is marked "deciding" in the same write that finishes it, so
-        # until _auto_continue decides, the sender's bot-msg --wait (team.find_reply) and reply wake-ups
-        # (unwoken_replies) see it as still running, never as an answer that a continuation then replaces
-        inbox_deciding = bool(job.bot_id) and job.source == "inbox" and status == JobStatus.INCOMPLETE \
-            and stated[0] == "not_done"
         self.store.finish(
             job.id,
             status,
@@ -1451,7 +1444,6 @@ class Scheduler:
             failure_kind=kind,
             usage=result.usage if result else None,
             outcome=outcome, verified=verified, evidence=evidence,
-            auto_decision="deciding" if inbox_deciding else None,
         )
         if job.bot_id and status != JobStatus.CANCELLED:  # a turn the owner stopped leaves nothing to resume
             from . import run_watch
@@ -1462,43 +1454,6 @@ class Scheduler:
         if job.bot_id and self.store.get_bot(job.bot_id):
             with contextlib.suppress(Exception):
                 self._log_work(job, status, audit or error or "")
-        if job.bot_id:
-            with contextlib.suppress(Exception):
-                self._record_outcome(job, workspace, status, log_path, error, audit, kind=kind, reset=reset,
-                                     stated=stated)
-            if status == JobStatus.INCOMPLETE and stated[0] == "not_done":
-                try:
-                    self._auto_continue(job, claimed=inbox_deciding)
-                except Exception:
-                    log.exception("could not decide auto-continue for job %s", job.id)
-                    with contextlib.suppress(Exception):
-                        self.store.set_auto_decision(job.id, "error")
-                        self.store.add_message(job.bot_id, "system", AUTO_CONTINUE_FAILED, source=job.source)
-        # another bot's message: its reply goes back to the sender. 1.0.16: after the auto-continue decision,
-        # because a continued inbox turn hands the message to its continuation (agent_message_for_job is then
-        # None here), and the reply goes back once, when the chain's last turn finishes
-        self._reply_to_sender(job, workspace, status, full, error, kind)
-        self._settle(job)
-        if job.bot_id and job.origin_job_id:
-            with contextlib.suppress(Exception):
-                self.rules.resume_ended(job)
-        if job.bot_id:
-            self._wake_for_replies(job.bot_id)
-        if job.bot_id:
-            try:
-                self._maybe_compact(job, status)
-            except Exception:
-                log.exception("could not decide an early compaction after job %s", job.id)
-        if sink is not None:
-            sink.on_reply = None  # the turn is over: its closing final is a record, never a reply to post
-            with contextlib.suppress(Exception):
-                sink.emit("final", text=audit)
-                sink.emit("done", status=status.value, exit_code=exit_code, error=error)
-
-    def _reply_to_sender(self, job: Job, workspace: Path, status: JobStatus, full: str, error: str | None,
-                         kind: str | None) -> None:
-        """Copy the reply of a turn that answered another bot's message back to that bot and wake it. For an
-        auto-continued inbox chain (1.0.16) this is the turn the message now points at: the chain's last."""
         agent_message = self.store.agent_message_for_job(job.id)
         if agent_message and agent_message.get("reply_to"):
             # 0.11.10: this turn read another bot's answer to a steer; the answer needs no answer back
@@ -1534,6 +1489,34 @@ class Scheduler:
                             _image_index(self.store, sender)
                 # the reply wakes the bot that asked (once; not while it is running: its turn end asks again)
                 self._wake_for_replies(sender.id)
+        if job.bot_id:
+            with contextlib.suppress(Exception):
+                self._record_outcome(job, workspace, status, log_path, error, audit, kind=kind, reset=reset,
+                                     stated=stated)
+            if status == JobStatus.INCOMPLETE and stated[0] == "not_done":
+                try:
+                    self._auto_continue(job)
+                except Exception:
+                    log.exception("could not decide auto-continue for job %s", job.id)
+                    with contextlib.suppress(Exception):
+                        self.store.set_auto_decision(job.id, "error")
+                        self.store.add_message(job.bot_id, "system", AUTO_CONTINUE_FAILED, source=job.source)
+        self._settle(job)
+        if job.bot_id and job.origin_job_id:
+            with contextlib.suppress(Exception):
+                self.rules.resume_ended(job)
+        if job.bot_id:
+            self._wake_for_replies(job.bot_id)
+        if job.bot_id:
+            try:
+                self._maybe_compact(job, status)
+            except Exception:
+                log.exception("could not decide an early compaction after job %s", job.id)
+        if sink is not None:
+            sink.on_reply = None  # the turn is over: its closing final is a record, never a reply to post
+            with contextlib.suppress(Exception):
+                sink.emit("final", text=audit)
+                sink.emit("done", status=status.value, exit_code=exit_code, error=error)
 
     # a reason that names the wait for another bot's reply (the bot's own words for it)
     _BOT_WAIT = re.compile(r"\b(?:repl(?:y|ies|ied)|asynchronous\w*|bot-msg|another bot|other bot|"
@@ -1571,26 +1554,16 @@ class Scheduler:
         except Exception:
             log.exception("could not wake bot %s for a bot reply", bot_id)
 
-    def _auto_continue(self, job: Job, *, claimed: bool = False) -> str:
+    def _auto_continue(self, job: Job) -> str:
         """0.11.10: a turn that ended ``not_done`` is continued in the same session when
         ``continuation.decide`` says so (the same rules as the task loop). Not for assignment turns (the
-        loop decides those) or watcher turns, nor a turn whose chat line an edit withdrew. A message the
-        owner steered into the turn starts a new chain. Decided once per job (a second call returns
-        "already decided"); *claimed*: ``store.finish`` already marked it "deciding" (an inbox turn).
-
-        1.0.16, inbox turns (another bot's message): continued like routine and wake-up turns, paced by
-        pacing.py at claim (auto_kind 'chat'). The message is not delivered again: the continuation gets
-        AUTO_CONTINUE_PROMPT, and in the same transaction the bot message (agent_messages.job_id) and the
-        sender's "to <bot>" line move to the continuation. So the reply goes back to the sender once, when the
-        chain's last turn finishes (``_reply_to_sender``: done, stopped, failed), and every check keyed on the
-        message's turn (bot-msg --wait, reply wake-ups, msg_guard) follows the chain. Returns the decision code."""
+        loop decides those), bot-to-bot or watcher turns, nor a turn whose chat line an edit withdrew.
+        A message the owner steered into the turn starts a new chain. Decided once per job (a second
+        call returns "already decided"). Returns the decision code."""
         assert job.bot_id
-        if job.assignment_id or job.source not in AUTO_CONTINUE_SOURCES or (
-                job.source != "inbox" and self.store.agent_message_for_job(job.id)):
-            if claimed:
-                self.store.set_auto_decision(job.id, "not eligible")
+        if job.assignment_id or job.source not in AUTO_CONTINUE_SOURCES or self.store.agent_message_for_job(job.id):
             return "not eligible"
-        if not claimed and not self.store.claim_auto_decision(job.id):
+        if not self.store.claim_auto_decision(job.id):
             return "already decided"
         bot = self.store.get_bot(job.bot_id)
         line = self.store.job_message(job.bot_id, job.id)
@@ -1629,14 +1602,6 @@ class Scheduler:
             # 0.12.24: the not_done turn's reply is a step of the work, not a message to the owner: it
             # stays on the job (Activity), and the turn that finishes reports the whole task
             autocontinue.interim_reply(db, str(job.id))
-            if job.source == "inbox":
-                # 1.0.16: the bot message's turn is now the continuation: its reply (the chain's last) goes back
-                # to the sender, this turn's does not. The sender's "to <bot>" line follows, so an edit that
-                # archives it still drops the reply (publish_outcome); the receiver's own line stays on this job
-                db.execute("UPDATE messages SET job_id=? WHERE id IN (SELECT l.sender_message_id FROM agent_messages m "
-                           "JOIN agent_message_links l ON l.message_id=m.id WHERE m.job_id=?)",
-                           (str(new_job.id), str(job.id)))
-                db.execute("UPDATE agent_messages SET job_id=? WHERE job_id=?", (str(new_job.id), str(job.id)))
             # 0.12.73 (review): a resume turn that ended not_done before it reached its approved step hands the
             # still-valid grant to the continuation, which is the same task in the same session: the step runs
             # there, not lost and not carded again. The continuation becomes a resume turn of the same origin.
@@ -1646,9 +1611,8 @@ class Scheduler:
                 db.execute("UPDATE jobs SET origin_job_id=? WHERE id=?", (str(job.origin_job_id), str(new_job.id)))
 
         try:
-            # an inbox continuation is not a new message: the inbox caps count arriving messages (pacing paces it)
             self.turns.post_message(bot, text, source=job.source, sender="Bot-Office",
-                                    prompt=AUTO_CONTINUE_PROMPT.format(n=number), hook=mark, inbox_caps=False)
+                                    prompt=AUTO_CONTINUE_PROMPT.format(n=number), hook=mark)
         except TurnError as exc:
             self.store.add_message(bot.id, "system", f"Could not continue automatically: {exc}", source=job.source)
             self.store.set_auto_decision(job.id, "error")
