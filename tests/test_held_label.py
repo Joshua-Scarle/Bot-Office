@@ -1,5 +1,5 @@
 """1.0.1: a held turn says so on every surface that shows a queued job or task (task API, bot card, board,
-bot-task, team status), never just "queued" or a usage-limit "parked". 1.0.13 (smart limits): a turn is held
+bot-task, team status), never just "queued" or a usage-limit "parked". 1.0.14 (smart limits): a turn is held
 only by pacing (its bot made no progress) or the office-wide hourly ceiling, and neither is a hard cap."""
 import subprocess
 import sys
@@ -197,7 +197,7 @@ def test_review_fixes_1_0_1(settings):
 
 
 def test_budget_hold_and_usage_limit_park_are_labelled_like_a_cap_hold(settings):
-    """draft: a usage-limit park (and a daily-budget hold left from before 1.0.13) show in the status label too
+    """draft: a usage-limit park (and a daily-budget hold left from before 1.0.14) show in the status label too
     (bot card, team status, team list), each with its own wording; a past not_before is no hold."""
     with Desk(settings) as d:
         ada, bea, cid = d.bot("Ada"), d.bot("Bea"), d.bot("Cid")
@@ -211,7 +211,7 @@ def test_budget_hold_and_usage_limit_park_are_labelled_like_a_cap_hold(settings)
             db.execute("UPDATE jobs SET not_before=? WHERE id=?",
                        ((now() - timedelta(minutes=1)).isoformat(), str(done_job.id)))
         when = continuation._held_when(until.isoformat(), "")
-        budget_label = ("waiting on a daily-budget hold made before 1.0.13 (there is no daily budget now; "
+        budget_label = ("waiting on a daily-budget hold made before 1.0.14 (there is no daily budget now; "
                         "it runs at the next start)")
         usage_label = f"parked: usage limit until {when}"
         bots = {b["name"]: b for b in d.client.get("/v1/bots", headers=MASTER).json()}

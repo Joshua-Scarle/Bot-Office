@@ -180,7 +180,7 @@ def test_settings_api_auto_continue(settings):
     with TestClient(app) as client:
         got = client.get("/v1/settings", headers=OWNER).json()
         assert got["auto_continue"].items() >= {"enabled": True, "per_hour": 240}.items()
-        assert "max" not in got["auto_continue"]  # 1.0.13: the chat limit is retired
+        assert "max" not in got["auto_continue"]  # 1.0.14: the chat limit is retired
         saved = client.put("/v1/settings", headers=OWNER, json={"auto_continue": {"enabled": False, "max": 4}}).json()
         assert saved["auto_continue"]["enabled"] is False and "max" not in saved["auto_continue"]
         assert client.put("/v1/settings", headers=OWNER, json={"auto_continue": {"per_hour": 0}}).status_code == 422

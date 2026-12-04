@@ -290,7 +290,7 @@ def test_bot_resumes_its_own_paused_task(tmp_path, status, was):
 
 
 def test_resumed_turn_is_held_by_the_office_ceiling_and_paced(tmp_path):
-    """1.0.13 smart limits: the per-bot daily cap is gone; the resumed turn is an automatic turn, so the
+    """1.0.14 smart limits: the per-bot daily cap is gone; the resumed turn is an automatic turn, so the
     office ceiling (pacing only, never dropped) and no-progress pacing apply to it at claim."""
     import json
     from datetime import datetime, timezone

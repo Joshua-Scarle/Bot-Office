@@ -1,4 +1,4 @@
-"""1.0.13 smart limits (pacing.py): no hard cap on a bot's turns or wake-ups. A bot is slowed only while its
+"""1.0.14 smart limits (pacing.py): no hard cap on a bot's turns or wake-ups. A bot is slowed only while its
 automatic turns make no progress, with a growing wait; its work waits and is never dropped; it recovers by
 itself; the owner is told once per bot per day in the bot's chat."""
 import json

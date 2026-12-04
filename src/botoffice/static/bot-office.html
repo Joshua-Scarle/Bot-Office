@@ -1636,7 +1636,7 @@ function heldUntil(iso) {
   const at = iso ? new Date(iso) : null;
   return at && !isNaN(at) ? at.toLocaleString([], { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) + " ET" : "its window frees";
 }
-// what holds a queued bot (bot.held_kind): 1.0.13 pacing (no progress), office pacing or a usage-limit park
+// what holds a queued bot (bot.held_kind): 1.0.14 pacing (no progress), office pacing or a usage-limit park
 function heldText(bot, short) {
   const until = heldUntil(bot.held_until);
   if (bot.held_kind === "paced") return (short ? "Paced until " : "Paced (no progress) until ") + until;
@@ -3457,7 +3457,7 @@ async function loadMessages() {
       }
       view.status = m.job_status;
       view.notBefore = m.not_before || null;
-      view.continuing = m.continuing || null; // an automatic continuation ("turn 3"; 1.0.13: no "of max")
+      view.continuing = m.continuing || null; // an automatic continuation ("turn 3"; 1.0.14: no "of max")
       view.queuedAfter = live.length - 1;
       view.who.textContent = who;
       setSince(view, m.created_at);

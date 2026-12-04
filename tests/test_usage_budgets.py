@@ -1,4 +1,4 @@
-"""0.11.0 #10 usage per run, timelines and the model-free digest (1.0.13: the daily budgets are gone)."""
+"""0.11.0 #10 usage per run, timelines and the model-free digest (1.0.14: the daily budgets are gone)."""
 import json
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -35,7 +35,7 @@ def budget(store, bot, **values):
 
 
 def test_no_daily_budget_holds_unattended_turns_any_more(tmp_path):
-    """1.0.13 smart limits: the daily unattended budget is gone. A gated bot far past the old 40 turns /
+    """1.0.14 smart limits: the daily unattended budget is gone. A gated bot far past the old 40 turns /
     120 minutes (and a saved zero budget or token cap) keeps running its routine, trigger, wake-up and bot
     turns today; nothing waits for midnight and Needs-you offers no "Allow +N"."""
     store = JobStore(tmp_path / "db.sqlite3")
@@ -131,7 +131,7 @@ def test_endpoints_master_only_and_budget_validation(settings):
         assert bad.status_code == 422
         saved = client.patch(f"/v1/bots/{bot['id']}", headers=H,
                              json={"daily_budget": {"unattended_turns": 5, "tokens": 100000}, "digest": True}).json()
-        # 1.0.13: an old client's budget is still validated, but never enforced: it reads as no cap
+        # 1.0.14: an old client's budget is still validated, but never enforced: it reads as no cap
         assert saved["daily_budget"] == {"unattended_turns": None, "unattended_minutes": None, "tokens": None}
         assert saved["digest"] is True
         routine = client.post(f"/v1/bots/{bot['id']}/routines", headers=H, json={"cron": "0 9 * * *", "prompt": "p"}).json()

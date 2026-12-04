@@ -132,7 +132,7 @@ def title(item):
 def show(item):
     meter = f"{item['turns_used']}/{item['budget_turns']} turns, {round(item['minutes_used'])}/{item['budget_minutes']} min"
     print(f"{item['id']}  [{item['status']}]  {title(item)}  ({meter})")
-    if item.get("held_label"):  # its turn is queued behind pacing or the office ceiling (1.0.13), not stuck
+    if item.get("held_label"):  # its turn is queued behind pacing or the office ceiling (1.0.14), not stuck
         print(f"  {item['held_label']}")
     if item.get("status_note"):
         print(f"  note: {foreign(item['status_note'], item.get('updated_by', 'user') != 'user')}")
@@ -585,7 +585,7 @@ def admin_watches(parser, rest):
         how = item["how_ended"] + (f": {item['detail']}" if item.get("detail") else "")
         print(f"    how: {how}")
         if item.get("deferred_at"):
-            print(f"    deferred at {item['deferred_at']} (pre-1.0.13 daily wake-up limit; fires at the next poll)")
+            print(f"    deferred at {item['deferred_at']} (pre-1.0.14 daily wake-up limit; fires at the next poll)")
         if item.get("result"):
             print(f"    result: {item['result']}")
         wake = item.get("wakeup")

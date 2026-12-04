@@ -1,4 +1,4 @@
-"""Auto-continue cap migrations. 1.0.4 raised the caps 4x; 1.0.13 (smart limits) retired the per-bot daily
+"""Auto-continue cap migrations. 1.0.4 raised the caps 4x; 1.0.14 (smart limits) retired the per-bot daily
 cap, the chat limit and hold_hours, raised the office-wide hourly ceiling to 240 (pacing only) and releases
 every turn a cap or the daily budget held. Both migrations run once, at startup, in this order."""
 import json
@@ -56,12 +56,12 @@ def test_old_defaults_follow_the_new_ones_and_held_turns_are_released(settings, 
     with caplog.at_level(logging.INFO, logger="botoffice.continuation"):
         store = JobStore(path)
         got = continuation.get(store)
-    # 20 -> 80 (1.0.4) -> the new default 240 (1.0.13); the retired keys are dropped from the saved row
+    # 20 -> 80 (1.0.4) -> the new default 240 (1.0.14); the retired keys are dropped from the saved row
     assert got["per_hour"] == 240
     assert json.loads(store.get_meta(continuation.KEY)) == {}
     assert _job(store, job_id)["not_before"] is None  # released: pacing decides at the next claim
     assert store.get_meta(continuation.CAP_RAISE_MIGRATION) and store.get_meta(continuation.SMART_LIMITS_MIGRATION)
-    assert any("smart limits (1.0.13): 1 capped turn(s) released" in r.getMessage() for r in caplog.records)
+    assert any("smart limits (1.0.14): 1 capped turn(s) released" in r.getMessage() for r in caplog.records)
 
 
 def test_an_owner_chosen_ceiling_is_kept(settings):

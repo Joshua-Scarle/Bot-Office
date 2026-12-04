@@ -113,7 +113,7 @@ def test_both_paths_ask_the_one_decide_function(settings, tmp_path, monkeypatch)
 
 @pytest.mark.parametrize("path", ["chat", "task"])
 def test_the_retired_consecutive_setting_stops_neither_path(settings, path):
-    """1.0.6: a saved "consecutive" of 2 is ignored on both paths. 1.0.13: the chat no longer stops at a max
+    """1.0.6: a saved "consecutive" of 2 is ignored on both paths. 1.0.14: the chat no longer stops at a max
     of 10 (nor a saved max of 3); fresh replies run past it, until they repeat (no progress)."""
     if path == "chat":
         store, scheduler, _, bot = chat_setup(settings, fresh(20, "not_done"))
@@ -154,7 +154,7 @@ def test_a_blocked_reply_still_stops_the_task_loop(settings):
     assert "paused, not blocked" in item_["ask"]
 
 
-# --- the office-wide hourly ceiling (1.0.13: pacing only; the per-bot caps are gone) ---
+# --- the office-wide hourly ceiling (1.0.14: pacing only; the per-bot caps are gone) ---
 
 def test_office_ceiling_defers_the_turn_with_a_line_and_needs_you(settings):
     store, scheduler, _, bot, item = task_setup(settings, *fresh(20))
@@ -177,14 +177,14 @@ def test_office_ceiling_defers_the_turn_with_a_line_and_needs_you(settings):
     save(store, per_hour=3)
     assert run_next(store, scheduler).id == held.id
     assert run_next(store, scheduler) is None  # the next one is over the new ceiling
-    # held again at the new one, but the bot's office-pacing line is once a day (1.0.13), so no second line
+    # held again at the new one, but the bot's office-pacing line is once a day (1.0.14), so no second line
     assert sum("office pacing" in text for text in system_lines(store, bot)) == 1
     assert task_queued(store, item)[0].failure_kind == continuation.HELD
 
 
 def test_a_held_turn_is_checked_again_when_its_hold_ends(settings):
     """A turn the ceiling held was decided before it waited: switched-off auto-continue cancels it with a line
-    when it comes off hold; its task waits for the owner. 1.0.13: how long it waited never cancels it."""
+    when it comes off hold; its task waits for the owner. 1.0.14: how long it waited never cancels it."""
     store, scheduler, _, bot, item = task_setup(settings, *fresh(20))
     save(store, per_hour=2)
     run_all(store, scheduler)

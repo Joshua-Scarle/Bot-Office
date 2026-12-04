@@ -190,11 +190,11 @@ class Bot(BaseModel):
     activity: Literal["queued", "running"] | None = None
     # waiting / blocked come from the bot's assignments (0.10.0)
     status: Literal["idle", "working", "queued", "error", "offline", "waiting", "blocked"] = "idle"
-    # 1.0.1: status "queued" whose queued work is all held: 1.0.13 pacing or office pacing (continuation.held_view)
+    # 1.0.1: status "queued" whose queued work is all held: 1.0.14 pacing or office pacing (continuation.held_view)
     held_until: datetime | None = None
     held_reason: str | None = None
     held_cap: str | None = None
-    held_kind: str | None = None  # paced | cap (office) | usage_limit | budget (pre-1.0.13); the last two keep "queued"
+    held_kind: str | None = None  # paced | cap (office) | usage_limit | budget (pre-1.0.14); the last two keep "queued"
     held_label: str | None = None
     # per-bot turn timeout in seconds (None: the service default); browser notifications on/off
     job_timeout: int | None = None
@@ -204,7 +204,7 @@ class Bot(BaseModel):
     # 0.11.0: "full" (default): routine, wake-up, assignment and inbox turns run as in 0.10.x;
     # "gated": they get the strict unattended profile too (trigger turns always do). Joshua only
     scheduled_runs: Literal["full", "gated"] = "full"
-    # 0.11.0: daily unattended budget (stored JSON, retired in 1.0.13: never enforced) and the daily digest opt-in
+    # 0.11.0: daily unattended budget (stored JSON, retired in 1.0.14: never enforced) and the daily digest opt-in
     daily_budget_json: str | None = Field(default=None, exclude=True)
     digest: bool = False
     # 0.11.10: other bots' messages may steer this bot's running turn (off: they wait for a turn of their own)
@@ -249,7 +249,7 @@ class Bot(BaseModel):
     @computed_field
     @property
     def daily_budget(self) -> dict:
-        """1.0.13: retired (smart limits, pacing.py). Always no cap; a value an old client saves is ignored."""
+        """1.0.14: retired (smart limits, pacing.py). Always no cap; a value an old client saves is ignored."""
         return {key: None for key in budget_of(self.daily_budget_json)}
 
     @computed_field
@@ -411,7 +411,7 @@ class Message(BaseModel):
     peer: str | None = None
     # 0.11.10: Bot-Office machinery, listed only with ?archived=true (debugging)
     hidden: bool = False
-    # 0.11.10: on the live placeholder of an automatic continuation, e.g. "turn 3" (1.0.13: no "of max")
+    # 0.11.10: on the live placeholder of an automatic continuation, e.g. "turn 3" (1.0.14: no "of max")
     continuing: str | None = None
     # 0.11.10: an approval request's card ({id, status, label, summary, tool, scope, expires_at,
     # decided_at, resumed}); the chat shows Approve / Deny while status is pending

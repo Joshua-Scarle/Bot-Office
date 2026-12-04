@@ -1,6 +1,6 @@
 """1.0.6: the pause after N (default 10) automatic turns in a row without an owner reply is removed
 (Joshua, Dec 2 2026). The other guards stay; a saved "consecutive" is ignored; a one-time startup step
-resumes tasks paused only by the retired guard. 1.0.13: the chat limit and the per-bot cap are gone too
+resumes tasks paused only by the retired guard. 1.0.14: the chat limit and the per-bot cap are gone too
 (smart limits: pacing.py)."""
 import json
 from contextlib import closing
@@ -58,7 +58,7 @@ def test_a_chat_reply_wake_fires_after_many_automatic_turns(settings):
 
 
 def test_a_two_bot_reply_ping_pong_is_paced_not_dropped(settings):
-    """1.0.13 smart limits: the chat limit "max" no longer cancels reply wake-ups. Two bots that keep
+    """1.0.14 smart limits: the chat limit "max" no longer cancels reply wake-ups. Two bots that keep
     messaging each other without getting anywhere ("Asked the other bot.") are paced: after a few turns with
     no progress their next reply wake-up waits (queued, held), nothing is cancelled, and each bot's chat
     says so once."""
@@ -136,7 +136,7 @@ def test_needs_user_still_pauses_the_task(settings):
 
 def test_the_retired_per_bot_cap_holds_nothing(settings):
     store, scheduler, _, bot, _item = task_setup(settings, *fresh(30), budget_turns=25)
-    save(store, per_bot_day=12, per_hour=None)  # 1.0.13: a saved per-bot cap is ignored
+    save(store, per_bot_day=12, per_hour=None)  # 1.0.14: a saved per-bot cap is ignored
     assert len(run_all(store, scheduler)) == 25  # the owner's Start + 24 automatic turns, then the task budget
     with closing(store._connect()) as db:
         assert not db.execute("SELECT 1 FROM jobs WHERE failure_kind=?", (continuation.HELD,)).fetchone()

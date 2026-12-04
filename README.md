@@ -145,7 +145,7 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
-## What changed (draft)
+## What changed in 1.0.14
 
 **Smart limits: no more hard caps on bot activity; a bot is slowed only when it makes no progress.** The owner, Dec 3 2026 (7:45 PM ET), on the 24 wake-ups a day: "No, I don't want a hard cap as that hurts productivity"; on the daily unattended budget: "Remove the hard cap and instead use some kind of smarter limit, but any sort of hard cap is too restrictive".
 

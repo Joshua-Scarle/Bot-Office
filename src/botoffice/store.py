@@ -968,7 +968,7 @@ class JobStore:
                 ("allow_sudo", "INTEGER NOT NULL DEFAULT 0"),
                 # 0.11.0: full (0.10.x behaviour) | gated (strict profile for scheduled turns)
                 ("scheduled_runs", "TEXT NOT NULL DEFAULT 'full'"),
-                # 0.11.0: daily unattended budget and "Allow +N" (both retired in 1.0.13, never read), digest opt-in
+                # 0.11.0: daily unattended budget and "Allow +N" (both retired in 1.0.14, never read), digest opt-in
                 ("daily_budget_json", "TEXT"),
                 ("budget_extra_json", "TEXT"),
                 ("digest", "INTEGER NOT NULL DEFAULT 0"),
@@ -1183,7 +1183,7 @@ class JobStore:
             self._migrate_avatar_characters(db)
             self._migrate_retired_shapes(db)
             continuation.migrate_cap_raise(db)  # 1.0.4, one time
-            continuation.migrate_smart_limits(db)  # 1.0.13, one time
+            continuation.migrate_smart_limits(db)  # 1.0.14, one time
             chat_history.ensure_fts(db, lambda d, key: d.execute(
                 "INSERT OR IGNORE INTO meta (key, value) VALUES (?,?)", (key, now().isoformat())))
 
@@ -2109,7 +2109,7 @@ class JobStore:
                 if capped is not None:
                     continuation.hold(db, job_id, *capped, now())
                     continue
-                # 1.0.13 smart limits: a bot whose recent automatic turns made no progress is paced (it
+                # 1.0.14 smart limits: a bot whose recent automatic turns made no progress is paced (it
                 # waits, never dropped); a productive bot is not slowed. No daily budget or per-bot cap.
                 paced = pacing.gate(db, job_id, now())
                 if paced is not None:
@@ -2194,7 +2194,7 @@ class JobStore:
             why.append(f"the provider {row['provider']} is not enabled")
         if row["not_before"] and row["not_before"] > stamp.isoformat():
             kind = {continuation.HELD: "a pacing hold" if pacing.is_paced(row["error"]) else "office pacing",
-                    failures.BUDGET: "a daily-budget hold made before 1.0.13",
+                    failures.BUDGET: "a daily-budget hold made before 1.0.14",
                     failures.USAGE_LIMIT: "a usage-limit park"}.get(row["failure_kind"] or "", "a retry wait")
             why.append(f"not_before {row['not_before']} is in the future ({kind})")
         if why:
@@ -3881,8 +3881,8 @@ class JobStore:
     # --- 0.11.0 usage, budgets and timelines ---
 
     def allow_budget(self, bot_id: UUID | str, turns: int = 0, minutes: int = 0, tokens: int = 0) -> int:
-        """1.0.13: there is no daily budget any more (smart limits, pacing.py). Kept for old clients: it
-        releases any of the bot's turns a pre-1.0.13 daily-budget hold still keeps waiting (returns how many);
+        """1.0.14: there is no daily budget any more (smart limits, pacing.py). Kept for old clients: it
+        releases any of the bot's turns a pre-1.0.14 daily-budget hold still keeps waiting (returns how many);
         the amounts are ignored."""
         with closing(self._connect()) as db:
             if db.execute("SELECT 1 FROM bots WHERE id=?", (str(bot_id),)).fetchone() is None:
@@ -3892,7 +3892,7 @@ class JobStore:
 
     def usage_by_day(self, days: int = 7) -> list[dict]:
         """Per bot and New York day: all runs and unattended runs (turns, minutes, tokens, cost). Reporting
-        only: since 1.0.13 there is no daily budget to hold against."""
+        only: since 1.0.14 there is no daily budget to hold against."""
         stamp = now()
         out = []
         with closing(self._connect()) as db:

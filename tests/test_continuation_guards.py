@@ -98,7 +98,7 @@ def test_a_cap_hold_keeps_the_jobs_failure_kind_and_counts_no_retry(settings):
         assert db.execute("SELECT COUNT(*) FROM job_attempts WHERE job_id=?", (held["id"],)).fetchone()[0] == attempts_before
         lines = db.execute("SELECT COUNT(*) FROM messages WHERE job_id=? AND text LIKE 'Automatic work slowed%'",
                            (held["id"],)).fetchone()[0]
-    assert lines == lines_before  # 1.0.13: the office-pacing line is once per bot per day, however often it is held
+    assert lines == lines_before  # 1.0.14: the office-pacing line is once per bot per day, however often it is held
 
 
 def test_a_held_task_turn_is_dropped_when_the_owner_wrote_since(settings):

@@ -4,7 +4,7 @@ Two places continue a bot without the owner: the chat auto-continue (a turn ende
 ``scheduler._auto_continue``) and the task loop (an assignment turn ended ``continue``, or a done
 turn gets its check or evidence turn; ``assignments._settle``). Both describe the finished turn as a
 ``Turn`` and act on ``decide``; neither keeps stop rules or counters of its own. The settings live in
-the 0.11.10 ``auto_continue`` meta row. 1.0.13 (smart limits): no per-bot count or time cap is left. When a
+the 0.11.10 ``auto_continue`` meta row. 1.0.14 (smart limits): no per-bot count or time cap is left. When a
 job is claimed (in the claim transaction) ``pacing.gate`` paces the automatic turns of a bot that makes no
 progress, and ``cap_gate`` paces all bots together at the office-wide hourly ceiling ``per_hour``; either way a
 held turn waits (``not_before``) and is never dropped for having waited.
@@ -42,14 +42,14 @@ DEFAULTS: dict[str, object] = {
     "enabled": True,
     "no_progress": autocontinue.NO_PROGRESS_LIMIT,
     # all bots together, as pacing only: over it an automatic turn waits for the hour to slide, never dropped.
-    # 1.0.13: raised from 80 (smart limits). None = no ceiling
+    # 1.0.14: raised from 80 (smart limits). None = no ceiling
     "per_hour": 240,
     "evidence": True,  # a task counts as done only with evidence of how it was verified
     "evidence_min": 12,  # the shortest evidence text (characters) that counts
 }
 # settings that are no longer used. A saved value (or an old client sending one) is accepted and ignored, and
 # so are their env variables. 1.0.6: "consecutive" paused automatic turns after N in a row without a reply
-# from the owner (removed at his request, Dec 2 2026). 1.0.13 (smart limits, owner Dec 3 2026: "any sort of
+# from the owner (removed at his request, Dec 2 2026). 1.0.14 (smart limits, owner Dec 3 2026: "any sort of
 # hard cap is too restrictive"): "max" stopped a chat after 10 continuations in a row and a bot-to-bot reply
 # chain after 10 reply wake-ups, "per_bot_day" held a bot after 80 automatic turns a day, and "hold_hours"
 # dropped a turn held longer than 12 hours. pacing.py replaces them.
@@ -169,7 +169,7 @@ class Decision:
     go: bool
     code: str  # continue | chat_only | off | status | budget | question | approval | owner | needs_user |
     #            no_progress | external (0.12.74: the task waits on a job or bot)
-    #            (retired, older jobs may still carry them as auto_decision: "consecutive" 1.0.6, "chain_max" 1.0.13)
+    #            (retired, older jobs may still carry them as auto_decision: "consecutive" 1.0.6, "chain_max" 1.0.14)
     why: str = ""
 
 
@@ -218,7 +218,7 @@ def decide(settings: dict[str, object], turn: Turn) -> Decision:
                 return stop("external", f'{stalled} turns in a row with no progress while it waits on an external '
                                         f'job or another bot ("{waits}")')
             return stop("no_progress", f"{stalled} turns in a row with no progress{unbacked}")
-    # 1.0.6 / 1.0.13: no stop after N automatic turns in a row (retired "consecutive" and the chat limit
+    # 1.0.6 / 1.0.14: no stop after N automatic turns in a row (retired "consecutive" and the chat limit
     # "max"); no_progress, needs_user and the task budget above still stop the loop, and pacing.gate slows a
     # bot whose turns make no progress
     return Decision(True, "continue")
@@ -272,7 +272,7 @@ def cap_line(why: str, until: datetime) -> str:
 HELD_ACTIVITY = "held_cap"
 
 
-# every queued job a hold keeps waiting (failures.BUDGET: only jobs held before 1.0.13, released at start)
+# every queued job a hold keeps waiting (failures.BUDGET: only jobs held before 1.0.14, released at start)
 HOLD_KINDS = (HELD, failures.BUDGET, failures.USAGE_LIMIT)
 
 
@@ -288,12 +288,12 @@ def _held_when(not_before: str | None, fallback: str) -> str:
 def held_view(not_before: str | None, error: str | None, kind: str | None = HELD) -> dict[str, str | None]:
     """held_until / held_reason / held_cap / held_kind / held_label of a queued job a hold keeps waiting: pacing
     (``pacing.hold``: its bot made no progress), the office-wide hourly ceiling (``hold``), a usage-limit park, or
-    a daily-budget hold made before 1.0.13 (released at start). held_kind is paced | cap | usage_limit | budget;
+    a daily-budget hold made before 1.0.14 (released at start). held_kind is paced | cap | usage_limit | budget;
     held_cap names the pacing (no progress | office hourly) for a HELD job only. Nothing here is a hard cap: the
     held turn runs when its time comes."""
     if kind == failures.BUDGET:
         why = (error or "").removeprefix("held: ").strip() or "an old daily-budget hold"
-        label = "waiting on a daily-budget hold made before 1.0.13 (there is no daily budget now; it runs at the next start)"
+        label = "waiting on a daily-budget hold made before 1.0.14 (there is no daily budget now; it runs at the next start)"
         return {"held_until": not_before, "held_reason": why, "held_cap": None, "held_kind": "budget",
                 "held_label": label}
     if kind == failures.USAGE_LIMIT:
@@ -350,7 +350,7 @@ def held_bots(db: sqlite3.Connection, bot_id: str | None = None) -> dict[str, di
 def hold(db: sqlite3.Connection, job_id: str, why: str, until: datetime, stamp: datetime) -> None:
     """Defer the job to *until* (claim skips it till then). The job's own failure_kind is kept in
     ``held_kind`` (``unhold`` puts it back) and no attempt or retry is counted: a hold is not a run.
-    1.0.13: the chat line is posted once per bot per New York day (``meta`` key ``ceiling.notice.<bot id>``),
+    1.0.14: the chat line is posted once per bot per New York day (``meta`` key ``ceiling.notice.<bot id>``),
     like the pacing notice, not once per held job."""
     row = db.execute("SELECT bot_id, source, failure_kind FROM jobs WHERE id=?", (job_id,)).fetchone()
     db.execute("UPDATE jobs SET not_before=?, held_kind=CASE WHEN failure_kind=? THEN held_kind ELSE failure_kind END, "
@@ -385,7 +385,7 @@ def stale_hold(db: sqlite3.Connection, job_id: str, stamp: datetime) -> str | No
     """Why a queued automatic turn should not run now, else None. No automatic turn runs while
     auto-continue is off or its bot is chat-only (switched since it was queued). A held turn (pacing or the
     office ceiling) was decided before it waited: what else changed meanwhile is checked again (the owner
-    wrote to the bot since, its task is no longer active). 1.0.13: a held wake-up (a bot's reply, a watch's
+    wrote to the bot since, its task is no longer active). 1.0.14: a held wake-up (a bot's reply, a watch's
     result, a scheduled wake-up) carries news the owner's message does not replace, so it is not dropped
     because the owner wrote; and no turn is dropped for how long it waited (the retired ``hold_hours``)."""
     job = db.execute("SELECT j.held_at, j.bot_id, j.assignment_id, j.auto_kind, j.failure_kind, b.chat_only FROM jobs j "
@@ -454,11 +454,11 @@ def migrate_cap_raise(db: sqlite3.Connection) -> None:
              OLD_CAP, NEW_CAP, f"{', '.join(raised)} raised {OLD_CAP} -> {NEW_CAP}" if raised else "caps unchanged", released)
 
 
-SMART_LIMITS_MIGRATION = "auto_continue.smart-limits-1.0.13"  # meta key: the 1.0.13 one-time step ran
+SMART_LIMITS_MIGRATION = "auto_continue.smart-limits-1.0.14"  # meta key: the 1.0.14 one-time step ran
 
 
 def migrate_smart_limits(db: sqlite3.Connection) -> None:
-    """1.0.13, one time (SMART_LIMITS_MIGRATION): the hard caps are gone, so nothing they held keeps
+    """1.0.14, one time (SMART_LIMITS_MIGRATION): the hard caps are gone, so nothing they held keeps
     waiting. A per_hour saved at exactly the old default 80 follows the new default (240; any other saved
     value is kept), retired keys are dropped from the saved row, every turn a cap held is released for a
     re-check (pacing then decides), and every turn the daily budget held until midnight is released at once."""
@@ -485,5 +485,5 @@ def migrate_smart_limits(db: sqlite3.Connection) -> None:
     except BaseException:
         db.rollback()
         raise
-    log.info("smart limits (1.0.13): %d capped turn(s) released for pacing, %d daily-budget hold(s) released",
+    log.info("smart limits (1.0.14): %d capped turn(s) released for pacing, %d daily-budget hold(s) released",
              released, budget)

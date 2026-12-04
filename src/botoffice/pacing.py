@@ -1,4 +1,4 @@
-"""1.0.13 smart limits: automatic turns are paced only when a bot makes no progress (docs/CONTINUATION.md).
+"""1.0.14 smart limits: automatic turns are paced only when a bot makes no progress (docs/CONTINUATION.md).
 
 The owner, Dec 3 2026: "No, I don't want a hard cap as that hurts productivity" (the 24 wake-ups a day) and
 "Remove the hard cap and instead use some kind of smarter limit" (the daily unattended budget). This replaces

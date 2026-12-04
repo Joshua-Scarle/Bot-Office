@@ -394,7 +394,7 @@ def test_restart_wake_follows_the_wake_up_rules(settings):
         assert item['detail'].startswith('restart wake-up skipped: auto-continue is off')
 
 
-OLD_DAILY_LIMIT = 24  # MAX_WAKEUPS_PER_DAY before 1.0.13 (smart limits removed it)
+OLD_DAILY_LIMIT = 24  # MAX_WAKEUPS_PER_DAY before 1.0.14 (smart limits removed it)
 
 
 def _fill_wake_limit(a, bot_id, hours_ago=1, n=OLD_DAILY_LIMIT + 6):
@@ -407,7 +407,7 @@ def _fill_wake_limit(a, bot_id, hours_ago=1, n=OLD_DAILY_LIMIT + 6):
 
 
 def test_watch_past_the_old_daily_wake_limit_fires_at_once(settings, tmp_path):
-    """Dec 3 (MS Worker 1, MS Lead) and 1.0.13 smart limits: a watch that fires while the bot had more than 24
+    """Dec 3 (MS Worker 1, MS Lead) and 1.0.14 smart limits: a watch that fires while the bot had more than 24
     wake-ups in 24 hours wakes it at once (no daily limit any more): nothing is deferred or dropped."""
     with client_for(settings) as client:
         bot, task = make(client)
@@ -442,7 +442,7 @@ def test_a_watch_an_older_version_deferred_fires_at_the_next_poll(settings, tmp_
                        ((now() - timedelta(hours=3)).isoformat(), f'PID {proc.pid} exited',
                         (now() - timedelta(seconds=1)).isoformat(), wid))
             db.commit()
-        assert run_watch.admin_listing(a, bot['id'])[0]['how_ended'].startswith('pending, deferred (pre-1.0.13')
+        assert run_watch.admin_listing(a, bot['id'])[0]['how_ended'].startswith('pending, deferred (pre-1.0.14')
         assert run_watch.poll(a) == 1
         [job] = jobs_of(a.store, task['id'])
         assert f'PID {proc.pid} exited' in job.prompt and 'timed out' not in job.prompt
@@ -511,7 +511,7 @@ def test_restart_auto_watches_get_the_chat_line_only(settings):
 
 
 def test_restart_wake_past_the_old_limit_fires_once(settings):
-    """Review P2 and 1.0.13: past the old daily limit the restart wake-up is not deferred: one wake-up for the
+    """Review P2 and 1.0.14: past the old daily limit the restart wake-up is not deferred: one wake-up for the
     bot's manual watches (on two tasks) fires at once, and a second restart adds nothing."""
     with client_for(settings) as client:
         bot, task = make(client)

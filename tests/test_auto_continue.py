@@ -96,7 +96,7 @@ def test_only_not_done_continues(settings, ending):
 
 
 def test_a_productive_chain_has_no_chat_limit(settings):
-    # 1.0.13 smart limits: the chat limit "max" (10 continuations in a row) is retired; a chain whose turns each
+    # 1.0.14 smart limits: the chat limit "max" (10 continuations in a row) is retired; a chain whose turns each
     # bring something new runs past it until the work is done, even with an old saved max of 3
     work = ["Parsed the invoice export into rows", "Mapped vendor codes onto ledger accounts",
             "Added currency conversion with daily rates", "Wrote reconciliation against bank statements",
@@ -234,7 +234,7 @@ def test_retired_limits_are_accepted_and_ignored(settings, monkeypatch):
     from botoffice.api import create_app
     client = TestClient(create_app(settings, {"codex": FakeAdapter()}))
     owner = {"Authorization": "Bearer test-token"}
-    # an old client still sending the retired keys (consecutive 1.0.6; max, per_bot_day, hold_hours 1.0.13):
+    # an old client still sending the retired keys (consecutive 1.0.6; max, per_bot_day, hold_hours 1.0.14):
     # accepted, ignored, not returned
     old = client.put("/v1/settings", headers=owner, json={"auto_continue": {
         "max": 8, "consecutive": 5, "per_bot_day": 3, "hold_hours": 1, "per_hour": 500}})
@@ -253,7 +253,7 @@ def test_retired_limits_are_accepted_and_ignored(settings, monkeypatch):
 def test_the_continuing_bubble_counts_without_a_max(settings):
     from botoffice import continuation
     store, scheduler, _, bot = _setup(settings, [NOT_DONE])
-    continuation.update(store, {"consecutive": 3, "max": 2})  # retired (1.0.6, 1.0.13), ignored
+    continuation.update(store, {"consecutive": 3, "max": 2})  # retired (1.0.6, 1.0.14), ignored
     _run_one(store, scheduler)
     [queued] = _queued(store, bot)
     assert "Automatic continuation 1:" in queued["prompt"]

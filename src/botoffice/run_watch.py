@@ -31,7 +31,7 @@ Review fixes (0.12.61):
   at once with its reason instead of a "waits until the limit allows one" line. Skip reasons are cut to
   WHY_CAP characters.
 
-1.0.13 (smart limits): the daily wake-up limit is gone, so a watch is never deferred any more: it fires its
+1.0.14 (smart limits): the daily wake-up limit is gone, so a watch is never deferred any more: it fires its
 wake-up at once, and the wake-up's turn waits only if ``pacing.gate`` paces the bot for making no progress.
 Watches deferred by an older version (deferred_at set) still fire at the next poll with their kept result.
 """
@@ -82,7 +82,7 @@ def init(db):
         db.execute("ALTER TABLE run_watches ADD COLUMN pids TEXT")
     if "offset" not in have:
         db.execute("ALTER TABLE run_watches ADD COLUMN offset INTEGER NOT NULL DEFAULT 0")
-    # 1.0.12: how a watch ended (see END_LABELS), and a fire held back by the daily wake-up limit (gone in 1.0.13)
+    # 1.0.12: how a watch ended (see END_LABELS), and a fire held back by the daily wake-up limit (gone in 1.0.14)
     for column in ("ended_at", "end_reason", "end_detail", "result", "deferred_at"):
         if column not in have:
             db.execute(f"ALTER TABLE run_watches ADD COLUMN {column} TEXT")
@@ -381,7 +381,7 @@ def poll(assignments):
             continue
         updates = {}
         try:
-            # a watch deferred by the daily wake-up limit (before 1.0.13) already fired: keep its first result
+            # a watch deferred by the daily wake-up limit (before 1.0.14) already fired: keep its first result
             result = row['result'] if row['deferred_at'] and row['result'] else _result(assignments, row, updates)
         except Exception:
             continue
@@ -482,7 +482,7 @@ def after_restart(assignments):
 def _restart_wake(assignments, bot_id, items):
     """End *bot_id*'s restart-stopped watches *items* and send at most one wake-up for its manual ones.
     Called by after_restart, and by poll for manual watches whose restart wake-up an older version deferred
-    at its daily wake-up limit (deferred_at, result RESTART_RESULT); since 1.0.13 nothing defers it."""
+    at its daily wake-up limit (deferred_at, result RESTART_RESULT); since 1.0.14 nothing defers it."""
     with closing(assignments._tx()) as db:
         try:
             items = [r for r in items if db.execute("SELECT 1 FROM run_watches WHERE id=? AND status='pending'",
@@ -576,9 +576,9 @@ def admin_listing(assignments, bot_id, since=None, limit=200):
     for r in rows:
         reason, detail, ended = r['end_reason'], r['end_detail'], r['ended_at']
         if r['status'] == 'pending':
-            how = ('pending, restart wake-up deferred (pre-1.0.13 daily wake-up limit; fires at the next poll)'
+            how = ('pending, restart wake-up deferred (pre-1.0.14 daily wake-up limit; fires at the next poll)'
                    if r['deferred_at'] and r['result'] == RESTART_RESULT
-                   else 'pending, deferred (pre-1.0.13 daily wake-up limit; fires at the next poll)'
+                   else 'pending, deferred (pre-1.0.14 daily wake-up limit; fires at the next poll)'
                    if r['deferred_at'] else 'pending')
         elif reason:
             how = END_LABELS.get(reason, reason)

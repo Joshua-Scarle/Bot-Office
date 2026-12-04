@@ -148,8 +148,8 @@ def needs_you(store: JobStore, *, with_cleared: bool = False) -> list[dict]:
                 # fills it with the enabled, signed-in, different providers)
                 "at": row["created_at"], "actions": ["switch", "keep"], "options": [],
             })
-        # 1.0.13: no daily budget, so no "Daily budget used" item and no "Allow +N today" any more
-        # automatic turns that wait: 1.0.13 pacing (the bot made no progress) or the office-wide hourly ceiling.
+        # 1.0.14: no daily budget, so no "Daily budget used" item and no "Allow +N today" any more
+        # automatic turns that wait: 1.0.14 pacing (the bot made no progress) or the office-wide hourly ceiling.
         # Nothing is dropped; the item is gone once they run. (kind "auto_cap" kept for older clients)
         for row in db.execute("SELECT bot_id, COUNT(*) AS held, MIN(error) AS why, MIN(not_before) AS until, "
                               "MIN(created_at) AS at FROM jobs WHERE status='queued' AND failure_kind=? GROUP BY bot_id",

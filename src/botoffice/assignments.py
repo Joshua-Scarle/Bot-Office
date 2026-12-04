@@ -41,7 +41,7 @@ MAX_CHILDREN = 3
 MAX_DEPTH = 2
 # 0.12.58: no per-day cap on how many tasks (or budgeted turns) a bot creates; the per-task
 # budget, MAX_CHILDREN, MAX_DEPTH, task writes per hour and the approval gates still apply
-# self-scheduled wake-ups (B-3): due 5 min .. 30 days ahead, at most this many pending per bot. 1.0.13 (smart
+# self-scheduled wake-ups (B-3): due 5 min .. 30 days ahead, at most this many pending per bot. 1.0.14 (smart
 # limits): no cap on how many fire a day (MAX_WAKEUPS_PER_DAY, 24, is gone); a wake-up queues its turn and
 # pacing.gate slows it only when the bot's recent automatic turns made no progress
 WAKE_MIN_AHEAD = timedelta(minutes=5)
@@ -722,7 +722,7 @@ class Assignments:
                     "WHERE j.bot_id=b.id AND a.status='active' AND j.assignment_settled=0)").fetchall()
                 for bot in bots:
                     bot_id = bot["id"]
-                    if not self._may_auto_start(db, bot_id):  # 1.0.13: no daily budget
+                    if not self._may_auto_start(db, bot_id):  # 1.0.14: no daily budget
                         continue
                     for row in db.execute("SELECT * FROM assignments WHERE bot_id=? AND status='open' AND next_turn=0 "
                             "AND turns_used < budget_turns AND minutes_used < budget_minutes AND created_at > ? "
@@ -1811,7 +1811,7 @@ class Assignments:
         budget, or ``continuation.decide`` stops it: chat-only bot, auto-continue off, task waiting on the owner,
         blocked or stopped) with a chat line. Runs inside the caller's transaction. A *reply* wake-up (0.11.12,
         ``wake_for_replies``) is (prompt, chat text): the other bot's reply, not a note. A *custom* one (0.12.39,
-        stall_sweep) is (prompt, chat text) as well. 1.0.13 (smart limits): no count cancels a wake-up any more
+        stall_sweep) is (prompt, chat text) as well. 1.0.14 (smart limits): no count cancels a wake-up any more
         (the 24 a day and the 10 reply wake-ups in a row are gone); its turn is queued, and ``pacing.gate`` makes
         it wait (never drops it) when the bot's recent automatic turns made no progress.
         A wake-up it cancels appends the reason to *why* when given (run_watch records it on the watch)."""

@@ -112,7 +112,7 @@ def auto_continue(store: JobStore) -> dict[str, object]:
 def set_auto_continue(store: JobStore, enabled: bool | None = None, maximum: int | None = None,
                       **more: object) -> dict[str, object]:
     """*more*: the other continuation settings by key (None for the hourly ceiling means none).
-    *maximum* (the chat limit "max") is retired in 1.0.13 and ignored."""
+    *maximum* (the chat limit "max") is retired in 1.0.14 and ignored."""
     changes = dict(more)
     if enabled is not None:
         changes["enabled"] = bool(enabled)

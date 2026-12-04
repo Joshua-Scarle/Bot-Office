@@ -1588,7 +1588,7 @@ class Scheduler:
             self.store.record_stop_decision(job.id, decision.code, bot.id, continuation.chat_stop_line(decision),
                                             source=job.source)
             return decision.code
-        text = AUTO_CONTINUE_LINE.format(n=number)  # 1.0.13: no chat limit, so no "n of max"
+        text = AUTO_CONTINUE_LINE.format(n=number)  # 1.0.14: no chat limit, so no "n of max"
 
         def mark(db, new_job: Job) -> None:
             db.execute("UPDATE jobs SET auto_decision=? WHERE id=?", (decision.code, str(job.id)))

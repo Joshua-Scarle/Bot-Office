@@ -3,7 +3,7 @@
 Every run counts: the attempts table keeps each retried or interrupted run (with its usage), the
 jobs table the latest run. A day is a New York calendar day.
 
-1.0.13 (smart limits): the per-bot daily unattended budget (40 turns or 120 minutes, or a token cap, held
+1.0.14 (smart limits): the per-bot daily unattended budget (40 turns or 120 minutes, or a token cap, held
 until midnight) is gone; the owner, Dec 3 2026: "Remove the hard cap and instead use some kind of smarter
 limit". pacing.py slows a bot only when its automatic turns make no progress. A ``daily_budget`` an old
 client sends is still validated and stored (``check_budget``) but never enforced; it reads as no cap.
@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 DAY_TZ = ZoneInfo("America/New_York")
 UNATTENDED = ("routine", "wakeup", "assignment", "trigger", "inbox")
-# 1.0.13: retired, never enforced; kept so an old client's daily_budget still validates (None: no cap)
+# 1.0.14: retired, never enforced; kept so an old client's daily_budget still validates (None: no cap)
 DEFAULT_BUDGET = {"unattended_turns": None, "unattended_minutes": None, "tokens": None}
 TOKEN_KEYS = ("input_tokens", "output_tokens")
 

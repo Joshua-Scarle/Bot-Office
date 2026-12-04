@@ -177,7 +177,7 @@ class AutoContinueBody(BaseModel):
     per_hour: int | Literal["unlimited"] | None = None
     evidence: bool | None = None
     evidence_min: int | None = None
-    # retired, accepted from old clients and ignored: consecutive (1.0.6); max, per_bot_day, hold_hours (1.0.13)
+    # retired, accepted from old clients and ignored: consecutive (1.0.6); max, per_bot_day, hold_hours (1.0.14)
     consecutive: int | None = None
     max: int | None = None
     per_bot_day: int | Literal["unlimited"] | None = None
@@ -185,13 +185,12 @@ class AutoContinueBody(BaseModel):
 
 
 class PacingBody(BaseModel):
-    """1.0.13 smart limits (pacing.py): how a bot that makes no progress is slowed."""
+    """1.0.14 smart limits (pacing.py): how a bot that makes no progress is slowed."""
     enabled: bool | None = None
     stuck_after: int | None = None
     base_minutes: int | None = None
     max_minutes: int | None = None
     lookback_hours: int | None = None
-    empty_seconds: int | None = None
 
 
 class ApprovalClassCreate(BaseModel):
@@ -1945,7 +1944,7 @@ def create_app(
                 "yolo_audit_count": yolo.count(store),
                 "auto_continue": auto,
                 "auto_continue_defaults": continuation.defaults(),
-                "pacing": pacing.get(store),  # 1.0.13 smart limits
+                "pacing": pacing.get(store),  # 1.0.14 smart limits
                 "pacing_defaults": pacing.defaults(),
                 "approvals": {**approval_classes.settings(store), "gates": gates,
                               "unpausable_bots": approval_classes.unpausable_bots(store)},
@@ -3999,10 +3998,10 @@ def create_app(
 
     @app.post("/v1/bots/{bot_id}/budget/allow", dependencies=[Depends(auth)])
     async def allow_budget(bot_id: UUID, body: BudgetAllow | None = None) -> dict:
-        """1.0.13: no daily budget any more (smart limits). Kept for old clients: releases turns a pre-1.0.13
+        """1.0.14: no daily budget any more (smart limits). Kept for old clients: releases turns a pre-1.0.14
         budget hold still keeps waiting; the amounts are ignored."""
         _bot(bot_id)
-        return {"released": store.allow_budget(bot_id), "note": "there is no daily budget since 1.0.13 (pacing.py)"}
+        return {"released": store.allow_budget(bot_id), "note": "there is no daily budget since 1.0.14 (pacing.py)"}
 
     @app.get("/v1/routines/{routine_id}/runs", dependencies=[Depends(auth)])
     async def routine_runs(routine_id: UUID) -> list[dict]:

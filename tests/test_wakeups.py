@@ -90,7 +90,7 @@ def test_a_due_wakeup_fires_once_across_restarts(settings):
 
 
 def test_unlinked_wakeup_and_no_daily_cap(settings):
-    """1.0.13 smart limits: no 24-a-day limit. A wake-up past it fires and queues its turn."""
+    """1.0.14 smart limits: no 24-a-day limit. A wake-up past it fires and queues its turn."""
     client, store, (ada, *_) = setup(settings)
     book = Assignments(store)
     wakeup = book.add_wakeup(ada.id, None, due_at=now() + timedelta(hours=1), note="ping")
