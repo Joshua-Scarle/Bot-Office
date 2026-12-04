@@ -8,6 +8,7 @@ import base64
 import datetime as dt
 import io
 import json
+import math
 import os
 import re
 import shlex
@@ -21,12 +22,37 @@ import tomllib
 import uuid
 from pathlib import Path
 
+from aws_exp import alerts, approvals
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 FINAL_STATES = {"done", "timeout", "setup_failed", "interrupted", "upload_failed"}
 CAPACITY_ERRORS = {"InsufficientInstanceCapacity", "SpotMaxPriceTooLow", "InsufficientCapacity",
                    "Unsupported", "InsufficientHostCapacity", "InvalidParameterCombination"}
 USERDATA_LIMIT = 16 * 1024
+
+# The owner's limits (Dec 3 2026: USD 5 per job, USD 55 a month, kill switch at 85%). A config file can lower
+# them, never raise them: AWS_EXP_CONFIG may point anywhere, so a higher value in it is ignored with a warning.
+# Above the per-job cap needs an owner approval (approvals.py); the monthly line never moves without a code change.
+CEILINGS = {"max_job_usd": 5.0, "budget_usd": 55.0, "killswitch_pct": 85.0, "hard_max_hours": 24.0,
+            "max_running": 4, "max_disk_gb": 200}
+# Worst-case pricing: every launch sets Spot MaxPrice = min(on-demand, what the cap leaves per hour), so a Spot
+# price rise cannot push a job past its cap. EBS gp3 storage and the public IPv4 address are billed on top, and
+# an instance may outlive its deadline by the reaper's grace plus one cron period, so jobs are priced for
+# max-hours + GRACE_PAD_HOURS. Config values below these are ignored (they would under-count).
+EBS_GP3_USD_GB_MONTH = 0.08
+IPV4_USD_H = 0.005
+GRACE_PAD_HOURS = 0.5
+# Linux on-demand USD/h, us-east-1 (config [on_demand_usd_h] adds or overrides types). A type not listed gets
+# MaxPrice from the cap alone.
+ON_DEMAND_USD_H = {
+    "t3.micro": 0.0104, "t3a.micro": 0.0094,
+    "c7a.xlarge": 0.20532, "c6a.xlarge": 0.153, "c7i.xlarge": 0.1785, "m7a.xlarge": 0.23184,
+    "c7a.4xlarge": 0.82128, "c6a.4xlarge": 0.612, "c7i.4xlarge": 0.714, "c6i.4xlarge": 0.68,
+    "c7a.8xlarge": 1.64256, "c6a.8xlarge": 1.224, "c7i.8xlarge": 1.428, "c6i.8xlarge": 1.36,
+    "g4dn.xlarge": 0.526, "g6.xlarge": 0.8048, "g5.xlarge": 1.006,
+    "g6e.xlarge": 1.861, "g5.2xlarge": 1.212, "g6.2xlarge": 0.9776,
+}
 
 
 class ExpError(Exception):
@@ -122,6 +148,65 @@ class Aws:
 
 
 # ---------------------------------------------------------------- config and names
+
+def limit(cfg, key):
+    """The configured value of an owner limit, never above its ceiling."""
+    ceiling = CEILINGS[key]
+    v = cfg.get(key)
+    if v is None:
+        return ceiling
+    if float(v) > ceiling:
+        warn(f"config {key}={v} is above the owner's limit {ceiling:g}; using {ceiling:g}")
+        return ceiling
+    return float(v)
+
+
+def on_demand(cfg, itype):
+    v = (cfg.get("on_demand_usd_h") or {}).get(itype) or ON_DEMAND_USD_H.get(itype)
+    return float(v) if v else None
+
+
+def fixed_usd_h(cfg, disk_gb):
+    """EBS gp3 storage plus the public IPv4 address, USD per hour."""
+    ebs = max(float(cfg.get("ebs_usd_gb_month", EBS_GP3_USD_GB_MONTH)), EBS_GP3_USD_GB_MONTH)
+    ipv4 = max(float(cfg.get("ipv4_usd_h", IPV4_USD_H)), IPV4_USD_H)
+    return disk_gb * ebs / 730 + ipv4
+
+
+def price_plan(cfg, cands, hours, disk_gb, cap, user_max_price=None):
+    """([(region, type, spot, max_price, worst_usd)], why): the candidates that fit under *cap* for max-hours +
+    GRACE_PAD_HOURS with MaxPrice = min(on-demand, cap/hours - disk - IPv4, --max-price). A candidate whose
+    current Spot price is already above that MaxPrice is dropped (AWS would refuse it)."""
+    hp = hours + GRACE_PAD_HOURS
+    fixed = fixed_usd_h(cfg, disk_gb)
+    budget_rate = cap / hp - fixed
+    if budget_rate <= 0:
+        return [], f"disk ({disk_gb} GB) and public IPv4 alone cost ${fixed * hp:.2f} over {hp:g} h"
+    plans, notes = [], []
+    for region, itype, spot in cands:
+        od = on_demand(cfg, itype)
+        caps = [budget_rate] + ([od] if od else []) + ([float(user_max_price)] if user_max_price else [])
+        maxp = math.floor(min(caps) * 1e5) / 1e5
+        if maxp <= 0 or (spot is not None and spot > maxp):
+            notes.append(f"{itype} in {region}: Spot ${spot or 0:.4f}/h is above the max ${maxp:.4f}/h")
+            continue
+        plans.append((region, itype, spot, maxp, round((maxp + fixed) * hp, 4)))
+    return plans, "; ".join(notes) or "no candidate types"
+
+
+def needed_usd(cfg, cands, hours, disk_gb):
+    """The smallest cap (rounded up to $0.50) under which some candidate fits, for the approval request."""
+    hp = hours + GRACE_PAD_HOURS
+    fixed = fixed_usd_h(cfg, disk_gb)
+    rates = [on_demand(cfg, t) or spot or float(cfg.get("unpriced_usd_h", 1.0)) for _, t, spot in cands]
+    return math.ceil((min(rates) + fixed) * hp * 2) / 2 if rates else None
+
+
+def job_owner():
+    """(owner label, owner bot name or ''): the bot whose turn launched the job, when known."""
+    bot = os.environ.get("AWS_EXP_OWNER") or os.environ.get("BOT_OFFICE_BOT_NAME") or ""
+    return bot or os.environ.get("USER", "?"), bot
+
 
 def load_config():
     path = Path(os.environ.get("AWS_EXP_CONFIG", ROOT / "config.toml"))
@@ -452,8 +537,12 @@ def iso(epoch):
 def cmd_launch(ctx, a):
     cfg = ctx.cfg
     hours = float(a.max_hours or cfg.get("default_max_hours", 4))
-    if not 0 < hours <= float(cfg.get("hard_max_hours", 24)):
-        raise ExpError(f"--max-hours must be in (0, {cfg.get('hard_max_hours', 24)}]")
+    if not 0 < hours <= limit(cfg, "hard_max_hours"):
+        raise ExpError(f"--max-hours must be in (0, {limit(cfg, 'hard_max_hours'):g}]")
+    disk = int(a.disk or cfg.get("default_disk_gb", 40))
+    if not 8 <= disk <= int(limit(cfg, "max_disk_gb")):
+        raise ExpError(f"--disk must be 8..{int(limit(cfg, 'max_disk_gb'))} GB (EBS is billed per GB and counted in "
+                       "the job's worst case)")
     env = check_env(a.env, a.allow_secret_env)
     if a.job_dir and a.repo:
         raise ExpError("give --job-dir DIR or --repo URL|PATH, not both")
@@ -466,33 +555,60 @@ def cmd_launch(ctx, a):
         raise ExpError("refusing a --repo URL with embedded credentials; push a public repo or pass a local path")
 
     check_gpu_quota(ctx, a.type)
+    cap, approval = limit(cfg, "max_job_usd"), None
+    if a.approval:
+        try:
+            approval = approvals.read(a.approval, "launch")
+        except approvals.ApprovalError as e:
+            raise ExpError(f"--approval {a.approval}: {e}")
+        if hours > float(approval["max_hours"]):
+            raise ExpError(f"--approval {a.approval} covers at most {approval['max_hours']:g} h, not {hours:g} h")
+        if approval.get("type") and approval["type"] != a.type:
+            raise ExpError(f"--approval {a.approval} is for --type {approval['type']}, not {a.type}")
+        cap = max(cap, float(approval["max_usd"]))
     job_id = new_job_id(a.name or (Path(a.job_dir).resolve().name if a.job_dir else
                                    Path(a.repo.rstrip("/")).stem if a.repo else "cmd"))
     cands = plan_candidates(ctx, a.type, a.region)
-    cap = float(cfg.get("max_job_usd", 15))
-    if not a.allow_cost:
-        allowed = [c for c in cands if c[2] is not None and c[2] * hours <= cap]
-        if not allowed:
-            priced = [c for c in cands if c[2] is not None]
-            if not priced:
-                raise ExpError("no Spot price data, so the per-job cost guard cannot be checked; retry, or pass "
-                               "--allow-cost (Joshua's OK) to launch unpriced")
-            p = min(c[2] for c in priced)
-            raise ExpError(f"worst case ${p * hours:.2f} ({p:.3f}/h x {hours:g} h) exceeds max_job_usd={cap:g}; "
-                           "lower --max-hours or pass --allow-cost")
-        cands = allowed
+    plans, why = price_plan(cfg, cands, hours, disk, cap, a.max_price)
+    if not plans:
+        hp = hours + GRACE_PAD_HOURS
+        msg = (f"no {a.type} candidate fits the ${cap:g} per-job cap for {hours:g} h + {GRACE_PAD_HOURS:g} h reaper "
+               f"grace with a {disk} GB disk ({why}).")
+        if approval is not None:
+            raise ExpError(msg + f" The owner approved up to ${cap:g}; lower --max-hours, --disk or --type.")
+        need = needed_usd(cfg, cands, hours, disk)
+        aid = approvals.new_id(f"cost-{job_id.rsplit('-', 3)[0]}")
+        body = approvals.request_body("launch", max_usd=need or round(cap * 2, 2), max_hours=hours, type=a.type)
+        raise ExpError(msg + " Lower --max-hours, --disk or use a smaller --type; or, only if the owner wants this "
+                       f"job (worst case about ${need or 0:.2f} over {hp:g} h), ask him with this exact line (it "
+                       f"raises his approval card; never ask anyone else to approve it):\n  "
+                       f"{approvals.owner_command(aid, body)}\nthen re-run the same launch with --approval {aid}")
     if a.dry_run:
-        out(json.dumps({"job_id": job_id, "candidates": cands, "max_hours": hours, "cmd": cmd}, indent=1))
+        out(json.dumps({"job_id": job_id, "max_hours": hours, "priced_hours": hours + GRACE_PAD_HOURS,
+                        "disk_gb": disk, "cap_usd": cap, "worst_case_usd": max(p[4] for p in plans),
+                        "candidates": [{"region": r, "type": t, "spot_usd_h": s, "max_price_usd_h": m,
+                                        "worst_case_usd": w} for r, t, s, m, w in plans], "cmd": cmd}, indent=1))
         return 0
 
     ctx.account  # wrong-account credentials stop here
     if killswitch_marker(ctx):
-        raise ExpError("budget kill switch is tripped; see `aws-exp killswitch status` (Joshua resets it)")
-    if budget_check(ctx)["tripped"]:
+        raise ExpError("budget kill switch is tripped; see `aws-exp killswitch status` (only the owner can reset it)")
+    st = budget_check(ctx)
+    if st["tripped"]:
         raise ExpError("budget limit reached: kill switch tripped, launches are blocked (see `aws-exp cost`)")
-    running = find_instances(ctx, regions=ctx.regions + [c[0] for c in cands if c[0] not in ctx.regions])
-    if len(running) >= int(cfg.get("max_running", 4)):
-        raise ExpError(f"{len(running)} printpilot-exp instances already running (max_running={cfg.get('max_running')})")
+    running = find_instances(ctx, regions=ctx.regions + [c[0] for c in plans if c[0] not in ctx.regions])
+    if len(running) >= int(limit(cfg, "max_running")):
+        raise ExpError(f"{len(running)} printpilot-exp instances already running "
+                       f"(max_running={int(limit(cfg, 'max_running'))})")
+    remaining = remaining_worst(ctx, st["active"])
+    new_worst = max(p[4] for p in plans)
+    if st["total"] + remaining + new_worst > st["threshold"]:
+        raise ExpError(
+            f"month budget: spent ~${st['total']:.2f} [{st['source']}] + running jobs' remaining worst case "
+            f"${remaining:.2f} + this job's worst case ${new_worst:.2f} = "
+            f"${st['total'] + remaining + new_worst:.2f}, above the ${st['threshold']:.2f} stop line "
+            f"({st['pct']:g}% of ${st['limit']:g}). Nothing was launched: wait for running jobs to finish, or lower "
+            "--max-hours, --disk or --type.")
 
     deadline = time.time() + hours * 3600
     if a.job_dir:
@@ -513,19 +629,25 @@ def cmd_launch(ctx, a):
     if len(ud.encode()) > USERDATA_LIMIT:
         raise ExpError(f"user-data is {len(ud.encode())} bytes (limit 16 KB); put the command in a script")
 
+    if approval is not None:
+        claim_approval(ctx, a.approval)  # single use; refuses one that was already used
     with tempfile.TemporaryDirectory() as td:
-        if payload is not None:
-            if len(payload) > 2 * 1024 ** 3:
-                raise ExpError("job source is over 2 GB; keep data in S3 and fetch it from the job")
-            Path(td, "in.tar.gz").write_bytes(payload)
-            ctx.aws("s3", "cp", Path(td, "in.tar.gz"), ctx.s3(src_key), "--only-show-errors", region=ctx.home)
-            out(f"uploaded source ({len(payload) / 1e6:.1f} MB)")
-        Path(td, "ud.sh").write_text(ud)
         try:
-            inst, region, itype, iprice = run_spot(ctx, a, cands, job_id, deadline, hours, Path(td, "ud.sh"))
-        except ExpError:
+            if payload is not None:
+                if len(payload) > 2 * 1024 ** 3:
+                    raise ExpError("job source is over 2 GB; keep data in S3 and fetch it from the job")
+                Path(td, "in.tar.gz").write_bytes(payload)
+                ctx.aws("s3", "cp", Path(td, "in.tar.gz"), ctx.s3(src_key), "--only-show-errors", region=ctx.home)
+                out(f"uploaded source ({len(payload) / 1e6:.1f} MB)")
+            Path(td, "ud.sh").write_text(ud)
+            inst, region, itype, iprice, maxp, worst = run_spot(ctx, a, plans, job_id, deadline, hours, disk,
+                                                                Path(td, "ud.sh"))
+        except (ExpError, AwsError):
             if payload is not None:  # nothing will read the uploaded source
                 ctx.aws.run("s3", "rm", ctx.s3(src_key), "--only-show-errors", region=ctx.home)
+            if approval is not None:  # nothing launched: the approval stays usable
+                ctx.aws.run("s3", "rm", ctx.s3(f"control/approvals-used/{a.approval}"), "--only-show-errors",
+                            region=ctx.home)
             raise
     try:  # the kill switch may have tripped while we launched: fail closed
         if killswitch_marker(ctx):
@@ -534,19 +656,27 @@ def cmd_launch(ctx, a):
         ctx.aws.ok("ec2", "terminate-instances", "--instance-ids", inst, region=region, ignore={"InvalidInstanceID.NotFound"})
         raise ExpError(f"launch protection failed, instance {inst} terminated: {e}")
 
+    owner, owner_bot = job_owner()
+    fixed = fixed_usd_h(cfg, disk)
     meta = {"job_id": job_id, "region": region, "instance_id": inst, "instance_type": itype,
-            "spot_price_usd_h": iprice, "launched": iso(time.time()), "deadline": iso(deadline),
+            "spot_price_usd_h": iprice, "max_price_usd_h": maxp, "worst_usd_h": round(maxp + fixed, 5),
+            "worst_case_usd": worst, "disk_gb": disk, "approval": a.approval or "",
+            "launched": iso(time.time()), "deadline": iso(deadline),
             "max_hours": hours, "cmd": cmd, "repo": a.repo or "", "ref": a.ref or "",
-            "job_dir": str(Path(a.job_dir).resolve()) if a.job_dir else "",
-            "owner": os.environ.get("AWS_EXP_OWNER") or os.environ.get("USER", "?")}
+            "job_dir": str(Path(a.job_dir).resolve()) if a.job_dir else "", "owner": owner}
     try:
         s3_put_text(ctx, f"jobs/{job_id}/job.json", json.dumps(meta, indent=1))
     except AwsError as e:  # without the record the job is invisible to the spend estimate: fail closed
         ctx.aws.ok("ec2", "terminate-instances", "--instance-ids", inst, region=region,
                    ignore={"InvalidInstanceID.NotFound"})
         raise ExpError(f"could not write jobs/{job_id}/job.json ({e.code}); instance {inst} terminated")
+    try:  # who to alert if the reaper later fails while this job may still run
+        alerts.record_launch(job_id, owner_bot, deadline)
+    except OSError as e:
+        warn(f"could not record the launch locally for reap alerts: {e}")
     out(f"launched {job_id}: {itype} spot in {region} ({inst}), "
-        f"${iprice or 0:.3f}/h, hard stop {iso(deadline)}")
+        f"${iprice or 0:.3f}/h now, max ${maxp:.4f}/h; worst case ${worst:.2f} incl. disk, IPv4 and "
+        f"{GRACE_PAD_HOURS:g} h reaper grace; hard stop {iso(deadline)}")
     out(f"  logs:    aws-exp logs {job_id} -f\n  results: aws-exp fetch {job_id}\n  stop:    aws-exp kill {job_id}")
     if a.wait:
         dest = a.out or (str(Path(a.job_dir, "_aws_out")) if a.job_dir else f"./{job_id}")
@@ -554,20 +684,19 @@ def cmd_launch(ctx, a):
     return 0
 
 
-def run_spot(ctx, a, cands, job_id, deadline, hours, ud_path):
-    """Try the candidates cheapest-first; return (instance_id, region, type, price)."""
-    cfg = ctx.cfg
+def run_spot(ctx, a, plans, job_id, deadline, hours, disk, ud_path):
+    """Try the priced candidates cheapest-first; return (instance_id, region, type, price, max_price, worst).
+    Every request carries MaxPrice (price_plan), so a Spot price rise cannot take the job past its cap."""
     last_err = None
-    for region, itype, iprice in cands:
+    for region, itype, iprice, maxp, worst in plans:
         ami, root = resolve_ami(ctx, region, is_gpu(a.type) or is_gpu(itype), a.ami)
         tags = ctx.tags + [
             {"Key": "Name", "Value": f"{ctx.p}:{job_id}"},
             {"Key": "exp-job-id", "Value": job_id}, {"Key": "exp-deadline", "Value": iso(deadline)},
             {"Key": "exp-max-hours", "Value": f"{hours:g}"},
-            {"Key": "exp-owner", "Value": os.environ.get("AWS_EXP_OWNER") or os.environ.get("USER", "?")}]
-        spot = {"SpotInstanceType": "one-time", "InstanceInterruptionBehavior": "terminate"}
-        if a.max_price:
-            spot["MaxPrice"] = str(a.max_price)
+            {"Key": "exp-owner", "Value": job_owner()[0]}]
+        spot = {"SpotInstanceType": "one-time", "InstanceInterruptionBehavior": "terminate",
+                "MaxPrice": f"{maxp:.5f}"}
         try:
             res = ctx.aws(
                 "ec2", "run-instances", "--image-id", ami, "--instance-type", itype, "--count", "1",
@@ -576,12 +705,12 @@ def run_spot(ctx, a, cands, job_id, deadline, hours, ud_path):
                 "--instance-initiated-shutdown-behavior", "terminate",
                 "--metadata-options", "HttpTokens=required,HttpEndpoint=enabled",
                 "--block-device-mappings", json.dumps([{"DeviceName": root, "Ebs": {
-                    "VolumeSize": int(a.disk or cfg.get("default_disk_gb", 40)), "VolumeType": "gp3",
+                    "VolumeSize": int(disk), "VolumeType": "gp3",
                     "DeleteOnTermination": True}}]),
                 "--tag-specifications", json.dumps([{"ResourceType": rt, "Tags": tags}
                                                     for rt in ("instance", "volume", "spot-instances-request")]),
                 "--user-data", f"file://{ud_path}", region=region)
-            return res["Instances"][0]["InstanceId"], region, itype, iprice
+            return res["Instances"][0]["InstanceId"], region, itype, iprice, maxp, worst
         except AwsError as e:
             last_err = e
             if e.code in LAUNCH_HINTS:
@@ -781,8 +910,8 @@ def budget_check(ctx, trip=True):
     high. If the budget cannot be read, it fails open to the recorded spend for the whole month.
     """
     cfg = ctx.cfg
-    limit = float(cfg.get("budget_usd", 55))
-    pct = float(cfg.get("killswitch_pct", 100))
+    limit_usd = limit(cfg, "budget_usd")
+    pct = limit(cfg, "killswitch_pct")
     now = time.time()
     active = find_instances(ctx, states=ACTIVE_STATES)
     try:
@@ -791,8 +920,9 @@ def budget_check(ctx, trip=True):
         spend = b.get("CalculatedSpend", {})
         actual = float(spend.get("ActualSpend", {}).get("Amount", 0))
         forecast = float(spend.get("ForecastedSpend", {}).get("Amount", 0) or 0)
-        limit = min(limit, float(b["BudgetLimit"]["Amount"]))
-        since = max(month_start().timestamp(), now - float(cfg.get("budget_lag_hours", 24)) * 3600)
+        limit_usd = min(limit_usd, float(b["BudgetLimit"]["Amount"]))
+        # Budgets can lag more than a day: recorded jobs this far back are added on top (double-counting errs high)
+        since = max(month_start().timestamp(), now - max(float(cfg.get("budget_lag_hours", 48)), 24) * 3600)
         source = "AWS Budgets"
     except AwsError as e:
         actual, forecast, since = 0.0, 0.0, month_start().timestamp()
@@ -807,11 +937,42 @@ def budget_check(ctx, trip=True):
             rate = max(float(cfg.get("unpriced_usd_h", 1.0)), prices[key])
             unrecorded += rate * (now - max(_ts(r["launched"]), since)) / 3600
     total = actual + recent + max(0.0, unrecorded)
-    st = {"actual": actual, "running": recent + unrecorded, "total": total, "forecast": forecast, "limit": limit,
-          "threshold": limit * pct / 100, "source": source, "tripped": total >= limit * pct / 100}
+    st = {"actual": actual, "running": recent + unrecorded, "total": total, "forecast": forecast,
+          "limit": limit_usd, "pct": pct, "threshold": limit_usd * pct / 100, "source": source,
+          "tripped": total >= limit_usd * pct / 100, "active": active}
     if st["tripped"] and trip:
-        trip_killswitch(ctx, f"budget: ${total:.2f} >= {pct:g}% of ${limit:g} ({source})")
+        trip_killswitch(ctx, f"budget: ${total:.2f} >= {pct:g}% of ${limit_usd:g} ({source})")
     return st
+
+
+def remaining_worst(ctx, rows, now=None):
+    """USD the active instances can still cost from now: worst $/h (MaxPrice + disk + IPv4 from the job record;
+    without one, the higher of on-demand, the recorded Spot price and unpriced_usd_h, plus the default disk)
+    x the time left to deadline + GRACE_PAD_HOURS. An instance with no deadline tag counts the pad only."""
+    cfg = ctx.cfg
+    now = time.time() if now is None else now
+    total = 0.0
+    for r in rows:
+        meta = s3_get_json(ctx, f"jobs/{r['job']}/job.json") or {}
+        rate = meta.get("worst_usd_h")
+        if not rate:
+            rate = max(on_demand(cfg, r["type"]) or 0.0, float(meta.get("spot_price_usd_h") or 0),
+                       float(cfg.get("unpriced_usd_h", 1.0))) \
+                + fixed_usd_h(cfg, int(meta.get("disk_gb") or cfg.get("default_disk_gb", 40)))
+        end = (_ts(r.get("deadline") or "") or now) + GRACE_PAD_HOURS * 3600
+        total += float(rate) * max(0.0, end - now) / 3600
+    return total
+
+
+def claim_approval(ctx, approval_id):
+    """Mark an owner approval used (S3 control/approvals-used/ID); refuse one already used. Fails closed."""
+    key = f"control/approvals-used/{approval_id}"
+    p = ctx.aws.run("s3api", "head-object", "--bucket", ctx.bucket, "--key", key, region=ctx.home)
+    if p.returncode == 0:
+        raise ExpError(f"approval {approval_id} was already used; each owner approval is good for one action")
+    if not re.search(r"\(404\)|Not Found|NoSuchKey", p.stderr or ""):
+        raise ExpError(f"cannot check whether approval {approval_id} was used: {redact((p.stderr or '').strip())}")
+    s3_put_text(ctx, key, json.dumps({"used_at": iso(time.time()), "by": job_owner()[0]}))
 
 
 def cmd_cost(ctx, a):
@@ -855,6 +1016,27 @@ def cmd_kill(ctx, a):
 
 
 def cmd_reap(ctx, a):
+    """`reap`, plus one Bot-Office alert per failure streak (alerts.py) to the bots whose jobs may still run and
+    the Head of DevOps bot. A failing reap is how overdue instances and budget overruns would go unnoticed."""
+    try:
+        rc = _reap(ctx, a)
+    except Exception as e:
+        failure = redact(str(e) if isinstance(e, ExpError) else f"{type(e).__name__}: {e}")
+        try:
+            res = alerts.reap_failed(ctx.cfg, failure)
+            if res is not None:
+                out("reap alert: " + "; ".join(f"{k}: {v}" for k, v in res.items()))
+        except OSError as ae:
+            warn(f"reap alert state unusable: {ae}")
+        raise
+    try:
+        alerts.reap_ok()
+    except OSError as e:
+        warn(f"reap alert state unusable: {e}")
+    return rc
+
+
+def _reap(ctx, a):
     """Terminate printpilot-exp instances past their exp-deadline tag, then run the budget kill switch check.
 
     Safe to run from cron (every 15 min). With no EventBridge or Lambda on this account, this plus the instance's
@@ -917,8 +1099,22 @@ def cmd_killswitch(ctx, a):
     elif a.action == "trip":
         trip_killswitch(ctx, a.reason or "manual trip")
     elif a.action == "reset":
+        if not a.approval:
+            aid = approvals.new_id("ks-reset")
+            body = approvals.request_body("killswitch-reset")
+            raise ExpError("only the owner can reopen launches after the budget stop. Ask him with this exact line "
+                           "(it raises his approval card; never ask anyone else to approve it):\n  "
+                           f"{approvals.owner_command(aid, body)}\nthen run: aws-exp killswitch reset --approval {aid}")
+        try:
+            approvals.read(a.approval, "killswitch-reset")
+        except approvals.ApprovalError as e:
+            raise ExpError(f"--approval {a.approval}: {e}")
+        if not killswitch_marker(ctx):
+            out("kill switch is not tripped; nothing to reset (the approval was not used)")
+            return 0
+        claim_approval(ctx, a.approval)
         ctx.aws("s3", "rm", ctx.s3("control/KILLSWITCH"), "--only-show-errors", region=ctx.home)
-        out("kill switch reset; launches allowed")
+        out(f"kill switch reset with owner approval {a.approval}; launches allowed")
     return 0
 
 
@@ -1084,16 +1280,20 @@ def build_parser():
                                                   "gpu-big) or an EC2 type")
     s.add_argument("--region", help="region or 'cheapest' (default from config)")
     s.add_argument("--max-hours", type=float, help="hard limit; the instance terminates at this point")
-    s.add_argument("--disk", type=int, help="root volume GB")
+    s.add_argument("--disk", type=int, help="root volume GB (default 40, at most max_disk_gb = 200; counted "
+                                            "in the worst case)")
     s.add_argument("--nprocs", help="NPROCS for the job (default: all vCPUs)")
     s.add_argument("--python", action="store_true", help="provision Python 3.13 via uv with requirements.txt "
                                                          "or the Railway-image pins")
     s.add_argument("--env", action="append", metavar="NAME=VALUE", help="extra env for the job (no secrets)")
     s.add_argument("--allow-secret-env", action="store_true")
-    s.add_argument("--max-price", type=float, help="Spot max price USD/h (default: on-demand price)")
+    s.add_argument("--max-price", type=float, help="lower the Spot max price USD/h (it is always at most "
+                                                   "min(on-demand, what the cost cap allows per hour))")
     s.add_argument("--ami", help="override the AMI id")
     s.add_argument("--name", help="job name prefix")
-    s.add_argument("--allow-cost", action="store_true", help="allow a job above max_job_usd")
+    s.add_argument("--approval", "--allow-cost", dest="approval", metavar="ID",
+                   help="an owner approval (approvals.py) for a job above max_job_usd; without one such a job is "
+                        "refused and aws-exp prints the line that asks the owner")
     s.add_argument("--wait", action="store_true", help="stream the log, wait, then fetch results")
     s.add_argument("--out", help="with --wait: results dir (default JOB_DIR/_aws_out or ./JOB_ID)")
     s.add_argument("--dry-run", action="store_true", help="price the job and print the plan only")
@@ -1135,6 +1335,7 @@ def build_parser():
     s = sub.add_parser("killswitch", help="budget kill switch: status | check | trip | reset")
     s.add_argument("action", choices=["status", "check", "trip", "reset"])
     s.add_argument("--reason")
+    s.add_argument("--approval", metavar="ID", help="reset: the owner's approval (only the owner may reset)")
     s.set_defaults(fn=cmd_killswitch)
 
     sub.add_parser("setup", help="verify only (creates nothing): same as doctor").set_defaults(fn=cmd_setup)

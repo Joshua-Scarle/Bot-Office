@@ -23,7 +23,7 @@ results go to the experiments bucket under `jobs/<id>/`; the instance always ter
 ```bash
 aws-exp launch --job-dir JOB_DIR --type cpu-big --python --max-hours 3 --wait   # results -> JOB_DIR/_aws_out
 aws-exp launch --repo https://github.com/org/repo --ref main --cmd 'python train.py --out $OUT_DIR' --type cpu
-aws-exp launch ... --dry-run      # price it first (Spot $/h per candidate, the job's worst case)
+aws-exp launch ... --dry-run      # price it first (Spot $/h, max price and dollar worst case per candidate)
 aws-exp ls | logs JOB -f | status JOB | fetch JOB --out DIR | cost | kill JOB | reap | doctor
 ```
 `JOB_DIR` follows the Railway runner contract (`run_job.sh`, `$OUT_DIR`, `$NPROCS`, `_job_meta.json`), so
@@ -36,17 +36,25 @@ download link (the instance itself may only write results).
 - `--max-hours` (default 4, hard cap 24): the instance powers itself off at the deadline (and stops the job
   10 minutes earlier so results upload), and `aws-exp reap`, run every 15 minutes on the machine, terminates
   anything past its deadline.
-- At most $15 per job (Spot price x max-hours) and 4 jobs running at once.
-- Budget kill switch: the AWS budget is **$55/month** (the same stop line as Railway's spend guard). `aws-exp
-  reap`, `aws-exp killswitch check` and every launch compare the budget's spend plus recent job runtime x Spot
-  price with $55 (if the budget cannot be read: the month's job runtime x Spot price). At $55 aws-exp
-  terminates every `project=printpilot-exp` instance and blocks new launches until the owner resets it.
+- At most **$5 per job** and 4 jobs running at once. The worst case counts Spot MaxPrice (always set to
+  min(on-demand, what $5 leaves per hour)), the disk (`--disk` at most 200 GB), the public IPv4 address and
+  0.5 h of reaper grace past max-hours. A config file can lower these limits, never raise them.
+- Above $5 only with the owner's approval: aws-exp refuses the launch and prints a `sudo tee` line into
+  `/etc/bot-office/aws-exp/approvals/`; running it raises the owner's card (a sudo hard stop, also in YOLO).
+  Once he approves, re-run with `--approval ID`. Each approval is used once and expires.
+- Budget kill switch: the AWS budget is **$55/month** (the same stop line as Railway's spend guard); the
+  kill switch trips at 85% ($46.75). A launch is refused when spend + running jobs' remaining worst case + the
+  new job's worst case would pass that line. `aws-exp reap` and `aws-exp killswitch check` compare the
+  budget's spend plus recent job runtime with it; when it trips, aws-exp terminates every
+  `project=printpilot-exp` instance and blocks launches until the owner resets it (owner approval, as above).
+- A failing reap sends one chat line to the job's bot and the Head of DevOps bot.
 - Everything carries the tag `project=printpilot-exp`.
 ## Approval policy (Dec 3 2026)
 Runs without a card: every `aws-exp` command except the ones below, and raw `aws` reads (`describe-*`,
 `list-*`, `get-*`, `s3 ls`, S3 downloads, `sts get-caller-identity`).
 Asks (`deploy` class): `aws-exp setup` (verify-only now, same as `doctor`), `aws-exp killswitch reset`,
-`--allow-cost` (a job above $15), `--allow-secret-env`, and any other raw `aws` call (`ec2 run-instances`,
+`--allow-cost` (a job above $5; aws-exp itself also requires the owner's approval file for it and for a reset,
+so a YOLO-allowed card is not enough), `--allow-secret-env`, and any other raw `aws` call (`ec2 run-instances`,
 `iam ...`, `s3 cp` uploads, `s3 rm`, Budgets changes). `aws configure set/import` asks as `credentials`. Bots
 never read, print or copy the AWS keys; `~/.aws` stays a guarded path.
 ## Reporting

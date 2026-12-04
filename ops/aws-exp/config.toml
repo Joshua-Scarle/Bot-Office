@@ -24,11 +24,17 @@ tag_value = "printpilot-exp"
 name_prefix = "printpilot-exp"
 # Security group: none given = the default VPC's default security group. No SSH key; logs go to S3.
 
+# Owner limits (Dec 3 2026). The code holds the ceilings (cli.CEILINGS: $5/job, $55/month, kill switch 85%,
+# 24 h, 4 running, 200 GB): values here can lower them, never raise them.
 default_max_hours = 4
 hard_max_hours = 24          # no job may ask for more
-max_job_usd = 15             # refuse a launch whose spot price x max-hours exceeds this (override: --allow-cost)
+# Per-job cap. Worst case = (Spot MaxPrice + EBS + public IPv4) x (max-hours + 0.5 h reaper grace), and every
+# launch sets MaxPrice = min(on-demand, what this cap leaves per hour). Above it needs an owner approval
+# (`launch --approval ID`, a root-owned file under /etc/bot-office/aws-exp/approvals; see aws_exp/approvals.py).
+max_job_usd = 5
 max_running = 4              # refuse a launch when this many printpilot-exp instances are already running
 default_disk_gb = 40
+max_disk_gb = 200            # --disk above this is refused
 
 # Spot vCPU quotas in us-east-1 (Chief Of Staff, Dec 3 2026). The runner key cannot read Service Quotas, so
 # `doctor` shows "unknown" plus these values. gpu_spot_vcpus = 0 makes every gpu launch fail fast, before any
@@ -42,7 +48,18 @@ results_expire_days = 90     # S3 lifecycle on jobs/
 # killswitch_pct of budget_usd. If the budget is unreadable they fall back to a local estimate.
 budget_name = "printpilot-exp"
 budget_usd = 55
-killswitch_pct = 100
+killswitch_pct = 85          # also the launch check: spend + running jobs' remaining worst case + the new job's
+                             # worst case must stay under this share of budget_usd
+budget_lag_hours = 48        # recorded jobs this far back are added to the AWS Budgets figure (it lags)
+
+# Reap-failure alerts (aws_exp/alerts.py): one Bot-Office chat line per failure streak to the bots whose jobs may
+# still run and to notify_hod. From cron, set notify_token_file (a 0600 file with a Bot-Office API token) and
+# notify_from (the bot the line is sent as; not notify_hod, a bot cannot message itself) in the machine-local
+# config. Inside a bot turn the turn's own agent token is used.
+notify_hod = "Head of DevOps (Web)"
+# notify_from = ""
+# notify_token_file = ""
+# notify_api_url = "http://127.0.0.1:8787"
 
 # Instance classes. Each lists candidates; aws-exp tries them cheapest-first (current Spot price) and
 # falls back on capacity errors. Pass --type <class> or an explicit EC2 type such as --type c7a.2xlarge.

@@ -85,3 +85,35 @@ def test_account_changes_and_raw_aws_writes_ask(tmp_path, command, key, why):
 
 def test_deploy_class_names_aws_exp():
     assert "aws-exp setup" in policy.ASK_CLASSES["deploy"][1]
+
+
+# --- review fixes (Dec 4 2026): the owner-approval line aws-exp prints must always reach the owner's card ---------
+
+def _aws_exp_approvals():
+    import importlib
+    import sys
+    from pathlib import Path
+    root = str(Path(__file__).resolve().parents[1] / "ops" / "aws-exp")
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    return importlib.import_module("aws_exp.approvals")
+
+
+@pytest.mark.parametrize("action, fields", [("launch", {"max_usd": 12.5, "max_hours": 16, "type": "cpu"}),
+                                            ("killswitch-reset", {})])
+def test_owner_approval_line_is_a_sudo_hard_stop(action, fields):
+    """Writing an aws-exp approval needs sudo into /etc/bot-office/...: a deterministic sudo hard stop, so it is
+    the owner's card even in YOLO (rules.py keeps the card for a sudo hard stop) and the model is never asked."""
+    from botoffice import sudo_review
+    approvals = _aws_exp_approvals()
+    line = approvals.owner_command("cost-x-1a2b3c", approvals.request_body(action, **fields))
+    assert sudo_review.is_sudo(line) and policy.runs_sudo(line)
+    assert sudo_review.hard_stop(line, "/tmp")
+
+
+@pytest.mark.parametrize("command", [
+    "aws-exp launch --job-dir d --type cpu --allow-cost cost-run-1a2b3c",
+    "aws-exp launch --job-dir d --type cpu --allow-cost=cost-run-1a2b3c",
+])
+def test_allow_cost_with_an_id_still_asks(tmp_path, command):
+    assert judge(tmp_path, command).effect == "ask"
