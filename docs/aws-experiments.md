@@ -66,6 +66,39 @@ Asks (`deploy` class): `aws-exp setup` (verify-only now, same as `doctor`), `aws
 so a YOLO-allowed card is not enough), `--allow-secret-env`, and any other raw `aws` call (`ec2 run-instances`,
 `iam ...`, `s3 cp` uploads, `s3 rm`, Budgets changes). `aws configure set/import` asks as `credentials`. Bots
 never read, print or copy the AWS keys; `~/.aws` stays a guarded path.
+## Deploy and rollback (live Bot Office checkout)
+Do this only after an independent review of the exact HEAD has approved and the test comparison against the live
+baseline is no worse. Use your own paths; nothing here needs a secret, account ID or bucket name.
+1. **Backup tag** on the live checkout: `git -C ~/printpilot-agentdesk tag pre-aws-experiments-$(date +%Y%m%d-%H%M%S)`.
+   Note the previous version (`python -c "import botoffice; print(botoffice.__version__)"`) and the commit.
+2. **SQLite backup** while the service runs, with the online backup API, then verify it:
+   `python3 -c "import sqlite3,sys; s=sqlite3.connect(sys.argv[1]); d=sqlite3.connect(sys.argv[2]); s.backup(d); print(d.execute('pragma integrity_check').fetchone()[0])" ~/printpilot-agentdesk/data/agentdesk.sqlite3 ~/backups/agentdesk.sqlite3.pre-aws-experiments-<stamp>`.
+   The last line must be `ok`; otherwise stop.
+3. **Busy-jobs check**: no running or queued jobs (`first_deploy_pause.sh` also checks, but check by hand right
+   before any restart). If jobs exist, wait. Never restart over them.
+4. **Fast-forward only**: `git -C ~/printpilot-agentdesk merge --ff-only <reviewed commit>` (fetch it from the
+   worktree first). If it is not a fast-forward, stop and rebase and re-review; never force or merge through a UI.
+5. **Import check** with the live venv: `~/printpilot-agentdesk/.venv/bin/python -c "import botoffice, agentdesk"`.
+6. **Restart paused**: `BOT_OFFICE_DATA_DIR=~/printpilot-agentdesk/data scripts/first_deploy_pause.sh`. It writes
+   `PAUSE`, waits for zero running or queued jobs, re-checks after a few seconds (aborts before stop if any
+   appeared), stops and starts the unit. The new process starts paused.
+7. **Healthz**: `curl -fsS http://127.0.0.1:8787/healthz` must answer OK and the version must be the new one. Then
+   `rm ~/printpilot-agentdesk/data/PAUSE` to resume.
+8. **Machine setup** (not part of the git deploy): the machine-local `~/.config/aws-exp/config.toml`, the
+   `printpilot-exp` profile, and the reap cron (`*/15 * * * * aws-exp reap`, plus the `reap-heartbeat` check).
+   Verify with `aws-exp doctor` and a tiny `aws-exp launch --type tiny --dry-run`, then one real `tiny` job.
+
+**Rollback** (any failed healthz, import error or regression):
+1. Check busy jobs again, then `touch data/PAUSE`.
+2. Return the code to the backup tag: `git -C ~/printpilot-agentdesk reset --hard <backup tag>` (the tag points at the
+   previous HEAD; only do this on the live checkout whose tree is clean, and never push it). Or check out the
+   previous commit in a second directory and point the unit at it.
+3. Restart with `systemctl --user restart bot-office`, check `/healthz` shows the previous version, remove `PAUSE`.
+4. Restore the database only if the new code changed it badly: stop the unit, copy the verified backup over
+   `data/agentdesk.sqlite3` (keep the broken file aside, and remove stale `-wal`/`-shm` files), start, check healthz.
+   The aws-exp changes add no database migration, so normally the code rollback alone is enough.
+5. aws-exp itself is independent of the service: to switch AWS experiments off, remove the reap cron and run
+   `aws-exp kill JOB` for running jobs (or delete `control/KILLSWITCH`'s blocker per the kill-switch section).
 ## Reporting
 Report AWS runs like Railway runs: job id, instance type and region, wall time, the `aws-exp cost` figure, and
 where the results are (`_aws_out` or `jobs/<id>/results/` in the experiments bucket). A job that ends
