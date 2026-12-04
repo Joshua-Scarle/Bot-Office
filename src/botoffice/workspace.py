@@ -966,6 +966,23 @@ def queued_context_note(store: JobStore, bot: Bot, job: Job) -> str:
             f"{lines}\n")
 
 
+def owner_asks_note(store: JobStore, bot: Bot, job: Job, moment: datetime | None = None) -> str:
+    """Dec 4 (owner request): the bot's asks the owner has not answered yet (owner_asks.py), so it keeps
+    tracking them; "" when none is open (the block disappears once each is resolved) or on the CLI's own
+    command line."""
+    from . import owner_asks
+    from . import slash as slash_mod
+
+    if (slash_mod.decode_slash(job.slash) or {}).get("mode") in ("raw", "command"):
+        return ""
+    try:
+        with contextlib.closing(store._connect()) as db:
+            asks = owner_asks.open_asks(db, str(bot.id), moment).get(str(bot.id), [])
+    except Exception:  # noqa: BLE001 - never let the reminder break a turn
+        return ""
+    return owner_asks.prompt_block(asks, moment)
+
+
 def compact_nudge_note(store: JobStore, memory: Memory, bot: Bot, job: Job) -> str:
     """0.12.56 (smart_compact.nudge): the compaction decision this turn must make, or "" (below the
     threshold, an engine Bot Office cannot compact, or the CLI's own command line such as /compact)."""
@@ -1075,6 +1092,9 @@ def prepare_bot_workspace(
                "(see the marker line): prune finished items and delete the marker line.\n")
         prompt += cut
         resume_prompt += cut
+    waiting = owner_asks_note(store, bot, job, now)  # Dec 4: asks the owner has not answered, never forgotten
+    prompt += waiting
+    resume_prompt += waiting
     note = "\n" + images_note(store, bot) + "\n" if indexed or all_paths else ""
     prompt += note
     resume_prompt += note

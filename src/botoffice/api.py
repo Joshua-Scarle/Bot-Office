@@ -2516,6 +2516,17 @@ def create_app(
                               (str(job.bot_id),)).fetchall()
         return [shape(dict(row)) for row in rows]
 
+    @app.get("/v1/agent/asks")
+    async def agent_asks(job: Job = Depends(agent_scope)) -> list[dict]:  # noqa: B008
+        """Dec 4: this bot's asks still waiting on the owner (owner_asks.py), live. Read-only: each clears when
+        resolved (the owner answers, approves/denies or replies; the bot updates its task or ends a later turn
+        in another state). There is no resolve command: cards are the owner's to settle."""
+        from . import owner_asks
+        moment = datetime.now(UTC)
+        with closing(store._connect()) as db:
+            asks = owner_asks.open_asks(db, str(job.bot_id), moment).get(str(job.bot_id), [])
+        return [{**item, "age": owner_asks.age(item["since"], moment)} for item in asks]
+
     def _batch_call(fn, *args, **kwargs):
         try:
             return fn(*args, **kwargs)

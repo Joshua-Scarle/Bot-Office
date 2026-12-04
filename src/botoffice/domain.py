@@ -225,6 +225,10 @@ class Bot(BaseModel):
     unread_since: datetime | None = None
     marked_unread: bool = False
     read_revision: int = 0
+    # Dec 4: something of this bot waits on the owner (an approval or question card, a task waiting on him, or
+    # its last turn ended waiting_on_user unanswered): the red badge. Opening the chat never clears it (owner_asks)
+    needs_owner: bool = False
+    needs_owner_reason: str | None = None
     # How a message sent while this bot works reaches it: "live" (written into the running CLI),
     # "interrupt" (the CLI is interrupted promptly and its session resumed with it), "restart" (0.11.7:
     # interrupted promptly and run again as the same turn with a note of what it had done, for engines or

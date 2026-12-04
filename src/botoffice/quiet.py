@@ -32,6 +32,9 @@ OFF_FILE = "QUIET_UPDATES_OFF"
 NON_OWNER_SOURCES = ("routine", "wakeup", "inbox", "trigger")
 ASSIGNMENT_STEPS = ("loop", "evidence", "verify")  # task steps: their end may be the only trace of the work
 MACHINERY_SENDER = "Bot-Office"  # the sender of a chat line Bot-Office posted itself (continuations, steps)
+# a message the owner wrote to the bot (a chat or API message, or a Reply on a task); owner_asks.py uses it too
+OWNER_MESSAGE_SQL = ("role='user' AND sender IS NULL AND archived_at IS NULL "
+                     "AND source IN ('chat','api','assignment')")
 
 
 def enabled(data_dir: Path | str | None) -> bool:
@@ -84,8 +87,8 @@ def repeated_wait(store, bot_id, job_id, reason: str) -> bool:
         if state != "waiting_on_user" or _norm(previous) != want:
             return False
         answered = db.execute(
-            "SELECT 1 FROM messages WHERE bot_id=? AND role='user' AND sender IS NULL AND archived_at IS NULL "
-            "AND source IN ('chat','api','assignment') AND id>? LIMIT 1", (str(bot_id), row["id"])).fetchone()
+            f"SELECT 1 FROM messages WHERE bot_id=? AND {OWNER_MESSAGE_SQL} AND id>? LIMIT 1",
+            (str(bot_id), row["id"])).fetchone()
     return answered is None
 
 
