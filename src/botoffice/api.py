@@ -40,7 +40,7 @@ from . import slash as slash_mod
 from . import rules as action_rules
 from . import usage as budgets
 from . import pacing, passkey, remote_access
-from . import rules_sync, shared_work, smart_compact, stall_sweep
+from . import ask_route, rules_sync, shared_work, smart_compact, stall_sweep
 from .auth import auth_dependency, bearer, require_owner_role
 from .catalog import (
     ENGINE_LABELS,
@@ -2394,9 +2394,21 @@ def create_app(
             body = await request.json()
             if not isinstance(body, dict) or not isinstance(body.get("blocking", True), bool):
                 raise ValueError("invalid question or blocking flag")
+            # Dec 4 2026 owner policy: a sub-bot's question goes to its lead as a bot message (ask_route)
+            lead = ask_route.lead_for(store, job)
+            if lead is not None:
+                blocked = _steer_blocked(lead)
+                routed = ask_route.route(store, scheduler.turns, job, body, raw=body, lead=lead,
+                                         can_steer=lambda running: blocked(running) is None)
+                if routed is not None:
+                    return routed
             return questions.create(store, job.bot_id, job.id, body, body.get("blocking", True))
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TurnError as exc:
+            status = 429 if isinstance(exc, MessageHeldError) or "limit" in str(exc) else 400
+            raise HTTPException(status_code=status, detail=f"could not send the question to your lead: {exc}") \
+                from exc
 
     @app.post("/v1/agent/say", status_code=201, response_model=Message)
     async def agent_say(request: Request, job: Job = Depends(agent_scope)) -> Message:  # noqa: B008

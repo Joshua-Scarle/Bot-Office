@@ -1671,7 +1671,7 @@ class Scheduler:
                                           attachments=ids, cut_chars=cut) is None:
                 return False  # the turn was archived by an edit
             for card in cards[-1:]:
-                questions.create(self.store, job.bot_id, job.id, card)
+                self._ask_card(job, card)
         if ids:
             with contextlib.suppress(Exception):
                 bot = self.store.get_bot(job.bot_id)
@@ -1680,6 +1680,17 @@ class Scheduler:
         self._early_replies.setdefault(key, []).append(audit)
         log.info("posted the reply of job %s that a steer superseded", job.id)
         return True
+
+    def _ask_card(self, job: Job, card: dict) -> None:
+        """An ```ask fence's card; a sub-bot's goes to its lead instead (ask_route). If that message
+        cannot be sent, the owner gets the card as before, so the question is never lost."""
+        from . import ask_route, questions
+        try:
+            if ask_route.route(self.store, self.turns, job, card, mode="queue") is not None:
+                return
+        except Exception:
+            log.exception("could not route the question of job %s to its lead; making a card", job.id)
+        questions.create(self.store, job.bot_id, job.id, card)
 
     @staticmethod
     def _read_text(path: Path, limit: int) -> str:
@@ -1791,7 +1802,7 @@ class Scheduler:
                 return
             # One card per reply: the last ```ask fence wins; earlier ones are dropped.
             for card in cards[-1:]:
-                questions.create(self.store, job.bot_id, job.id, card)
+                self._ask_card(job, card)
             if ids:
                 with contextlib.suppress(Exception):
                     bot = self.store.get_bot(job.bot_id)

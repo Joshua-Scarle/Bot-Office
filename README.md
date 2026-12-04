@@ -145,6 +145,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed (draft)
+
+**Sub-bots ask their lead, not the owner.** The owner, Dec 4 2026: "have sub bots lift questions up to their leads since I don't interact directly with such bots very often and spend most of my time interacting with the project leads". When a sub-bot asks a question (`desk ask`, `bot-office-ask` or an ```` ```ask ```` block in its reply), Bot-Office no longer puts a question card on the owner's board: it sends the question, with its options and the recommended one, to the bot's lead as an ordinary bot message, which wakes the lead the same way `bot-msg` does. The lead answers from standing rules, or asks the owner in its own chat and relays his exact words back; the reply reaches the sub-bot as a bot message. The helper says where the question went and returns at once. A sub-bot is a bot with its own entry in the stall-sweep leads map (`PUT /v1/stall-sweep`) or a bot named "<word> …" when "<word> Lead (BO)" exists (MS Data Pipeline Engineer (BO) → MS Lead (BO)). Leads, the Chief of Staff and other bots covered only by the default (`"*"`) lead still ask the owner directly, as does any bot whose lead is retired, hidden or excluded from the stall sweep, and any bot the owner is talking to right now (a turn he started). Approval cards for gated actions are unchanged. The server log has one line per routed question.
+
 ## What changed in 1.0.14
 
 **Smart limits: no more hard caps on bot activity; a bot is slowed only when it makes no progress.** The owner, Dec 3 2026 (7:45 PM ET), on the 24 wake-ups a day: "No, I don't want a hard cap as that hurts productivity"; on the daily unattended budget: "Remove the hard cap and instead use some kind of smarter limit, but any sort of hard cap is too restrictive".
