@@ -387,8 +387,10 @@ def stale_hold(db: sqlite3.Connection, job_id: str, stamp: datetime) -> str | No
     office ceiling) was decided before it waited: what else changed meanwhile is checked again (the owner
     wrote to the bot since, its task is no longer active). 1.0.14: a held wake-up (a bot's reply, a watch's
     result, a scheduled wake-up) carries news the owner's message does not replace, so it is not dropped
-    because the owner wrote; and no turn is dropped for how long it waited (the retired ``hold_hours``)."""
-    job = db.execute("SELECT j.held_at, j.bot_id, j.assignment_id, j.auto_kind, j.failure_kind, b.chat_only FROM jobs j "
+    because the owner wrote; and no turn is dropped for how long it waited (the retired ``hold_hours``). 1.0.16: nor
+    is a held inbox continuation: it carries another bot's request, whose reply that bot waits for."""
+    job = db.execute("SELECT j.held_at, j.bot_id, j.assignment_id, j.auto_kind, j.failure_kind, j.source, b.chat_only "
+                     "FROM jobs j "
                      "LEFT JOIN bots b ON b.id=j.bot_id WHERE j.id=?", (job_id,)).fetchone()
     if job is None or not job["auto_kind"]:
         return None
@@ -401,7 +403,7 @@ def stale_hold(db: sqlite3.Connection, job_id: str, stamp: datetime) -> str | No
         return None
     # decided before the owner's newer message: that message comes first (a chat continuation is
     # superseded when it is posted; this covers the task loop and anything that slipped past)
-    if job["auto_kind"] != "wakeup" and owner_spoke_since(db, job["bot_id"], job["held_at"]):
+    if job["auto_kind"] != "wakeup" and job["source"] != "inbox" and owner_spoke_since(db, job["bot_id"], job["held_at"]):
         return "you wrote since it was held, and your message comes first"
     if job["assignment_id"]:
         task = db.execute("SELECT status FROM assignments WHERE id=?", (job["assignment_id"],)).fetchone()

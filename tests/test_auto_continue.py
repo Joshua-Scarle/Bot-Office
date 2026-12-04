@@ -170,10 +170,10 @@ def test_open_question_or_approval_holds_it(settings, monkeypatch, blocker):
     assert _queued(store, bot) == []
 
 
-@pytest.mark.parametrize("source", ["inbox", "trigger"])
-def test_not_for_bot_to_bot_or_watcher_turns(settings, source):
+def test_not_for_watcher_turns(settings):
+    # 1.0.16: inbox (bot-to-bot) turns are continued now (the inbox tests below); watcher runs are not
     store, scheduler, _, bot = _setup(settings, [NOT_DONE])
-    job = store.get(_queued(store, bot)[0]["id"]).model_copy(update={"source": source})
+    job = store.get(_queued(store, bot)[0]["id"]).model_copy(update={"source": "trigger"})
     assert scheduler._auto_continue(job) == "not eligible"
 
 
@@ -257,3 +257,182 @@ def test_the_continuing_bubble_counts_without_a_max(settings):
     _run_one(store, scheduler)
     [queued] = _queued(store, bot)
     assert "Automatic continuation 1:" in queued["prompt"]
+
+
+# --- 1.0.16: an inbox turn (another bot's message) that ends not_done is continued too ---
+
+ASKED = "Asked Ada for the parser.\nBOT-OFFICE-STATUS: waiting_on_user — reply arrives asynchronously"
+STEP = "Read the spec and drafted the parser module.\nBOT-OFFICE-STATUS: not_done — next: write the tests"
+STEP2 = "Wrote the parser tests; two edge cases are left.\nBOT-OFFICE-STATUS: not_done — next: the edge cases"
+FINAL = "Parser, tests and edge cases are finished; the number is 7.\nBOT-OFFICE-STATUS: done"
+ASK_TEXT = "please build the parser"
+
+
+class BotsAdapter(FakeAdapter):
+    """Scripted replies per bot (the last repeats); a callable gets the job and returns the reply."""
+
+    def __init__(self, scripts):
+        super().__init__()
+        self.scripts, self.jobs = scripts, []
+
+    async def run(self, job, workspace, log_path, timeout):
+        self.jobs.append(job)
+        script = self.scripts[str(job.bot_id)]
+        text = script.pop(0) if len(script) > 1 else script[0]
+        if callable(text):
+            text = text(job)
+        (workspace / "reply.txt").write_text(text)
+        log_path.write_text("ok\n")
+        return RunResult("succeeded", exit_code=0)
+
+
+def _inbox_setup(settings, ada_replies):
+    """Lead's chat turn sends Ada a message (a queued inbox turn, as bot-msg does) and waits for the reply."""
+    settings.ensure_dirs()
+    store = JobStore(settings.data_dir / "agentdesk.sqlite3")
+    scripts: dict = {}
+    adapter = BotsAdapter(scripts)
+    scheduler = Scheduler(store, settings, {"codex": adapter})
+    lead = store.create_bot("Lead", "", "codex", None)
+    ada = store.create_bot("Ada", "", "codex", None)
+    sent: dict = {}
+
+    def ask(job):
+        sent["item"] = scheduler.turns.post_agent_message(store.get_bot(job.bot_id), ada, ASK_TEXT, str(job.id),
+                                                          mode="queue", context_ok=False)[2]
+        return ASKED
+
+    scripts[str(lead.id)] = [ask, "Got the parser, thanks.\nBOT-OFFICE-STATUS: done"]
+    scripts[str(ada.id)] = list(ada_replies)
+    scheduler.turns.post_message(lead, "ask Ada for the parser")
+    return store, scheduler, adapter, lead, ada, sent
+
+
+def _replies_to(store, bot):
+    """The copies of another bot's reply in *bot*'s chat."""
+    return [m for m in store.list_messages(bot.id, include_hidden=True)
+            if m.role == "assistant" and m.source == "inbox" and (m.sender or "").startswith("from ")]
+
+
+def _of(runs, bot, **where):
+    return [j for j in runs if str(j.bot_id) == str(bot.id) and all(getattr(j, k) == v for k, v in where.items())]
+
+
+def test_an_inbox_turn_that_ends_not_done_continues(settings):
+    from botoffice import team
+    store, scheduler, _, lead, ada, sent = _inbox_setup(settings, [STEP, FINAL])
+    asked = _run_one(store, scheduler)
+    assert str(asked.bot_id) == str(lead.id) and asked.outcome == "done"
+    first = _run_one(store, scheduler)
+    assert str(first.bot_id) == str(ada.id) and first.source == "inbox" and first.status == JobStatus.INCOMPLETE
+    [queued] = _queued(store, ada)
+    # an automatic turn (auto_kind, so pacing.py paces it) that keeps the inbox source (unattended rules)
+    assert queued["source"] == "inbox" and queued["auto_kind"] == "chat"
+    assert queued["continue_count"] == 1 and queued["continued_from"] == str(first.id)
+    # the bot message is not delivered again: the continuation gets the continue prompt, not the message
+    assert "Automatic continuation 1:" in queued["prompt"] and ASK_TEXT not in queued["prompt"]
+    # the message now belongs to the continuation: no answer yet, bot-msg --wait keeps waiting, no wake-up
+    item = store.get_agent_message(sent["item"]["id"])
+    assert item["job_id"] == queued["id"] and item["status"] == "queued"
+    assert team.find_reply(store, sent["item"]["id"]) is None
+    assert _replies_to(store, lead) == []
+    assert scheduler.assignments.wake_for_replies(lead.id) == 0
+    second = _run_one(store, scheduler)
+    assert str(second.id) == queued["id"] and second.status == JobStatus.SUCCEEDED
+    assert team.find_reply(store, sent["item"]["id"])["status"] == "answered"
+
+
+def test_the_sender_gets_the_chain_reply_once(settings):
+    from botoffice import team
+    store, scheduler, adapter, lead, ada, sent = _inbox_setup(settings, [STEP, STEP2, FINAL])
+    runs = _run_all(store, scheduler)
+    chain = _of(runs, ada)
+    assert [j.continue_count for j in chain] == [0, 1, 2] and chain[-1].status == JobStatus.SUCCEEDED
+    # one copy in Lead's chat: the chain's last reply, under the turn that wrote it; no interim step
+    [reply] = _replies_to(store, lead)
+    assert "the number is 7" in reply.text and "drafted the parser" not in reply.text
+    assert "edge cases are left" not in reply.text and str(reply.job_id) == str(chain[-1].id)
+    # one wake-up for Lead, carrying the final reply
+    [wake] = _of(runs, lead, source="wakeup")
+    assert "the number is 7" in wake.prompt and "drafted the parser" not in wake.prompt
+    assert scheduler.assignments.wake_for_replies(lead.id) == 0 and _run_all(store, scheduler) == []
+    answer = team.find_reply(store, sent["item"]["id"])
+    assert answer["status"] == "answered" and "the number is 7" in answer["reply"]
+    # Ada's interim replies are steps (hidden in her chat, kept on the job); the final one is shown
+    shown = [m.text for m in store.list_messages(ada.id) if m.role == "assistant"]
+    assert not any("drafted the parser" in text or "edge cases are left" in text for text in shown)
+    assert any("the number is 7" in text for text in shown)
+
+
+def test_an_inbox_chain_that_stops_answers_the_sender_once_as_before(settings, monkeypatch):
+    # a stop decision (here: Ada has a question open for the owner): the not_done reply goes back at once, as for
+    # every inbox turn before 1.0.16
+    store, scheduler, _, lead, ada, sent = _inbox_setup(settings, [STEP])
+    monkeypatch.setattr(store, "has_open_question", lambda job_id: str(store.get(job_id).bot_id) == str(ada.id))
+    runs = _run_all(store, scheduler)
+    [only] = _of(runs, ada)
+    assert only.status == JobStatus.INCOMPLETE and _queued(store, ada) == []
+    [reply] = _replies_to(store, lead)
+    assert reply.text.startswith("Message not done") and "drafted the parser" in reply.text
+    item = store.get_agent_message(sent["item"]["id"])
+    assert item["job_id"] == str(only.id) and item["status"] == "not_done"
+    assert len(_of(runs, lead, source="wakeup")) == 1
+
+
+def test_an_inbox_continuation_is_paced_after_no_progress_turns(settings):
+    from datetime import timedelta
+
+    from test_pacing import age, finished
+
+    from botoffice import continuation, pacing
+    store, scheduler, _, lead, ada, sent = _inbox_setup(settings, [STEP, FINAL])
+    for n in range(4):  # Ada's last automatic turns made no progress (the same reply, no tool use)
+        finished(store, ada, ago=timedelta(minutes=5 - n))
+    _run_one(store, scheduler)  # Lead asks
+    first = _run_one(store, scheduler)  # a bot message is never paced: Ada's inbox turn runs
+    assert str(first.bot_id) == str(ada.id) and first.status == JobStatus.INCOMPLETE
+    [queued] = _queued(store, ada)
+    assert _run_one(store, scheduler) is None  # its continuation is automatic: paced, held, not dropped
+    with closing(store._connect()) as db:
+        held = dict(db.execute("SELECT * FROM jobs WHERE id=?", (queued["id"],)).fetchone())
+    assert held["status"] == "queued" and held["failure_kind"] == continuation.HELD and pacing.is_paced(held["error"])
+    assert any(m.text.startswith("Pacing Ada") for m in store.list_messages(ada.id) if m.role == "system")
+    # while it waits, Lead has no reply and is not woken with the interim step
+    assert _replies_to(store, lead) == [] and scheduler.assignments.wake_for_replies(lead.id) == 0
+    age(store, ada, timedelta(minutes=30))  # past the wait: it runs
+    runs = _run_all(store, scheduler)
+    assert queued["id"] in {str(j.id) for j in runs}
+    [reply] = _replies_to(store, lead)
+    assert "the number is 7" in reply.text
+    assert len(_of(runs, lead, source="wakeup")) == 1
+
+
+def test_the_owners_message_does_not_cancel_an_inbox_continuation(settings):
+    store, scheduler, _, lead, ada, _sent = _inbox_setup(settings, [STEP, "Answered the owner.\nBOT-OFFICE-STATUS: done", FINAL])
+    _run_one(store, scheduler)
+    _run_one(store, scheduler)
+    [queued] = _queued(store, ada)
+    scheduler.turns.post_message(ada, "what are you working on?")
+    assert queued["id"] in {q["id"] for q in _queued(store, ada)}  # not superseded
+    runs = _run_all(store, scheduler)
+    assert [j.source for j in _of(runs, ada)] == ["chat", "inbox"]  # the owner's turn first, then the chain
+    [reply] = _replies_to(store, lead)
+    assert "the number is 7" in reply.text
+
+
+def test_the_exchange_usage_guard_counts_the_whole_inbox_chain(settings):
+    import json
+
+    from botoffice import msg_guard
+    from botoffice.store import now
+    store, scheduler, _, lead, ada, _sent = _inbox_setup(settings, [STEP, FINAL])
+    runs = _run_all(store, scheduler)
+    root, cont = _of(runs, ada)
+    with closing(store._connect()) as db:
+        db.execute("UPDATE jobs SET usage_json=? WHERE id=?", (json.dumps({"input_tokens": 600}), str(root.id)))
+        db.execute("UPDATE jobs SET usage_json=? WHERE id=?", (json.dumps({"input_tokens": 500}), str(cont.id)))
+        db.commit()
+        verdict = msg_guard.check(db, str(lead.id), str(ada.id), "one more question about the release notes", now(),
+                                  msg_guard.Limits(tokens_soft=100, tokens_hard=1000))
+    # 1,100 tokens: the root turn the message started and its continuation (the message now names the latter)
+    assert verdict.held and "1,100 tokens" in verdict.held

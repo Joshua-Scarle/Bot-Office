@@ -291,10 +291,16 @@ def check(db: sqlite3.Connection, sender: str, target: str, text: str, stamp: da
                               (sender, since)).fetchone()[0] + 1
     woke = db.execute("SELECT count(*) FROM agent_messages WHERE from_bot=? AND created_at>=? "
                       "AND job_id NOT LIKE 'steer:%'", (sender, since)).fetchone()[0] + 1
+    # 1.0.16: an auto-continued inbox turn hands its message to the continuation (a.job_id = the chain's newest
+    # turn), so the chain's earlier turns (its root, continued_from, and the root's other continuations) count too
+    pair = "((a.from_bot=? AND a.to_bot=?) OR (a.from_bot=? AND a.to_bot=?)) AND a.created_at>=?"
+    roots = (f"SELECT c.continued_from FROM jobs c JOIN agent_messages a ON a.job_id=c.id WHERE {pair} "
+             "AND c.source='inbox' AND c.continued_from IS NOT NULL")
     used = sum(usage_tokens(_usage(r[0])) or 0 for r in db.execute(
-        "SELECT j.usage_json FROM agent_messages a JOIN jobs j ON j.id=a.job_id WHERE "
-        "((a.from_bot=? AND a.to_bot=?) OR (a.from_bot=? AND a.to_bot=?)) AND a.created_at>=? "
-        "AND j.usage_json IS NOT NULL", (*args, since)))
+        f"SELECT j.usage_json FROM jobs j WHERE j.usage_json IS NOT NULL AND j.id IN ("
+        f"SELECT a.job_id FROM agent_messages a WHERE {pair} UNION {roots} "
+        f"UNION SELECT k.id FROM jobs k WHERE k.source='inbox' AND k.continued_from IN ({roots}))",
+        (*args, since) * 3))
     measures = (
         (pair_count, limits.pair_soft, limits.pair_hard, f"{pair_count} messages between these two bots in {window}"),
         (sender_count, limits.sender_soft, limits.sender_hard, f"{sender_count} messages from you in {window}"),
