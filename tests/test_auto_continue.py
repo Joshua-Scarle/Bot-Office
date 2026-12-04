@@ -466,3 +466,54 @@ def test_the_exchange_usage_guard_counts_the_inbox_continuations(settings):
         verdict = msg_guard.check(db, str(lead.id), str(ada.id), "one more question about the release notes", now(),
                                   msg_guard.Limits(tokens_soft=100, tokens_hard=1000))
     assert verdict.held and "1,100 tokens" in verdict.held
+
+
+# --- review fixes (P2-1, P2-2, P3-4) ---
+
+def test_inbox_turns_not_from_a_bot_are_not_continued(settings):
+    # a bridge / API / inbox-file turn has no agent message: no bot to copy the reply to, so no continuation
+    store, scheduler, _, bot = _setup(settings, [NOT_DONE], source="inbox")
+    [run] = _run_all(store, scheduler)
+    assert run.status == JobStatus.INCOMPLETE and _queued(store, bot) == []
+    with closing(store._connect()) as db:  # refused before the decision was claimed
+        assert db.execute("SELECT auto_decision FROM jobs WHERE id=?", (str(run.id),)).fetchone()[0] is None
+    assert scheduler._auto_continue(run) == "not eligible"
+
+
+def test_inbox_continuations_do_not_count_toward_the_hourly_caps(settings):
+    from botoffice.store import _inbox_limit
+    store, scheduler, _, lead, ada, _sent = _inbox_setup(settings, [STEP, FINAL])
+    _run_one(store, scheduler)  # Lead asks
+    _run_one(store, scheduler)  # Ada's inbox turn: not_done, a continuation is queued
+    [queued] = _queued(store, ada)
+    assert queued["source"] == "inbox" and queued["continued_from"]
+    with closing(store._connect()) as db:
+        # only Ada's own inbox turn counts (1 of 2): the continuation is not counted
+        _inbox_limit(db, (5, 2), sender="someone")
+        # the continuation's line is sender 'Bot-Office': a bridge sender of that name is not throttled by it
+        _inbox_limit(db, (1, 5), sender="Bot-Office")
+
+
+def test_an_owner_steer_mid_chain_still_copies_later_replies(settings):
+    def steered(job):
+        # the owner steers this (first) continuation; it ends not_done again, so the chain restarts at it
+        with closing(store._connect()) as db:
+            db.execute("INSERT INTO messages (bot_id,role,source,text,created_at,attachments,steer_job_id,"
+                       "steer_status) VALUES (?,'user','chat','also handle unicode','2026-11-17T00:00:00+00:00',"
+                       "'[]',?,'delivered')", (str(job.bot_id), str(job.id)))
+            db.commit()
+        return "Unicode handling started.\nBOT-OFFICE-STATUS: not_done — next: finish unicode"
+
+    store, scheduler, _, lead, ada, sent = _inbox_setup(settings, [STEP, steered, FINAL])
+    runs = _run_all(store, scheduler)
+    first, cont1, cont2 = _of(runs, ada)
+    assert cont1.continued_from == first.id and cont2.continued_from == cont1.id  # restarted at the steer
+    interim, middle, final = _replies_to(store, lead)
+    assert "drafted the parser" in interim.text and "Unicode handling" in middle.text
+    assert "the number is 7" in final.text
+    # all under the message's turn, not the steered continuation's
+    assert {str(m.job_id) for m in (interim, middle, final)} == {str(first.id)}
+    with closing(store._connect()) as db:
+        rows = db.execute("SELECT job_id, message_id FROM agent_message_followups ORDER BY created_at").fetchall()
+    assert [(r["job_id"], r["message_id"]) for r in rows] == [(str(cont1.id), sent["item"]["id"]),
+                                                              (str(cont2.id), sent["item"]["id"])]

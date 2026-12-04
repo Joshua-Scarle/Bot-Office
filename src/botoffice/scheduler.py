@@ -1551,12 +1551,28 @@ class Scheduler:
         the root message is gone, and at most once per continuation (agent_message_followups)."""
         if status not in (JobStatus.SUCCEEDED, JobStatus.INCOMPLETE) or not job.continued_from:
             return
-        agent_message = self.store.agent_message_for_job(job.continued_from)
-        if not agent_message or agent_message.get("reply_to"):
+        agent_message = self._inbox_chain_message(job.continued_from)
+        if not agent_message:
             return
         if not self.store.claim_reply_follow_up(job.id, agent_message["id"]):
             return
-        self._reply_to_sender(agent_message, job, job.continued_from, workspace, status, full, error, kind)
+        self._reply_to_sender(agent_message, job, agent_message["job_id"], workspace, status, full, error, kind)
+
+    def _inbox_chain_message(self, job_id: UUID | str) -> dict | None:
+        """1.0.16: the other bot's message an inbox chain answers: *job_id*'s own, else that of the turn it
+        continued, walking back. An owner steer restarts the chain at the steered continuation (its
+        continued_from still names the turn before), so the walk finds the original message through it. None
+        for a turn that is not answering a bot (bridge, API, inbox file) or that read an answer to a steer."""
+        seen: set[str] = set()
+        current: str | None = str(job_id)
+        while current and current not in seen and len(seen) < 200:
+            seen.add(current)
+            message = self.store.agent_message_for_job(current)
+            if message:
+                return None if message.get("reply_to") else message
+            turn = self.store.get(current)
+            current = str(turn.continued_from) if turn and turn.continued_from else None
+        return None
 
     # a reason that names the wait for another bot's reply (the bot's own words for it)
     _BOT_WAIT = re.compile(r"\b(?:repl(?:y|ies|ied)|asynchronous\w*|bot-msg|another bot|other bot|"
@@ -1601,13 +1617,17 @@ class Scheduler:
         A message the owner steered into the turn starts a new chain. Decided once per job (a second
         call returns "already decided"). Returns the decision code.
 
-        1.0.16, inbox turns (another bot's message): continued like routine and wake-up turns (auto_kind 'chat',
-        so pacing.py paces it at claim; the hourly inbox caps apply when it is queued, as for any inbox turn).
+        1.0.16, inbox turns that answer another bot's message (not bridge, API or inbox-file turns): continued
+        like routine and wake-up turns (auto_kind 'chat', so pacing.py paces it at claim). The hourly inbox caps
+        do not apply to continuations: they are not checked when one is queued, nor counted against later messages.
         The message is not delivered again (the continue prompt only) and no new bot message is created; the
         not_done reply went back to the sender as usual, and each continuation's reply follows it there
         (_copy_continued_reply, through the chain root's agent message)."""
         assert job.bot_id
         if job.assignment_id or job.source not in AUTO_CONTINUE_SOURCES:
+            return "not eligible"
+        if job.source == "inbox" and not self._inbox_chain_message(job.id):
+            # only another bot's message: its reply goes back to that bot (bridge, API, inbox files: no one to copy to)
             return "not eligible"
         if not self.store.claim_auto_decision(job.id):
             return "already decided"

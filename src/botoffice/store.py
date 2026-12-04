@@ -143,7 +143,9 @@ def _inbox_limit(db: sqlite3.Connection, caps: tuple[int, int], *, sender: str |
     per_sender, overall = caps
     since = (now() - timedelta(hours=1)).isoformat()
     # 0.11.10: bot messages steered into a running turn count like inbox turns (until one becomes a turn)
-    turns = db.execute("SELECT (SELECT count(*) FROM jobs WHERE source='inbox' AND created_at>=?) + "
+    # 1.0.16: inbox continuations (continued_from set) are paced by pacing.py, not counted here
+    turns = db.execute("SELECT (SELECT count(*) FROM jobs WHERE source='inbox' AND continued_from IS NULL "
+                       "AND created_at>=?) + "
                        "(SELECT count(*) FROM agent_messages WHERE job_id LIKE 'steer:%' AND created_at>=?)",
                        (since, since)).fetchone()[0]
     if turns >= overall:
@@ -154,7 +156,8 @@ def _inbox_limit(db: sqlite3.Connection, caps: tuple[int, int], *, sender: str |
     else:
         count = db.execute(
             "SELECT count(*) FROM messages m JOIN jobs j ON j.id=m.job_id WHERE m.role='user' "
-            "AND m.source='inbox' AND j.source='inbox' AND COALESCE(m.sender,'')=? AND j.created_at>=? "
+            "AND m.source='inbox' AND j.source='inbox' AND j.continued_from IS NULL AND COALESCE(m.sender,'')=? "
+            "AND j.created_at>=? "
             "AND j.id NOT IN (SELECT job_id FROM agent_messages)", (sender or "", since)).fetchone()[0]
     if count >= per_sender:
         raise InboxLimit(f"inbox limit of {per_sender} turns per hour from this sender reached")
