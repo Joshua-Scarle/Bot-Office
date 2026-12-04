@@ -51,7 +51,7 @@ def test_auth_validation_replacement_and_unread(setup):
     assert create(client, H).status_code == 401
     assert client.post("/v1/agent/ask", headers=agent, content="{").status_code == 400
     for bad in ({"prompt": "", "options": PAYLOAD["options"]},
-                {"steps": [PAYLOAD] * 5}, {"prompt": "x", "options": [{"label": "x"}] * 9}):
+                {"steps": [PAYLOAD] * (questions.MAX_STEPS + 1)}, {"prompt": "x", "options": [{"label": "x"}] * 9}):
         assert create(client, agent, bad).status_code == 400
     first = create(client, agent).json()
     second = create(client, agent).json()
@@ -290,6 +290,82 @@ def test_final_answer_is_the_corrected_one_and_cannot_change_after_submit(setup)
     assert [s["selected"] for s in questions.get(store, item["id"])["answer"]["steps"]] == [["Two"], ["1"]]
 
 
+def _many(count):
+    return [{"prompt": f"Question {n}?", "header": f"Q{n}", "options": [
+        {"label": "Yes", "value": "yes"}, {"label": "No", "value": "no"}], "multiSelect": n % 3 == 0}
+            for n in range(1, count + 1)]
+
+
+def test_card_with_12_questions_is_asked_and_answered_end_to_end(setup):
+    """Owner, Dec 3: "question cards shouldn't be limited to 4 questions". A 12-question card goes
+    through the agent API, the owner answers all 12 in one request, and the bot sees every answer."""
+    client, store, bot, job, agent = setup
+    response = create(client, agent, {"steps": _many(12)}, blocking=False)
+    assert response.status_code == 201, response.text
+    item = response.json()
+    assert len(item["payload"]["steps"]) == 12
+    card = next(m.question for m in store.list_messages(bot.id) if m.question)
+    assert card["id"] == item["id"] and len(card["payload"]["steps"]) == 12
+    picks = [{"selected": ["yes", "no"] if n % 3 == 0 else ["no" if n % 2 else "yes"]} for n in range(1, 13)]
+    assert respond(client, bot, item, {"steps": picks[:11]}).status_code == 400  # every question answered
+    answered = respond(client, bot, item, {"steps": picks})
+    assert answered.status_code == 200, answered.text
+    seen = client.get(f"/v1/agent/questions/{item['id']}", headers=agent).json()
+    assert seen["status"] == "answered"
+    assert [s["selected"] for s in seen["answer"]["steps"]] == [p["selected"] for p in picks]
+    note = next(m for m in store.list_messages(bot.id) if m.role == "user" and "[Answer to your question]" in m.text)
+    assert all(f"Question {n}?: " in note.text for n in range(1, 13))
+    assert "Question 12?: no" not in note.text and "Question 12?: yes, no" in note.text
+
+
+def test_card_cap_is_20_with_a_clear_400(setup):
+    client, _store, _bot, _job, agent = setup
+    assert questions.MAX_STEPS == 20
+    assert create(client, agent, {"steps": _many(20)}, blocking=False).status_code == 201
+    over = create(client, agent, {"steps": _many(21)}, blocking=False)
+    assert over.status_code == 400
+    assert over.json()["detail"] == ("a question card holds at most 20 questions (steps); this one has 21; "
+                                     "keep the ones that need the owner")
+    empty = create(client, agent, {"steps": []}, blocking=False)
+    assert empty.status_code == 400 and "1 to 20 questions" in empty.json()["detail"]
+    # per-question limits are unchanged
+    assert create(client, agent, {"steps": [{**_many(1)[0], "options": [{"label": str(i)} for i in range(9)]}]}
+                  ).status_code == 400
+    assert create(client, agent, {"steps": [{**_many(1)[0], "header": "x" * 13}]}).status_code == 400
+
+
+def test_helper_shows_the_server_reason_and_the_cap(setup, monkeypatch, capsys):
+    """bot-office-ask prints the 400's detail (not just "HTTP Error 400"), and --help names the cap."""
+    import urllib.error
+    client, _store, bot, _job, agent = setup
+    monkeypatch.setenv("BOT_OFFICE_AGENT_TOKEN", agent["Authorization"].split()[1])
+    monkeypatch.setenv("BOT_OFFICE_API_URL", "http://testserver")
+    monkeypatch.setenv("BOT_OFFICE_BOT_ID", str(bot.id))
+
+    def urlopen(request, timeout):
+        response = client.request(request.get_method(), request.full_url,
+                                  headers=dict(request.header_items()), content=request.data)
+        if response.status_code >= 400:
+            raise urllib.error.HTTPError(request.full_url, response.status_code, "Bad Request", {},
+                                         io.BytesIO(response.content))
+        return io.BytesIO(response.content)
+    monkeypatch.setattr(ask.urllib.request, "urlopen", urlopen)
+    assert ask.main(["--no-wait", json.dumps({"steps": _many(21)})]) == 1
+    err = capsys.readouterr().err
+    assert "HTTP 400: a question card holds at most 20 questions" in err
+    assert ask.main(["--no-wait", json.dumps({"steps": _many(12)})]) == 0
+    assert json.loads(capsys.readouterr().out)["id"]
+    assert ask.main(["--help"]) == 0
+    assert "1-20 questions" in capsys.readouterr().out
+
+
+def test_self_md_tells_bots_the_card_cap(setup):
+    from botoffice.workspace import build_self
+    _client, store, bot, job, _agent = setup
+    text = build_self(store.get_bot(bot.id), job)
+    assert "several questions in one card (up to 20; `bot-office-ask --help`)" in text
+
+
 def _node():
     import shutil
     node = shutil.which("node")
@@ -393,6 +469,78 @@ const customBox = () => nodes().find((n) => n.tagName === "INPUT" && n.type === 
   assert.strictEqual(c2.all().find((n) => n.className === "question-step").textContent, "Question 2 of 3");
   c2.all().find((n) => n.className === "question-back").onclick();
   assert.strictEqual(c2.all().find((n) => n.className === "question-option" && n.textContent.includes("Two")).getAttribute("aria-pressed"), "true");
+})().catch((err) => { console.error(err); process.exit(1); });
+'''
+    result = subprocess.run([_node(), "-e", script], capture_output=True, text=True, check=False, timeout=60)
+    assert result.returncode == 0, result.stderr + result.stdout
+
+
+def test_back_and_counter_work_for_12_questions():
+    """renderQuestion with 12 questions: "Question N of 12", the progress bar, Back all the way from the last
+    question to the first with every pick kept, and a single request with all 12 answers."""
+    import subprocess
+    html = Path("src/botoffice/static/bot-office.html").read_text()
+    start = html.index("function renderQuestion(")
+    code = html[start:html.index("/* a steering message", start)]
+    script = r'''
+const assert = require('assert');
+class Node {
+  constructor(tag) { this.tagName = tag.toUpperCase(); this.children = []; this.attrs = {}; this.className = "";
+    this._text = ""; this.value = ""; this.checked = false; }
+  set textContent(v) { this._text = String(v); this.children = []; }
+  get textContent() { return this._text + this.children.map((c) => c.textContent).join(""); }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren() { this.children = []; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+  querySelector() { return null; }
+  all() { return this.children.flatMap((c) => [c, ...c.all()]); }
+}
+const document = { createElement: (tag) => new Node(tag) };
+function el(tag, cls, text) { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; }
+const state = { msgSig: "x" };
+const calls = [];
+async function api(path, options) { calls.push({path, body: JSON.parse(options.body)}); return {}; }
+async function loadMessages() {}
+function setStatus() {}
+const questionUi = new Map();
+''' + code + r'''
+const N = 12;
+const steps = Array.from({length: N}, (_, i) => ({prompt: "Q" + (i + 1) + "?",
+  options: [{label: "Yes", value: "y"}, {label: "No", value: "n"}]}));
+const card = renderQuestion({id: 9, status: "open", payload: {steps}}, "b");
+const nodes = () => card.all();
+const step = () => nodes().find((n) => n.className === "question-step").textContent;
+const bar = () => nodes().find((n) => n.className === "question-progress");
+const back = () => nodes().find((n) => n.className === "question-back");
+const option = (text) => nodes().find((n) => n.className === "question-option" && n.textContent === text);
+(async () => {
+  for (let i = 1; i <= N; i++) {
+    assert.strictEqual(step(), "Question " + i + " of " + N);
+    assert.strictEqual(bar().value, i); assert.strictEqual(bar().max, N);
+    assert.strictEqual(bar().getAttribute("aria-label"), "Question " + i + " of " + N);
+    assert.strictEqual(Boolean(back()), i > 1);
+    if (i > 1) assert.strictEqual(back().title, "Back to question " + (i - 1) + " (Alt+←)");
+    if (i < N) option(i % 2 ? "Yes" : "No").onclick();
+  }
+  for (let i = N; i > 1; i--) back().onclick();   // all the way back from 12 to 1
+  assert.strictEqual(step(), "Question 1 of " + N);
+  assert.strictEqual(back(), undefined);
+  assert.strictEqual(option("Yes").getAttribute("aria-pressed"), "true");
+  assert.strictEqual(calls.length, 0);
+  for (let i = 1; i < N; i++) {                   // forward again: every earlier pick is shown
+    assert.strictEqual(option(i % 2 ? "Yes" : "No").getAttribute("aria-pressed"), "true", "pick " + i);
+    option(i === 5 ? "No" : (i % 2 ? "Yes" : "No")).onclick();  // change question 5 on the way
+  }
+  assert.strictEqual(step(), "Question 12 of 12");
+  option("Yes").onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.strictEqual(calls.length, 1);
+  const want = Array.from({length: N}, (_, k) => ({selected: [k + 1 === 5 ? "n" : (k === N - 1 ? "y" : ((k + 1) % 2 ? "y" : "n"))], custom: ""}));
+  assert.deepStrictEqual(calls[0].body, {steps: want});
+  // a single-question card has no counter or bar
+  const one = renderQuestion({id: 10, status: "open", payload: {steps: steps.slice(0, 1)}}, "b");
+  assert(!one.all().some((n) => n.className === "question-step" || n.className === "question-progress"));
 })().catch((err) => { console.error(err); process.exit(1); });
 '''
     result = subprocess.run([_node(), "-e", script], capture_output=True, text=True, check=False, timeout=60)

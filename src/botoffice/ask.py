@@ -6,9 +6,27 @@ import time
 import urllib.error
 import urllib.request
 
+USAGE = ("usage: bot-office-ask [--no-wait] '<JSON>'  (or the JSON on stdin)\n"
+         "  one question: {\"prompt\": \"...\", \"header\": \"<=12 chars\", \"options\": [{\"label\": \"...\", "
+         "\"description\": \"...\"}, ...], \"multiSelect\": false, \"allowCustom\": true}\n"
+         "  several in one card: {\"steps\": [<question>, ...]}  (1-{max} questions, 2-8 options each)")
+
+
+def _http_error(exc):
+    """The server's reason for a refused question (e.g. too many questions), not just "HTTP Error 400"."""
+    try:
+        detail = json.loads(exc.read() or b"{}").get("detail")
+    except (ValueError, OSError, AttributeError):
+        detail = None
+    return f"HTTP {exc.code}: {detail}" if isinstance(detail, str) and detail else str(exc)
+
 
 def main(args=None):
     args = list(sys.argv[1:] if args is None else args)
+    if args and args[0] in ("-h", "--help", "help"):
+        from .questions import MAX_STEPS
+        print(USAGE.replace("{max}", str(MAX_STEPS)))
+        return 0
     no_wait = "--no-wait" in args
     if no_wait:
         args.remove("--no-wait")
@@ -58,11 +76,7 @@ def main(args=None):
                           "skipped": item["status"] == "skipped", "answer": item["answer"]}))
         return 0
     except urllib.error.HTTPError as exc:
-        try:
-            detail = json.load(exc).get("detail") or exc.reason
-        except (ValueError, OSError, AttributeError):
-            detail = exc.reason
-        print(f"bot-office-ask: HTTP {exc.code}: {detail}", file=sys.stderr)
+        print(f"bot-office-ask: {_http_error(exc)}", file=sys.stderr)
         return 1
     except (ValueError, OSError, urllib.error.URLError) as exc:
         print(f"bot-office-ask: {exc}", file=sys.stderr)

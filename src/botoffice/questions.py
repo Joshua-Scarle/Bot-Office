@@ -6,13 +6,20 @@ from uuid import uuid4
 
 from .store import now
 
+# Questions (steps) per card. Owner, Dec 3: "question cards shouldn't be limited to 4 questions" (was 4).
+# 20 keeps a card answerable in one sitting and the stored payload bounded (per-question limits below).
+MAX_STEPS = 20
+
 
 def validate(payload):
     if not isinstance(payload, dict):
         raise ValueError("question must be an object")
     steps = payload.get("steps", [payload])
-    if not isinstance(steps, list) or not 1 <= len(steps) <= 4:
-        raise ValueError("a question needs 1–4 steps")
+    if not isinstance(steps, list) or not steps:
+        raise ValueError(f"a question card needs 1 to {MAX_STEPS} questions (steps)")
+    if len(steps) > MAX_STEPS:
+        raise ValueError(f"a question card holds at most {MAX_STEPS} questions (steps); this one has "
+                         f"{len(steps)}; keep the ones that need the owner")
     result = []
     for step in steps:
         if not isinstance(step, dict):
