@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import os
+import re
 
 WORKING_FILE = "WORKING.md"
 WORKING_LIMIT = 6000  # characters; hard cap enforced by Bot-Office after every turn
-WORKING_TRUNCATED = "\n\n[Bot-Office truncated this file: keep WORKING.md under 6000 characters and prune finished items]\n"
+WORKING_HEAD = 1500  # most characters of the file's first section kept when it is cut
+WORKING_CUT_MARK = "[Bot-Office cut "  # start of the marker line cap_working leaves where it cut
 RECENT_MESSAGES = 6  # injected into the prompt only when a fresh session starts
 
 
@@ -76,7 +78,31 @@ error strings only where they are still needed. The bot also keeps WORKING.md (b
 state) in its job directory; stay consistent with it."""
 
 
+def _cut_line(cut: int) -> str:
+    return f"{WORKING_CUT_MARK}{cut} older characters here to keep WORKING.md under {WORKING_LIMIT}; prune finished items]"
+
+
 def cap_working(text: str) -> str:
+    """Bound WORKING.md to WORKING_LIMIT characters. Bots append notes, so the newest state is at the
+    end: keep the head (the first section, at most WORKING_HEAD characters) and as much of the newest
+    tail as fits, cut on line boundaries, with one marker line in between saying how much was cut."""
     if len(text) <= WORKING_LIMIT:
         return text
-    return text[: WORKING_LIMIT - len(WORKING_TRUNCATED)] + WORKING_TRUNCATED
+    # an earlier cut's marker would only mislead once the file is cut again
+    text = "".join(line for line in text.splitlines(keepends=True) if WORKING_CUT_MARK not in line)
+    if len(text) <= WORKING_LIMIT:
+        return text
+    sections = [m.start() for m in re.finditer(r"(?m)^## ", text)]
+    head = text[: min(WORKING_HEAD, sections[1]) if len(sections) >= 2 else WORKING_HEAD]
+    if not head.endswith("\n") and "\n" in head:
+        head = head[: head.rindex("\n") + 1]  # end the head on a line boundary when there is one
+    # the count in the marker never has more digits than the text's length
+    budget = WORKING_LIMIT - len(head) - len(_cut_line(len(text))) - 2
+    tail = text[len(text) - budget:] if budget > 0 else ""
+    if tail and text[len(text) - len(tail) - 1] != "\n" and "\n" in tail:
+        rest = tail[tail.index("\n") + 1:]
+        if rest.strip():  # a newest line longer than the budget is still kept, cut mid-line
+            tail = rest
+    cut = len(text) - len(head) - len(tail)
+    sep = "" if head.endswith("\n") else "\n"
+    return head + sep + _cut_line(cut) + "\n" + tail

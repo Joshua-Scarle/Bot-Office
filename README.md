@@ -145,6 +145,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed (draft)
+
+- **WORKING.md cap keeps the newest notes.** Over 6000 characters, Bot-Office used to keep the first 6000 and drop the rest, so the newest appended state was lost. It now keeps the first section (up to the second `## ` heading, at most 1500 characters) plus as much of the newest tail as fits, cut on whole lines, with one marker line `[Bot-Office cut N older characters here ...]` in between; the next turn's prompt tells the bot to prune finished items and delete the marker.
+
 ## What changed in 1.0.14
 
 **Smart limits: no more hard caps on bot activity; a bot is slowed only when it makes no progress.** The owner, Dec 3 2026 (7:45 PM ET), on the 24 wake-ups a day: "No, I don't want a hard cap as that hurts productivity"; on the daily unattended budget: "Remove the hard cap and instead use some kind of smarter limit, but any sort of hard cap is too restrictive".

@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import pytest
 
-from botoffice.compaction import WORKING_LIMIT, cap_working
+from botoffice.compaction import WORKING_CUT_MARK, WORKING_LIMIT, cap_working
 from botoffice.domain import Job, JobStatus, Slot
 from botoffice.providers.antigravity import AntigravityAdapter
 from botoffice.providers.claude import ClaudeAdapter
@@ -176,8 +176,47 @@ def test_reset_session_archives_pointer(tmp_path):
 
 def test_working_md_is_capped():
     assert cap_working("x" * 10) == "x" * 10
-    capped = cap_working("y" * (WORKING_LIMIT * 2))
-    assert len(capped) == WORKING_LIMIT and "truncated" in capped
+    short = "# State\n## A\nnote\n## B\nmore\n"
+    assert cap_working(short) == short
+    # no newlines at all: still capped, the newest characters survive
+    flat = "a" * WORKING_LIMIT + "z" * 500
+    capped = cap_working(flat)
+    assert len(capped) <= WORKING_LIMIT and WORKING_CUT_MARK in capped and capped.endswith("z" * 500)
+    assert capped.startswith("a" * 1000)
+
+
+def test_working_md_cap_keeps_head_and_newest_tail():
+    head = "# WORKING\nState as of Dec 2: goal X, branch fix/y\n"
+    old = "".join(f"## Dec 2 note {i}\n" + "old detail line\n" * 20 for i in range(40))
+    newest = "## Dec 4\nnewest state: PR 123 merged, next step deploy\n"
+    text = head + old + newest
+    assert len(text) > WORKING_LIMIT
+    capped = cap_working(text)
+    assert len(capped) <= WORKING_LIMIT
+    assert capped.endswith(newest)
+    # head = everything up to the second "## " line
+    assert capped.startswith(head + "## Dec 2 note 0\n" + "old detail line\n" * 20)
+    assert "## Dec 2 note 1\n" not in capped
+    marker = next(line for line in capped.splitlines() if WORKING_CUT_MARK in line)
+    assert "older characters" in marker and str(WORKING_LIMIT) in marker
+    # cut on line boundaries: every kept line is a whole line of the original
+    original = set(text.splitlines())
+    assert all(line in original for line in capped.splitlines() if line != marker)
+    # the reported count matches what was dropped
+    cut = int(marker.removeprefix(WORKING_CUT_MARK).split()[0])
+    assert cut == len(text) - (len(capped) - len(marker) - 1)
+    # capping again after more notes keeps a single marker
+    again = cap_working(capped + "more\n" * 50)
+    assert len(again) <= WORKING_LIMIT and again.count(WORKING_CUT_MARK) == 1
+
+
+def test_working_md_cap_head_limited_without_headings():
+    lines = "".join(f"line {i:05d}\n" for i in range(2000))
+    capped = cap_working(lines)
+    assert len(capped) <= WORKING_LIMIT and capped.startswith("line 00000\n")
+    head = capped[: capped.index(WORKING_CUT_MARK)]
+    assert len(head) <= 1500 and head.endswith("\n")
+    assert capped.endswith("line 01999\n")
 
 
 def test_prompts_reply_rule_and_resume_prompt_is_small():
