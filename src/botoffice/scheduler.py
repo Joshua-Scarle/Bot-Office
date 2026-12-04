@@ -1659,7 +1659,8 @@ class Scheduler:
         try:
             self.turns.post_message(bot, text, source=job.source, sender="Bot-Office",
                                     prompt=(AUTO_CONTINUE_INBOX_PROMPT if job.source == "inbox"
-                                            else AUTO_CONTINUE_PROMPT).format(n=number), hook=mark)
+                                            else AUTO_CONTINUE_PROMPT).format(n=number), hook=mark,
+                                    continuation=True)  # paced by pacing.py, not by the inbox caps
         except TurnError as exc:
             self.store.add_message(bot.id, "system", f"Could not continue automatically: {exc}", source=job.source)
             self.store.set_auto_decision(job.id, "error")
