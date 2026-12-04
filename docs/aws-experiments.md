@@ -89,7 +89,7 @@ baseline is no worse. Use your own paths; nothing here needs a secret, account I
    Verify with `aws-exp doctor` and a tiny `aws-exp launch --type tiny --dry-run`, then one real `tiny` job.
 
 **Rollback** (any failed healthz, import error or regression):
-1. Check busy jobs again, then `touch data/PAUSE`.
+1. `touch data/PAUSE` first, wait until no job is running or queued, and check again right before each restart.
 2. Return the code to the backup tag: `git -C ~/printpilot-agentdesk reset --hard <backup tag>` (the tag points at the
    previous HEAD; only do this on the live checkout whose tree is clean, and never push it). Or check out the
    previous commit in a second directory and point the unit at it.
@@ -97,8 +97,11 @@ baseline is no worse. Use your own paths; nothing here needs a secret, account I
 4. Restore the database only if the new code changed it badly: stop the unit, copy the verified backup over
    `data/agentdesk.sqlite3` (keep the broken file aside, and remove stale `-wal`/`-shm` files), start, check healthz.
    The aws-exp changes add no database migration, so normally the code rollback alone is enough.
-5. aws-exp itself is independent of the service: to switch AWS experiments off, remove the reap cron and run
-   `aws-exp kill JOB` for running jobs (or delete `control/KILLSWITCH`'s blocker per the kill-switch section).
+5. aws-exp itself is independent of the service, so a Bot Office rollback does not stop AWS jobs. To switch AWS
+   experiments off, keep or trip the kill switch (never delete `control/KILLSWITCH`: that reopens launches), run
+   `aws-exp kill JOB` for every running job, check with `aws-exp ls` that none is left, and only then remove the
+   reap cron if desired (until then it is the deadline backstop).
+
 ## Reporting
 Report AWS runs like Railway runs: job id, instance type and region, wall time, the `aws-exp cost` figure, and
 where the results are (`_aws_out` or `jobs/<id>/results/` in the experiments bucket). A job that ends

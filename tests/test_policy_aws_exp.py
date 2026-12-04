@@ -75,6 +75,8 @@ ASKED = [
     ("aws configure set aws_access_key_id AKIAEXAMPLE", "credentials", "configure"),
     ("aws configure", "credentials", "configure"),
     ("aws $ARGS", "deploy", "run time"),
+    ("aws --region $ARGS", "deploy", "run time"),
+    ("aws --profile `echo x` s3 ls", "deploy", "run time"),
     ("aws-exp killswitch re${ACTION}", "deploy", "reset"),
     ("aws-exp launch --job-dir d --allow-${SUFFIX}", "deploy", "run time"),
     ("aws-exp launch --job-dir d --allow-$(echo secret-env)", "deploy", "run time"),

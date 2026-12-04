@@ -1613,6 +1613,8 @@ def _aws_cli(program: str, args: list[str]) -> Verdict | None:
     while index < len(args):
         word = args[index]
         if word.startswith("--") and "=" not in word and word in _AWS_GLOBAL_VALUE_OPTS:
+            if index + 1 < len(args) and ("$" in args[index + 1] or "`" in args[index + 1]):
+                return _ask("deploy", "aws with a global option value filled in at run time")
             index += 2
             continue
         if not word.startswith("-"):
