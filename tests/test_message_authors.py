@@ -116,7 +116,7 @@ def test_live_bubble_says_continuing(settings):
     app.state.scheduler.turns.post_message(bot_model, "Continuing", sender="Bot-Office", hook=mark)
     listed = client.get(f"/v1/bots/{bot['id']}/messages?pending=true", headers=headers).json()
     live = [m for m in listed if m["pending"]]
-    assert live and live[-1]["continuing"] == "3 of 10" and live[-1]["author"] == "bot"
+    assert live and live[-1]["continuing"] == "turn 3" and live[-1]["author"] == "bot"  # 1.0.13: no "of max"
 
 
 @pytest.mark.parametrize("subtask_start", ["wait", "allow"])

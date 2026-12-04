@@ -102,8 +102,7 @@ def effective_layers(store: JobStore) -> dict[str, str]:
 # --- auto-continue (0.11.10): the settings are continuation.py's (one system for chat and tasks) ---
 
 AUTO_CONTINUE_KEY = continuation.KEY
-AUTO_CONTINUE_DEFAULT = {"enabled": True, "max": 10}
-AUTO_CONTINUE_MAX = continuation.CHAIN_MAX_LIMIT
+AUTO_CONTINUE_DEFAULT = {"enabled": True}
 
 
 def auto_continue(store: JobStore) -> dict[str, object]:
@@ -112,12 +111,9 @@ def auto_continue(store: JobStore) -> dict[str, object]:
 
 def set_auto_continue(store: JobStore, enabled: bool | None = None, maximum: int | None = None,
                       **more: object) -> dict[str, object]:
-    """*more*: the other continuation settings by key (None for a cap means unlimited)."""
-    if maximum is not None and not 1 <= maximum <= AUTO_CONTINUE_MAX:
-        raise ValueError(f"the limit must be between 1 and {AUTO_CONTINUE_MAX}")
+    """*more*: the other continuation settings by key (None for the hourly ceiling means none).
+    *maximum* (the chat limit "max") is retired in 1.0.13 and ignored."""
     changes = dict(more)
     if enabled is not None:
         changes["enabled"] = bool(enabled)
-    if maximum is not None:
-        changes["max"] = maximum
     return continuation.update(store, changes)

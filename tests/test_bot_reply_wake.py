@@ -108,7 +108,7 @@ def test_the_reply_wake_goes_through_decide_and_the_caps(settings, monkeypatch):
     assert any(t.kind == "wakeup" and t.path == "chat" for t in seen)
 
 
-def test_the_hourly_cap_holds_the_reply_wake(settings):
+def test_the_office_ceiling_holds_the_reply_wake(settings):
     asked = []
     desk = Desk(settings, lambda job: (desk.ask(job), ASYNC)[1] if not asked.append(1) and len(asked) == 1
                 else "ok\nBOT-OFFICE-STATUS: done — checked the answer against the source, it matches")
@@ -121,8 +121,8 @@ def test_the_hourly_cap_holds_the_reply_wake(settings):
     desk.all()
     [wake] = desk.jobs_of(desk.asker_bot, source="wakeup")
     assert wake.status == JobStatus.QUEUED and wake.failure_kind == continuation.HELD
-    assert any(line.startswith("Automatic work paused: the all-bots cap") for line in system_lines(desk.store, desk.asker_bot))
-    save(desk.store, per_hour=None)  # raising the cap releases it
+    assert any(line.startswith("Automatic work slowed: office pacing") for line in system_lines(desk.store, desk.asker_bot))
+    save(desk.store, per_hour=None)  # removing the ceiling releases it
     desk.all()
     got = desk.store.get(wake.id)
     assert got.status == JobStatus.SUCCEEDED, (got.status, got.error, got.failure_kind)

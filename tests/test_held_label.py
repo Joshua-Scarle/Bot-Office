@@ -1,5 +1,6 @@
-"""1.0.1: a turn held by the auto-continue cap says so on every surface that shows a queued job or
-task (task API, bot card, board, bot-task, team status), never just "queued" or a usage-limit "parked"."""
+"""1.0.1: a held turn says so on every surface that shows a queued job or task (task API, bot card, board,
+bot-task, team status), never just "queued" or a usage-limit "parked". 1.0.13 (smart limits): a turn is held
+only by pacing (its bot made no progress) or the office-wide hourly ceiling, and neither is a hard cap."""
 import subprocess
 import sys
 import threading
@@ -16,9 +17,10 @@ from botoffice.store import now
 from botoffice.team_client import render
 
 ROOT = Path(__file__).resolve().parents[1]
-WHY_DAY = "the per-bot cap of 20 automatic turns a day is reached"
-WHY_HOUR = "the all-bots cap of 20 automatic turns an hour is reached"
-OWNER_ONLY = "only the owner can raise the cap (Settings > Auto-continue), or reply on the task to give it a turn now"
+PACED = "3 automatic turns in a row with no progress (near-identical replies)"
+WHY_DAY = "paced: " + PACED  # what pacing.hold stores after "held: "
+WHY_HOUR = "office pacing: all bots together started 20 automatic turns in the last hour"
+OWNER_ONLY = "a turn with progress or your message brings the bot back to full speed"
 
 
 def held_task(store, bot, title="Ship it", why=WHY_DAY, kind="auto_cap"):
@@ -43,13 +45,16 @@ def reader_token(store, bot):
     return {"Authorization": "Bearer " + store.issue_agent_token(job)}
 
 
-def test_held_view_names_the_cap_the_reason_and_the_owner_only_way_out():
+def test_held_view_names_the_pacing_the_reason_and_the_way_out():
     view = continuation.held_view("2026-12-01T20:05:00+00:00", "held: " + WHY_HOUR)
-    assert view["held_cap"] == "all-bots hourly" and view["held_reason"] == WHY_HOUR
-    assert view["held_label"].startswith("Held by the auto-continue cap until 1 Dec 3:05 PM ET (all-bots hourly): ")
-    assert WHY_HOUR in view["held_label"] and OWNER_ONLY in view["held_label"]
-    assert "Not a usage-limit park or a budget hold" in view["held_label"]
-    assert continuation.held_view(None, "held: " + WHY_DAY)["held_cap"] == "per-bot daily"
+    assert view["held_cap"] == "office hourly" and view["held_reason"] == WHY_HOUR and view["held_kind"] == "cap"
+    assert view["held_label"].startswith("Office pacing until 1 Dec 3:05 PM ET: ")
+    assert WHY_HOUR in view["held_label"] and "Not dropped" in view["held_label"]
+    assert "Settings > Auto-continue" in view["held_label"]
+    paced = continuation.held_view("2026-12-01T20:05:00+00:00", "held: " + WHY_DAY)
+    assert paced["held_cap"] == "no progress" and paced["held_kind"] == "paced" and paced["held_reason"] == PACED
+    assert paced["held_label"].startswith("Paced until 1 Dec 3:05 PM ET: " + PACED)
+    assert OWNER_ONLY in paced["held_label"] and "cap" not in paced["held_label"]
 
 
 def test_task_api_reports_held_cap_not_parked(settings):
@@ -60,8 +65,8 @@ def test_task_api_reports_held_cap_not_parked(settings):
                      next(t for t in d.client.get("/v1/tasks?stage=in_progress", headers=MASTER).json() if t["id"] == str(item.id)),
                      next(t for t in d.client.get("/v1/bots/Ada/tasks", headers=MASTER).json() if t["id"] == str(item.id))):
             assert body["activity"] == "held_cap" and body["parked_until"] is None
-            assert body["held_until"] and body["held_reason"] == WHY_DAY and body["held_cap"] == "per-bot daily"
-            assert "per-bot daily" in body["held_label"] and OWNER_ONLY in body["held_label"]
+            assert body["held_until"] and body["held_reason"] == PACED and body["held_cap"] == "no progress"
+            assert body["held_label"].startswith("Paced until") and OWNER_ONLY in body["held_label"]
         # a usage-limit park keeps its own activity, with no held fields
         other, _, _ = held_task(d.store, d.bot("Bea"), "Other", kind="usage_limit")
         parked = d.client.get(f"/v1/tasks/{other.id}", headers=MASTER).json()
@@ -74,7 +79,7 @@ def test_agent_task_and_assignment_endpoints_carry_the_held_fields(settings):
         item, _, _ = held_task(d.store, ada)
         token = reader_token(d.store, bea)
         listed = next(t for t in d.client.get("/v1/agent/tasks?bot=all", headers=token).json() if t["id"] == str(item.id))
-        assert listed["activity"] == "held_cap" and listed["held_reason"] == WHY_DAY
+        assert listed["activity"] == "held_cap" and listed["held_reason"] == PACED
         shown = d.client.get(f"/v1/agent/tasks/{item.id}", headers=token).json()
         assert shown["activity"] == "held_cap" and OWNER_ONLY in shown["held_label"]
 
@@ -85,7 +90,7 @@ def test_bot_card_status_carries_the_hold(settings):
         held_task(d.store, ada, why=WHY_HOUR)
         d.store.create("plain", "codex", bot_id=bea.id, source="chat")
         bots = {b["name"]: b for b in d.client.get("/v1/bots", headers=MASTER).json()}
-        assert bots["Ada"]["status"] == "queued" and bots["Ada"]["held_cap"] == "all-bots hourly"
+        assert bots["Ada"]["status"] == "queued" and bots["Ada"]["held_cap"] == "office hourly"
         assert WHY_HOUR in bots["Ada"]["held_label"]
         assert bots["Bea"]["status"] == "queued" and bots["Bea"]["held_label"] is None  # really queued
         one = d.client.get(f"/v1/bots/{ada.id}", headers=MASTER).json()
@@ -103,14 +108,14 @@ def test_team_status_and_list_say_held_cap(settings):
         status = d.client.get("/v1/agent/team/Ada/status", headers=token)
         assert status.status_code == 200, status.text
         body = status.json()
-        assert body["state"] == "held_cap" and body["held_reason"] == WHY_DAY and OWNER_ONLY in body["held_label"]
-        assert body["job"]["status"] == "held_cap" and body["job"]["held_cap"] == "per-bot daily"
+        assert body["state"] == "held_cap" and body["held_reason"] == PACED and OWNER_ONLY in body["held_label"]
+        assert body["job"]["status"] == "held_cap" and body["job"]["held_cap"] == "no progress"
         text = render("team_status", body, "Ada")  # MCP team_status and `desk team status`
-        assert "held_cap" in text and "Settings > Auto-continue" in text
+        assert "held_cap" in text and OWNER_ONLY in text
         with closing(d.store._connect()) as db:
             [entry] = [b for b in team.team_list(db, str(bea.id))["bots"] if b["name"] == "Ada"]
         assert entry["state"] == "held_cap"
-        assert "Held by the auto-continue cap" in render("team_list", {"bots": [entry]})
+        assert "Paced until" in render("team_list", {"bots": [entry]})
 
 
 def test_bot_task_tasks_and_show_print_the_hold(settings):
@@ -146,11 +151,11 @@ def test_bot_task_tasks_and_show_print_the_hold(settings):
         try:
             board = run("board")
             assert board.returncode == 0, board.stderr
-            assert "Ship it" in board.stdout and "Held by the auto-continue cap until" in board.stdout
-            assert "(per-bot daily)" in board.stdout and OWNER_ONLY in board.stdout
+            assert "Ship it" in board.stdout and "Paced until" in board.stdout
+            assert PACED in board.stdout and OWNER_ONLY in board.stdout
             shown = run("show", str(item.id))
             assert shown.returncode == 0, shown.stderr
-            assert WHY_DAY in shown.stdout and "Settings > Auto-continue" in shown.stdout
+            assert PACED in shown.stdout and "Not dropped" in shown.stdout
         finally:
             server.shutdown()
             thread.join()
@@ -161,15 +166,16 @@ def test_gui_shows_the_hold_on_the_board_card_and_chat(settings):
     with Desk(settings) as d:
         html = d.client.get("/").text
     assert 'a.activity === "held_cap"' in html and "a.held_label" in html  # board and task panel
-    assert "bot.held_label" in html and "Held by cap until" in html  # bot card
-    assert "Held by the auto-continue cap until" in html  # chat's waiting turn
+    assert "bot.held_label" in html and "Paced until " in html and "Office pacing until " in html  # bot card
+    assert "Paced (no progress) until " in html  # chat's waiting turn
+    assert "auto-continue cap" not in html
     assert "function heldUntil(" in html
 
 
 def test_review_fixes_1_0_1(settings):
-    """1.0.1: a released hold (no not_before) says the next claim re-checks it; with several held jobs the
+    """1.0.1: a released hold (no not_before) says the next claim checks again; with several held jobs the
     earliest-freed speaks for the task; team status keeps a plain queued job status while the bot runs."""
-    assert "until the next claim re-checks the cap" in continuation.held_view(None, "held: " + WHY_DAY)["held_label"]
+    assert "until the next claim checks again" in continuation.held_view(None, "held: " + WHY_DAY)["held_label"]
     with Desk(settings) as d:
         ada = d.bot("Ada")
         item, _, until = held_task(d.store, ada)
@@ -191,8 +197,8 @@ def test_review_fixes_1_0_1(settings):
 
 
 def test_budget_hold_and_usage_limit_park_are_labelled_like_a_cap_hold(settings):
-    """draft: a daily budget hold and a usage-limit park show in the status label too (bot card, team status,
-    team list), each with its own wording; a past not_before is no hold (claim takes the job)."""
+    """draft: a usage-limit park (and a daily-budget hold left from before 1.0.13) show in the status label too
+    (bot card, team status, team list), each with its own wording; a past not_before is no hold."""
     with Desk(settings) as d:
         ada, bea, cid = d.bot("Ada"), d.bot("Bea"), d.bot("Cid")
         _, budget_job, until = held_task(d.store, ada, kind="budget")
@@ -205,7 +211,8 @@ def test_budget_hold_and_usage_limit_park_are_labelled_like_a_cap_hold(settings)
             db.execute("UPDATE jobs SET not_before=? WHERE id=?",
                        ((now() - timedelta(minutes=1)).isoformat(), str(done_job.id)))
         when = continuation._held_when(until.isoformat(), "")
-        budget_label = f"held by the daily budget until {when} (Allow +N today in Needs-you)"
+        budget_label = ("waiting on a daily-budget hold made before 1.0.13 (there is no daily budget now; "
+                        "it runs at the next start)")
         usage_label = f"parked: usage limit until {when}"
         bots = {b["name"]: b for b in d.client.get("/v1/bots", headers=MASTER).json()}
         assert bots["Ada"]["status"] == "queued" and bots["Ada"]["held_label"] == budget_label
@@ -224,3 +231,4 @@ def test_budget_hold_and_usage_limit_park_are_labelled_like_a_cap_hold(settings)
         assert "held_label" not in d.client.get("/v1/agent/team/Cid/status", headers=token).json()["job"]
     html = (ROOT / "src" / "botoffice" / "static" / "bot-office.html").read_text(encoding="utf-8")
     assert 'bot.held_kind === "budget"' in html and '"Parked: usage limit until "' in html
+    assert "Allow +N" not in html and "Held by the daily budget" not in html

@@ -41,11 +41,12 @@ MAX_CHILDREN = 3
 MAX_DEPTH = 2
 # 0.12.58: no per-day cap on how many tasks (or budgeted turns) a bot creates; the per-task
 # budget, MAX_CHILDREN, MAX_DEPTH, task writes per hour and the approval gates still apply
-# self-scheduled wake-ups (B-3): due 5 min .. 30 days ahead, pending and fired per bot
+# self-scheduled wake-ups (B-3): due 5 min .. 30 days ahead, at most this many pending per bot. 1.0.13 (smart
+# limits): no cap on how many fire a day (MAX_WAKEUPS_PER_DAY, 24, is gone); a wake-up queues its turn and
+# pacing.gate slows it only when the bot's recent automatic turns made no progress
 WAKE_MIN_AHEAD = timedelta(minutes=5)
 WAKE_MAX_AHEAD = timedelta(days=30)
 MAX_PENDING_WAKEUPS = 5
-MAX_WAKEUPS_PER_DAY = 24
 # routines a bot makes itself: per bot, and the shortest gap between fires (next 7 days)
 MAX_BOT_ROUTINES = 10
 BOT_ROUTINE_MIN_GAP = timedelta(minutes=15)
@@ -712,7 +713,6 @@ class Assignments:
         waiting on the owner or blocked does not keep it busy. 0.12.74: a bot whose tasks in progress all
         wait on another bot or an external job (waiting_on_bot, or active with a pending watch) gets one
         too, up to ``MAX_AUTO_ACTIVE`` in progress, and never while any of its tasks waits on the owner."""
-        from . import usage
         with closing(self._tx()) as db:
             try:
                 bots = db.execute("SELECT b.id, b.auto_start_after FROM bots b WHERE b.auto_start_tasks=1 "
@@ -722,7 +722,7 @@ class Assignments:
                     "WHERE j.bot_id=b.id AND a.status='active' AND j.assignment_settled=0)").fetchall()
                 for bot in bots:
                     bot_id = bot["id"]
-                    if not self._may_auto_start(db, bot_id) or usage.over_budget(db, bot_id, now()):
+                    if not self._may_auto_start(db, bot_id):  # 1.0.13: no daily budget
                         continue
                     for row in db.execute("SELECT * FROM assignments WHERE bot_id=? AND status='open' AND next_turn=0 "
                             "AND turns_used < budget_turns AND minutes_used < budget_minutes AND created_at > ? "
@@ -1784,17 +1784,9 @@ class Assignments:
                     raise
         return fired
 
-    @staticmethod
-    def wake_cap_reached(db: sqlite3.Connection, bot_id: str, stamp: datetime | None = None) -> bool:
-        """The bot has had MAX_WAKEUPS_PER_DAY wake-ups fire in the last 24 hours (a rolling window)."""
-        since = ((stamp or now()) - timedelta(days=1)).isoformat()
-        return db.execute("SELECT COUNT(*) FROM wakeups WHERE bot_id=? AND status='fired' AND fired_at>=?",
-                          (str(bot_id), since)).fetchone()[0] >= MAX_WAKEUPS_PER_DAY
-
     def _wake_block(self, db: sqlite3.Connection, bot: sqlite3.Row, assignment_id: str | None,
                     row: sqlite3.Row | None) -> str | None:
-        """Why ``_fire`` would cancel a wake-up for *bot* (on assignment *row*, read by the caller) before the
-        reply and daily limits, else None: the task is closed or owner-stopped, or ``continuation.decide`` stops
+        """Why ``_fire`` would cancel a wake-up for *bot* (on assignment *row*, read by the caller), else None: the task is closed or owner-stopped, or ``continuation.decide`` stops
         it (chat-only, auto-continue off, task blocked or waiting on the owner)."""
         if assignment_id:
             if row is None or row["status"] in CLOSED_STATUSES:
@@ -1812,32 +1804,16 @@ class Assignments:
             return decision.why
         return None
 
-    def wake_skip_reason(self, db: sqlite3.Connection, bot_id: str, assignment_id: str | None) -> str | None:
-        """1.0.12 review: why a wake-up for *bot_id* (on *assignment_id*) would be cancelled whatever the daily
-        limit says (``_fire``'s own checks, budget included), else None. run_watch asks before it defers a
-        wake-up at the limit, so a wake-up that could never fire ends now with its real reason."""
-        bot = db.execute("SELECT * FROM bots WHERE id=?", (str(bot_id),)).fetchone()
-        if bot is None:
-            return "the bot is gone"
-        row = (db.execute("SELECT * FROM assignments WHERE id=?", (str(assignment_id),)).fetchone()
-               if assignment_id else None)
-        blocked = self._wake_block(db, bot, assignment_id, row)
-        if blocked:
-            return blocked
-        if row is not None and not self._budget_left(row):
-            return f'the budget of "{row["title"]}" is used up'
-        return None
-
     def _fire(self, db: sqlite3.Connection, wakeup: sqlite3.Row, *, change: tuple[str, str, str] | None = None,
               reply: tuple[str, str] | None = None, custom: tuple[str, str] | None = None,
               why: list[str] | None = None) -> int:
-        """Mark *wakeup* fired and queue its turn, or cancel it (daily cap, bot gone, assignment closed or
-        out of budget, or ``continuation.decide`` stops it: chat-only bot, auto-continue off, task
-        waiting on the owner or blocked) with a chat line. Runs inside the caller's transaction. A *reply*
-        wake-up (0.11.12, ``wake_for_replies``) is (prompt, chat text): the other bot's reply, not a note.
-        A *custom* one (0.12.39, stall_sweep) is (prompt, chat text) as well. 1.0.6: no wake-up counts the
-        automatic turns in a row any more (the retired "consecutive" guard); the caps still apply, and a
-        reply wake-up still stops at the chat limit ``max`` of reply wake-ups since the owner last wrote.
+        """Mark *wakeup* fired and queue its turn, or cancel it (bot gone, assignment closed or out of its task
+        budget, or ``continuation.decide`` stops it: chat-only bot, auto-continue off, task waiting on the owner,
+        blocked or stopped) with a chat line. Runs inside the caller's transaction. A *reply* wake-up (0.11.12,
+        ``wake_for_replies``) is (prompt, chat text): the other bot's reply, not a note. A *custom* one (0.12.39,
+        stall_sweep) is (prompt, chat text) as well. 1.0.13 (smart limits): no count cancels a wake-up any more
+        (the 24 a day and the 10 reply wake-ups in a row are gone); its turn is queued, and ``pacing.gate`` makes
+        it wait (never drops it) when the bot's recent automatic turns made no progress.
         A wake-up it cancels appends the reason to *why* when given (run_watch records it on the watch)."""
         stamp = now()
 
@@ -1860,15 +1836,6 @@ class Assignments:
         blocked = self._wake_block(db, bot, wakeup["assignment_id"], row)
         if blocked:
             return cancel(blocked)
-        settings = continuation.read(db)
-        # 1.0.6 review: the chat limit "max" bounds a bot-to-bot reply ping-pong (on a task too). It counts
-        # only this bot's reply wake-ups since the owner last wrote to it, not its loop turns (the retired
-        # "consecutive" pause stays removed)
-        if reply and self._reply_wakes_since_owner(db, wakeup["bot_id"]) >= continuation.chat_limit(settings):
-            return cancel(f"{continuation.chat_limit(settings)} bot reply wake-ups in a row since you last wrote "
-                          "(the chat limit)")
-        if self.wake_cap_reached(db, wakeup["bot_id"], stamp):
-            return cancel(f"the limit of {MAX_WAKEUPS_PER_DAY} wake-ups per day was reached")
         # fired before its turn is queued: the status change that queues it cannot fire it again
         db.execute("UPDATE wakeups SET status='fired', fired_at=? WHERE id=?", (stamp.isoformat(), wakeup["id"]))
         made = to_cron_time(datetime.fromisoformat(wakeup["created_at"])).strftime("%-d %b %-I:%M %p ET")
@@ -1902,22 +1869,12 @@ class Assignments:
     REPLY_WAKE_WINDOW = timedelta(hours=24)  # an older reply is left in the chat, not woken
     REPLY_WAKE_AFTER = ("done", "unverified", "waiting_on_bot")  # how the asking turn ended: waiting is fine
 
-    @staticmethod
-    def _reply_wakes_since_owner(db: sqlite3.Connection, bot_id: str) -> int:
-        """The reply wake-ups *bot_id* got (replies to its bot-to-bot messages that woke it) since the owner
-        last wrote to it, at most the last day. The reply being decided is not counted yet."""
-        since = (now() - timedelta(days=1)).isoformat()
-        spoke = db.execute("SELECT MAX(created_at) FROM messages WHERE bot_id=? AND role='user' AND sender IS NULL "
-                           "AND source IN ('chat','api')", (bot_id,)).fetchone()[0]
-        return db.execute("SELECT COUNT(*) FROM agent_message_origin o JOIN agent_messages m ON m.id=o.message_id "
-                          "WHERE m.from_bot=? AND o.wake_decision='woke' AND o.woke_at>?",
-                          (bot_id, max(since, spoke or ""))).fetchone()[0]
-
     def wake_for_replies(self, bot_id: UUID | str) -> int:
         """Queue a turn for *bot_id* for each reply to a bot-to-bot message it sent (from a turn that ended
         done or waiting on the other bot) that has not woken it yet. Not while it is running a turn (that
         turn's end asks again). The turn is an automatic one: ``continuation.decide`` and the caps apply
-        (the wake-up path), and a task the guard paused or the owner stopped stays so. Each reply wakes at
+        (the wake-up path: never dropped for a count, paced when the bot makes no progress), and a task the guard
+        paused or the owner stopped stays so. Each reply wakes at
         most once. Returns the turns queued."""
         bot_id = str(bot_id)
         with closing(self.store._connect()) as db:
@@ -1980,7 +1937,7 @@ class Assignments:
         return True
 
     def _queue_reply_wake(self, db: sqlite3.Connection, bot_id: str, reply: dict, assignment_id: str | None) -> int:
-        """The wake-up for a reply, through ``_fire`` (so ``continuation.decide`` and the wake-up limits apply).
+        """The wake-up for a reply, through ``_fire`` (so ``continuation.decide`` applies; pacing at claim).
         On the asking turn's task while that is open; otherwise a plain chat turn."""
         task = db.execute("SELECT status FROM assignments WHERE id=?", (assignment_id,)).fetchone() if assignment_id else None
         if task is None or task["status"] in CLOSED_STATUSES:

@@ -30,6 +30,10 @@ Review fixes (0.12.61):
   blocked or waiting on the owner, auto-continue off, Stop, budget), so a wake-up that could never fire ends
   at once with its reason instead of a "waits until the limit allows one" line. Skip reasons are cut to
   WHY_CAP characters.
+
+1.0.13 (smart limits): the daily wake-up limit is gone, so a watch is never deferred any more: it fires its
+wake-up at once, and the wake-up's turn waits only if ``pacing.gate`` paces the bot for making no progress.
+Watches deferred by an older version (deferred_at set) still fire at the next poll with their kept result.
 """
 from contextlib import closing
 from datetime import datetime, timedelta
@@ -46,7 +50,7 @@ from . import attachments
 from uuid import uuid4
 
 from . import isolation, priority, procs
-from .assignments import MAX_WAKEUPS_PER_DAY, AssignmentError, now
+from .assignments import AssignmentError, now
 
 MAX_AUTO = 10  # pending auto watches per bot (one per turn)
 MAX_MANUAL = 10  # pending manual watches per bot
@@ -78,7 +82,7 @@ def init(db):
         db.execute("ALTER TABLE run_watches ADD COLUMN pids TEXT")
     if "offset" not in have:
         db.execute("ALTER TABLE run_watches ADD COLUMN offset INTEGER NOT NULL DEFAULT 0")
-    # 1.0.12: how a watch ended (see END_LABELS), and a fire held back by the daily wake-up limit
+    # 1.0.12: how a watch ended (see END_LABELS), and a fire held back by the daily wake-up limit (gone in 1.0.13)
     for column in ("ended_at", "end_reason", "end_detail", "result", "deferred_at"):
         if column not in have:
             db.execute(f"ALTER TABLE run_watches ADD COLUMN {column} TEXT")
@@ -377,7 +381,7 @@ def poll(assignments):
             continue
         updates = {}
         try:
-            # a watch deferred by the daily wake-up limit already fired: keep its first result
+            # a watch deferred by the daily wake-up limit (before 1.0.13) already fired: keep its first result
             result = row['result'] if row['deferred_at'] and row['result'] else _result(assignments, row, updates)
         except Exception:
             continue
@@ -393,11 +397,6 @@ def poll(assignments):
     for bot_id, items in restarted.items():
         fired += _restart_wake(assignments, bot_id, items)
     return fired
-
-
-def _skip_line(assignments, db, bot_id, note, reason):
-    """The chat line ``_fire`` posts for a wake-up it skips, for one skipped before a wake-up row was made."""
-    assignments._system_line(db, bot_id, f'Wake-up ("{note[:80]}") skipped: {reason}.')
 
 
 def _fire_group(assignments, bot_id, assignment_id, items):
@@ -428,36 +427,12 @@ def _fire_group(assignments, bot_id, assignment_id, items):
                 db.commit()
                 return 0
             note = live[0][0]['note'] if len(live) == 1 else f"{len(live)} background watches fired"
-            if assignments.wake_cap_reached(db, bot_id):
-                # review: a wake-up _fire would cancel anyway (closed, blocked, waiting on the owner, auto-continue
-                # off, Stop, budget) ends now with that reason, not a misleading deferral
-                blocked = assignments.wake_skip_reason(db, bot_id, assignment_id)
-                if blocked:
-                    for row, result, _ in live:
-                        db.execute("UPDATE run_watches SET result=? WHERE id=?", (result[:500], row['id']))
-                    _end(db, ids, 'cancelled', 'wake_skipped', blocked[:WHY_CAP])
-                    _skip_line(assignments, db, bot_id, note, blocked)
-                    db.commit()
-                    return 0
-                # 1.0.12: deferred, not dropped; it fires once the rolling 24-hour window has room
-                stamp = now().isoformat()
-                fresh = [(row, result) for row, result, _ in live if not row['deferred_at']]
-                for row, result in fresh:
-                    db.execute("UPDATE run_watches SET deferred_at=?, result=?, end_detail=? WHERE id=? AND status='pending'",
-                               (stamp, result[:500], f'deferred: {MAX_WAKEUPS_PER_DAY} wake-ups in 24 hours', row['id']))
-                if fresh:
-                    assignments._system_line(db, bot_id, (
-                        f"Background work finished, but this bot has had {MAX_WAKEUPS_PER_DAY} wake-ups in the last "
-                        "24 hours, so the wake-up waits until the limit allows one: "
-                        f"{'; '.join(row['note'][:80] for row, _ in fresh)}."))
-                db.commit()
-                return 0
             parts = []
             for row, result, log in live:
                 part = f"Background watch {row['id']} fired: {result}.\nNext: {row['note']}"
                 if row['deferred_at']:
                     part += (f"\n(It fired at {row['deferred_at'][:19].replace('T', ' ')} UTC; the wake-up waited for "
-                             "the daily wake-up limit.)")
+                             "the daily wake-up limit of an older Bot-Office version.)")
                 if log:
                     part += f"\nLast lines of {row['log_path']}:\n{log}"
                 parts.append(part)
@@ -490,8 +465,8 @@ def after_restart(assignments):
     """At startup: a restart stops the processes bots started in a turn with `cmd &`, nohup or setsid
     (they live in the controller's cgroup; systemd-run --user units survive), so pending PID watches whose
     processes are gone end, with a chat line. 1.0.12: a bot whose *manual* PID watches ended also gets one
-    normal wake-up turn listing them (auto watches: the chat line only). At the daily wake-up limit that
-    wake-up is deferred like a watch (see _restart_wake). A watch already deferred is left alone."""
+    normal wake-up turn listing them (auto watches: the chat line only). A watch an older version deferred
+    is left alone (poll wakes it)."""
     with closing(assignments.store._connect()) as db:
         rows = db.execute("SELECT * FROM run_watches WHERE status='pending' AND deferred_at IS NULL "
                           "AND (pid IS NOT NULL OR pids IS NOT NULL)").fetchall()
@@ -506,9 +481,8 @@ def after_restart(assignments):
 
 def _restart_wake(assignments, bot_id, items):
     """End *bot_id*'s restart-stopped watches *items* and send at most one wake-up for its manual ones.
-    Called by after_restart, and by poll for manual watches whose restart wake-up was deferred: at the
-    daily limit they stay pending (deferred_at, result RESTART_RESULT, no deadline, still counted in
-    MAX_MANUAL) and poll calls this again each minute until the wake-up fires; it counts as one wake-up."""
+    Called by after_restart, and by poll for manual watches whose restart wake-up an older version deferred
+    at its daily wake-up limit (deferred_at, result RESTART_RESULT); since 1.0.13 nothing defers it."""
     with closing(assignments._tx()) as db:
         try:
             items = [r for r in items if db.execute("SELECT 1 FROM run_watches WHERE id=? AND status='pending'",
@@ -534,25 +508,6 @@ def _restart_wake(assignments, bot_id, items):
             if task_id and not db.execute("SELECT 1 FROM assignments WHERE id=? AND status NOT IN ('done','dropped')",
                                           (task_id,)).fetchone():
                 task_id = None
-            if assignments.wake_cap_reached(db, bot_id):
-                blocked = assignments.wake_skip_reason(db, bot_id, task_id)
-                if blocked:  # it would be cancelled anyway: end now, with the real reason
-                    _end(db, ids, 'cancelled', 'restart', f'restart wake-up skipped: {blocked}'[:WHY_CAP])
-                    _skip_line(assignments, db, bot_id, RESTART_NOTE, blocked)
-                    db.commit()
-                    return 0
-                new = [r for r in manual if not r['deferred_at']]
-                stamp = now().isoformat()
-                for r in new:
-                    db.execute("UPDATE run_watches SET deferred_at=?, result=?, end_detail=? WHERE id=? AND status='pending'",
-                               (stamp, RESTART_RESULT, f'restart wake-up deferred: {MAX_WAKEUPS_PER_DAY} wake-ups in '
-                                '24 hours', r['id']))
-                if new:
-                    assignments._system_line(db, bot_id, (
-                        f"This bot has had {MAX_WAKEUPS_PER_DAY} wake-ups in the last 24 hours, so the wake-up about "
-                        "the watches the restart ended waits until the limit allows one."))
-                db.commit()
-                return 0
             lines = []
             for r in manual:
                 what = f"PID {r['pid']}" if r['pid'] else f"{len(_group(r))} processes"
@@ -566,7 +521,7 @@ def _restart_wake(assignments, bot_id, items):
             waited = sorted(r['deferred_at'] for r in manual if r['deferred_at'])
             if waited:
                 prompt += (f"\n\n(The restart was at about {waited[0][:19].replace('T', ' ')} UTC; this wake-up waited "
-                           "for the daily wake-up limit.)")
+                           "for the daily wake-up limit of an older Bot-Office version.)")
             wake_id = str(uuid4())
             db.execute("INSERT INTO wakeups (id,bot_id,assignment_id,note,status,created_at) VALUES (?,?,?,?,'pending',?)",
                        (wake_id, bot_id, task_id, RESTART_NOTE, now().isoformat()))
@@ -621,9 +576,10 @@ def admin_listing(assignments, bot_id, since=None, limit=200):
     for r in rows:
         reason, detail, ended = r['end_reason'], r['end_detail'], r['ended_at']
         if r['status'] == 'pending':
-            how = ('pending, restart wake-up deferred by the daily wake-up limit'
+            how = ('pending, restart wake-up deferred (pre-1.0.13 daily wake-up limit; fires at the next poll)'
                    if r['deferred_at'] and r['result'] == RESTART_RESULT
-                   else 'pending, deferred by the daily wake-up limit' if r['deferred_at'] else 'pending')
+                   else 'pending, deferred (pre-1.0.13 daily wake-up limit; fires at the next poll)'
+                   if r['deferred_at'] else 'pending')
         elif reason:
             how = END_LABELS.get(reason, reason)
         else:  # ended before 1.0.12: inferred

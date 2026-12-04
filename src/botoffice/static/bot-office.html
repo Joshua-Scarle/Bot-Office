@@ -685,16 +685,14 @@ dialog textarea { min-height: 90px; resize: vertical; }
       <h3 id="set-behavior-title">Bot behavior</h3>
       <h4>Auto-continue</h4>
       <label class="check"><input id="auto-continue" type="checkbox"> Keep going automatically when a bot stops before its work is done (chats and assignments)</label>
-      <label class="inline">At most <input id="auto-continue-max" type="number" min="1" max="50" aria-label="Most automatic continuations in a row"> continuations in a row in a chat, then the bot waits for you</label>
       <label class="inline">Stop after <input id="auto-no-progress" type="number" min="1" max="100" aria-label="Turns in a row with no progress"> turns in a row with no progress</label>
-      <label class="inline">Each bot: at most <input id="auto-per-bot-day" type="number" min="1" max="100000" aria-label="Automatic turns per bot per day"> automatic turns a day</label>
-      <label class="check"><input id="auto-per-bot-day-unlimited" type="checkbox"> No cap per bot (unlimited)</label>
-      <label class="inline">All bots together: at most <input id="auto-per-hour" type="number" min="1" max="100000" aria-label="Automatic turns per hour, all bots"> automatic turns an hour</label>
-      <label class="check"><input id="auto-per-hour-unlimited" type="checkbox"> No cap for all bots (unlimited)</label>
-      <label class="inline">A turn held by a cap for more than <input id="auto-hold-hours" type="number" min="1" max="720" aria-label="Hours a held turn may wait"> hours is not run late</label>
+      <label class="check"><input id="pace-enabled" type="checkbox"> Pace a bot that makes no progress (slow it down, never drop its work)</label>
+      <label class="inline">After <input id="pace-stuck-after" type="number" min="1" max="100" aria-label="Turns without progress before pacing"> automatic turns in a row with no progress, wait <input id="pace-base" type="number" min="1" max="240" aria-label="First wait in minutes"> minutes before the next one, doubling up to <input id="pace-max" type="number" min="1" max="1440" aria-label="Longest wait in minutes"> minutes</label>
+      <label class="inline">Office pacing: when all bots together start <input id="auto-per-hour" type="number" min="1" max="100000" aria-label="Automatic turns per hour, all bots"> automatic turns in an hour, the next ones wait for the hour to slide</label>
+      <label class="check"><input id="auto-per-hour-unlimited" type="checkbox"> No office pacing</label>
       <label class="check"><input id="auto-evidence" type="checkbox"> An assignment counts as done only with evidence of how it was checked (tests, a check, a command's result, a file)</label>
       <label class="inline">Evidence counts only if given since the task last started, and at least <input id="auto-evidence-min" type="number" min="1" max="1000" aria-label="Shortest evidence in characters"> characters long</label>
-      <p class="muted">A message from you or Stop ends the run, and a bot also stops when it says it is blocked or needs you. Continuations run quietly: the bot stays "Working" in the chat. Automatic turns are chat continuations, assignment steps and checks, and wake-ups; your own messages, Start and Reply, and routines are not counted. A bot over a cap waits instead of dropping work, and its chat and Needs you say which cap. Assignments also keep their own turn budget (20 turns by default). Chat-only bots (set in a bot's dialog) never continue.</p>
+      <p class="muted">A message from you or Stop ends the run, and a bot also stops when it says it is blocked or needs you. Continuations run quietly: the bot stays "Working" in the chat. Automatic turns are chat continuations, assignment steps and checks, and wake-ups; your own messages, Start and Reply, and routines are not counted. There is no daily cap on a bot: a bot that makes progress (edits, commits, task updates, new replies) is never slowed. A bot whose automatic turns make no progress is paced: its continuations, wake-ups and replies wait longer and longer, but nothing is dropped, and it is back to full speed after one turn with progress or your message. Its chat says so once a day. Assignments also keep their own turn budget (20 turns by default). Chat-only bots (set in a bot's dialog) never continue.</p>
       <h4>Context compaction</h4>
       <p class="muted" id="compact-hard">Claude and Codex bots compact their conversation by themselves at the hard limit.</p>
       <label class="check"><input id="compact-smart" type="checkbox"> Smart compaction: compact earlier, between turns, when it cannot hurt the bot's work</label>
@@ -869,10 +867,9 @@ dialog textarea { min-height: 90px; resize: vertical; }
       <p class="hint" id="f-isolation">Isolation: checking…</p>
       <label class="check"><input id="f-allow-sudo" type="checkbox"> Allow sudo for this bot</label>
       <p class="hint">Off by default. When on, this bot's commands may use sudo, so it can read the controller's token, database and bridge key. Only for a bot you fully trust.</p>
-      <label>Scheduled runs (routines, wake-ups, assignments, bot messages)<select id="f-scheduled-runs"><option value="full">Full (as before 0.11.0: same access, no approvals)</option><option value="gated">Gated (like watcher runs: proven gate, outbound and destructive actions need approval, daily budget)</option></select></label>
+      <label>Scheduled runs (routines, wake-ups, assignments, bot messages)<select id="f-scheduled-runs"><option value="full">Full (as before 0.11.0: same access, no approvals)</option><option value="gated">Gated (like watcher runs: proven gate, outbound and destructive actions need approval)</option></select></label>
       <p class="hint">Watcher runs are always gated. The protected-files tripwire applies to every run.</p>
-      <label>Daily budget for gated unattended turns (watchers; scheduled runs when gated)<span class="budget-row"><input id="f-budget-turns" type="number" min="0" placeholder="turns"> turns · <input id="f-budget-minutes" type="number" min="0" placeholder="minutes"> min · <input id="f-budget-tokens" type="number" min="0" placeholder="no cap"> tokens</span></label>
-      <p class="hint" id="f-usage">Your own chat turns are never held. Over budget, gated turns wait until midnight (New York) unless you allow more in Needs-you. Empty = no cap.</p>
+      <p class="hint" id="f-usage">No daily budget: a bot is slowed only when its automatic turns make no progress (Settings, Auto-continue).</p>
       <label class="check"><input id="f-digest" type="checkbox"> Post the daily digest in this chat (built without a model call)</label>
     </div>
     <p class="hint" id="f-model-hint">Only signed-in engines are listed. Claude and Codex continue their session on a same-engine model change. A different engine, or a restricted Codex or Cursor turn, starts a fresh session seeded with recent context.</p>
@@ -1634,17 +1631,18 @@ function endDrag() {
 function finishDrop(run) { clearDropMarks(); state.drag = null; run(); }
 document.addEventListener("dragend", endDrag);
 
-// 1.0.1: the short "until" of a turn an auto-continue cap holds (the full text is bot.held_label)
+// the short "until" of a held turn: pacing or the office ceiling (the full text is bot.held_label)
 function heldUntil(iso) {
   const at = iso ? new Date(iso) : null;
   return at && !isNaN(at) ? at.toLocaleString([], { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) + " ET" : "its window frees";
 }
-// draft: what holds a queued bot (bot.held_kind): an auto-continue cap, the daily budget or a usage-limit park
+// what holds a queued bot (bot.held_kind): 1.0.13 pacing (no progress), office pacing or a usage-limit park
 function heldText(bot, short) {
   const until = heldUntil(bot.held_until);
-  if (bot.held_kind === "budget") return (short ? "Held by budget until " : "Held by the daily budget until ") + until;
+  if (bot.held_kind === "paced") return (short ? "Paced until " : "Paced (no progress) until ") + until;
+  if (bot.held_kind === "budget") return "Waiting on an old budget hold";
   if (bot.held_kind === "usage_limit") return "Parked: usage limit until " + until;
-  return (short ? "Held by cap until " : "Held by the auto-continue cap until ") + until;
+  return (short ? "Office pacing until " : "Office pacing (all bots) until ") + until;
 }
 function botRow(lay, sec, bot, filtering) {
   const row = el("div", "bot-row");
@@ -3459,7 +3457,7 @@ async function loadMessages() {
       }
       view.status = m.job_status;
       view.notBefore = m.not_before || null;
-      view.continuing = m.continuing || null; // 0.11.10: an automatic continuation ("3 of 10")
+      view.continuing = m.continuing || null; // an automatic continuation ("turn 3"; 1.0.13: no "of max")
       view.queuedAfter = live.length - 1;
       view.who.textContent = who;
       setSince(view, m.created_at);
@@ -4915,10 +4913,6 @@ async function openDialog(bot) {
   $("f-allow-sudo").checked = Boolean(bot && bot.allow_sudo);
   $("f-scheduled-runs").value = bot && bot.scheduled_runs === "gated" ? "gated" : "full";
   $("f-digest").checked = Boolean(bot && bot.digest);
-  const budget = (bot && bot.daily_budget) || {};
-  $("f-budget-turns").value = budget.unattended_turns ?? "";
-  $("f-budget-minutes").value = budget.unattended_minutes ?? "";
-  $("f-budget-tokens").value = budget.tokens ?? "";
   $("f-gate").textContent = "Action gate: checking…";
   if (bot) {
     api("/v1/gate").then((gate) => {
@@ -5027,10 +5021,6 @@ $("bot-form").onsubmit = async (event) => {
     if ($("f-bot-steer").checked !== (bot.bot_steer !== false)) body.bot_steer = $("f-bot-steer").checked;
     if ($("f-digest").checked !== Boolean(bot.digest)) body.digest = $("f-digest").checked;
     if ($("f-scheduled-runs").value !== (bot.scheduled_runs || "full")) body.scheduled_runs = $("f-scheduled-runs").value;
-    const cap = (id) => $(id).value === "" ? null : Math.round(Number($(id).value));
-    const wanted = {unattended_turns: cap("f-budget-turns"), unattended_minutes: cap("f-budget-minutes"), tokens: cap("f-budget-tokens")};
-    const had = bot.daily_budget || {};
-    if (Object.keys(wanted).some((key) => wanted[key] !== (had[key] ?? null))) body.daily_budget = wanted;
     if ($("f-allow-sudo").checked !== Boolean(bot.allow_sudo)) {
       if ($("f-allow-sudo").checked && !confirm("Allow sudo for " + bot.name + "? It can then read the controller's token, database and bridge key.")) {
         $("f-allow-sudo").checked = false;
@@ -5309,10 +5299,13 @@ function showNotify(data) {
 function showBehavior(data) {
   const auto = data.auto_continue;
   $("auto-continue").checked = !!auto.enabled;
-  $("auto-continue-max").value = auto.max;
-  $("auto-continue-max").max = data.auto_continue_max_limit;
   $("auto-no-progress").value = auto.no_progress;
-  for (const key of ["per-bot-day", "per-hour"]) {
+  const pace = data.pacing || {};
+  $("pace-enabled").checked = pace.enabled !== false;
+  $("pace-stuck-after").value = pace.stuck_after ?? 3;
+  $("pace-base").value = pace.base_minutes ?? 5;
+  $("pace-max").value = pace.max_minutes ?? 120;
+  for (const key of ["per-hour"]) {
     const value = auto[key.replaceAll("-", "_")];
     $("auto-" + key + "-unlimited").checked = value === null;
     $("auto-" + key).disabled = value === null;
@@ -5320,7 +5313,6 @@ function showBehavior(data) {
   }
   $("auto-evidence").checked = !!auto.evidence;
   $("auto-evidence-min").value = auto.evidence_min;
-  $("auto-hold-hours").value = auto.hold_hours;
   const compact = data.compaction;
   if (compact) {   // 0.12.54 smart compaction
     $("compact-smart").checked = !!compact.smart;
@@ -5331,10 +5323,10 @@ function showBehavior(data) {
     $("compact-hard").textContent = `Claude and Codex bots compact their conversation by themselves at the hard limit: ${Number(compact.hard_tokens).toLocaleString()} tokens (BOT_OFFICE_COMPACT_TOKENS on the server), or 90% of a smaller model window.`;
   }
 }
-for (const key of ["per-bot-day", "per-hour"]) {
+for (const key of ["per-hour"]) {
   $("auto-" + key + "-unlimited").onchange = () => {
     $("auto-" + key).disabled = $("auto-" + key + "-unlimited").checked;
-    if (!$("auto-" + key + "-unlimited").checked && !$("auto-" + key).value) $("auto-" + key).value = 80;
+    if (!$("auto-" + key + "-unlimited").checked && !$("auto-" + key).value) $("auto-" + key).value = 240;
   };
 }
 const GATE_WORDS = { enforced: "can pause", advisory: "can pause (not yet proven on this computer)", none: "can't pause" };
@@ -5674,15 +5666,17 @@ layerButtons("rules", "/v1/rules-for-all-bots", "the rules for all bots");
 layerButtons("system", "/v1/system-prompt", "the system prompt");
 $("behavior-save").onclick = async () => {
   const cap = (key) => $("auto-" + key + "-unlimited").checked ? "unlimited" : Number($("auto-" + key).value);
-  const auto_continue = {enabled: $("auto-continue").checked, max: Number($("auto-continue-max").value),
+  const auto_continue = {enabled: $("auto-continue").checked,
     no_progress: Number($("auto-no-progress").value),
-    per_bot_day: cap("per-bot-day"), per_hour: cap("per-hour"), evidence: $("auto-evidence").checked,
-    evidence_min: Number($("auto-evidence-min").value), hold_hours: Number($("auto-hold-hours").value)};
+    per_hour: cap("per-hour"), evidence: $("auto-evidence").checked,
+    evidence_min: Number($("auto-evidence-min").value)};
+  const pacing = {enabled: $("pace-enabled").checked, stuck_after: Number($("pace-stuck-after").value),
+    base_minutes: Number($("pace-base").value), max_minutes: Number($("pace-max").value)};
   try {
     const compaction = {smart: $("compact-smart").checked, soft_pct: Number($("compact-soft-pct").value),
       cooldown_min: Number($("compact-cooldown").value), bot_requests: $("compact-bot-requests").checked,
       nudge: $("compact-nudge").checked};
-    showBehavior(await api("/v1/settings", {method: "PUT", body: JSON.stringify({auto_continue, compaction})}));
+    showBehavior(await api("/v1/settings", {method: "PUT", body: JSON.stringify({auto_continue, pacing, compaction})}));
     $("behavior-state").textContent = "Saved.";
   } catch (e) { $("behavior-state").textContent = e.message; }
 };
@@ -5990,8 +5984,6 @@ async function needsAction(item, action) {
     } else if (action === "dismiss_exchange") {
       // 0.12.77: hides the item; nothing is lifted (it shows again if the exchange gets worse)
       await api("/v1/message-holds/" + item.pair + "/dismiss", {method: "POST"});
-    } else if (action === "allow") {
-      await api("/v1/bots/" + item.bot_id + "/budget/allow", {method: "POST", body: JSON.stringify({turns: 10, minutes: 30})});
     } else if (item.kind === "usage_limit" && action.startsWith("switch:")) {
       if (!(await switchProvider(item.job_id, action.slice(7)))) return;
     } else if (item.kind === "usage_limit" && action === "keep") {
@@ -6014,7 +6006,7 @@ async function loadNeedsYou() {
   $("needs-yolo").hidden = !yoloActive;
   $("needs-yolo").textContent = "YOLO actions audited: " + settings.yolo_audit_count;
   const labels = {reply: "Reply", start: "Continue", done: "Done", retry: "Retry", dismiss: "Dismiss",
-    approve: "Approve once", deny: "Deny", rerun: "Re-run", approve_batch: "Approve all once", deny_batch: "Deny all", resume: "Resume", allow: "Allow +10 today", allow_exchange: "Allow this exchange", dismiss_exchange: "Dismiss",
+    approve: "Approve once", deny: "Deny", rerun: "Re-run", approve_batch: "Approve all once", deny_batch: "Deny all", resume: "Resume", allow_exchange: "Allow this exchange", dismiss_exchange: "Dismiss",
     answer: "Answer", skip: "Skip", keep: "Keep waiting", settings: "Open Settings", clear: "Clear", allow_task: "Allow for this task"};
   $("needs-list").replaceChildren(...items.map((item) => {
     const row = el("div", "needs-item");

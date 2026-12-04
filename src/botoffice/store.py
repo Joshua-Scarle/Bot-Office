@@ -17,7 +17,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from . import attachments as attachment_files
-from . import avatars, continuation, failures, msg_guard, sections, team
+from . import avatars, continuation, failures, msg_guard, pacing, sections, team
 from . import history as chat_history
 from . import usage as budgets
 from .catalog import DEFAULT_ICON, DEFAULT_ICONS, default_effort, default_model
@@ -117,7 +117,7 @@ AGENT_STATUS = {"succeeded": "done", "failed": "failed", "cancelled": "failed", 
 STORED_ERROR_LIMIT = 2000
 SOURCE_PRIORITY = {"inbox": 2, "assignment": 2, "wakeup": 2, "routine": 3, "trigger": 3}
 # 0.12.39: a priority inbox message (desk inbox post --priority) is claimed with the owner's own chat (0),
-# ahead of every other kind of turn, oldest first. usage.budget_gate does not hold it.
+# ahead of every other kind of turn, oldest first. Pacing never holds it (it is not an automatic turn).
 URGENT_PRIORITY = -1
 # priority messages per rolling hour, all senders together: they skip the inbox caps, so they have their own
 URGENT_HOURLY = 10
@@ -579,18 +579,6 @@ def _assignment_gate(db: sqlite3.Connection, job_id: str) -> str | None:
     return None
 
 
-def _hold_for_budget(db: sqlite3.Connection, job_id: str, why: str) -> None:
-    """Over the bot's daily budget: the unattended job waits until 00:00 New York time (a
-    Needs-you item offers "Allow +N today"), with one chat line per held job."""
-    row = db.execute("SELECT bot_id, source, failure_kind FROM jobs WHERE id=?", (job_id,)).fetchone()
-    db.execute("UPDATE jobs SET not_before=?, failure_kind=?, error=? WHERE id=?",
-               (budgets.next_day(now()).isoformat(), failures.BUDGET, f"held: daily budget used ({why})", job_id))
-    if row["failure_kind"] != failures.BUDGET and db.execute("SELECT 1 FROM bots WHERE id=?", (row["bot_id"],)).fetchone():
-        db.execute("INSERT INTO messages (bot_id,role,source,text,job_id,created_at,attachments) VALUES (?,?,?,?,?,?,'[]')",
-                   (row["bot_id"], "system", row["source"],
-                    f"A {row['source']} turn waits until tomorrow: daily budget used ({why}).", job_id, now().isoformat()))
-
-
 def _run_row(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
     """A job as one timeline entry, with its earlier attempts and their usage."""
     attempts = [{"attempt": item["attempt"], "kind": item["kind"], "started_at": item["started_at"],
@@ -980,7 +968,7 @@ class JobStore:
                 ("allow_sudo", "INTEGER NOT NULL DEFAULT 0"),
                 # 0.11.0: full (0.10.x behaviour) | gated (strict profile for scheduled turns)
                 ("scheduled_runs", "TEXT NOT NULL DEFAULT 'full'"),
-                # 0.11.0: daily unattended budget (NULL: defaults), today's "Allow +N", digest opt-in
+                # 0.11.0: daily unattended budget and "Allow +N" (both retired in 1.0.13, never read), digest opt-in
                 ("daily_budget_json", "TEXT"),
                 ("budget_extra_json", "TEXT"),
                 ("digest", "INTEGER NOT NULL DEFAULT 0"),
@@ -1195,6 +1183,7 @@ class JobStore:
             self._migrate_avatar_characters(db)
             self._migrate_retired_shapes(db)
             continuation.migrate_cap_raise(db)  # 1.0.4, one time
+            continuation.migrate_smart_limits(db)  # 1.0.13, one time
             chat_history.ensure_fts(db, lambda d, key: d.execute(
                 "INSERT OR IGNORE INTO meta (key, value) VALUES (?,?)", (key, now().isoformat())))
 
@@ -2120,14 +2109,16 @@ class JobStore:
                 if capped is not None:
                     continuation.hold(db, job_id, *capped, now())
                     continue
+                # 1.0.13 smart limits: a bot whose recent automatic turns made no progress is paced (it
+                # waits, never dropped); a productive bot is not slowed. No daily budget or per-bot cap.
+                paced = pacing.gate(db, job_id, now())
+                if paced is not None:
+                    pacing.hold(db, job_id, paced[0], paced[1], now())
+                    continue
                 refused = _assignment_gate(db, job_id)
                 if refused is None:
-                    held = budgets.budget_gate(db, job_id, now())
-                    if held is None:
-                        continuation.unhold(db, job_id)
-                        break
-                    _hold_for_budget(db, job_id, held)
-                    continue
+                    continuation.unhold(db, job_id)
+                    break
                 # cancelled with a short note; the assignment loop settles it (budget -> blocked)
                 db.execute("UPDATE jobs SET status=?, finished_at=?, error=? WHERE id=?",
                            (JobStatus.CANCELLED.value, now().isoformat(), f"not run: {refused}", job_id))
@@ -2202,7 +2193,8 @@ class JobStore:
         if row["provider"] not in enabled_providers:
             why.append(f"the provider {row['provider']} is not enabled")
         if row["not_before"] and row["not_before"] > stamp.isoformat():
-            kind = {continuation.HELD: "a cap hold", failures.BUDGET: "a daily budget hold",
+            kind = {continuation.HELD: "a pacing hold" if pacing.is_paced(row["error"]) else "office pacing",
+                    failures.BUDGET: "a daily-budget hold made before 1.0.13",
                     failures.USAGE_LIMIT: "a usage-limit park"}.get(row["failure_kind"] or "", "a retry wait")
             why.append(f"not_before {row['not_before']} is in the future ({kind})")
         if why:
@@ -2218,14 +2210,13 @@ class JobStore:
                 return [f"stale hold: {stale} (the next claim cancels it)"], True
             capped = continuation.cap_gate(db, job_id, stamp)
             if capped is not None:
-                return [f"cap_gate: {capped[0]} (the next claim holds it until {capped[1].isoformat()})"], True
+                return [f"cap_gate: {capped[0]} (the next claim holds it until {capped[1].isoformat()}; not dropped)"], True
+            paced = pacing.gate(db, job_id, stamp)
+            if paced is not None:
+                return [f"pacing: {paced[0]} (the next claim holds it until {paced[1].isoformat()}; not dropped)"], True
             refused = _assignment_gate(db, job_id)
             if refused is not None:
                 return [f"_assignment_gate: {refused} (the next claim cancels it)"], True
-            held = budgets.budget_gate(db, job_id, stamp)
-            if held is not None:
-                return [(f"budget_gate: daily budget used ({held}) (the next claim holds it until "
-                         f"{budgets.next_day(stamp).isoformat()})")], True
             return [CLAIMABLE], True
         finally:
             db.rollback()
@@ -3889,35 +3880,23 @@ class JobStore:
 
     # --- 0.11.0 usage, budgets and timelines ---
 
-    def allow_budget(self, bot_id: UUID | str, turns: int, minutes: int, tokens: int) -> int:
-        """"Allow +N today": raise today's unattended budget and release the bot's held jobs
-        (returns how many). The extra lapses at 00:00 New York time."""
-        stamp = now()
+    def allow_budget(self, bot_id: UUID | str, turns: int = 0, minutes: int = 0, tokens: int = 0) -> int:
+        """1.0.13: there is no daily budget any more (smart limits, pacing.py). Kept for old clients: it
+        releases any of the bot's turns a pre-1.0.13 daily-budget hold still keeps waiting (returns how many);
+        the amounts are ignored."""
         with closing(self._connect()) as db:
-            db.execute("BEGIN IMMEDIATE")
-            try:
-                row = db.execute("SELECT budget_extra_json FROM bots WHERE id=?", (str(bot_id),)).fetchone()
-                if row is None:
-                    db.rollback()
-                    raise LookupError("bot not found")
-                extra = budgets.extra_today(row["budget_extra_json"], stamp)
-                extra = {"day": budgets.day_key(stamp), "turns": extra["turns"] + turns,
-                         "minutes": extra["minutes"] + minutes, "tokens": extra["tokens"] + tokens}
-                db.execute("UPDATE bots SET budget_extra_json=? WHERE id=?", (json.dumps(extra), str(bot_id)))
-                released = db.execute("UPDATE jobs SET not_before=NULL, failure_kind=NULL, error=NULL WHERE bot_id=? "
-                                      "AND status='queued' AND failure_kind=?", (str(bot_id), failures.BUDGET)).rowcount
-                db.commit()
-            except BaseException:
-                db.rollback()
-                raise
-        return released
+            if db.execute("SELECT 1 FROM bots WHERE id=?", (str(bot_id),)).fetchone() is None:
+                raise LookupError("bot not found")
+            return db.execute("UPDATE jobs SET not_before=NULL, failure_kind=NULL, error=NULL WHERE bot_id=? "
+                              "AND status='queued' AND failure_kind=?", (str(bot_id), failures.BUDGET)).rowcount
 
     def usage_by_day(self, days: int = 7) -> list[dict]:
-        """Per bot and New York day: all runs and unattended runs (turns, minutes, tokens, cost)."""
+        """Per bot and New York day: all runs and unattended runs (turns, minutes, tokens, cost). Reporting
+        only: since 1.0.13 there is no daily budget to hold against."""
         stamp = now()
         out = []
         with closing(self._connect()) as db:
-            bots = db.execute("SELECT id, name, daily_budget_json, budget_extra_json, scheduled_runs FROM bots").fetchall()
+            bots = db.execute("SELECT id, name FROM bots").fetchall()
             for back in range(days):
                 since = budgets.day_start(stamp, back)
                 until = budgets.next_day(since) if back else stamp
@@ -3927,14 +3906,8 @@ class JobStore:
                     if not mine and back:
                         continue
                     unattended = [item for item in mine if item["source"] in budgets.UNATTENDED]
-                    # what the daily budget counts: strict-profile runs, without gate refusals
-                    held = budgets.budget_sources(bot["scheduled_runs"])
-                    budgeted = [item for item in unattended if item["source"] in held and item["kind"] != "gate"]
                     out.append({"bot_id": bot["id"], "bot_name": bot["name"], "day": budgets.day_key(since),
-                                "all": budgets.totals(mine), "unattended": budgets.totals(unattended),
-                                "budgeted": budgets.totals(budgeted),
-                                **({"budget": budgets.budget_of(bot["daily_budget_json"]),
-                                    "extra": budgets.extra_today(bot["budget_extra_json"], stamp)} if not back else {})})
+                                "all": budgets.totals(mine), "unattended": budgets.totals(unattended)})
         return out
 
     def routine_runs(self, routine_id: UUID | str, limit: int = 50) -> list[dict]:

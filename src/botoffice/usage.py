@@ -1,14 +1,12 @@
-"""0.11.0 #10 usage, per-bot daily budgets and the model-free daily digest.
+"""0.11.0 #10 usage per run and the model-free daily digest.
 
 Every run counts: the attempts table keeps each retried or interrupted run (with its usage), the
-jobs table the latest run. A day is a New York calendar day. Daily budgets cover runs under the
-strict unattended profile only: trigger runs, plus routine, wake-up, assignment and bot-to-bot
-turns of a bot set to ``scheduled_runs: gated``. By default scheduled turns are reported but never
-held (as in 0.10.x), and Joshua's chat turns are never held. A run the release gate refused (it
-never started a CLI) does not count.
-The budget is checked when a job is claimed, in the claim transaction, so two lanes cannot both
-take the last turn. Token caps apply only when every counted run reported its usage; a run with
-unknown usage holds further runs (fail closed) while a token cap is set.
+jobs table the latest run. A day is a New York calendar day.
+
+1.0.13 (smart limits): the per-bot daily unattended budget (40 turns or 120 minutes, or a token cap, held
+until midnight) is gone; the owner, Dec 3 2026: "Remove the hard cap and instead use some kind of smarter
+limit". pacing.py slows a bot only when its automatic turns make no progress. A ``daily_budget`` an old
+client sends is still validated and stored (``check_budget``) but never enforced; it reads as no cap.
 """
 from __future__ import annotations
 
@@ -19,8 +17,8 @@ from zoneinfo import ZoneInfo
 
 DAY_TZ = ZoneInfo("America/New_York")
 UNATTENDED = ("routine", "wakeup", "assignment", "trigger", "inbox")
-STRICT = ("trigger",)
-DEFAULT_BUDGET = {"unattended_turns": 40, "unattended_minutes": 120, "tokens": None}
+# 1.0.13: retired, never enforced; kept so an old client's daily_budget still validates (None: no cap)
+DEFAULT_BUDGET = {"unattended_turns": None, "unattended_minutes": None, "tokens": None}
 TOKEN_KEYS = ("input_tokens", "output_tokens")
 
 
@@ -81,11 +79,6 @@ def _overlap(start: str | None, end: str | None, since: datetime, until: datetim
     return max(0.0, (finish - begin).total_seconds() / 60)
 
 
-def budget_sources(scheduled_runs: str | None) -> tuple[str, ...]:
-    """The sources a bot's daily budget counts and holds (see rules.is_unattended)."""
-    return UNATTENDED if scheduled_runs == "gated" else STRICT
-
-
 def runs(db: sqlite3.Connection, since: datetime, until: datetime, bot_id: str | None = None,
          unattended: bool | None = None, sources: tuple[str, ...] | None = None,
          skip_gate: bool = False) -> list[dict]:
@@ -123,50 +116,6 @@ def totals(items: list[dict]) -> dict:
             "tokens": sum(value for value in counted if value is not None),
             "unknown_usage": sum(1 for value in counted if value is None),
             "cost_usd": round(sum(float(item["usage"].get("cost_usd", 0)) for item in items if item["usage"]), 4)}
-
-
-def extra_today(raw: str | None, stamp: datetime) -> dict:
-    """The "Allow +N today" grant, if it is for today."""
-    try:
-        extra = json.loads(raw) if raw else {}
-    except ValueError:
-        extra = {}
-    if not isinstance(extra, dict) or extra.get("day") != day_key(stamp):
-        return {"turns": 0, "minutes": 0, "tokens": 0}
-    return {key: int(extra.get(key) or 0) for key in ("turns", "minutes", "tokens")}
-
-
-def over_budget(db: sqlite3.Connection, bot_id: str, stamp: datetime) -> str | None:
-    """Why this bot's next unattended run must wait for tomorrow, or None."""
-    row = db.execute("SELECT daily_budget_json, budget_extra_json, scheduled_runs FROM bots WHERE id=?",
-                     (bot_id,)).fetchone()
-    if row is None:
-        return None
-    budget, extra = budget_of(row["daily_budget_json"]), extra_today(row["budget_extra_json"], stamp)
-    used = totals(runs(db, day_start(stamp), stamp + timedelta(seconds=1), bot_id,
-                       sources=budget_sources(row["scheduled_runs"]), skip_gate=True))
-    if budget["unattended_turns"] is not None and used["turns"] >= budget["unattended_turns"] + extra["turns"]:
-        return f"{used['turns']} unattended turns today (budget {budget['unattended_turns'] + extra['turns']})"
-    if budget["unattended_minutes"] is not None and \
-            used["minutes"] >= budget["unattended_minutes"] + extra["minutes"]:
-        return f"{used['minutes']:.0f} unattended minutes today (budget {budget['unattended_minutes'] + extra['minutes']})"
-    if budget["tokens"] is not None:
-        if used["unknown_usage"]:
-            return f"{used['unknown_usage']} run(s) today did not report token use and a token cap is set"
-        if used["tokens"] >= budget["tokens"] + extra["tokens"]:
-            return f"{used['tokens']} tokens today (budget {budget['tokens'] + extra['tokens']})"
-    return None
-
-
-def budget_gate(db: sqlite3.Connection, job_id: str, stamp: datetime) -> str | None:
-    """Claim-time check (inside the claim transaction): the reason an unattended job must wait."""
-    job = db.execute("SELECT j.bot_id, j.source, j.priority, b.scheduled_runs FROM jobs j JOIN bots b ON b.id=j.bot_id "
-                     "WHERE j.id=?", (job_id,)).fetchone()
-    if job is None or job["source"] not in budget_sources(job["scheduled_runs"]):
-        return None
-    if job["priority"] is not None and job["priority"] < 0:
-        return None  # 0.12.39: a priority inbox message (store.URGENT_PRIORITY) always wakes the bot
-    return over_budget(db, job["bot_id"], stamp)
 
 
 def digest(db: sqlite3.Connection, stamp: datetime, open_items: list[dict]) -> str:

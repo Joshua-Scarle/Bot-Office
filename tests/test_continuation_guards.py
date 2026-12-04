@@ -44,7 +44,7 @@ def test_an_owner_message_is_its_own_turn_not_a_queued_continuation(settings, he
     steered into; the owner's message becomes its own job and supersedes the continuation."""
     store, scheduler, _, bot = chat_setup(settings, fresh(20, "not_done"))
     if held:
-        save(store, per_bot_day=1)
+        save(store, per_hour=1)
         chat_run_all(store, scheduler)
     else:
         chat_run_one(store, scheduler)
@@ -74,7 +74,7 @@ def test_an_owner_message_still_steers_into_the_owners_own_queued_turn(settings)
 
 def test_a_cap_hold_keeps_the_jobs_failure_kind_and_counts_no_retry(settings):
     store, scheduler, _, bot = chat_setup(settings, fresh(20, "not_done"))
-    save(store, per_bot_day=1)
+    save(store, per_hour=1)
     chat_run_all(store, scheduler)
     [held] = chat_queued(store, bot)
     # as if the continuation had been parked after a timed-out attempt when the cap held it
@@ -82,28 +82,28 @@ def test_a_cap_hold_keeps_the_jobs_failure_kind_and_counts_no_retry(settings):
         db.execute("UPDATE jobs SET failure_kind='timeout', attempts=1, not_before=NULL, held_kind=NULL WHERE id=?",
                    (held["id"],))
         attempts_before = db.execute("SELECT COUNT(*) FROM job_attempts WHERE job_id=?", (held["id"],)).fetchone()[0]
-        lines_before = db.execute("SELECT COUNT(*) FROM messages WHERE job_id=? AND text LIKE 'Automatic work paused%'",
+        lines_before = db.execute("SELECT COUNT(*) FROM messages WHERE job_id=? AND text LIKE 'Automatic work slowed%'",
                                   (held["id"],)).fetchone()[0]
     for _ in range(2):  # held, released by hand, held again
         assert store.claim(("desktop-1",), {"codex"}) is None
         row = job_row(store, held["id"])
         assert (row["failure_kind"], row["held_kind"], row["attempts"]) == (continuation.HELD, "timeout", 1)
         continuation.release_held(store)
-    save(store, per_bot_day=None)
+    save(store, per_hour=None)
     claimed = store.claim(("desktop-1",), {"codex"})
     assert str(claimed.id) == held["id"]
     row = job_row(store, held["id"])
     assert (row["status"], row["failure_kind"], row["held_kind"], row["attempts"]) == ("running", "timeout", None, 1)
     with closing(store._connect()) as db:
         assert db.execute("SELECT COUNT(*) FROM job_attempts WHERE job_id=?", (held["id"],)).fetchone()[0] == attempts_before
-        lines = db.execute("SELECT COUNT(*) FROM messages WHERE job_id=? AND text LIKE 'Automatic work paused%'",
+        lines = db.execute("SELECT COUNT(*) FROM messages WHERE job_id=? AND text LIKE 'Automatic work slowed%'",
                            (held["id"],)).fetchone()[0]
     assert lines == lines_before + 1  # one line for this hold, however often it is held again
 
 
 def test_a_held_task_turn_is_dropped_when_the_owner_wrote_since(settings):
     store, scheduler, _, bot, item = task_setup(settings, *fresh(20))
-    save(store, per_bot_day=1)
+    save(store, per_hour=1)
     run_all(store, scheduler)
     [held] = task_queued(store, item)
     assert held.failure_kind == continuation.HELD

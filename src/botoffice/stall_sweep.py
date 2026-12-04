@@ -17,7 +17,7 @@ bots that are working (a turn queued or running), have an approval card pending 
 bots in the Retired or Hidden section, and bots on the sweep's exclude list. Usage fixes: nor a bot with a live
 background job: a pending background watch (``bot-task watch``), or a running process or ``systemd --user`` unit of
 the bot (background.py; read outside the write transaction, once per bot per pass). Every wake goes through
-``Assignments._fire``, so chat-only bots, auto-continue off and the wake-up and automatic-turn caps still
+``Assignments._fire``, so chat-only bots, auto-continue off and (at claim) pacing and the office ceiling still
 apply, and a wake-up that does not run says why in the chat. At most ``BOT_OFFICE_STALL_SWEEP_PER_HOUR``
 turns (default 6) are queued an hour, across all bots (wake-ups that were not queued do not count). A lead
 that is busy is asked on a later pass; one that is excluded or in Retired/Hidden counts as no lead.

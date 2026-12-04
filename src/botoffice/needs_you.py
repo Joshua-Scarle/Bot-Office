@@ -148,20 +148,9 @@ def needs_you(store: JobStore, *, with_cleared: bool = False) -> list[dict]:
                 # fills it with the enabled, signed-in, different providers)
                 "at": row["created_at"], "actions": ["switch", "keep"], "options": [],
             })
-        for row in db.execute("SELECT bot_id, COUNT(*) AS held, MIN(error) AS why, MAX(created_at) AS at FROM jobs "
-                              "WHERE status='queued' AND failure_kind='budget' GROUP BY bot_id"):
-            bot = bots.get(row["bot_id"])
-            if bot is None:
-                continue
-            items.append({
-                "id": f"b:{row['bot_id']}:{row['held']}:{row['at']}", "kind": "budget", "state": "held",
-                "bot_id": row["bot_id"], "bot_name": bot["name"], "notify": bool(bot["notify"]),
-                "title": "Daily budget used",
-                "ask": f"{bot['name']} used today's unattended budget; {row['held']} turn(s) wait until tomorrow "
-                       f"({(row['why'] or '').removeprefix('held: ')})",
-                "at": row["at"], "actions": ["allow"],
-            })
-        # 0.11.10: automatic turns a cap holds until its window slides; gone once they run or are cancelled
+        # 1.0.13: no daily budget, so no "Daily budget used" item and no "Allow +N today" any more
+        # automatic turns that wait: 1.0.13 pacing (the bot made no progress) or the office-wide hourly ceiling.
+        # Nothing is dropped; the item is gone once they run. (kind "auto_cap" kept for older clients)
         for row in db.execute("SELECT bot_id, COUNT(*) AS held, MIN(error) AS why, MIN(not_before) AS until, "
                               "MIN(created_at) AS at FROM jobs WHERE status='queued' AND failure_kind=? GROUP BY bot_id",
                               (continuation.HELD,)):
@@ -169,13 +158,16 @@ def needs_you(store: JobStore, *, with_cleared: bool = False) -> list[dict]:
             if bot is None:
                 continue
             until = datetime.fromisoformat(row["until"]) if row["until"] else stamp
+            why = (row["why"] or "").removeprefix("held: ")
+            paced = why.startswith("paced: ")
             items.append({
-                "id": f"c:{row['bot_id']}:{row['at']}", "kind": "auto_cap", "state": "held",
+                "id": f"c:{row['bot_id']}:{row['at']}", "kind": "auto_cap", "state": "paced" if paced else "held",
                 "bot_id": row["bot_id"], "bot_name": bot["name"], "notify": bool(bot["notify"]),
-                "title": "Automatic-turn cap reached",
-                "ask": f"{bot['name']} stopped automatic work: {(row['why'] or '').removeprefix('held: ')}; "
+                "title": "Paced: no progress" if paced else "Office pacing",
+                "ask": f"{bot['name']}'s automatic work is slowed, not stopped: {why.removeprefix('paced: ')}; "
                        f"{row['held']} turn(s) wait until {to_cron_time(until).strftime('%-I:%M %p')} ET. "
-                       "You can raise the cap in Settings (Auto-continue), or reply to it.",
+                       + ("A turn with progress or your reply brings it back to full speed."
+                          if paced else "You can raise the hourly ceiling in Settings (Auto-continue), or reply to it."),
                 "at": row["at"], "actions": ["settings"],
             })
         # 0.12.77: one item per bot exchange held or past the usage warning line, until the owner allows it

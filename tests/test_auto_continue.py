@@ -69,12 +69,12 @@ def test_not_done_queues_a_continuation_in_the_same_source(settings):
     assert first.status == JobStatus.INCOMPLETE
     [queued] = _queued(store, bot)
     assert queued["source"] == "chat" and queued["continue_count"] == 1 and queued["continued_from"] == str(first.id)
-    assert "Automatic continuation 1 of 10" in queued["prompt"]
+    assert "Automatic continuation 1:" in queued["prompt"]
     # the continuation is machinery: kept (and shown with ?archived=true) but not in the chat
     assert not [m for m in store.list_messages(bot.id) if m.sender == "Bot-Office"]
     assert not [m for m in store.list_messages(bot.id) if m.role == "system" and m.text.startswith("Not done")]
     lines = [m for m in store.list_messages(bot.id, include_hidden=True) if m.sender == "Bot-Office"]
-    assert lines[-1].text == AUTO_CONTINUE_LINE.format(n=1, max=10) and lines[-1].hidden
+    assert lines[-1].text == AUTO_CONTINUE_LINE.format(n=1) and lines[-1].hidden
     assert lines[-1].author == "office"
     second = _run_one(store, scheduler)
     assert second.status == JobStatus.SUCCEEDED and second.continue_count == 1
@@ -95,16 +95,26 @@ def test_only_not_done_continues(settings, ending):
     assert _queued(store, bot) == []
 
 
-def test_chain_stops_at_the_owner_limit(settings):
-    # each reply is fresh progress, so the chain limit (not the no-progress guard) is what stops it
-    steps = [f"Wrote module{n} with its parser{n}.\nBOT-OFFICE-STATUS: not_done — next: module{n + 1}" for n in range(9)]
+def test_a_productive_chain_has_no_chat_limit(settings):
+    # 1.0.13 smart limits: the chat limit "max" (10 continuations in a row) is retired; a chain whose turns each
+    # bring something new runs past it until the work is done, even with an old saved max of 3
+    work = ["Parsed the invoice export into rows", "Mapped vendor codes onto ledger accounts",
+            "Added currency conversion with daily rates", "Wrote reconciliation against bank statements",
+            "Flagged duplicate payments by amount and date", "Built the monthly summary sheet",
+            "Exported tax categories for the accountant", "Drafted the variance explanation notes",
+            "Archived processed files under the dated folder", "Linked receipts to their journal entries",
+            "Generated charts of spending by department", "Checked totals against the general ledger",
+            "Wrote a short handbook for next month's run"]
+    steps = [f"{line}.\nBOT-OFFICE-STATUS: not_done — next: step {n + 2}" for n, line in enumerate(work)]
+    steps.append("Everything for the month is reconciled and filed.\nBOT-OFFICE-STATUS: done")
     store, scheduler, _, bot = _setup(settings, steps)
     baseline.set_auto_continue(store, maximum=3)
     runs = _run_all(store, scheduler)
-    assert [job.continue_count for job in runs] == [0, 1, 2, 3]
+    assert [job.continue_count for job in runs] == list(range(14))
+    assert runs[-1].status == JobStatus.SUCCEEDED
     assert _queued(store, bot) == []
-    assert any("Stopped continuing automatically: 3 continuations in a row" in m.text
-               for m in store.list_messages(bot.id) if m.role == "system")
+    assert not any("Stopped continuing automatically" in m.text or "Pacing" in m.text
+                   for m in store.list_messages(bot.id) if m.role == "system")
 
 
 def test_switched_off_by_the_owner(settings):
@@ -218,31 +228,32 @@ def test_a_crash_while_deciding_leaves_a_line_not_silence(settings, monkeypatch)
     assert len(lines) == before + 1 and lines[-1] == "Could not continue automatically. Reply to keep it going."
 
 
-def test_max_is_the_chat_limit_and_the_retired_consecutive_is_ignored(settings, monkeypatch):
+def test_retired_limits_are_accepted_and_ignored(settings, monkeypatch):
     from fastapi.testclient import TestClient
 
-    from botoffice import continuation
     from botoffice.api import create_app
     client = TestClient(create_app(settings, {"codex": FakeAdapter()}))
     owner = {"Authorization": "Bearer test-token"}
-    # 1.0.6: max alone may be raised to 50 (no longer capped by "consecutive")
-    alone = client.put("/v1/settings", headers=owner, json={"auto_continue": {"max": 50}})
-    assert alone.status_code == 200 and alone.json()["auto_continue"]["max"] == 50
-    assert alone.json()["auto_continue_chat_limit"] == 50
-    # an old client still sending consecutive: accepted, ignored, not returned
-    old = client.put("/v1/settings", headers=owner, json={"auto_continue": {"max": 8, "consecutive": 5}})
+    # an old client still sending the retired keys (consecutive 1.0.6; max, per_bot_day, hold_hours 1.0.13):
+    # accepted, ignored, not returned
+    old = client.put("/v1/settings", headers=owner, json={"auto_continue": {
+        "max": 8, "consecutive": 5, "per_bot_day": 3, "hold_hours": 1, "per_hour": 500}})
     assert old.status_code == 200
-    shown = old.json()
-    assert shown["auto_continue"]["max"] == 8 and shown["auto_continue_chat_limit"] == 8
-    assert "consecutive" not in shown["auto_continue"] and continuation.chat_limit(shown["auto_continue"]) == 8
+    shown = old.json()["auto_continue"]
+    for key in ("max", "consecutive", "per_bot_day", "hold_hours"):
+        assert key not in shown
+    assert shown["per_hour"] == 500  # the office ceiling (pacing only) is still a setting
+    assert "auto_continue_chat_limit" not in old.json() and old.json()["pacing"]["stuck_after"] == 3
     html = (Path(__file__).parents[1] / "src" / "botoffice" / "static" / "bot-office.html").read_text()
-    assert "auto-consecutive" not in html and "auto-continue-effective" not in html
+    for gone in ("auto-consecutive", "auto-continue-effective", "auto-continue-max", "auto-per-bot-day",
+                 "auto-hold-hours", "f-budget-turns", "budget/allow", "Allow +10"):
+        assert gone not in html
 
 
-def test_the_continuing_bubble_counts_against_max(settings):
+def test_the_continuing_bubble_counts_without_a_max(settings):
     from botoffice import continuation
     store, scheduler, _, bot = _setup(settings, [NOT_DONE])
-    continuation.update(store, {"consecutive": 3})  # 1.0.6: retired, ignored; max stays 10
+    continuation.update(store, {"consecutive": 3, "max": 2})  # retired (1.0.6, 1.0.13), ignored
     _run_one(store, scheduler)
     [queued] = _queued(store, bot)
-    assert "Automatic continuation 1 of 10" in queued["prompt"]
+    assert "Automatic continuation 1:" in queued["prompt"]

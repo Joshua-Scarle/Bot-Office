@@ -25,7 +25,7 @@ line), the bot's reply arrives, continuation prompts never look like the owner's
 Settings (rules, behavior, approvals: switch a class, add and remove your own, timeout), the
 Approve / Deny card in the chat (deny leaves a short note; approve runs it once and hides the
 resume prompt), the bot-to-bot row and its "A ⇄ B" panel with Close Chat, and a continuation held
-by the per-bot cap that your next message supersedes (it runs as its own turn). Screenshots of each
+by office pacing (the hourly ceiling set to 1) that your next message supersedes (it runs as its own turn). Screenshots of each
 step go to --out. It ends with a plain PASS/FAIL list; exit code 0 means every check passed.
 Browser: Playwright's Chromium by default, or an installed Chrome with --channel chrome.
 """
@@ -337,9 +337,9 @@ def bot_to_bot(page, out: Path, base: str, token: str) -> None:
 
 
 def held_continuation(page, out: Path, base: str, token: str, app) -> None:
-    print("A cap-held continuation and your message")
+    print("A held continuation (office pacing) and your message")
     store = app.state.scheduler.store
-    call(base, token, "PUT", "/v1/settings", {"auto_continue": {"per_bot_day": 1}})
+    call(base, token, "PUT", "/v1/settings", {"auto_continue": {"per_hour": 1}})
     bot = next(item for item in call(base, token, "GET", "/v1/bots") if item["name"] == CY)
     open_bot(page, CY)
     send_with_enter(page, "Please work in parts on the report.")
@@ -351,8 +351,8 @@ def held_continuation(page, out: Path, base: str, token: str, app) -> None:
         if held:
             break
         time.sleep(0.5)
-    check(held is not None, "the second automatic turn is held by the per-bot cap")
-    check(wait_text(page, "Automatic work paused", 20000), "the chat says automatic work is paused")
+    check(held is not None, "the second automatic turn is held by office pacing")
+    check(wait_text(page, "Automatic work slowed", 20000), "the chat says automatic work is slowed")
     shot(page, out, "09-held")
     send_with_enter(page, "Here is the missing part, finish now.")
     check(wait_text(page, REPLY, 60000), "your message runs as its own turn and the bot answers")
@@ -362,7 +362,7 @@ def held_continuation(page, out: Path, base: str, token: str, app) -> None:
     check(bool(row) and row["status"] == "cancelled" and steered == 0,
           "the held continuation is superseded, not given your message")
     shot(page, out, "10-owner-turn")
-    call(base, token, "PUT", "/v1/settings", {"auto_continue": {"per_bot_day": 20}})
+    call(base, token, "PUT", "/v1/settings", {"auto_continue": {"per_hour": 240}})
 
 
 # --- 0.11.13: searchable model list and the collapsed "Needs you" row ---

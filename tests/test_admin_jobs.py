@@ -76,7 +76,7 @@ def test_reasons_follow_claims_checks_and_change_nothing(settings):
     # its gate reserved a turn (rolled back); claim takes the older claimable job of the bot first
     assert reasons[on_task] == ["claimable (waiting for a lane) (if picked; another job of this bot is ahead)"]
     assert "usage-limit park" in reasons[park][0] and future in reasons[park][0]
-    assert "a cap hold" in reasons[capped][0]
+    assert "office pacing" in reasons[capped][0]  # 1.0.13: a HELD job without a pacing reason
     assert "a retry wait" in reasons[retry][0]
     assert reasons[gone] == [("_assignment_gate: its assignment is gone (the next claim cancels it) "
                               "(if picked; another job of this bot is ahead)")]
@@ -97,7 +97,7 @@ def test_reasons_follow_claims_checks_and_change_nothing(settings):
     client.__exit__(None, None, None)
 
 
-def test_gate_reasons_stale_cap_and_budget(settings):
+def test_gate_reasons_stale_office_pacing_and_no_budget(settings):
     client, store, (_lead, eng, ops) = setup(settings)
     auto = queued(store, eng, auto_kind="task")
     with closing(store._connect()) as db, db:
@@ -105,18 +105,24 @@ def test_gate_reasons_stale_cap_and_budget(settings):
     assert why(store, eng)[auto] == ["stale hold: the bot is now chat-only (the next claim cancels it)"]
     with closing(store._connect()) as db, db:
         db.execute("UPDATE bots SET chat_only=0 WHERE id=?", (str(eng.id),))
+    # 1.0.13: the per-bot daily cap is retired (a saved value is ignored); the office ceiling paces
     continuation.update(store, {"per_bot_day": 1})
     with closing(store._connect()) as db, db:
         db.execute("INSERT INTO jobs (id,prompt,status,provider,created_at,started_at,bot_id,auto_kind) "
                    "VALUES ('old','p','succeeded','codex',?,?,?,'task')",
                    (now().isoformat(), now().isoformat(), str(eng.id)))
-    assert why(store, eng)[auto][0].startswith("cap_gate: the per-bot cap of 1 automatic turns a day is reached")
+    assert why(store, eng)[auto] == ["claimable (waiting for a lane)"]
+    continuation.update(store, {"per_hour": 1})
+    assert why(store, eng)[auto][0].startswith(
+        "cap_gate: office pacing: all bots together started 1 automatic turns in the last hour")
+    assert "not dropped" in why(store, eng)[auto][0]
+    # 1.0.13: no daily budget: a saved zero budget holds nothing
     inbox = queued(store, ops, source="inbox")
     with closing(store._connect()) as db, db:
         db.execute("UPDATE bots SET scheduled_runs='gated', daily_budget_json=? WHERE id=?",
                    (json.dumps({"unattended_turns": 0}), str(ops.id)))
     before = dump(store)
-    assert why(store, ops)[inbox][0].startswith("budget_gate: daily budget used (0 unattended turns today")
+    assert why(store, ops)[inbox] == ["claimable (waiting for a lane)"]
     assert dump(store) == before
     client.__exit__(None, None, None)
 
@@ -249,16 +255,22 @@ def test_stale_hold_branches(settings):
     assert why(store, eng)[gone] == ["stale hold: its task is no longer active (the next claim cancels it)"]
     with closing(store._connect()) as db, db:
         db.execute("UPDATE jobs SET status='cancelled' WHERE bot_id=?", (str(eng.id),))
-    # held longer than hold_hours
+    # 1.0.13: a turn held for a long time is not dropped for it (hold_hours is retired and ignored)
     continuation.update(store, {"hold_hours": 2})
     late = queued(store, eng, auto_kind="chat", failure_kind=continuation.HELD,
-                  held_at=(now() - timedelta(hours=3)).isoformat())
+                  held_at=(now() - timedelta(hours=30)).isoformat())
     with closing(store._connect()) as db, db:  # no owner message after it was held
         db.execute("UPDATE messages SET created_at=? WHERE bot_id=?",
-                   ((now() - timedelta(hours=4)).isoformat(), str(eng.id)))
+                   ((now() - timedelta(hours=31)).isoformat(), str(eng.id)))
     before = dump(store)
-    assert why(store, eng)[late] == ["stale hold: it waited more than 2 hours for a cap (the next claim cancels it)"]
+    assert why(store, eng)[late] == ["claimable (waiting for a lane)"]
     assert dump(store) == before
+    with closing(store._connect()) as db, db:
+        db.execute("UPDATE jobs SET status='cancelled' WHERE bot_id=?", (str(eng.id),))
+    # 1.0.13: a held wake-up (a reply, a watch result) is not dropped because the owner wrote since
+    wake = queued(store, eng, auto_kind="wakeup", source="wakeup", failure_kind=continuation.HELD, held_at=held_at)
+    store.add_message(eng.id, "user", "hello again", source="chat")
+    assert why(store, eng)[wake] == ["claimable (waiting for a lane)"]
     client.__exit__(None, None, None)
 
 

@@ -90,9 +90,9 @@ def _mark_handoff_pending(bot_dir: Path) -> None:
 # continuation keeps the source, so it runs under the same attended/unattended rules as the turn it continues.
 AUTO_CONTINUE_SOURCES = ("chat", "api", "routine", "wakeup")
 AUTO_CONTINUE_FAILED = "Could not continue automatically. Reply to keep it going."
-AUTO_CONTINUE_LINE = "Continuing automatically ({n} of {max})"
+AUTO_CONTINUE_LINE = "Continuing automatically ({n})"
 AUTO_CONTINUE_PROMPT = (
-    "Automatic continuation {n} of {max}: your previous turn ended not_done, so carry on with the same task "
+    "Automatic continuation {n}: your previous turn ended not_done, so carry on with the same task "
     "from where you stopped (WORKING.md and your last reply have the state). Keep going until it is done, you "
     "are stuck and need the user, or a rule or instruction tells you to stop. Do not start work beyond that "
     "task. If it is still unfinished when you stop, end with the BOT-OFFICE-STATUS line. The owner did not see "
@@ -1588,14 +1588,13 @@ class Scheduler:
             self.store.record_stop_decision(job.id, decision.code, bot.id, continuation.chat_stop_line(decision),
                                             source=job.source)
             return decision.code
-        limit = continuation.chat_limit(settings)  # what the chain really gets ("n of max")
-        text = AUTO_CONTINUE_LINE.format(n=number, max=limit)
+        text = AUTO_CONTINUE_LINE.format(n=number)  # 1.0.13: no chat limit, so no "n of max"
 
         def mark(db, new_job: Job) -> None:
             db.execute("UPDATE jobs SET auto_decision=? WHERE id=?", (decision.code, str(job.id)))
             db.execute("UPDATE jobs SET continue_count=?, continued_from=?, auto_kind='chat' WHERE id=?",
                        (number, str(root), str(new_job.id)))
-            # the owner sees the working bubble carry on ("continuing, n of max"), not these lines
+            # the owner sees the working bubble carry on ("continuing, turn n"), not these lines
             db.execute("UPDATE messages SET hidden=1 WHERE job_id=? AND role='user' AND sender='Bot-Office'",
                        (str(new_job.id),))
             db.execute("UPDATE messages SET hidden=1 WHERE job_id=? AND role='system' AND text LIKE 'Not done%'",
@@ -1613,7 +1612,7 @@ class Scheduler:
 
         try:
             self.turns.post_message(bot, text, source=job.source, sender="Bot-Office",
-                                    prompt=AUTO_CONTINUE_PROMPT.format(n=number, max=limit), hook=mark)
+                                    prompt=AUTO_CONTINUE_PROMPT.format(n=number), hook=mark)
         except TurnError as exc:
             self.store.add_message(bot.id, "system", f"Could not continue automatically: {exc}", source=job.source)
             self.store.set_auto_decision(job.id, "error")

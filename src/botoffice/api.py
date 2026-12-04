@@ -39,7 +39,7 @@ from . import sections as sections_mod
 from . import slash as slash_mod
 from . import rules as action_rules
 from . import usage as budgets
-from . import passkey, remote_access
+from . import pacing, passkey, remote_access
 from . import rules_sync, shared_work, smart_compact, stall_sweep
 from .auth import auth_dependency, bearer, require_owner_role
 from .catalog import (
@@ -172,15 +172,26 @@ class BotSectionMove(BaseModel):
 class AutoContinueBody(BaseModel):
     """0.11.10: one section for chat auto-continue and the task loop (continuation.py)."""
     enabled: bool | None = None
-    max: int | None = None
     no_progress: int | None = None
-    consecutive: int | None = None  # 1.0.6: retired; accepted from old clients and ignored
-    # a whole number, or null / "unlimited" for no cap
-    per_bot_day: int | Literal["unlimited"] | None = None
+    # the office-wide hourly ceiling (pacing only): a whole number, or null / "unlimited" for none
     per_hour: int | Literal["unlimited"] | None = None
     evidence: bool | None = None
     evidence_min: int | None = None
+    # retired, accepted from old clients and ignored: consecutive (1.0.6); max, per_bot_day, hold_hours (1.0.13)
+    consecutive: int | None = None
+    max: int | None = None
+    per_bot_day: int | Literal["unlimited"] | None = None
     hold_hours: int | None = None
+
+
+class PacingBody(BaseModel):
+    """1.0.13 smart limits (pacing.py): how a bot that makes no progress is slowed."""
+    enabled: bool | None = None
+    stuck_after: int | None = None
+    base_minutes: int | None = None
+    max_minutes: int | None = None
+    lookback_hours: int | None = None
+    empty_seconds: int | None = None
 
 
 class ApprovalClassCreate(BaseModel):
@@ -254,6 +265,7 @@ class AgentCompactRequest(BaseModel):
 class SettingsBody(BaseModel):
     approval_mode: Literal["normal", "yolo"] | None = None
     auto_continue: AutoContinueBody | None = None
+    pacing: PacingBody | None = None
     compaction: CompactionBody | None = None
     approvals: ApprovalsBody | None = None
     notifications: NotificationsBody | None = None
@@ -1932,10 +1944,9 @@ def create_app(
                 "version": running_version,  # 0.12.70: the bottom-right badge (public /healthz has no version)
                 "yolo_audit_count": yolo.count(store),
                 "auto_continue": auto,
-                "auto_continue_max_limit": baseline.AUTO_CONTINUE_MAX,
-                # what a chat chain really gets (1.0.6: always max; kept for older clients)
-                "auto_continue_chat_limit": continuation.chat_limit(auto),
                 "auto_continue_defaults": continuation.defaults(),
+                "pacing": pacing.get(store),  # 1.0.13 smart limits
+                "pacing_defaults": pacing.defaults(),
                 "approvals": {**approval_classes.settings(store), "gates": gates,
                               "unpausable_bots": approval_classes.unpausable_bots(store)},
                 "compaction": smart_compact.view(store),
@@ -1948,9 +1959,15 @@ def create_app(
         if body.auto_continue is not None:
             given = body.auto_continue.model_dump(exclude_unset=True)
             # null means "not given", except for a cap, where it means unlimited
-            changes = {key: value for key, value in given.items() if value is not None or key in continuation.CAPS}
+            changes = {key: value for key, value in given.items()
+                       if key not in continuation.RETIRED and (value is not None or key in continuation.CAPS)}
             try:
-                baseline.set_auto_continue(store, maximum=changes.pop("max", None), **changes)
+                baseline.set_auto_continue(store, **changes)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if body.pacing is not None:
+            try:
+                pacing.update(store, body.pacing.model_dump(exclude_none=True))
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
         if body.compaction is not None:
@@ -3268,8 +3285,7 @@ def create_app(
                     job_status=job.status.value,
                     not_before=job.not_before,
                     author="bot",
-                    continuing=(f"{job.continue_count} of {baseline.auto_continue(store)['max']}"
-                                if job.continue_count else None),
+                    continuing=(f"turn {job.continue_count}" if job.continue_count else None),
                 )
             )
         return out
@@ -3983,10 +3999,10 @@ def create_app(
 
     @app.post("/v1/bots/{bot_id}/budget/allow", dependencies=[Depends(auth)])
     async def allow_budget(bot_id: UUID, body: BudgetAllow | None = None) -> dict:
-        """"Allow +N today": more unattended budget until 00:00 New York time; held jobs run."""
+        """1.0.13: no daily budget any more (smart limits). Kept for old clients: releases turns a pre-1.0.13
+        budget hold still keeps waiting; the amounts are ignored."""
         _bot(bot_id)
-        body = body or BudgetAllow()
-        return {"released": store.allow_budget(bot_id, body.turns, body.minutes, body.tokens)}
+        return {"released": store.allow_budget(bot_id), "note": "there is no daily budget since 1.0.13 (pacing.py)"}
 
     @app.get("/v1/routines/{routine_id}/runs", dependencies=[Depends(auth)])
     async def routine_runs(routine_id: UUID) -> list[dict]:

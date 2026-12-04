@@ -18,7 +18,7 @@ TOOL_DENIED = "tool_denied"
 INTERRUPTED = "interrupted"
 LAUNCH = "launch"
 INCOMPLETE = "incomplete"
-# 0.11.0: an unattended run refused before launch (no proven action gate, or over the daily budget)
+# 0.11.0: an unattended run refused before launch (no proven action gate; before 1.0.13 also the daily budget)
 GATE = "gate"
 BUDGET = "budget"
 KINDS = (USAGE_LIMIT, AUTH, TIMEOUT, PROVIDER_ERROR, TOOL_DENIED, INTERRUPTED, LAUNCH, GATE, BUDGET)
@@ -279,7 +279,7 @@ KIND_LABELS = {
     INTERRUPTED: "interrupted",
     LAUNCH: "could not start",
     GATE: "action gate not proven",
-    BUDGET: "daily budget used",
+    BUDGET: "daily budget hold (before 1.0.13)",
 }
 
 

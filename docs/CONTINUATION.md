@@ -2,7 +2,7 @@
 
 Bot-Office continues a bot without the owner in two places:
 
-- **chat**: a chat (or API, routine, wake-up) turn ends `BOT-OFFICE-STATUS: not_done`. A hidden "continue" turn is posted in the same session. The working bubble shows "continuing, n of max".
+- **chat**: a chat (or API, routine, wake-up) turn ends `BOT-OFFICE-STATUS: not_done`. A hidden "continue" turn is posted in the same session. The working bubble shows "continuing, turn n".
 - **task loop**: an assignment turn ends `continue` (or `not_done`). The next turn is queued at loop priority. A `done` on a task with `verify` set queues a check turn.
 
 Both paths ask one function, `continuation.decide(settings, turn)`. `scheduler._auto_continue` and `assignments._settle` build a `Turn` (path, kind, the run of turns since the owner last spoke, open question/approval, owner message waiting, task budget, chat-only) and act on the returned `Decision`. Neither path keeps its own stop rules or counters. A bot's `bot-task start` or `bot-task status ID continue` counts only from the task's own current turn while the task is active (the loop then decides the next turn). From any other turn (a chat, routine or wake-up turn, or an old turn of the task), or on a task that is open, paused, blocked or waiting, a `continue` is refused with 409 and the task stays as it is. `bot-task start` starts a never-started task and (1.0.13) lets the assigned bot resume its own `blocked` or `waiting_on_bot` task: it goes back to active with a queued loop turn (an automatic turn, so the caps apply at claim; a used-up budget is refused). It is refused (409) while the owner has an approval or question card open for the bot or the task; the bot's chat gets a "<bot> resumed its blocked task" line, and a start from inside the task's own running turn queues nothing more (that turn's status line decides). Only the owner resumes a task that waits on the owner, an open task that ran before, or one the owner stopped. A wake-up is an automatic turn too: when it comes due, `assignments._fire` asks `decide` (kind `wakeup`). A bot cannot set a wake-up on its task while the task is `waiting_on_user` or `blocked`, or open because the owner stopped it (409). A wake-up on a chat-only bot, while auto-continue is off, on a task that is `waiting_on_user` or `blocked`, or on a task the owner stopped is cancelled with a `Wake-up ("<note>") skipped: ...` line in the bot's chat instead of reviving the task; the owner's reply or Start resumes it. A task that is active, open and never stopped, or waiting on another bot may still be woken. When the loop pauses or blocks a task, its pending wake-ups are cancelled with one line. The text heuristics (needs-you phrases, no-progress) live in `autocontinue.py`. `continuation.py` uses them.
@@ -17,9 +17,10 @@ Both paths ask one function, `continuation.decide(settings, turn)`. `scheduler._
 6. An **owner message is waiting**. Chat: the owner's turn is the continuation. Task loop: the next step queues behind the owner's turn (claim order), so the owner always goes first.
 7. The reply or its status reason **says it is blocked or needs the owner** (`needs_user_phrase`).
 8. **No progress** in `no_progress` turns in a row (default 3, `made_progress`).
-9. Chat only: the chain exceeds `max` (default 10, 1..50; the 0.11.10 setting).
 
-1.0.6: the former rule "consecutive automatic turns since the owner last spoke exceed `consecutive` (default 10)" is removed (owner's request, Dec 2 2026). Automatic turns are no longer paused for lack of an owner reply, on the task loop, chat wake-ups or bot-reply wakes. The caps, `no_progress`, the needs-you/blocked phrases, budgets, `hold_hours` and the message guard still apply, and so does the chat limit `max` on bot-reply wakes (counting only reply wakes since the owner last wrote).
+1.0.13: the former rule 9, "chat only: the chain exceeds `max` (default 10)", is removed with the other hard caps (see "Smart limits" below).
+
+1.0.6: the former rule "consecutive automatic turns since the owner last spoke exceed `consecutive` (default 10)" is removed (owner's request, Dec 2 2026). Automatic turns are no longer paused for lack of an owner reply, on the task loop, chat wake-ups or bot-reply wakes. `no_progress`, the needs-you/blocked phrases, task budgets and the message guard still apply. (1.0.6 kept the chat limit `max` on bot-reply wakes; 1.0.13 removes it: pacing slows a reply ping-pong instead.)
 
 A stop always leaves a visible line:
 - Chat: "Stopped continuing automatically: <why>. Reply to keep it going."
@@ -27,15 +28,22 @@ A stop always leaves a visible line:
 
 Each finished job is decided once. Chat uses `jobs.auto_decision`, set with a compare-and-set. Tasks use the existing `assignment_settled`.
 
-## Caps on automatic turns
+## Smart limits: pacing instead of caps (1.0.13)
 
-Automatic turns are jobs with `jobs.auto_kind` set: `chat` (chat continuation), `loop` (task continue, or a bot's own `continue` report), `verify`, `evidence`, `wakeup`. Owner chat, owner Start/Reply and routines are not automatic.
+The owner, Dec 3 2026: "No, I don't want a hard cap as that hurts productivity" and "Remove the hard cap and instead use some kind of smarter limit, but any sort of hard cap is too restrictive". So there is no per-bot count or time cap any more: not the 24 wake-ups a day (`MAX_WAKEUPS_PER_DAY`), not the daily unattended budget (40 turns or 120 minutes, held until midnight, with "Allow +N today"), not `per_bot_day` (80 automatic turns a day), not the chat limit `max` (10 continuations, and 10 reply wake-ups, in a row) and not `hold_hours` (a turn held over 12 hours was dropped).
 
-The caps are checked when a job is claimed (`continuation.cap_gate` in `store.claim`, in the claim transaction):
-- `per_bot_day`: 80 per bot in a rolling 24 h.
-- `per_hour`: 80 for all bots in a rolling hour.
+Automatic turns are jobs with `jobs.auto_kind` set: `chat` (chat continuation), `loop` (task continue, or a bot's own `continue` report), `verify`, `evidence`, `wakeup` (scheduled, watch, bot-reply and restart wake-ups). Owner chat, owner Start/Reply, routines, watcher runs and bot messages are not automatic and are never paced.
 
-Either can be `null`, meaning unlimited. While auto-continue is off (or the bot is chat-only), no queued automatic job runs: claim cancels it with the line "An automatic turn was not run: auto-continue is now off. Reply to keep it going.", and its task waits for the owner. A held job was decided before it waited, so when its hold ends it is checked again: if auto-continue was switched off, the bot was made chat-only, the owner has written to the bot since it was held ("your message comes first"), its task is no longer active, or it was held longer than `hold_hours` (default 12), it is cancelled with the chat line "A held automatic turn was not run: <why>. Reply to keep it going." and its task waits for the owner ("paused, not blocked"). A job over a cap is **deferred, not dropped**: `not_before` is set to when the window slides, `failure_kind='auto_cap'`. The job's own `failure_kind` (a retried run's, say) is kept in `held_kind` and put back when it runs; a hold is not a run and counts no attempt or retry. One chat line names the cap and says it can be raised in Settings. A Needs-you item (`kind: auto_cap`) stays while turns are held. Saving the settings releases held turns for a re-check. An owner chat message cancels the bot's queued chat continuations. It is never steered into an automatic turn (queued or held): it becomes a turn of its own.
+Two checks run when a job is claimed (`store.claim`, in the claim transaction). Neither drops anything: a held job keeps `status='queued'` with `failure_kind='auto_cap'` and a `not_before`, and runs when that passes.
+
+- **Pacing** (`pacing.gate`, `pacing.py`). The bot's finished automatic turns since the owner last wrote to it (at most `lookback_hours` back) are judged newest first. A turn made progress if it edited or wrote a file (a write tool event), ran `git commit/push/merge/rebase/cherry-pick/tag`, recorded a task event of its own (checkpoint, status, evidence, a new task...), or replied with something new. It made none if it was empty (no tool use and under 20 characters of prose), repeated one of the last 3 replies (`autocontinue.similarity` >= 0.6), repeated the previous turn's specific status reason (3+ meaningful words), or was the same wake-up prompt as the previous wake-up. The newest turns in a row without progress are the *streak*. From `stuck_after` on, the next automatic turn waits `base_minutes` after the last one finished, doubling per further turn without progress, up to `max_minutes`. One turn with progress, or a message from the owner, ends the streak: the next turn runs at once. The error reads `held: paced: <why>`; `held_kind`/`held_label` say "Paced until ...".
+- **Office pacing** (`continuation.cap_gate`): when all bots together started `per_hour` automatic turns in the last hour, the next one waits for the hour to slide. `null` turns it off.
+
+The owner is told once per bot per New York day, in the bot's chat, the first time pacing holds one of its turns ("Pacing <bot>: <why>. Nothing is dropped..."; `meta` key `pacing.notice.<bot id>`). Office pacing keeps its line per held job. Needs you lists held turns as "Paced: no progress" or "Office pacing".
+
+While auto-continue is off (or the bot is chat-only), no queued automatic job runs: claim cancels it with the line "An automatic turn was not run: auto-continue is now off. Reply to keep it going.", and its task waits for the owner. A held job was decided before it waited, so when its hold ends it is checked again: if auto-continue was switched off, the bot was made chat-only, its task is no longer active, or (except for a wake-up, which carries news the owner's message does not replace) the owner has written to the bot since it was held ("your message comes first"), it is cancelled with a line. How long it waited never cancels it.
+
+At start, a one-time step (`continuation.migrate_smart_limits`) releases every turn a cap held (pacing then decides), releases every turn the daily budget held until midnight, drops the retired keys from the saved settings and moves a `per_hour` saved at the old default 80 to the new default. Watches 1.0.12 deferred at its daily wake-up limit fire at the next poll.
 
 The chat path stores its decision with what it leads to: the stop line, or the queued continuation, in the same transaction. Until then the finished job is marked `deciding`, and a start after a crash gives such a job `error` and one chat line. An assignment reply cancels its loop turns.
 
@@ -64,20 +72,27 @@ Its SELF.md says continuation is off. The owner's Start and Reply still run one 
 
 ## Settings
 
-All of these are in `GET/PUT /v1/settings` under `auto_continue`. A value saved there beats the env default.
+`GET/PUT /v1/settings` under `auto_continue`. A value saved there beats the env default.
 
 | key | default | env default |
 |---|---|---|
 | enabled | true | - |
-| max | 10 (1..50) | - |
 | no_progress | 3 | BOT_OFFICE_AUTO_NO_PROGRESS |
-| per_bot_day | 80 (or null = unlimited) | BOT_OFFICE_AUTO_TURNS_PER_BOT_DAY |
-| per_hour | 80 (or null = unlimited) | BOT_OFFICE_AUTO_TURNS_PER_HOUR |
+| per_hour | 240, all bots, pacing only (or null = none) | BOT_OFFICE_AUTO_TURNS_PER_HOUR |
 | evidence | true | BOT_OFFICE_DONE_NEEDS_EVIDENCE (on/off) |
 | evidence_min | 12 (1..1000 characters) | BOT_OFFICE_DONE_EVIDENCE_MIN_CHARS |
-| hold_hours | 12 (1..720) | BOT_OFFICE_AUTO_HOLD_HOURS |
 
-`consecutive` (and `BOT_OFFICE_AUTO_CONSECUTIVE`) is retired in 1.0.6: a saved value or one sent by an older client is accepted and ignored, and is no longer returned. `auto_continue_chat_limit` in `GET /v1/settings` is kept for older clients and always equals `max`.
+And under `pacing` (1.0.13, `pacing.py`):
+
+| key | default | env default |
+|---|---|---|
+| enabled | true | BOT_OFFICE_PACING_ENABLED (on/off) |
+| stuck_after | 3 turns without progress (1..100) | BOT_OFFICE_PACING_STUCK_AFTER |
+| base_minutes | 5 (1..240) | BOT_OFFICE_PACING_BASE_MINUTES |
+| max_minutes | 120 (1..1440) | BOT_OFFICE_PACING_MAX_MINUTES |
+| lookback_hours | 12 (1..168) | BOT_OFFICE_PACING_LOOKBACK_HOURS |
+
+Retired, accepted from older clients and ignored, no longer returned: `consecutive` (1.0.6, and `BOT_OFFICE_AUTO_CONSECUTIVE`); `max`, `per_bot_day`, `hold_hours` (1.0.13, and `BOT_OFFICE_AUTO_TURNS_PER_BOT_DAY`, `BOT_OFFICE_AUTO_HOLD_HOURS`). `auto_continue_chat_limit` and `auto_continue_max_limit` are gone from `GET /v1/settings`. A bot's `daily_budget` is still accepted on `PATCH /v1/bots/{id}` and always reads as no cap; `POST /v1/bots/{id}/budget/allow` only releases a hold an older version left.
 
 Not built: quiet hours, a physical/irreversible done gate, and a pick-up loop that starts open tasks by itself.
 
@@ -102,7 +117,7 @@ A pending reply to a `bot-msg` is not a blocker. Three parts:
 
 - **Rules.** The rules, the task brief and the `bot-msg` note tell the bot to finish the turn (`done`, on a task `waiting_on_bot`) and that the reply wakes it.
 - **Classification** (`Scheduler._waiting_for_bot`). When a turn ends `not_done`, `waiting_on_user` or `waiting_on_bot` while a message it sent in that turn is still unanswered, and the status names the wait (or is `waiting_on_bot`), and nothing asks the owner (no needs-you phrase, no question card, no pending approval), it is a normal finish: `done` for a chat turn, `waiting_on_bot` for a task turn. It is then not incomplete and not in Needs you. `blocked`, a real question to the owner, and a `waiting_on_user` with nothing pending stay as the bot said.
-- **The wake** (`Assignments.wake_for_replies`). When the other bot's turn finishes and its reply is copied back, and again when the asking bot's own turn ends (a reply that came while it was running), each reply wakes the asker once, if the asking turn ended done / unverified / waiting on a bot. It is a wake-up (`source=wakeup`, `auto_kind=wakeup`) fired through `_fire`, so `continuation.decide` applies (auto-continue off, chat-only bots, a task paused by the guard, the owner's stop) together with the daily wake-up limit and, at claim, the caps with their hold and chat line. A reply wake also stops once the bot has had `max` (the chat limit, default 10) reply wakes since the owner last wrote to it, on a task as in a chat (1.0.6 review: the only bound on a bot-to-bot ping-pong besides the caps and the message guard; loop turns are not counted). The reply text is in the turn's prompt as untrusted data. Replies are tracked in `agent_message_origin` (the turn a message was sent from, and the once-only claim). Steered messages are answered by a message of the other bot, which reaches the asker as an inbox turn as before (hop and inbox limits).
+- **The wake** (`Assignments.wake_for_replies`). When the other bot's turn finishes and its reply is copied back, and again when the asking bot's own turn ends (a reply that came while it was running), each reply wakes the asker once, if the asking turn ended done / unverified / waiting on a bot. It is a wake-up (`source=wakeup`, `auto_kind=wakeup`) fired through `_fire`, so `continuation.decide` applies (auto-continue off, chat-only bots, a task paused by the guard, the owner's stop) and, at claim, pacing and the office ceiling (1.0.13: no daily wake-up limit and no count of reply wakes; a bot-to-bot ping-pong that gets nowhere is paced, and the message guard still applies). The reply text is in the turn's prompt as untrusted data. Replies are tracked in `agent_message_origin` (the turn a message was sent from, and the once-only claim). Steered messages are answered by a message of the other bot, which reaches the asker as an inbox turn as before (hop and inbox limits).
 
 ## Loop guard fixes (0.11.12)
 

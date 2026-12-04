@@ -168,7 +168,7 @@ def _outcome(reply: str | None, error: str | None) -> str:
 
 
 def _state(db: sqlite3.Connection, bot_id: str) -> str:
-    """running | queued | held_cap (1.0.1: all its queued work is held by an auto-continue cap) | idle."""
+    """running | queued | held_cap (all its queued work waits on pacing or the office ceiling, 1.0.13) | idle."""
     row = db.execute("SELECT CASE WHEN SUM(status='running') > 0 THEN 'running' "
                      "WHEN SUM(COALESCE(failure_kind,'')!=?) > 0 THEN 'queued' WHEN COUNT(*) > 0 THEN ? "
                      "ELSE 'idle' END FROM jobs WHERE bot_id=? AND status IN ('queued','running')",
