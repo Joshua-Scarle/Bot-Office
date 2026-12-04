@@ -1,8 +1,9 @@
 """aws-exp (Dec 3 2026): experiments run on AWS EC2 Spot through aws-exp (docs/aws-experiments.md).
 
 Day-to-day aws-exp commands run without a card (aws-exp caps time, cost and running jobs itself, and the $55
-budget kill switch stops everything); one-time setup, a kill switch reset, --allow-cost and --allow-secret-env
-ask. Raw `aws` calls run when they only read; any other raw aws call asks.
+budget kill switch stops everything); one-time setup, a kill switch reset, --allow-cost, --allow-secret-env and
+--on-demand (Dec 4 2026: on-demand for expensive jobs needs the owner) ask. Raw `aws` calls run when they only
+read; any other raw aws call asks.
 """
 import pytest
 
@@ -18,6 +19,7 @@ ALLOWED = [
     "aws-exp launch --job-dir /tmp/ms-run --type cpu-big --python --max-hours 3 --wait",
     "aws-exp launch --repo https://github.com/acme/app --ref main --cmd 'python train.py --out results' --type gpu",
     "aws-exp launch --repo . --cmd 'bash sweep.sh' --type cpu --region cheapest --dry-run",
+    "aws-exp launch --job-dir d --type cpu-small --max-hours 1 --on-demand-ok old-1204-100000-abcd",
     "aws-exp ls --all",
     "aws-exp logs exp-20261203-abc -f",
     "aws-exp status exp-20261203-abc",
@@ -58,6 +60,8 @@ ASKED = [
     ("aws-exp launch --job-dir d --type cpu --allow-c", "deploy", "--allow-cost"),
     ("aws-exp launch --job-dir d --env API_TOKEN=x --allow-secret-env", "deploy", "--allow-secret-env"),
     ("aws-exp launch --job-dir d --allow-s", "deploy", "--allow-secret-env"),
+    ("aws-exp launch --job-dir d --type cpu --on-demand", "deploy", "--on-demand"),
+    ("aws-exp launch --job-dir d --type cpu --max-hours 1 --on-demand --wait", "deploy", "--on-demand"),
     ("python3 ops/aws-exp/bin/aws-exp setup", "deploy", "setup"),
     ("bash -c 'aws-exp killswitch reset'", "deploy", "reset"),
     ("aws-exp $VERB", "deploy", "run time"),

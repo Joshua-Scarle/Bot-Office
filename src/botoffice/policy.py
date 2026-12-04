@@ -1567,8 +1567,10 @@ def grok_allow(cmd: Cmd, scope: Scope) -> str | None:
 # --- aws-exp (Dec 3 2026): AWS experiments ---------------------------------------------------------
 # aws-exp launches, watches, fetches and kills Spot jobs under its own limits (max-hours, $/job, running jobs,
 # the $55/month budget kill switch), so those run without a card. What can raise spend or change the account
-# asks: one-time setup, reopening launches after the budget stop, --allow-cost and --allow-secret-env (argparse
-# also takes an abbreviation such as --allow-c; `--all` on ls/kill is its own option). Raw `aws` calls run when
+# asks: one-time setup, reopening launches after the budget stop, --allow-cost, --allow-secret-env and --on-demand
+# (owner, Dec 4 2026: on-demand only for cheap jobs, expensive ones need his permission; aws-exp's own cheap-job
+# fallback and --on-demand-ok need no card) (argparse also takes an abbreviation such as --allow-c; `--all` on
+# ls/kill is its own option). Raw `aws` calls run when
 # they only read; anything else asks (launch with aws-exp, not `aws ec2 run-instances`).
 _AWS_EXP_ASKS = {"setup": "aws-exp setup (one-time AWS account setup)"}
 _AWS_GLOBAL_VALUE_OPTS = frozenset({"--region", "--profile", "--output", "--query", "--endpoint-url", "--color",
@@ -1600,7 +1602,8 @@ def _aws_cli(program: str, args: list[str]) -> Verdict | None:
         if verb == "killswitch" and any("reset" in a or "$" in a or "`" in a for a in exp_args[1:]):
             return _ask("deploy", "aws-exp killswitch reset (reopens launches after the budget stop)")
         for flag, why in (("--allow-cost", "past the per-job cost guard"),
-                          ("--allow-secret-env", "secret-looking --env values")):
+                          ("--allow-secret-env", "secret-looking --env values"),
+                          ("--on-demand", "on-demand instead of Spot: the owner's permission (Dec 4 2026)")):
             if any(len(w) >= 6 and flag.startswith(w) for w in (a.split("=", 1)[0] for a in exp_args)):
                 return _ask("deploy", f"aws-exp {flag} ({why})")
         if any("$" in a or "`" in a for a in exp_args):  # also FOO=x$FLAGS: it could add --allow-secret-env
