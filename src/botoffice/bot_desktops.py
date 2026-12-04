@@ -233,7 +233,7 @@ def run_argv(name: str, bot_id: str, settings: Settings) -> list[str]:
         "--init", "--restart", "no",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--memory", settings.desktop_memory, "--cpus", f"{settings.desktop_cpus:g}",
-        "--pids-limit", "1024", "--shm-size", "256m",
+        "--pids-limit", "1024", "--shm-size", "1g",  # Dec 4: Chrome crashed heavy pages (AP Classroom) at 256m
         "--publish", f"127.0.0.1:{5900 + number}:5900",
         "--volume", f"{volume_name(bot)}:/root",
         "--label", f"{LABEL_BOT}={bot}", "--label", f"{LABEL_KIND}={KIND}",

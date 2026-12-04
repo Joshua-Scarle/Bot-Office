@@ -73,6 +73,23 @@ def test_healthz_db_failure_is_reported_not_raised(settings, tmp_path, monkeypat
     assert resp.json()["db_reachable"] is False and resp.json()["ok"] is False
 
 
+
+def test_healthz_db_transient_failure_is_retried_once(settings, tmp_path, monkeypatch):
+    """Bot-Office#9: one transient DB error is retried, not reported as unreachable."""
+    monkeypatch.setenv(health.BACKUP_STATUS_ENV, str(tmp_path / "missing.json"))
+    app = create_app(settings)
+    with TestClient(app) as client:
+        real, calls = app.state.store.running_job_ids, []
+
+        def flaky():
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("database is locked")
+            return real()
+        monkeypatch.setattr(app.state.store, "running_job_ids", flaky)
+        resp = client.get("/healthz")
+    assert resp.json()["db_reachable"] is True and len(calls) == 2
+
 def test_backup_state_and_staleness(tmp_path):
     ok = health.backup_status(_status(tmp_path, state="ok", finished=_iso(5), bytes=9), NOW)
     assert (ok["state"], ok["age_hours"], ok["stale"], ok["bytes"]) == ("ok", 5.0, False, 9)
