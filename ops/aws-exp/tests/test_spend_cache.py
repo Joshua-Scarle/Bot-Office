@@ -99,7 +99,8 @@ def test_cached_final_jobs_are_not_read_again(fake, jobs):
     active = active_rows(ctx)
     cli.recorded_spend(ctx, since, active)
     cached = json.loads((alerts.state_dir() / cli.SPEND_CACHE).read_text())["jobs"]
-    assert set(cached) == {jobs["done"], jobs["timeout"], jobs["unpriced"]}
+    # "lost" is settled too: instance gone, deadline + 20 min past (see test_settled_unfinished_job_*)
+    assert set(cached) == {jobs["done"], jobs["timeout"], jobs["unpriced"], jobs["lost"]}
     assert cached[jobs["unpriced"]]["rate"] is None  # unpriced_usd_h is applied at use, not frozen in the cache
     fake.calls.clear()
     cli.recorded_spend(ctx, since, active)
@@ -107,17 +108,19 @@ def test_cached_final_jobs_are_not_read_again(fake, jobs):
         assert not reads(fake, jobs[k]), k
 
 
-def test_non_final_jobs_are_read_every_time(fake, jobs):
+def test_warm_run_reads_only_unsettled_jobs(fake, jobs):
+    """Warm: the live job's job.json comes from the meta cache and its status is not needed (it counts to now);
+    "lost" is settled; only the young folder with no job.json is tried again."""
     ctx = cli.Ctx()
     since = time.time() - 48 * H
     active = active_rows(ctx)
     cli.recorded_spend(ctx, since, active)
     fake.calls.clear()
     cli.recorded_spend(ctx, since, active)
-    for k in ("running", "lost"):
-        keys = {c[2].rsplit("/", 1)[1] for c in reads(fake, jobs[k])}
-        assert keys == {"job.json", "status.json"}, k
-    assert reads(fake, jobs["nometa"])  # no job.json yet: tried again next time
+    for k in ("running", "lost", "done", "timeout", "unpriced"):
+        assert not reads(fake, jobs[k]), k
+    assert [c[2].rsplit("/", 1)[1] for c in reads(fake, jobs["nometa"])] == ["job.json"]
+    assert len(fake.ran("s3", "cp")) == 1
 
 
 def test_job_that_finishes_later_is_counted_to_its_final_ts_then_cached(fake, jobs):
@@ -337,7 +340,7 @@ def test_cached_job_that_is_live_again_is_read_and_counted_to_now(fake):
     fake.add_instance(job, launched_ago_h=6)
     fake.calls.clear()
     got, _ = cli.recorded_spend(ctx, since, active_rows(ctx))
-    assert reads(fake, job)
+    assert not [c for c in reads(fake, job) if c[2].endswith("/status.json")]  # live: counts to now whatever its status (job.json is cached)
     assert got == pytest.approx(6 * 0.3 * 1.25, rel=1e-3)
 
 
@@ -385,3 +388,257 @@ def test_kill_switch_check_fails_closed_on_timeout(fake, monkeypatch):
     monkeypatch.setattr(fake, "run", run)
     with pytest.raises(cli.ExpError):
         cli.killswitch_marker(cli.Ctx())
+
+
+# ---------------------------------------------------------------- settled unfinished / never-launched jobs, meta cache
+
+def spend_cache():
+    p = alerts.state_dir() / cli.SPEND_CACHE
+    return json.loads(p.read_text())["jobs"] if p.exists() else {}
+
+
+def test_settled_unfinished_job_is_cached_at_its_deadline_bound(fake):
+    """No final status, instance gone, deadline + 20 min past: end is fixed at deadline + 20 min, so it is cached
+    with that end and not read again; a final status written later (earlier ts) never shortens it."""
+    ctx = cli.Ctx()
+    now = time.time()
+    since = now - 48 * H
+    job = jid("lost", now - 20 * H)
+    put_job(fake, job, now - 20 * H, hours=4)
+    want = (4 + 1200 / H) * 0.3 * 1.25
+    got, seen = cli.recorded_spend(ctx, since, [])
+    assert got == pytest.approx(want, rel=1e-3) and job in seen
+    e = spend_cache()[job]
+    assert e["end"] == pytest.approx(cli._ts(cli.iso(now - 16 * H)) + 1200, abs=1)
+    put_job(fake, job, now - 20 * H, hours=4, state="done", end=now - 19 * H)
+    fake.calls.clear()
+    got, seen = cli.recorded_spend(ctx, since, [])
+    assert not reads(fake, job) and job in seen
+    assert got == pytest.approx(want, rel=1e-3)
+
+
+def test_unfinished_job_before_its_deadline_is_not_cached(fake):
+    """Instance gone but deadline + 20 min not reached: the end still moves (to now), so it is read every time."""
+    ctx = cli.Ctx()
+    now = time.time()
+    job = jid("early", now - 1 * H)
+    put_job(fake, job, now - 1 * H, hours=4)
+    got, _ = cli.recorded_spend(ctx, now - 48 * H, [])
+    assert got == pytest.approx(1 * 0.3 * 1.25, rel=1e-2)
+    assert job not in spend_cache()
+    fake.calls.clear()
+    cli.recorded_spend(ctx, now - 48 * H, [])
+    assert [c[2].rsplit("/", 1)[1] for c in reads(fake, job)] == ["status.json"]  # job.json: meta cache
+
+
+def test_unfinished_job_without_deadline_is_not_cached(fake):
+    ctx = cli.Ctx()
+    now = time.time()
+    job = jid("nodl", now - 30 * H)
+    put_job(fake, job, now - 30 * H, hours=4)
+    meta = json.loads(fake.objects[f"jobs/{job}/job.json"])
+    del meta["deadline"]
+    fake.objects[f"jobs/{job}/job.json"] = json.dumps(meta)
+    got, _ = cli.recorded_spend(ctx, now - 48 * H, [])
+    assert got == pytest.approx(30 * 0.3 * 1.25, rel=1e-2)  # counted to now, as before
+    assert job not in spend_cache()
+
+
+def test_live_job_past_its_deadline_is_not_cached_until_gone(fake):
+    ctx = cli.Ctx()
+    now = time.time()
+    since = now - 48 * H
+    job = jid("overrun", now - 10 * H)
+    put_job(fake, job, now - 10 * H, hours=4)  # deadline 6 h ago, no status, instance still up
+    fake.add_instance(job, launched_ago_h=10)
+    got, _ = cli.recorded_spend(ctx, since, active_rows(ctx))
+    assert got == pytest.approx(10 * 0.3 * 1.25, rel=1e-3)
+    assert job not in spend_cache()
+    fake.instances.clear()
+    got, _ = cli.recorded_spend(ctx, since, [])
+    assert got == pytest.approx((4 + 1200 / H) * 0.3 * 1.25, rel=1e-3)
+    assert job in spend_cache()
+
+
+def test_settled_entry_is_ignored_when_the_job_is_live_again(fake):
+    ctx = cli.Ctx()
+    now = time.time()
+    since = now - 48 * H
+    job = jid("zombie", now - 20 * H)
+    put_job(fake, job, now - 20 * H, hours=4)
+    cli.recorded_spend(ctx, since, [])
+    assert job in spend_cache()
+    fake.add_instance(job, launched_ago_h=20)
+    got, _ = cli.recorded_spend(ctx, since, active_rows(ctx))
+    assert got == pytest.approx(20 * 0.3 * 1.25, rel=1e-3)  # to now, not to the cached deadline bound
+
+
+def test_never_launched_folder_is_cached_as_zero(fake):
+    """A job folder with no job.json whose id is older than the launch lag + 2 h can never launch: cached as a
+    zero-length span (valid in the v1 cache format) and not read again. Younger ones and ids that do not parse
+    are read every time."""
+    ctx = cli.Ctx()
+    now = time.time()
+    since = now - 48 * H
+    old = jid("refused", now - cli.NEVER_LAUNCHED_SECS - 1 * H)
+    young = jid("waiting", now - cli.MAX_LAUNCH_LAG_SECS + 1 * H)  # may still be in a slot wait
+    odd = "hand-made-noid"
+    for j in (old, young, odd):
+        fake.objects[f"jobs/{j}/in.tar.gz"] = "<upload>"
+    assert not cli.job_cannot_overlap(old, since, now)
+    got, seen = cli.recorded_spend(ctx, since, [])
+    assert got == 0 and not seen & {old, young, odd}
+    cache = spend_cache()
+    assert set(cache) == {old}
+    assert cache[old]["end"] == cache[old]["launched"] and cache[old]["rate"] is None
+    assert cli.load_spend_cache(ctx.bucket) == cache  # passes the v1 validity check
+    fake.calls.clear()
+    got, seen = cli.recorded_spend(ctx, since, [])
+    assert got == 0 and old not in seen
+    assert not reads(fake, old) and reads(fake, young) and reads(fake, odd)
+
+
+def test_never_launched_margin():
+    assert cli.NEVER_LAUNCHED_SECS >= cli.MAX_LAUNCH_LAG_SECS + 2 * H
+
+
+def test_never_launched_job_live_is_not_cached_and_counts_as_unrecorded(fake):
+    ctx = cli.Ctx()
+    now = time.time()
+    job = jid("norecord", now - cli.NEVER_LAUNCHED_SECS - 1 * H)
+    fake.objects[f"jobs/{job}/in.tar.gz"] = "<upload>"
+    fake.add_instance(job, launched_ago_h=2)  # an instance with no job.json (should not happen; fail closed)
+    st = cli.budget_check(ctx, trip=False)
+    assert job not in spend_cache()
+    assert st["running"] >= 2 * 1.0 - 0.01  # unrecorded: at least unpriced $1/h x 2 h
+
+
+def test_cached_zero_entry_is_ignored_once_live(fake):
+    ctx = cli.Ctx()
+    now = time.time()
+    job = jid("late", now - cli.NEVER_LAUNCHED_SECS - 1 * H)
+    fake.objects[f"jobs/{job}/in.tar.gz"] = "<upload>"
+    cli.recorded_spend(ctx, now - 48 * H, [])
+    assert job in spend_cache()
+    fake.add_instance(job, launched_ago_h=2)
+    fake.calls.clear()
+    st = cli.budget_check(ctx, trip=False)
+    assert reads(fake, job)  # re-read, not served from the cache
+    assert st["running"] >= 2 * 1.0 - 0.01
+
+
+# ---------------------------------------------------------------- job.json meta cache
+
+def test_live_job_meta_is_read_once_across_spend_remaining_and_estimate(fake):
+    ctx = cli.Ctx()
+    now = time.time()
+    job = jid("live", now - 2 * H)
+    put_job(fake, job, now - 2 * H, hours=4, state="running")
+    meta = json.loads(fake.objects[f"jobs/{job}/job.json"])
+    meta.update(worst_usd_h=0.9, disk_gb=40)
+    fake.objects[f"jobs/{job}/job.json"] = json.dumps(meta)
+    fake.add_instance(job, launched_ago_h=2, hours_left=2)
+    st = cli.budget_check(ctx, trip=False)
+    assert [c[2].rsplit("/", 1)[1] for c in reads(fake, job)] == ["job.json"]  # no status.json while live
+    fake.calls.clear()
+    st = cli.budget_check(ctx, trip=False)
+    worst = cli.remaining_worst(ctx, st["active"], now=now)
+    est = cli.running_estimate(ctx, st["active"])
+    assert not reads(fake, job)
+    assert worst == pytest.approx(0.9 * (2 + cli.GRACE_PAD_HOURS), rel=1e-2)
+    assert est[0][1] == pytest.approx(0.3)
+    assert st["running"] == pytest.approx(2 * 0.3 * 1.25, rel=1e-2)
+
+
+def test_meta_cache_skips_records_without_launch_time(fake):
+    ctx = cli.Ctx()
+    fake.objects["jobs/a/job.json"] = json.dumps({"worst_usd_h": 1.0})
+    assert cli.job_metas(ctx, ["a", "b"]) == {"a": {"worst_usd_h": 1.0}}
+    assert "a" not in cli.load_meta_cache(ctx.bucket)
+    fake.calls.clear()
+    cli.job_metas(ctx, ["a"])
+    assert fake.ran("s3", "cp")  # read again
+
+
+@pytest.mark.parametrize("garbage", [b"{not json", b"[]", b'{"version": 1}', b"\xff\xfe"])
+def test_corrupt_meta_cache_is_ignored(fake, garbage):
+    ctx = cli.Ctx()
+    now = time.time()
+    job = jid("m", now - 2 * H)
+    put_job(fake, job, now - 2 * H, rate=0.5, state="running")
+    d = alerts.state_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    (d / cli.META_CACHE).write_bytes(garbage)
+    assert cli.job_metas(ctx, [job])[job]["spot_price_usd_h"] == 0.5
+    assert job in cli.load_meta_cache(ctx.bucket)
+
+
+def test_meta_cache_with_one_bad_entry_is_not_trusted(fake):
+    ctx = cli.Ctx()
+    now = time.time()
+    job = jid("m", now - 2 * H)
+    put_job(fake, job, now - 2 * H, rate=0.5, state="running")
+    cli.job_metas(ctx, [job])
+    p = alerts.state_dir() / cli.META_CACHE
+    data = json.loads(p.read_text())
+    data["jobs"]["bad"] = {"launched": "not a time"}
+    p.write_text(json.dumps(data))
+    assert cli.load_meta_cache(ctx.bucket) == {}
+
+
+def test_meta_cache_for_another_bucket_is_ignored(fake):
+    ctx = cli.Ctx()
+    now = time.time()
+    job = jid("m", now - 2 * H)
+    put_job(fake, job, now - 2 * H, state="running")
+    cli.job_metas(ctx, [job])
+    assert cli.load_meta_cache("other-bucket") == {}
+
+
+def test_failed_job_json_read_with_meta_cached_still_fails_closed_on_status(fake, monkeypatch):
+    """With job.json cached, a failing status.json read of an unsettled job still raises."""
+    ctx = cli.Ctx()
+    now = time.time()
+    job = jid("flaky", now - 1 * H)
+    put_job(fake, job, now - 1 * H, hours=4)
+    cli.recorded_spend(ctx, now - 48 * H, [])
+    real = fake.run
+
+    def run(*args, **kw):
+        a = [str(x) for x in args]
+        if a[:2] == ["s3", "cp"] and a[2].endswith(f"/jobs/{job}/status.json"):
+            return Proc(254, "", "An error occurred (SlowDown) when calling the GetObject operation")
+        return real(*args, **kw)
+    monkeypatch.setattr(fake, "run", run)
+    with pytest.raises(cli.ExpError):
+        cli.recorded_spend(ctx, now - 48 * H, [])
+
+
+# ---------------------------------------------------------------- budget_check fixed calls
+
+def test_budget_check_makes_each_fixed_call_once(fake, jobs):
+    ctx = cli.Ctx()
+    ctx.account  # resolved once per process
+    fake.calls.clear()
+    st = cli.budget_check(ctx, trip=False)
+    assert st["source"] == "AWS Budgets"
+    assert len(fake.ran("s3api", "list-objects-v2")) == 1
+    assert len(fake.ran("budgets", "describe-budget")) == 1
+    assert len(fake.ran("ec2", "describe-instances")) == len(ctx.regions)
+
+
+def test_budget_check_parallel_matches_reference(fake, jobs):
+    ctx = cli.Ctx()
+    active = active_rows(ctx)
+    st = cli.budget_check(ctx, trip=False)
+    since = max(cli.month_start().timestamp(), time.time() - 48 * H)
+    want, _ = reference_spend(ctx, since, active)
+    assert st["running"] == pytest.approx(want, rel=1e-3)
+    assert st["total"] == pytest.approx(fake.budget_actual + want, rel=1e-3)
+
+
+def test_budget_check_unreadable_budget_still_falls_back(fake, jobs):
+    fake.fail["budgets describe-budget"] = "An error occurred (AccessDeniedException) when calling DescribeBudget"
+    ctx = cli.Ctx()
+    st = cli.budget_check(ctx, trip=False)
+    assert st["source"].startswith("local estimate") and st["actual"] == 0.0

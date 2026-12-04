@@ -130,9 +130,16 @@ would end up in the URL. Results still upload with the instance role.
   to the month's recorded jobs (Spot price x hours x 1.25). A launch whose `job.json` cannot be written is
   terminated, so no job escapes the estimate. If that terminate itself fails, the error prints the instance ID
   and the command to stop it by hand. Budgets also sends email alerts.
-- Recorded-job reads stay fast as jobs pile up (`reap` has a 400 s timeout): a job whose `status.json` is final
-  never changes, so its launch, end and Spot price go into `<state dir>/spend-cache.json` (temp file + rename
-  under a short `flock`) and are not read from S3 again; unfinished jobs are read every time. A cache that is
+- Recorded-job reads stay fast as jobs pile up (`reap` has a 400 s timeout; every launch runs the budget check
+  under the launch lock): a *settled* job never changes, so its launch, end and Spot price go into
+  `<state dir>/spend-cache.json` (temp file + rename under a short `flock`) and are not read from S3 again.
+  Settled = its instance is not live and its end is fixed: a final `status.json` (end = its time), no final
+  status but deadline + 20 min already past (end = deadline + 20 min, never shortened later), or no `job.json`
+  while the id time is more than 48 h launch lag + 2 h old (it can never launch: zero). `job.json` is written once
+  at launch, so its launch-time fields go into `<state dir>/job-meta-cache.json`: a live job costs no S3 read
+  (it counts to now, so its status is not read), an unsettled one only its `status.json`, and the launch's
+  remaining-worst-case check reads nothing. The `jobs/` listing, `describe-budget` and `describe-instances` run
+  at once. A cache entry is never used for a job whose instance is live again. A cache that is
   unreadable, for another bucket or has any bad entry is ignored whole and rebuilt. A job whose id time
   (`MMDD-HHMMSS`) proves it ended before the window (id time + 48 h launch lag + 24 h + 0.5 h + 20 min + 1 h
   margin) is skipped unread unless its instance is still active; an id that does not parse is always read. A
