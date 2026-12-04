@@ -155,7 +155,8 @@ def test_every_unattended_turn_gets_the_report_errors_rule(settings):
         for prompt in (workspace.build_prompt(desk.bot, job), workspace.build_resume_prompt(job)):
             assert ("Never stay quiet about a problem" in prompt) is expected, (source, prompt[-200:])
     job = desk.store.create("x", "codex", bot_id=desk.bot.id, source="routine")
-    assert "Staying quiet when nothing changed is fine" in workspace.build_resume_prompt(job)
+    assert ("your whole final message is just the line BOT-OFFICE-STATUS: done — nothing new"
+            in workspace.build_resume_prompt(job))
 
 
 def test_a_bot_message_reply_without_a_status_line_is_flagged_too(settings):

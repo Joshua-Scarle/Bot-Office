@@ -1,6 +1,6 @@
-"""Quiet updates (owner request, Dec 3): nothing is hidden; on turns the owner did not start, a status-only
-"done" and a repeat of the open ask are shown but not counted as unread; everything else posts as before
-(botoffice/quiet.py)."""
+"""Quiet updates (owner requests, Dec 3-4): on turns the owner did not start, "done — nothing new" posts
+nothing to the chat (stored hidden, the job keeps the reply); a status-only "done" and a repeat of the open
+ask are shown but not counted as unread; everything else posts as before (botoffice/quiet.py)."""
 import asyncio
 from contextlib import closing
 from types import SimpleNamespace
@@ -219,3 +219,57 @@ def test_task_loop_status_only_done_is_shown_but_not_unread(settings):
     assert "Done — D69 logged" in [m.text for m in store.list_messages(bot.id) if m.role == "assistant"]
     assert not [m for m in store.list_messages(bot.id, include_hidden=True) if m.hidden and m.role == "assistant"
                 and m.text.startswith("Done")]
+
+
+NOISE = ("Nothing's changed. 1.0.14 is still healthy with nothing running, and the card is still waiting on you.\n"
+         "BOT-OFFICE-STATUS: done — nothing new")
+
+
+def test_nothing_new_of_a_non_owner_turn_posts_nothing(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    for source, sender in (("routine", None), ("wakeup", "Bot-Office"), ("inbox", "from CoS"), ("trigger", None)):
+        for reply in (NOISE, "BOT-OFFICE-STATUS: done — nothing new",
+                      "All quiet.\nBOT-OFFICE-STATUS: done -  Nothing New."):
+            job = office.turn(reply, source=source, sender=sender)
+            assert job.status == JobStatus.SUCCEEDED and job.outcome.startswith("done"), (source, reply)
+            assert office.shown(job) == [], (source, reply)
+            # stored hidden: the job record and the hidden row keep the reply
+            assert [hidden for _, _, hidden in office.stored(job)] == [True], (source, reply)
+    assert office.store.get(job.id).reply_text == "All quiet."
+    assert office.unread() == 0
+
+
+def test_nothing_new_still_posts_when_the_owner_started_it(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    job = office.turn(NOISE)
+    assert office.shown(job) == [("assistant", NOISE.split("\n")[0])] and office.unread() == 1
+
+
+def test_nothing_new_with_a_card_still_posts(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    card = ('```ask\n{"prompt": "Ship W2?", "options": [{"label": "Yes"}, {"label": "No"}]}\n```\n'
+            "BOT-OFFICE-STATUS: done — nothing new")
+    job = office.turn(card, source="routine")
+    assert office.shown(job) == [("assistant", "Asked a question.")] and office.unread() >= 1
+
+
+def test_done_with_a_real_reason_still_posts(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    job = office.turn("Fixed the nightly build.\nBOT-OFFICE-STATUS: done — fixed X", source="routine")
+    assert office.shown(job) == [("assistant", "Fixed the nightly build.")] and office.unread() == 1
+    job = office.turn("BOT-OFFICE-STATUS: done — nothing newsworthy but fixed X", source="routine")
+    assert office.shown(job) == [("assistant", "Done — nothing newsworthy but fixed X")]
+
+
+def test_off_switch_posts_nothing_new_too(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    (settings.data_dir / quiet.OFF_FILE).write_text("")
+    job = office.turn(NOISE, source="routine")
+    assert office.shown(job) == [("assistant", NOISE.split("\n")[0])] and office.unread() == 1
+
+
+def test_nothing_new_rule():
+    for reason in ("nothing new", "Nothing  New.", "— nothing new; CI green", "- nothing new"):
+        assert quiet.nothing_new(reason), reason
+    for reason in ("", "nothing", "nothing newsworthy", "fixed X; nothing new otherwise"):
+        assert not quiet.nothing_new(reason), reason

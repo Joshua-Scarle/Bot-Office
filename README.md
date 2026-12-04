@@ -147,6 +147,8 @@ In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS u
 
 ## What changed (draft)
 
+**"Nothing new" turns no longer post to the chat.** The owner, Dec 4: lines like "Nothing's changed, still healthy, the card is still waiting on you" are noise. On a turn the owner did not start (routine, wake-up, bot message, watcher; never a task step), a reply ending exactly `BOT-OFFICE-STATUS: done — nothing new` now posts nothing to the chat, with or without a body ("nothing new; build red" still shows): the row is stored hidden, the job keeps the reply and memory is written as usual. An ask card, files or images, a pending approval, an open question or an owner-started turn still post as before. The unattended-turn rule now tells bots to send only that status line when nothing changed. `QUIET_UPDATES_OFF` in the data folder turns this off too.
+
 - **WORKING.md cap keeps the newest notes.** Over 6000 characters, Bot-Office used to keep the first 6000 and drop the rest, so the newest appended state was lost. It now keeps the first section (up to the second `## ` heading, at most 1500 characters) plus as much of the newest tail as fits, cut on whole lines, with one marker line `[Bot-Office cut N older characters here ...]` in between; the next turn's prompt tells the bot to prune finished items and delete the marker.
 
 ## What changed in 1.0.14

@@ -1,26 +1,29 @@
-"""Quiet updates: fewer needless unread badges for the owner (owner request, Dec 3).
+"""Quiet updates: less chat noise and fewer needless unread badges for the owner (owner requests, Dec 3-4).
 
-The owner reads only the chat (and the unread badge that brings him to a chat), so this never hides a
-final reply. On a turn the owner did not start (a routine, a wake-up, a watch trigger, another bot's
-message, an assignment step the loop queued, a Bot-Office machinery turn) it only decides whether the
-final chat line counts as unread:
+The owner reads only the chat (and the unread badge that brings him to a chat). On a turn the owner did not
+start (a routine, a wake-up, a watch trigger, another bot's message, an assignment step the loop queued, a
+Bot-Office machinery turn) it decides how the final chat line is posted:
 
+- ``silent``: ``done`` whose reason starts with "nothing new" (lowercase, whitespace collapsed, leading
+  dashes and punctuation trimmed), with or without a body. Nothing shows in the chat: the line is stored
+  hidden (like other hidden rows), the job record keeps the reply and the memory write happens as usual.
 - ``quiet``: a status-only ``done`` reply (no body beyond the BOT-OFFICE-STATUS line, posted as
   "Done — reason") is shown in the chat but does not count as unread (no badge, no tab-title count).
 - ``fold``: a ``waiting_on_user`` whose reason is the same (whitespace normalised) as the bot's previous
   ``waiting_on_user`` reason the owner has not answered yet (no chat, API or task-Reply message of the
   owner since) is also shown but not unread: the earlier ask already says it.
-- ``show``: everything else, exactly as before: any reply with a body, ``not_done``, ``continue``,
-  ``blocked``, a new ``waiting_on_user``, failures, a reply with an ask card, a pending approval, an open
-  question, images or files, and every owner-started turn (a chat/API message of the owner, the owner's
-  Start/Reply on a task, a turn the owner steered into, and the automatic continuations of the owner's own
-  chat request).
+- ``show``: everything else, exactly as before: any other reply with a body, ``not_done``, ``continue``,
+  ``blocked``, a new ``waiting_on_user``, failures, and always (even for "nothing new") a reply with an ask
+  card, a pending approval, an open question, images or files, and every owner-started turn (a chat/API
+  message of the owner, the owner's Start/Reply on a task, a turn the owner steered into, and the automatic
+  continuations of the owner's own chat request).
 
-Office-wide off switch, no UI: create the file ``QUIET_UPDATES_OFF`` in the data directory. It changes how
-new rows are posted only; rows already written keep their ``quiet`` flag.
+Office-wide off switch, no UI: create the file ``QUIET_UPDATES_OFF`` in the data directory (it turns off
+``silent`` too). It changes how new rows are posted only; rows already written keep their flags.
 """
 from __future__ import annotations
 
+import re
 from contextlib import closing
 from pathlib import Path
 
@@ -55,6 +58,12 @@ def _norm(text: str) -> str:
     return " ".join((text or "").split())
 
 
+def nothing_new(reason: str) -> bool:
+    """The status reason says "nothing new" (case, spacing and leading dashes or punctuation ignored)."""
+    text = re.sub(r"^[\W_]+", "", _norm(reason).lower())
+    return re.match(r"nothing new\b", text) is not None
+
+
 def repeated_wait(store, bot_id, job_id, reason: str) -> bool:
     """The bot's previous waiting_on_user ask still shown in the chat has the same reason and the owner
     has not written to this bot since it (a chat or API message, or a Reply on a task)."""
@@ -80,12 +89,14 @@ def repeated_wait(store, bot_id, job_id, reason: str) -> bool:
 
 def decide(store, job, *, data_dir, state: str, reason: str, from_reply: bool,
            has_card: bool, has_files: bool) -> str:
-    """'show', 'quiet' or 'fold' for the final chat line of a finished (or incomplete) turn. Never hides it:
-    'quiet' and 'fold' are both shown in the chat and only left out of the unread count."""
+    """'show', 'silent', 'quiet' or 'fold' for the final chat line of a finished (or incomplete) turn.
+    'silent' posts nothing to the chat; 'quiet' and 'fold' are shown and only left out of the unread count."""
     if not job.bot_id or not enabled(data_dir) or owner_started(store, job):
         return "show"
     if has_card or has_files or store.pending_approval(job.id) or store.has_open_question(job.id):
         return "show"
+    if state == "done" and nothing_new(reason):
+        return "silent"  # a routine check that found nothing: the chat gets nothing
     if state == "waiting_on_user":
         return "fold" if repeated_wait(store, job.bot_id, job.id, reason) else "show"
     if state == "done" and not from_reply:

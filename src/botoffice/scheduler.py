@@ -1771,8 +1771,8 @@ class Scheduler:
             # 0.12.37: the chat copy loses a leading header, bold labels and a filler closing (house_style);
             # the job keeps the reply as written
             text = house_style.tidy_reply(text)
-        # quiet updates: on a turn the owner did not start, a status-only "done" or a repeat of the open ask is
-        # shown in the chat but not counted as unread (quiet.py); nothing is hidden
+        # quiet updates: on a turn the owner did not start, "done — nothing new" posts nothing (stored hidden;
+        # the job keeps the reply), a status-only "done" or a repeat of the open ask is shown but not unread (quiet.py)
         try:
             loudness = quiet.decide(self.store, job, data_dir=self.settings.data_dir, state=stated[0],
                                     reason=stated[1], from_reply=from_reply, has_card=bool(cards),
@@ -1786,7 +1786,7 @@ class Scheduler:
         with self.store.chat_lock:
             if self.store.publish_outcome(
                 job.bot_id, job.id, "assistant", text, source=job.source, attachments=ids, cut_chars=cut,
-                quiet=loudness in ("quiet", "fold"),
+                quiet=loudness in ("quiet", "fold"), hidden=loudness == "silent",
             ) is None:
                 return
             # One card per reply: the last ```ask fence wins; earlier ones are dropped.
@@ -1803,7 +1803,8 @@ class Scheduler:
                 waiting_card = stated[0] == "waiting_on_user" and self.store.pending_approval(job.id)
                 # quiet updates: the stop line of a repeated ask is shown but not counted as unread, like the ask
                 self.store.publish_outcome(job.bot_id, job.id, "system", error or "Not done", source=job.source,
-                                           hidden=(bool(job.assignment_id) and stated[0] == "continue") or waiting_card,
+                                           hidden=(bool(job.assignment_id) and stated[0] == "continue") or waiting_card
+                                           or loudness == "silent",
                                            quiet=loudness == "fold")
             self._write_memory(job, workspace)
 

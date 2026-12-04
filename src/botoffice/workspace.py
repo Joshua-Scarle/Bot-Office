@@ -426,16 +426,17 @@ REPLY_FILE_PROVIDERS: set[str] = set()
 
 # 0.12.15: appended to every turn nobody is watching, whatever the saved prompt says: a prompt may ask to
 # stay quiet when nothing changed, never when something went wrong (Needs-you lists blocked, failed and
-# status-less ends of these turns)
+# status-less ends of these turns). Dec 4: "done — nothing new" posts nothing to the chat (quiet.py)
 UNATTENDED_SOURCES = ("routine", "wakeup", "trigger", "inbox")
 UNATTENDED_RULE = (
-    " This turn was not started by a live message, so nobody is watching it. Staying quiet when nothing "
-    "changed is fine (send no message). Never stay quiet about a problem: if a command or check fails or is "
-    "unavailable, or a sign-in (GitHub, gh, a website) is missing or expired, and you cannot work around it, "
-    "so that you cannot do what the prompt asks, do not skip it or end quietly, whatever the prompt says about "
-    "silence or sending nothing (a retry or fallback that works is fine). Say what failed in your reply and end with BOT-OFFICE-STATUS: blocked — <what failed> (waiting_on_user — <what "
-    "you need> if only the user can fix it). Always end with a BOT-OFFICE-STATUS line; a quiet run ends with "
-    "BOT-OFFICE-STATUS: done — nothing new.")
+    " Nobody is watching this turn (no live message started it). If nothing changed that the owner needs,"
+    " your whole final message is just the line BOT-OFFICE-STATUS: done — nothing new, which is not "
+    "posted to the chat; never write a \"nothing changed\", \"still healthy\" or \"still waiting on you\" "
+    "summary. Never stay quiet about a problem: if a command or check fails or a sign-in (GitHub, gh, a "
+    "website) is missing or expired, and you cannot work around it, do not end quietly, whatever the "
+    "prompt says about silence (a retry or fallback that works is fine). Say what failed and end with "
+    "BOT-OFFICE-STATUS: blocked — <what failed> (waiting_on_user — <what you need> if only the user can "
+    "fix it). Always end with a BOT-OFFICE-STATUS line.")
 
 
 # 0.12.18 (B11): a scheduled run starts with no approval from the turn that scheduled it (the gate
