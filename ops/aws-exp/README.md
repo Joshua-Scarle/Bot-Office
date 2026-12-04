@@ -130,6 +130,28 @@ would end up in the URL. Results still upload with the instance role.
   to the month's recorded jobs (Spot price x hours x 1.25). A launch whose `job.json` cannot be written is
   terminated, so no job escapes the estimate. If that terminate itself fails, the error prints the instance ID
   and the command to stop it by hand. Budgets also sends email alerts.
+- Recorded-job reads stay fast as jobs pile up (`reap` has a 400 s timeout; every launch runs the budget check
+  under the launch lock): a *settled* job never changes, so its launch, end and Spot price go into
+  `<state dir>/spend-cache.json` (temp file + rename under a short `flock`) and are not read from S3 again.
+  Settled = its instance is not live and its end is fixed: a final `status.json` (end = its time), no final
+  status but deadline + 0.5 h reaper grace + 20 min already past (end = that bound, never shortened later), or
+  no `job.json` (S3 says 404) while the id time is more than 48 h launch lag + 2 h old (it can never launch:
+  zero); a `job.json` that exists but is not a valid record fails the budget check closed. Nothing is settled
+  while an instance with no `exp-job-id` tag is active, and the budget check scans every region a launch can
+  use (`region`, `candidate_regions` and `home_region`), so a job is never settled because its instance was
+  looked for in the wrong place. `job.json` is written once
+  at launch, so its launch-time fields go into `<state dir>/job-meta-cache.json`: a live job costs no S3 read
+  (it counts to now, so its status is not read), an unsettled one only its `status.json`, and the launch's
+  remaining-worst-case check reads nothing. The `jobs/` listing, `describe-budget` and `describe-instances` run
+  at once. A cache entry is never used for a job whose instance is live again. A cache that is
+  unreadable, for another bucket or has any bad entry is ignored whole and rebuilt. A job whose id time
+  (`MMDD-HHMMSS`) proves it ended before the window (id time + 48 h launch lag + 24 h + 0.5 h + 20 min + 1 h
+  margin) is skipped unread unless its instance is still active; an id that does not parse is always read. A
+  launch refuses to start more than 48 h after its job id was made (long slot waits), which is what makes that
+  skip safe (there is no month filter). The remaining reads run 8 at a time. A read that fails for any reason
+  other than "no such object" fails the budget check closed, and a job whose instance is still up counts to now
+  and is not cached. Every `aws` CLI call has a 60 s timeout (a timeout is an error; the source upload and
+  `fetch` have none).
   No Lambda (the account grants none); `aws_exp/killswitch.py` is the Lambda variant for later, not deployed.
 - A failing `reap` (expired key, IAM change, any error) sends one Bot-Office chat line per failure streak to the
   bots whose jobs may still run (recorded at launch from `AWS_EXP_OWNER` or `BOT_OFFICE_BOT_NAME`) and to

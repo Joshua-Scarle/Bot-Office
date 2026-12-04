@@ -12,3 +12,8 @@ Not yet ported back: the Dec 4 2026 follow-up review fixes made here first (laun
 owner-only `control/` IAM policy, sudo posture check, `sbin/aws-exp-approve`, `--grace-min` clamp, approval upper
 bounds, alerts fixes; and review 2: approvals off until user separation, IAM region/type/disk
 limits, fixed state dir, reap setup alerts and `reap-heartbeat`, claim after launch, per-recipient alerts). Copy them to the aws-runner repo before the next re-vendor, or the re-vendor will undo them.
+
+Also not yet ported back (fix/aws-spend-cache, Dec 4 2026): `recorded_spend` settled-job cache
+(`spend-cache.json`: final, past-deadline and never-launched jobs), the `job.json` meta cache (`job-meta-cache.json`),
+parallel fixed calls in `budget_check`, skip-by-job-id, parallel reads, fail-closed job reads, the 60 s `aws` CLI timeout, and the 48 h job-id launch-lag guard
+in `launch`.
