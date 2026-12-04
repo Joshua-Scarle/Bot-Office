@@ -119,24 +119,32 @@ def update(store: JobStore, *, leads: dict[str, str] | None = None, exclude: lis
     return current
 
 
-def lead_of(db: sqlite3.Connection, bot: sqlite3.Row, cfg: dict) -> sqlite3.Row | None:
-    def get(bot_id: str | None) -> sqlite3.Row | None:
-        if not bot_id or bot_id == bot["id"]:
-            return None
-        return db.execute("SELECT * FROM bots WHERE id=?", (bot_id,)).fetchone()
+def _other_bot(db: sqlite3.Connection, bot: sqlite3.Row, bot_id: str | None) -> sqlite3.Row | None:
+    if not bot_id or bot_id == bot["id"]:
+        return None
+    return db.execute("SELECT * FROM bots WHERE id=?", (bot_id,)).fetchone()
 
-    found = get(cfg["leads"].get(bot["id"]))
+
+def direct_lead_of(db: sqlite3.Connection, bot: sqlite3.Row, cfg: dict) -> sqlite3.Row | None:
+    """The bot's own lead: its explicit ``leads`` entry, else "<first word> Lead (BO)". Not the ``"*"`` default
+    nor the app-admin fallback, so a lead, the Chief of Staff or a Head-of bot has none (ask_route: sub-bots)."""
+    found = _other_bot(db, bot, cfg["leads"].get(bot["id"]))
     if found is None:
         prefix = (bot["name"].split() or [""])[0]
         if prefix and not bot["name"].startswith(f"{prefix} Lead"):
             row = db.execute("SELECT id FROM bots WHERE name=?", (f"{prefix} Lead (BO)",)).fetchone()
-            found = get(row["id"] if row else None)
+            found = _other_bot(db, bot, row["id"] if row else None)
+    return found
+
+
+def lead_of(db: sqlite3.Connection, bot: sqlite3.Row, cfg: dict) -> sqlite3.Row | None:
+    found = direct_lead_of(db, bot, cfg)
     if found is None:
-        found = get(cfg["leads"].get("*"))
+        found = _other_bot(db, bot, cfg["leads"].get("*"))
     if found is None:
         row = db.execute("SELECT id FROM bots WHERE app_admin=1 AND id!=? ORDER BY created_at LIMIT 1",
                          (bot["id"],)).fetchone()
-        found = get(row["id"] if row else None)
+        found = _other_bot(db, bot, row["id"] if row else None)
     return found
 
 

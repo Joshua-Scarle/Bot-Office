@@ -34,6 +34,20 @@ def main(args=None):
                 return json.load(response)
 
         item = call("/v1/agent/ask", payload)
+        if item.get("status") == "routed":
+            # Dec 4 2026 policy: a sub-bot's question went to its lead as a bot message; no card to wait for
+            lead = item.get("routed_to") or "your lead"
+            line = (f"Routed to your lead {lead} (message {item['id']}); their reply arrives as a bot message "
+                    f"and wakes you. Finish what doesn't depend on it; waiting is no blocker: end "
+                    f"`BOT-OFFICE-STATUS: done — asked {lead}` (on a task: `waiting_on_bot`).")
+            if no_wait:  # callers parse stdout as JSON
+                print(json.dumps({"id": item["id"], "routed": True, "routed_to": item.get("routed_to")}))
+                print(line, file=sys.stderr)
+            else:
+                print(line)
+            return 0
+        if item.get("route_error"):
+            print(f"bot-office-ask: {item['route_error']} with a card instead", file=sys.stderr)
         if no_wait:
             print(json.dumps({"id": item["id"]}))
             return 0
@@ -43,6 +57,13 @@ def main(args=None):
         print(json.dumps({"id": item["id"], "status": item["status"],
                           "skipped": item["status"] == "skipped", "answer": item["answer"]}))
         return 0
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = json.load(exc).get("detail") or exc.reason
+        except (ValueError, OSError, AttributeError):
+            detail = exc.reason
+        print(f"bot-office-ask: HTTP {exc.code}: {detail}", file=sys.stderr)
+        return 1
     except (ValueError, OSError, urllib.error.URLError) as exc:
         print(f"bot-office-ask: {exc}", file=sys.stderr)
         return 1

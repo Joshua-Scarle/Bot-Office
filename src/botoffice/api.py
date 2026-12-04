@@ -40,7 +40,7 @@ from . import slash as slash_mod
 from . import rules as action_rules
 from . import usage as budgets
 from . import pacing, passkey, remote_access
-from . import rules_sync, shared_work, smart_compact, stall_sweep
+from . import ask_route, rules_sync, shared_work, smart_compact, stall_sweep
 from .auth import auth_dependency, bearer, require_owner_role
 from .catalog import (
     ENGINE_LABELS,
@@ -2394,7 +2394,24 @@ def create_app(
             body = await request.json()
             if not isinstance(body, dict) or not isinstance(body.get("blocking", True), bool):
                 raise ValueError("invalid question or blocking flag")
-            return questions.create(store, job.bot_id, job.id, body, body.get("blocking", True))
+            # Dec 4 2026 owner policy: a sub-bot's question goes to its lead as a bot message (ask_route)
+            lead = ask_route.lead_for(store, job)
+            route_error = None
+            if lead is not None:
+                blocked = _steer_blocked(lead)
+                try:
+                    routed = ask_route.route(store, scheduler.turns, job, body, raw=body, lead=lead,
+                                             can_steer=lambda running: blocked(running) is None,
+                                             blocking=body.get("blocking", True))
+                except TurnError as exc:  # never lose the question: the owner gets the card, as on the scheduler path
+                    log.warning("could not route the question of job %s to %s (%s); making a card", job.id,
+                                lead.name, exc)
+                    route_error = f"could not send the question to your lead {lead.name}: {exc}; asked the owner"
+                    routed = None
+                if routed is not None:
+                    return routed
+            item = questions.create(store, job.bot_id, job.id, body, body.get("blocking", True))
+            return {**item, "route_error": route_error} if route_error else item
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
