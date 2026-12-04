@@ -121,7 +121,7 @@ from .providers.cursor import CursorAdapter
 from .providers.grok import GrokAdapter
 from .providers.opencode import OpenCodeAdapter
 from .scheduler import Scheduler, on_terminate
-from .store import BotCreateLimit, EditError, JobStore
+from .store import BotCreateLimit, EditError, JobStore, ReplyError
 from .turns import MessageHeldError, TurnError
 from .watchers import BODY_LIMIT as WATCHER_BODY_LIMIT
 from .watchers import WatcherError
@@ -843,7 +843,8 @@ def create_app(
 
     def _post_owner_message_ex(bot: Bot, text: str, *, reason: str | None = None,
                                attachments: list[str] | None = None,
-                               queue: bool = False) -> tuple[Message, Job, str, str | None]:
+                               queue: bool = False,
+                               reply: tuple[int, str] | None = None) -> tuple[Message, Job, str, str | None]:
         """An owner chat post: steered into the bot's running or queued turn (see JobStore.post_steer)
         unless the caller asks for a separate queued turn (mode "queue"). Returns (message, job, delivery,
         note): delivery "steer" (attached to the working turn), "queue" (a new turn behind other work, the
@@ -854,13 +855,13 @@ def create_app(
         if not queue:
             _, steer_reason = scheduler.turns._validate(bot.default_provider, reason, bot)
             result, note = store.post_steer_explained(bot.id, text, attachments or [], steer_reason,
-                                                      unsteerable=_steer_blocked(bot))
+                                                      unsteerable=_steer_blocked(bot), reply=reply)
             if result:
                 message, job = result
                 if message.steer_status == "queued":  # the engine cannot take it mid-run: said at once
                     return message, job, "queue", message.steer_note
                 return message, job, "steer", None
-        message, job = scheduler.turns.post_message(bot, text, reason=reason, attachments=attachments)
+        message, job = scheduler.turns.post_message(bot, text, reason=reason, attachments=attachments, reply=reply)
         others = [item for item in store.pending_jobs(bot.id) if str(item.id) != str(job.id)]
         if not others:
             return message, job, "start", None
@@ -3132,10 +3133,16 @@ def create_app(
                 _bot(bot_id)
                 ids = list(dict.fromkeys(body.attachments))
                 await _check_attachments(bot_id, ids)
+                # 1.0.7: a reply to an earlier message of this chat (the owner's post only)
+                reply = store.reply_target(bot_id, body.reply_to) if body.reply_to else None
                 message, job, delivery, note = _post_owner_message_ex(
-                    bot, body.text, reason=body.reason, attachments=ids, queue=body.mode == "queue")
+                    bot, body.text, reason=body.reason, attachments=ids, queue=body.mode == "queue", reply=reply)
+        except ReplyError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except TurnError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if message.reply_to:
+            message = message.model_copy(update={"reply_preview": store.reply_preview(bot_id, message.reply_to)})
         return MessagePosted(message=message, job=job, delivery=delivery, delivery_note=note)
 
     async def _check_attachments(bot_id: UUID, ids: list[str]) -> None:
@@ -3228,6 +3235,8 @@ def create_app(
                 return _edit_failed(EditError(exc.status_code, str(exc.detail)), cancelled)
             with contextlib.suppress(OSError):
                 scheduler.reconcile_session(bot_id)  # otherwise done before the bot's next job
+            if message.reply_to:  # 1.0.7: an edited reply keeps its quote
+                message = message.model_copy(update={"reply_preview": store.reply_preview(bot_id, message.reply_to)})
             return MessagePosted(message=message, job=job)
 
     @app.get("/v1/bots/{bot_id}/messages", response_model=list[Message], dependencies=[Depends(auth)])
