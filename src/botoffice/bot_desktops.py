@@ -228,7 +228,7 @@ SHM_SIZE, SHM_BYTES = "1g", 1 << 30
 async def _shm_too_small(runner, cid: str) -> bool:
     """True when a stopped desktop was created with less /dev/shm than SHM_SIZE (made before 1.0.16, 256m), so a
     plain start would keep the old size. Unknown (inspect failed, odd output) is False: start it as before."""
-    code, out, _ = await runner(["inspect", "--format", "{{.HostConfig.ShmSize}}", cid], 15)
+    code, out, _ = await runner(["inspect", "--type", "container", "--format", "{{.HostConfig.ShmSize}}", cid], 15)
     try:
         return not code and 0 < int(out.decode(errors="replace").strip()) < SHM_BYTES
     except ValueError:
@@ -670,17 +670,22 @@ class DesktopManager:
                         raise DesktopError(f"{name} is not a desktop Bot-Office manages")
                     recreated = False
                     if await _shm_too_small(self.runner, cid):
-                        # Recreate it with the current settings; the home directory (/root) is on the bot's named
-                        # volume, so files, browser profile and sign-ins stay. If removal fails, start the old one.
+                        # Recreate it with the current settings. Only the home folder (/root: files, browser profile,
+                        # sign-ins) is on the bot's named volume; anything installed outside it is reset to the image.
+                        # If removal fails, start the old one.
                         rm_code, _, rm_err = await self.runner(["rm", cid], 60)
                         if not rm_code:
                             self._ids.pop(name, None)
-                            log.info("desktop %s had a small /dev/shm; recreating it with %s", name, SHM_SIZE)
+                            log.info("desktop %s had a small /dev/shm; recreating it with %s (home folder kept, the rest "
+                                     "reset to the image)", name, SHM_SIZE)
                             code, out, err = await self.runner(run_argv(name, bot, self.settings), 120)
                             action, recreated = "create", True
                             cid = out.decode(errors="replace").strip()
                             if not code and cid.isalnum():
                                 self._ids[name] = cid
+                            elif code:
+                                log.warning("desktop %s: removed the small-shm container but the new one failed; the "
+                                            "next start creates it", name)
                         else:
                             log.warning("desktop %s: could not remove it to grow /dev/shm (%s); starting it as is",
                                         name, rm_err.decode(errors="replace")[-200:])

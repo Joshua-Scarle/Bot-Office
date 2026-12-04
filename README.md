@@ -147,7 +147,7 @@ In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS u
 
 ## What changed (draft)
 
-- **Old bot desktops get the bigger shared memory too.** 1.0.16 gave new desktops 1 GB of `/dev/shm`, but a stopped desktop was restarted as it was (256 MB), so Chrome kept crashing on heavy pages (Achieve Bot's AP Classroom). Now a stopped desktop made with less than 1 GB is recreated on its next start; its home folder is a named volume, so files, the browser profile and sign-ins stay. If it can't be removed, it starts as before.
+- **Old bot desktops get the bigger shared memory too.** 1.0.16 gave new desktops 1 GB of `/dev/shm`, but a stopped desktop was restarted as it was (256 MB), so Chrome kept crashing on heavy pages (Achieve Bot's AP Classroom). Now a stopped desktop made with less than 1 GB is recreated on its next start; its home folder is a named volume, so files, the browser profile and sign-ins stay; anything a bot installed outside its home folder is reset to the image. If it can't be removed, it starts as before.
 
 ## What changed in 1.0.16
 

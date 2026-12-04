@@ -137,6 +137,34 @@ def test_small_shm_desktop_that_cannot_be_removed_is_started_as_before(tmp_path)
     podman.fail.add("rm")
     assert run(manager.ensure(BOT_A)) == "desktop-10"
     assert podman.calls[-1] == ["start", old["id"]]
+    assert sum(1 for a in podman.calls if a[0] == "run") == 1
+
+
+def test_unknown_or_full_size_shm_starts_the_desktop_unchanged(tmp_path):
+    for shm, fail in ((1 << 30, False), (0, False), ("<no value>", False), (256 * 1024 * 1024, True)):
+        case = tmp_path / f"{shm}-{fail}".replace("<", "").replace(">", "").replace(" ", "_")
+        case.mkdir()
+        manager, podman, *_ = make(case)
+        run(manager.ensure(BOT_A))
+        old = podman.containers["desktop-10"]
+        old["running"], old["shm"] = False, shm
+        if fail:
+            podman.fail.add("inspect")
+        assert run(manager.ensure(BOT_A)) == "desktop-10"
+        assert podman.calls[-1] == ["start", old["id"]] and not any(a[0] == "rm" for a in podman.calls)
+
+
+def test_recreate_that_fails_after_removal_is_created_on_the_next_start(tmp_path):
+    manager, podman, *_ = make(tmp_path)
+    run(manager.ensure(BOT_A))
+    old = podman.containers["desktop-10"]
+    old["running"], old["shm"] = False, 256 * 1024 * 1024
+    podman.fail.add("run")
+    with pytest.raises(bd.DesktopError):
+        run(manager.ensure(BOT_A))
+    assert "desktop-10" not in podman.containers
+    podman.fail.discard("run")
+    assert run(manager.ensure(BOT_A)) == "desktop-10" and podman.containers["desktop-10"]["shm"] == 1 << 30
 
 
 def test_stopped_desktop_is_started_not_recreated(tmp_path):
