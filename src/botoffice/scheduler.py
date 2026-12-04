@@ -1688,8 +1688,8 @@ class Scheduler:
         try:
             if ask_route.route(self.store, self.turns, job, card, mode="queue") is not None:
                 return
-        except Exception:
-            log.exception("could not route the question of job %s to its lead; making a card", job.id)
+        except (TurnError, ValueError) as exc:
+            log.warning("could not route the question of job %s to its lead (%s); making a card", job.id, exc)
         questions.create(self.store, job.bot_id, job.id, card)
 
     @staticmethod
