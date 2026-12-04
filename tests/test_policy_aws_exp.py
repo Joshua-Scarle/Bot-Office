@@ -74,6 +74,10 @@ ASKED = [
     ("aws s3 mv s3://printpilot-exp-123/a ./a", "deploy", "s3 mv"),
     ("aws configure set aws_access_key_id AKIAEXAMPLE", "credentials", "configure"),
     ("aws configure", "credentials", "configure"),
+    ("aws-exp launch --job-dir d --allow-${SUFFIX}", "deploy", "run time"),
+    ("aws-exp launch --job-dir d --allow-$(echo secret-env)", "deploy", "run time"),
+    ("aws s3 cp s3://printpilot-exp-123/jobs/x/o.tgz \"$DEST\"", "deploy", "s3 cp"),
+    ("aws s3 sync s3://printpilot-exp-123/jobs/x/ ${DEST}", "deploy", "s3 sync"),
     ("aws-exp killswitch \"$action\"", "deploy", "run time"),
     ("aws-exp launch --job-dir d $FLAGS", "deploy", "run time"),
 ]

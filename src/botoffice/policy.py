@@ -1595,7 +1595,7 @@ def _aws_cli(program: str, args: list[str]) -> Verdict | None:
         verb = exp_args[0] if exp_args else ""
         if "$" in verb or "`" in verb:
             return _ask("deploy", "aws-exp with a command word filled in at run time")
-        if any(a.startswith(("$", "`")) for a in exp_args):
+        if any(a.startswith(("$", "`")) or (a.startswith("-") and ("$" in a or "`" in a)) for a in exp_args):
             return _ask("deploy", "aws-exp with an argument filled in at run time")
         if verb in _AWS_EXP_ASKS:
             return _ask("deploy", _AWS_EXP_ASKS[verb])
@@ -1634,7 +1634,7 @@ def _aws_cli(program: str, args: list[str]) -> Verdict | None:
             return None
         # a download: the source is in S3 and no later word is (option values such as --exclude PATTERN follow)
         if op in ("cp", "sync") and len(words) >= 4 and words[2].lower().startswith("s3://") \
-                and not any(w.lower().startswith("s3://") for w in words[3:]):
+                and not any(w.lower().startswith("s3://") or "$" in w or "`" in w for w in words[3:]):
             return None
         return _ask("deploy", f"aws s3 {op} (an S3 write)")
     if _AWS_READ_OP.match(op):
