@@ -145,6 +145,40 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed (usage fixes, version TBD)
+
+Joshua approved items 1, 2, 5 and 7 of the Dec 3 2026 usage-waste report (Dec 2 2026). Items 3, 4 and 6 are not part of this change.
+
+**1. Earlier voluntary compaction.** The soft (smart) compaction threshold is now 38% of the hard limit (`soft_pct` default 38, was 60): about 150k of the 400k hard limit, which stays where it is. A value saved in Settings (or `BOT_OFFICE_SMART_COMPACT_PCT`) still wins, so set it to 38 there if one is saved. A compaction the bot requested (`desk compact`, or saying nothing when the nudge asks, which counts as compact) now runs before the bot's next queued turn. Queued turns, open question or approval cards and tasks in progress no longer hold it back; only a turn that is still running does. In that case the request stays pending and runs when that turn ends. Before, "not at a natural break: a question is open" or a queued routine turn refused it every time (Bot-Office Lead sat at 240k–345k all day with 20+ refused requests). The smart compaction a bot did not request still waits for a natural break. New: a wake (wake-up, routine, watch or bot message) that follows more than 1 h idle, with more than 100k of context, first gets a compaction turn queued ahead of it (trigger `idle`, shown as "on a wake after an idle hour"). The cache is cold after an hour, so the wake would have re-written the whole context. The 10-minute cooldown applies. Codex uses its checkpoint turn as before.
+
+**2. Model-free pre-check for check routines.** A routine can opt in with `precheck` (API `precheck: true`; `bot-task routine add|edit --precheck`, `--no-precheck` to turn it off). Before each run Bot-Office checks, without a model call, whether anything changed since the routine's last run started:
+- a new message to the bot (owner, a bot message that started or steered a turn, a reply from a bot);
+- a task event, or a question or approval card opened, answered or decided;
+- a wake-up or background watch that fired;
+- for a lead: the same for the bots it leads, plus any subordinate turn that ended (succeeded, failed or unfinished);
+- an idle worker: an active task of the bot or its team with no task event for 45 min while its bot has had no turn for 45 min and has nothing queued or running. A check exists to catch this, so the check runs every time until the worker moves again.
+
+The team is the bots the routine's bot leads (the stall sweep's leads) plus the bots the routine's prompt names (full name, name without "(BO)", or id, as whole words). A check owned by a bot that is not the workers' lead only sees the workers its prompt names.
+
+If nothing changed, the run is skipped (`precheck_skips` and `last_skip_at` on the routine, plus a log line). If something changed, the turn runs as before. A pre-checked routine still runs at least every 2 h. If the pre-check itself fails, the routine runs (fails open) and a warning is logged. New commits are not checked.
+
+Nothing is opted in automatically. A one-time startup step logs (INFO, "routine pre-check candidates") the ids of existing routines whose name is exactly a check name ("Progress check", "Hourly check", "Subordinate check", "Hourly progress check" and so on, any case) and leaves them off. The owner or the bot's lead should look at each one and, if it is a progress or subordinate check, turn it on with `bot-task routine edit <id> --precheck` (from the bot that owns it) or `precheck: true` in the routine API.
+
+**5. Acknowledgements and FYIs no longer wake a bot.** A bot-to-bot message that is only an acknowledgement or thanks ("thanks", "got it 👍"), or is explicitly FYI / no action needed, starts no turn and is not steered into a running one. The second kind must also have no question, no request or problem word and no data (number, id, path, link, code). The message shows in the chat and is attached, as data, to the bot's next real turn (delivery `context`). If the turn that carried a note fails or ends unfinished and another turn replaces it instead of a retry, the note goes back to the queue and the next turn gets it. The same applies to an "X replied to the message you sent" notice whose reply is such an acknowledgement or says there is nothing to do, unless a task of the asking bot is still open and waiting on it, the asking turn ended waiting on the other bot, or the message it answers was a question or request. Anything with a question, a request or new data still wakes the bot as before. So does any message that names an outcome or verdict (done, finished, ready, approved, rejected, declined, merged, deployed, shipped, complete, completed, failed, blocked, fixed, live), even if marked FYI. A message also always wakes the receiver when it is waiting on the sender: an open task of the receiver sent the sender a message, or the receiver asked the sender a question or request in the last 24 h that has no answer yet. A message sent with `wait` (team ask) is never deferred.
+
+**7. The stall sweep sees background jobs.** Before it wakes a bot or its lead about a stall, the sweep checks whether the bot has a live background job, and leaves it alone if so. It counts any of these:
+- a pending `bot-task watch`;
+- a running process carrying the bot's `BOT_OFFICE_BOT_ID` marker, or working in the bot's directory or a recent turn workspace (started in the last 24 h);
+- a running `systemd --user` service or scope, active for at most 24 h (by `ActiveEnterTimestamp`), whose name or description names the bot (its id or a name slug such as `mpg-worker-1`), or whose working directory is the bot's.
+
+The sweep counts, per stall, how long it has left the stall alone for a background job. After 24 h of that it wakes the bot anyway, so a long-lived unit or a hung process never hides a stall for good.
+
+Bot-Office has no Railway lock or status files to read. A Railway job counts when a bot process follows it (for example `railway logs`) or a watch waits on it.
+
+**Shared rules for all bots** (to add to the shared rules; `shared-memory.md` is not edited by this change):
+- Don't send thank-you or acknowledgement-only messages to other bots.
+- Wait for a background job with one blocking `timeout 540 bash -c 'until <done check>; do sleep 30; done'` instead of repeated short polls.
+
 ## What changed in 1.0.12
 
 **Background watches: no more silent misses at the daily wake-up limit, and every ending is recorded.** On Dec 3, MS Worker 1 and MS Lead each had their own background runs finish (a Sonnet review, score-mining and rescore runs), but neither bot woke until another bot's hourly message reached it. The cause was not the restarts: each bot already had 24 wake-ups in the previous 24 hours (`MAX_WAKEUPS_PER_DAY`), so `_fire` cancelled every new wake-up, including the watch fires and the bots' fallback `bot-task wake`s. The only trace was a "Wake-up skipped" chat line.

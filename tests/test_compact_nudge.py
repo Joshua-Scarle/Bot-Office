@@ -40,7 +40,7 @@ def test_reminder_only_above_the_threshold_and_silence_counts_as_compact(setting
     scheduler.turns.post_message(bot, "one")
     _run_one(store, scheduler)
     scheduler.turns.post_message(bot, "two")
-    _run_one(store, scheduler)  # 100k before it: below the 240k threshold
+    _run_one(store, scheduler)  # 100k before it: below the 152k threshold (usage fixes: 38%)
     first, second = _user_turns(adapter)
     assert MARK not in first.prompt and MARK not in (first.resume_prompt or "")
     assert MARK not in second.prompt and MARK not in second.resume_prompt
@@ -49,12 +49,12 @@ def test_reminder_only_above_the_threshold_and_silence_counts_as_compact(setting
     _run_one(store, scheduler)  # 250k before it: asked, in the resumed and the fresh prompt
     third = _user_turns(adapter)[-1]
     assert MARK in third.resume_prompt and MARK in third.prompt
-    assert "250k of 400k tokens, past the 240k" in third.resume_prompt
+    assert "250k of 400k tokens, past the 152k" in third.resume_prompt
     assert '`desk compact --defer "<one-line reason>"`' in third.resume_prompt
     # it said nothing: compact by default, and the task in progress does not hold it back
     [entry] = _decisions(settings, bot)
     assert (entry["decision"], entry["by"], entry["outcome"]) == ("compact", "default", "queued")
-    assert entry["tokens"] == 250_000 and entry["soft"] == 240_000 and entry["hard"] == 400_000
+    assert entry["tokens"] == 250_000 and entry["soft"] == 152_000 and entry["hard"] == 400_000
     [queued] = _queued(store, bot)
     assert json.loads(queued["slash"])["trigger"] == "smart"
     _run_one(store, scheduler)  # the compaction turn is not asked
@@ -97,7 +97,7 @@ def test_a_deferral_is_logged_holds_back_compaction_and_is_asked_again(settings,
     assert state["decision"]["decision"] == "defer" and "nudge" not in state and "request" not in state
 
 
-def test_an_explicit_compact_decision_is_logged_and_a_refusal_adds_no_chat_line(settings):
+def test_an_explicit_compact_decision_is_logged_and_runs_ahead_of_queued_work(settings):
     bot_box = {}
 
     def ask(job):
@@ -115,8 +115,9 @@ def test_an_explicit_compact_decision_is_logged_and_a_refusal_adds_no_chat_line(
     _run_one(store, scheduler)
     [entry] = _decisions(settings, bot)
     assert (entry["decision"], entry["by"], entry["reason"]) == ("compact", "bot", "finished the step")
-    assert entry["outcome"] == "not at a natural break: another turn is queued or running"
+    assert entry["outcome"] == "queued"  # usage fixes: queued work no longer holds a requested compaction back
     assert not [t for t in _system(store, bot) if "Compaction asked by the bot" in t]
+    assert json.loads(store.claim(("desktop-1",), {"claude"}).slash)["trigger"] == "bot"
 
 
 def test_no_reminder_at_the_hard_limit_or_when_turned_off(settings, monkeypatch):
@@ -212,7 +213,7 @@ def test_compact_decision_runs_ahead_of_the_turns_automatic_continuation(setting
     assert third.auto_kind == "chat" and MARK not in adapter.jobs[-1].resume_prompt
 
 
-def test_owner_turn_queued_still_blocks_a_compact_decision(settings):
+def test_owner_turn_queued_no_longer_blocks_a_compact_decision(settings):
     adapter = ContextAdapter(reports=[{"tokens": 300_000}, {"tokens": 300_000}])
     store, scheduler, bot = _setup(settings, adapter)
     scheduler.turns.post_message(bot, "one")
@@ -221,8 +222,10 @@ def test_owner_turn_queued_still_blocks_a_compact_decision(settings):
     scheduler.turns.post_message(bot, "three")
     _run_one(store, scheduler)  # asked, silent; the owner's "three" is queued
     [entry] = _decisions(settings, bot)
-    assert entry["outcome"] == "not at a natural break: another turn is queued or running"
-    assert [q["slash"] for q in _queued(store, bot)] == [None]
+    assert entry["outcome"] == "queued"  # usage fixes: the compaction runs before the owner's queued turn
+    assert sorted(q["slash"] is None for q in _queued(store, bot)) == [False, True]
+    _run_one(store, scheduler)
+    assert adapter.jobs[-1].prompt == "/compact"
 
 
 def test_a_silent_answer_compacts_even_when_the_last_compaction_left_it_high(settings, monkeypatch):

@@ -56,8 +56,11 @@ HELP = """bot-task: your assignments, wake-ups and routines (works only inside a
   bot-task watch list | rm <id>                    background work watches
   bot-task wakes                                  your pending wake-ups
   bot-task unwake <wake-up id>
-  bot-task routine add --cron "0 9 * * 1-5" --prompt TEXT [--name N]   (at most 10, at least 15 min apart)
-  bot-task routine list | edit <id> [--cron C] [--prompt P] [--name N] [--on|--off] | rm <id>
+  bot-task routine add --cron "0 9 * * 1-5" --prompt TEXT [--name N] [--precheck]   (at most 10, at least 15 min apart)
+  bot-task routine list | edit <id> [--cron C] [--prompt P] [--name N] [--on|--off] [--precheck|--no-precheck] | rm <id>
+      --precheck: a progress/subordinate check runs only when something changed since its last run
+      (new messages, task or card changes, a finished watch, a worker idle 45 min on an active task);
+      otherwise it is skipped with no model call (it still runs at least every 2 h)
 
   App admin only (the owner sets it; bot-task admin check tells you):
   bot-task admin check                            are you an app admin?
@@ -446,6 +449,8 @@ def show_wakeup(item):
 
 def show_routine(item):
     state = "on" if item["enabled"] else "off"
+    if item.get("precheck"):
+        state += f", precheck, {item.get('precheck_skips') or 0} skipped"
     print(f"{item['id']}  [{state}, {item['created_by']}]  {item['cron']}  {item.get('name') or item['prompt'][:60]}")
 
 
@@ -463,8 +468,11 @@ def routine(argv):
         parser.add_argument("--prompt", required=True)
         parser.add_argument("--name")
         parser.add_argument("--for", dest="for_bot")
+        parser.add_argument("--precheck", action="store_true")
         args = parser.parse_args(rest)
         body = {"cron": args.cron, "prompt": args.prompt, "name": args.name}
+        if args.precheck:
+            body["precheck"] = True
         if args.for_bot:
             body["for_bot"] = args.for_bot
         show_routine(call("POST", "/v1/agent/routines", body))
@@ -475,6 +483,8 @@ def routine(argv):
         parser.add_argument("--name")
         parser.add_argument("--on", dest="enabled", action="store_true", default=None)
         parser.add_argument("--off", dest="enabled", action="store_false")
+        parser.add_argument("--precheck", dest="precheck", action="store_true", default=None)
+        parser.add_argument("--no-precheck", dest="precheck", action="store_false")
         args = parser.parse_args(rest)
         body = {k: v for k, v in vars(args).items() if k != "id" and v is not None}
         show_routine(call("PATCH", f"/v1/agent/routines/{quote(args.id)}", body))

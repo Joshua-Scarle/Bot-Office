@@ -103,6 +103,20 @@ class _NotABreak(Exception):
     """0.12.54: the natural break ended while a compaction turn was being queued (rolled back)."""
 
 
+def _queue_ahead(db, bot_id: str, new_job_id: str, floor: datetime | None) -> None:
+    """Usage fixes: date the compaction turn *new_job_id* just before the oldest queued turn of the bot (and *floor*,
+    the turn that asked for it), so the claim (oldest first among equal priorities) takes it before them."""
+    row = db.execute("SELECT MIN(created_at) FROM jobs WHERE bot_id=? AND status='queued' AND id!=?",
+                     (bot_id, new_job_id)).fetchone()
+    stamps = [datetime.fromisoformat(value) for value in (row[0] if row else None,) if value]
+    if floor is not None:
+        stamps.append(floor if floor.tzinfo else floor.replace(tzinfo=UTC))
+    if stamps:
+        first = min(stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC) for stamp in stamps)
+        db.execute("UPDATE jobs SET created_at=? WHERE id=?",
+                   ((first - timedelta(microseconds=1)).isoformat(), new_job_id))
+
+
 class Scheduler:
     def __init__(
         self,
@@ -131,6 +145,7 @@ class Scheduler:
         self._sinks: dict[str, EventSink] = {}
         self._steer_deferrals: dict[str, int] = {}
         self._compact_lines: dict[str, str] = {}  # 0.12.54: a compaction turn's chat line, by job id
+        self._idle_checked: set[str] = set()  # usage fixes: queued wake turns already checked for an idle compaction
         self._last_tick = 0.0
         self._last_watchdog = 0.0
         self._last_run_watch = 0.0
@@ -227,12 +242,19 @@ class Scheduler:
             except Exception:
                 # review P3: reaping reads the database and starts finishers; an error there must not end the loop
                 log.exception("reaping finished run tasks failed; the next pass retries")
+            lane_free_seen = False
             for lane in range(self.settings.run_lanes):
                 task = self._tasks.get(lane)
                 if task and not task.done():
                     continue
                 if self._stopping or self._pause_seen:
                     break
+                if lane_free_seen is False:
+                    lane_free_seen = True
+                    try:  # usage fixes: before a claim, a wake after an idle hour compacts first
+                        self._idle_wake_compactions()
+                    except Exception:
+                        log.exception("idle-wake compaction check failed")
                 try:
                     job = self.store.claim(self.settings.desktops, self._enabled_providers())
                 except Exception:
@@ -309,7 +331,8 @@ class Scheduler:
         the rules sync from the drop folder (rules_sync.py). Each is model-free; a failure is logged only."""
         try:
             stall_sweep.sweep(self.store, self.assignments, self.settings.stall_sweep_hours,
-                              per_hour=self.settings.stall_sweep_per_hour, blocking=False, paused=self.paused)
+                              per_hour=self.settings.stall_sweep_per_hour, blocking=False, paused=self.paused,
+                              data_dir=self.settings.data_dir)
         except Exception:
             log.exception("stall sweep failed")
         try:
@@ -556,6 +579,8 @@ class Scheduler:
         if run is None:
             self.store.advance_routine(routine, current, bot.id, notice)
             return
+        if routine.precheck and self._precheck_skips(routine, bot, current, run, notice):
+            return
         try:
             self.turns.post_message(bot, routine.prompt, source="routine", routine_id=routine.id,
                                     routine_scan=(routine, current, run), notice=notice)
@@ -564,6 +589,26 @@ class Scheduler:
         except TurnError as exc:
             failed = f"Routine {self._routine_label(routine)} could not start: {exc}"
             self.store.advance_routine(routine, current, bot.id, f"{notice}\n{failed}" if notice else failed)
+
+    def _precheck_skips(self, routine: Routine, bot: Bot, current: datetime, run: datetime, notice: str | None) -> bool:
+        """Usage fixes: a pre-checked routine (routine_precheck.py) whose bot saw no change since the routine's last
+        run is skipped with no model call (counted on the routine). True when skipped. A pre-check that fails
+        fails open: the routine runs, with a warning in the log."""
+        from . import routine_precheck
+
+        try:
+            with contextlib.closing(self.store._connect()) as db:
+                go, why = routine_precheck.decide(db, str(bot.id), self.store.routine_last_start(routine.id),
+                                                  self.clock().astimezone(UTC), routine.prompt)
+        except Exception as exc:  # a broken pre-check must never stop the check itself
+            log.warning("routine %s pre-check failed, so it runs: %s", routine.id, exc, exc_info=True)
+            return False
+        if go:
+            log.info("routine %s pre-check: runs (%s)", routine.id, why)
+            return False
+        if self.store.skip_routine_run(routine, current, run, bot.id, notice):
+            log.info("routine %s pre-check: skipped, no model call (%s)", routine.id, why)
+        return True  # (changed meanwhile: the next tick scans the new version)
 
     def _too_soon(self, routine: Routine, due: list[datetime], current: datetime) -> bool:
         """Whether a run now would follow the previous one by less than the bot minimum gap,
@@ -1106,6 +1151,9 @@ class Scheduler:
         if (slash_mod.decode_slash(job.slash) or {}).get("trigger"):
             return "a compaction turn"
         if not nudged:
+            owed = None if asked else smart_compact.pending(bot_dir)
+            if owed:  # usage fixes: a requested compaction a running turn held back runs now
+                return self._queue_compaction(job, status, bot, owed, owed=True)
             return self._queue_compaction(job, status, bot, asked)
         if asked and asked.get("defer"):
             decision, by, reason = "defer", "bot", asked.get("reason") or ""
@@ -1122,16 +1170,20 @@ class Scheduler:
         return outcome
 
     def _queue_compaction(self, job: Job, status: JobStatus, bot: Bot, asked: dict | None,
-                          nudged: bool = False) -> str:
+                          nudged: bool = False, owed: bool = False) -> str:
         """Queue the compaction turn (or say why not). *nudged*: the bot was asked this turn and chose (or by
-        default got) compact, so neither a task in progress nor the automatic continuation of this turn (or
-        unfinished turn) holds it back: the compaction is queued ahead of that continuation. A refusal is
-        logged with the decision instead of a chat line each turn."""
+        default got) compact. A refusal is logged with the decision instead of a chat line each turn.
+
+        Usage fixes: a *requested* compaction (the bot asked, or chose or defaulted to compact when nudged) is held
+        back only by another turn running: it is queued ahead of every queued turn of the bot, and open question
+        or approval cards and tasks in progress do not hold it back. When a turn is running it stays pending
+        (smart_compact.set_pending) and runs when that turn ends (*owed*: this is that pending request)."""
         bot_dir = self.memory.bot_dir(bot.id)
         trigger = "bot" if asked else "smart"
+        requested = bool(asked) or nudged
 
         def skipped(why: str) -> str:
-            if asked and not nudged:  # the bot asked: say why it did not happen
+            if asked and not nudged and not owed:  # the bot asked: say why it did not happen
                 with contextlib.suppress(Exception):
                     self.store.add_message(bot.id, "system", f"Compaction asked by the bot not run: {why}.",
                                            source=job.source)
@@ -1139,8 +1191,8 @@ class Scheduler:
 
         if bot.default_provider not in smart_compact.ENGINES or job.provider != bot.default_provider:
             return skipped("this engine compacts on its own")
-        if status not in (JobStatus.SUCCEEDED, JobStatus.INCOMPLETE) or (status == JobStatus.INCOMPLETE
-                                                                          and not (asked or nudged)):
+        if not owed and (status not in (JobStatus.SUCCEEDED, JobStatus.INCOMPLETE)
+                         or (status == JobStatus.INCOMPLETE and not requested)):
             return skipped("the turn did not finish")
         if self._stopping or self.paused():
             return skipped("Bot Office is pausing")
@@ -1154,28 +1206,26 @@ class Scheduler:
         state = smart_compact.read_state(bot_dir)
         same = state.get("engine") == bot.default_provider
         hard, _soft = smart_compact.limits(self.store, bot, state)
-        # the chains this turn's automatic continuation belongs to (its root: this job or the chain's)
-        chain = (str(job.id), str(job.continued_from or job.id)) if nudged else ()
-        # an asked turn's compact (the bot's or the default) follows the bot-request rules: no smart cooldown or
+        # a requested compaction (the bot's or the default) follows the bot-request rules: no smart cooldown or
         # thrash guard, only the two-minute guard and a minimum size
         go, why = smart_compact.decide(
-            "bot" if nudged else trigger, tokens=state.get("tokens") if same else None, hard=hard, settings=smart_compact.get(self.store),
-            blockers=self.store.compaction_blockers(bot.id, job.id, task_ok=nudged, chain=chain), last=state.get("last"),
+            "bot" if requested else trigger, tokens=state.get("tokens") if same else None, hard=hard,
+            settings=smart_compact.get(self.store),
+            blockers=self.store.compaction_blockers(bot.id, job.id, requested=requested), last=state.get("last"),
             now=datetime.now(UTC))
         if not go:
             log.info("no early compaction for bot %s after job %s: %s", bot.id, job.id, why)
-            return skipped(why)
+            return self._compaction_held(bot, job, why, asked, nudged, owed) if requested else skipped(why)
         encoded = slash_mod.encode_slash("compact", "", "raw", trigger=trigger)
 
         def mark(db, new_job: Job) -> None:
-            # checked again inside the enqueue transaction (BEGIN IMMEDIATE): a turn, question or task that
-            # arrived since the check above cancels it, so nothing can slip in ahead of the compaction
-            late = self.store.compaction_blockers(bot.id, new_job.id, db=db, task_ok=nudged, chain=chain)
+            # checked again inside the enqueue transaction (BEGIN IMMEDIATE): a turn (or, for a smart compaction,
+            # a question or task) that arrived since the check above cancels it
+            late = self.store.compaction_blockers(bot.id, new_job.id, db=db, requested=requested)
             if late:
                 raise _NotABreak(", ".join(late))
-            if nudged:  # oldest first: it runs before this turn's automatic continuation, queued just before
-                db.execute("UPDATE jobs SET created_at=(SELECT created_at FROM jobs WHERE id=?) WHERE id=?",
-                           (str(job.id), str(new_job.id)))
+            if requested:  # claimed before every queued turn of the bot
+                _queue_ahead(db, str(bot.id), str(new_job.id), job.created_at)
             db.execute("UPDATE jobs SET slash=? WHERE id=?", (encoded, str(new_job.id)))
             new_job.slash = encoded
             # the chat shows the result line, not a "/compact" the owner never typed
@@ -1184,10 +1234,107 @@ class Scheduler:
         try:
             self.turns.post_message(bot, "/compact", source="chat", sender="Bot-Office", prompt="/compact", hook=mark)
         except _NotABreak as exc:
-            return skipped(f"not at a natural break: {exc}")
+            why = f"not at a natural break: {exc}"
+            return self._compaction_held(bot, job, why, asked, nudged, owed) if requested else skipped(why)
         except (TurnError, InboxLimitError) as exc:
             return skipped(f"could not queue it ({exc})")
+        if requested:
+            smart_compact.clear_pending(bot_dir)
         log.info("queued a %s compaction for bot %s after job %s: %s", trigger, bot.id, job.id, why)
+        return "queued"
+
+    def _compaction_held(self, bot: Bot, job: Job, why: str, asked: dict | None, nudged: bool, owed: bool) -> str:
+        """Usage fixes: a requested compaction a running turn holds back stays pending and runs when that turn
+        ends (one chat line when the bot itself asked); any other refusal (too small, compacted two minutes ago)
+        drops it."""
+        bot_dir = self.memory.bot_dir(bot.id)
+        if not why.startswith("not at a natural break"):
+            smart_compact.clear_pending(bot_dir)
+            if asked and not nudged and not owed:
+                with contextlib.suppress(Exception):
+                    self.store.add_message(bot.id, "system", f"Compaction asked by the bot not run: {why}.",
+                                           source=job.source)
+            return why
+        smart_compact.set_pending(bot_dir, (asked or {}).get("reason") or "compact by default (nudge)")
+        if asked and not nudged and not owed:
+            with contextlib.suppress(Exception):
+                self.store.add_message(bot.id, "system", "Compaction asked by the bot waits: another turn is running; "
+                                                         "it runs when that turn ends, before any queued turn.",
+                                       source=job.source)
+        return f"pending ({why})"
+
+    # ---- usage fixes: compact before a wake that follows an idle hour ----
+    def _idle_wake_compactions(self) -> None:
+        """Before a claim: each queued wake turn (wake-up, routine, watch, bot message) is checked once; if its bot
+        has been idle for more than an hour with more than 100k of context (smart_compact.idle_wake_due), a
+        compaction turn is queued ahead of it. The cache is cold after an hour, so the wake would re-write the
+        whole context; compacting first re-writes a summary instead."""
+        marks = ",".join("?" for _ in smart_compact.WAKE_SOURCES)
+        with contextlib.closing(self.store._connect()) as db:
+            rows = db.execute(f"SELECT id, bot_id, provider, created_at FROM jobs WHERE status='queued' AND "
+                              f"bot_id IS NOT NULL AND slash IS NULL AND source IN ({marks})",
+                              smart_compact.WAKE_SOURCES).fetchall()
+        current = {row["id"] for row in rows}
+        self._idle_checked &= current
+        for row in rows:
+            if row["id"] in self._idle_checked:
+                continue
+            self._idle_checked.add(row["id"])
+            try:
+                self._idle_wake_compact(row["id"], row["bot_id"], row["provider"])
+            except Exception:
+                log.exception("idle-wake compaction check failed for job %s", row["id"])
+
+    def _idle_wake_compact(self, job_id: str, bot_id: str, provider: str) -> str:
+        bot = self.store.get_bot(bot_id)
+        if bot is None or bot.default_provider not in smart_compact.ENGINES or provider != bot.default_provider:
+            return "not an engine Bot Office compacts"
+        settings = smart_compact.get(self.store)
+        if not settings["smart"]:
+            return "smart compaction is off"
+        with contextlib.closing(self.store._connect()) as db:
+            if db.execute("SELECT 1 FROM jobs WHERE bot_id=? AND (status='running' OR (status='queued' AND slash LIKE "
+                          "'%\"trigger\"%')) LIMIT 1", (bot_id,)).fetchone():
+                return "busy or already compacting"
+            row = db.execute("SELECT MAX(finished_at) AS last FROM jobs WHERE bot_id=? AND started_at IS NOT NULL",
+                             (bot_id,)).fetchone()
+        if not row or not row["last"]:
+            return "no earlier turn"
+        idle = (self.clock().astimezone(UTC) - datetime.fromisoformat(row["last"])).total_seconds()
+        bot_dir = self.memory.bot_dir(bot.id)
+        state = smart_compact.read_state(bot_dir)
+        tokens = state.get("tokens") if state.get("engine") == bot.default_provider else None
+        if not smart_compact.idle_wake_due(tokens, idle):
+            return "not idle long enough or the context is small"
+        adapter = self.providers.get(bot.default_provider)
+        probe = Job(id=UUID(job_id), prompt="", status=JobStatus.QUEUED, created_at=now(), bot_id=bot.id,
+                    provider=bot.default_provider, cli_access=bot.cli_access)
+        workspace = self.settings.data_dir / "workspaces" / job_id
+        if bot.cli_access != "full" or adapter is None or not getattr(adapter, "_can_resume", lambda j: False)(probe) \
+                or not getattr(adapter, "_saved_session", lambda w, j: None)(workspace, probe):
+            return "no resumable session"
+        hard, _soft = smart_compact.limits(self.store, bot, state)
+        go, why = smart_compact.decide("idle", tokens=tokens, hard=hard, settings=settings, blockers=[],
+                                       last=state.get("last"), now=datetime.now(UTC))
+        if not go:
+            return why
+        encoded = slash_mod.encode_slash("compact", "", "raw", trigger="idle")
+
+        def mark(db, new_job: Job) -> None:
+            if db.execute("SELECT 1 FROM jobs WHERE bot_id=? AND status='running' LIMIT 1", (bot_id,)).fetchone() \
+                    or not db.execute("SELECT 1 FROM jobs WHERE id=? AND status='queued'", (job_id,)).fetchone():
+                raise _NotABreak("the wake already started")
+            _queue_ahead(db, bot_id, str(new_job.id), None)
+            db.execute("UPDATE jobs SET slash=? WHERE id=?", (encoded, str(new_job.id)))
+            new_job.slash = encoded
+            db.execute("UPDATE messages SET hidden=1 WHERE job_id=? AND role='user'", (str(new_job.id),))
+
+        try:
+            self.turns.post_message(bot, "/compact", source="chat", sender="Bot-Office", prompt="/compact", hook=mark)
+        except (_NotABreak, TurnError, InboxLimitError) as exc:
+            return f"not queued ({exc})"
+        log.info("queued an idle-wake compaction for bot %s before job %s (%.0f s idle, %s tokens)", bot_id, job_id,
+                 idle, tokens)
         return "queued"
 
     def _record_refusals(self, job: Job) -> None:

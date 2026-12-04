@@ -94,8 +94,10 @@ class Turns:
 
     def post_agent_message(self, sender: Bot, target: Bot, text: str, origin_id: str | None = None, *,
                            mode: str = "steer", can_steer: Callable[[Job], bool] | None = None,
-                           ) -> tuple[Message, Job, dict]:
-        """See JobStore.enqueue_agent_message: *mode* "steer" (default) or "queue"."""
+                           context_ok: bool = True) -> tuple[Message, Job | None, dict]:
+        """See JobStore.enqueue_agent_message: *mode* "steer" (default) or "queue". *context_ok* (usage fixes):
+        an acknowledgement or FYI-only message goes to the target's next turn as context (False: a send that
+        waits for the reply)."""
         if mode not in ("steer", "queue"):
             raise TurnError("mode must be steer or queue")
         if sender.id == target.id:
@@ -107,14 +109,14 @@ class Turns:
         try:
             result = self.store.enqueue_agent_message(sender, target, text, origin_id, since, self._inbox_caps(),
                                                       mode=mode, can_steer=can_steer,
-                                                      limits=self.settings.msg_limits)
+                                                      limits=self.settings.msg_limits, context_ok=context_ok)
         except InboxLimit as exc:
             raise InboxLimitError(str(exc)) from exc
         except msg_guard.MessageHeld as exc:
             raise MessageHeldError(str(exc)) from exc
         except ValueError as exc:
             raise TurnError(str(exc)) from exc
-        if target.default_provider == "claude" and result[2].get("delivery") != "steer":
+        if target.default_provider == "claude" and result[2].get("delivery") not in ("steer", "context"):
             self._log_claude_use(result[1])  # a steer is part of a turn already logged
         return result
 
