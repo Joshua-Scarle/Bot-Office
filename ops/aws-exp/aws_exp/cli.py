@@ -158,7 +158,7 @@ class Aws:
         except FileNotFoundError:
             raise ExpError(f"AWS CLI v2 not found ({self.bin}); install it or set AWS_EXP_AWS_BIN")
         except subprocess.TimeoutExpired:
-            raise AwsError([str(a) for a in args], f"(Timeout) no answer from the AWS CLI in {timeout:g} s")
+            raise AwsError([str(a) for a in args], "(Timeout) no answer from the AWS CLI" + (f" in {timeout:g} s" if timeout is not None else ""))
 
     def __call__(self, *args, region=None, stdin=None, timeout=_DEFAULT):
         p = self.run(*args, region=region, stdin=stdin, timeout=timeout)
