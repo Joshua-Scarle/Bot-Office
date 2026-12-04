@@ -180,6 +180,70 @@ def test_the_no_progress_reasons(store, reply, tools, outcome, prompt, why):
     assert state.streak == (4 if why == "empty turns" else 3) and state.why.startswith(why)
 
 
+def test_a_standing_reason_with_new_tool_calls_is_progress(store):
+    """Review P2: a bot running a new experiment batch per turn (Bash only) under one status reason is not
+    slowed; the same reason with the very same tool calls (polling) still is."""
+    bot = store.create_bot("Ada", "", "codex", None)
+    replies = ["Batch one done: validation loss dropped to 0.41 on the porosity split.",
+               "Second sweep finished, learning rate 3e-4 beats 1e-3 by a clear margin.",
+               "Dropout ablation: removing it hurts the held-out labs, keeping 0.1.",
+               "Tried the wider network; no gain over baseline, reverting that branch.",
+               "Ensemble of five seeds gives the most stable ranking accuracy so far."]
+    for n in range(5):
+        finished(store, bot, replies[n],
+                 ago=timedelta(minutes=5 - n), tools=[("Bash", f"python train.py --seeds {n * 8}-{n * 8 + 7}")],
+                 outcome="continue: running the next seed batch of the sweep", kind="loop")
+    with closing(store._connect()) as db:
+        assert pacing.state(db, str(bot.id), now()).streak == 0
+    wake = queue_wake(store, bot)
+    assert str(store.claim(["desktop-1"], {"codex"}).id) == wake
+
+
+def owner_task_turn(store, bot, priority):
+    """A finished non-automatic task turn of *bot*: priority 1 is the owner's Start or Reply."""
+    job_id = str(uuid4())
+    with closing(store._connect()) as db:
+        db.execute("INSERT INTO jobs (id,prompt,status,provider,created_at,started_at,finished_at,bot_id,source,"
+                   "priority,reply_text) VALUES (?,'(the user replied) go on','succeeded','codex',?,?,?,?,'assignment',?,"
+                   "'Done: switched build server.')",
+                   (job_id, now().isoformat(), now().isoformat(), now().isoformat(), str(bot.id), priority))
+        db.commit()
+
+
+@pytest.mark.parametrize("priority,paced", [(1, False), (2, True)])
+def test_the_owners_task_reply_or_start_ends_the_pacing(store, priority, paced):
+    """Review P2: the owner's Start or Reply on a task (source 'assignment', not a chat message) resets the
+    streak like a chat message; a bot's or the system's own start (loop priority) does not."""
+    bot = store.create_bot("Ada", "", "codex", None)
+    for n in range(6):
+        finished(store, bot, ago=timedelta(minutes=10 - n))
+    wake = queue_wake(store, bot)
+    assert store.claim(["desktop-1"], {"codex"}) is None
+    owner_task_turn(store, bot, priority)
+    continuation.release_held(store)
+    claimed = store.claim(["desktop-1"], {"codex"})
+    assert (claimed is None) if paced else (str(claimed.id) == wake)
+
+
+def test_the_office_pacing_line_is_once_per_bot_per_day(store):
+    """Review P3: the office ceiling's chat line is posted once per bot per New York day, not per held job."""
+    ada, bea = store.create_bot("Ada", "", "codex", None), store.create_bot("Bea", "", "codex", None)
+    until, why = now() + timedelta(minutes=20), "office pacing: all bots together started 240 automatic turns"
+    with closing(store._connect()) as db:
+        for bot in (ada, ada, ada, bea):
+            continuation.hold(db, queue_wake(store, bot), why, until, now())
+        db.commit()
+
+    def slowed(bot):
+        return [line for line in system_lines(store, bot) if line.startswith("Automatic work slowed")]
+    assert len(slowed(ada)) == 1 and len(slowed(bea)) == 1
+    with closing(store._connect()) as db:  # a new day: told again
+        db.execute("UPDATE meta SET value='2000-01-01' WHERE key=?", (continuation.CEILING_NOTICE_KEY + str(ada.id),))
+        continuation.hold(db, queue_wake(store, ada), why, until, now())
+        db.commit()
+    assert len(slowed(ada)) == 2 and len(slowed(bea)) == 1
+
+
 def test_the_same_wake_up_firing_again_is_no_progress(store):
     bot = store.create_bot("Ada", "", "codex", None)
     replies = ["Looked at the queue: two items, both in progress.", "Polled the deployment, it reports running.",

@@ -21,8 +21,8 @@ How it works (model-free and deterministic; checked in the claim transaction, ``
   ``stuck_after`` on, the next automatic turn waits ``base_minutes`` after the last one finished, doubling
   per further turn without progress up to ``max_minutes``. The turn waits (``not_before``); it is never
   cancelled, so wake-ups and replies are deferred, not dropped.
-* It recovers by itself: one turn with progress (or a message from the owner) ends the streak, and the next
-  automatic turn runs at once.
+* It recovers by itself: one turn with progress (or a message from the owner, or the owner's Start or Reply
+  on a task) ends the streak, and the next automatic turn runs at once.
 * The owner gets one chat line per bot per New York day the first time the bot is paced, saying why.
 
 Stop, auto-continue off, chat-only and task states are unchanged (``continuation.decide`` and
@@ -184,9 +184,12 @@ def judge(db: sqlite3.Connection, row: sqlite3.Row, earlier: list[sqlite3.Row]) 
     recent = earlier[:RECENT]
     if any(autocontinue.similarity(reply, old["reply_text"] or "") >= autocontinue.REPEAT_SIMILARITY for old in recent):
         return Verdict(False, "near-identical replies")
-    # the same specific status reason again ("waiting for CI to finish"); a generic one ("next") says nothing
+    # the same specific status reason again ("waiting for CI to finish"); a generic one ("next") says nothing.
+    # Only for a turn that did nothing new either: no tool use, or the very same tool calls as the turn before
+    # (polling). A bot running a new experiment batch per turn under one standing reason is not slowed.
     reason = _reason(row["outcome"])
-    if recent and len(autocontinue._tokens(reason)) >= 3 and reason == _reason(recent[0]["outcome"]):
+    if recent and len(autocontinue._tokens(reason)) >= 3 and reason == _reason(recent[0]["outcome"]) \
+            and (not tools or tools == _tools(db, recent[0]["id"])):
         return Verdict(False, f'the same status reason again ("{reason[:80]}")')
     if row["auto_kind"] == "wakeup" and recent and recent[0]["auto_kind"] == "wakeup" \
             and (row["prompt"] or "") == (recent[0]["prompt"] or ""):
@@ -195,8 +198,14 @@ def judge(db: sqlite3.Connection, row: sqlite3.Row, earlier: list[sqlite3.Row]) 
 
 
 def _owner_last(db: sqlite3.Connection, bot_id: str) -> str:
-    return db.execute("SELECT MAX(created_at) FROM messages WHERE bot_id=? AND role='user' AND sender IS NULL "
+    """When the owner last turned to *bot_id*: a chat or API message, or a task Start or Reply (an
+    owner-priority task turn: source 'assignment', not automatic, USER_PRIORITY)."""
+    from .assignments import USER_PRIORITY  # late: assignments imports the store, which imports pacing
+    said = db.execute("SELECT MAX(created_at) FROM messages WHERE bot_id=? AND role='user' AND sender IS NULL "
                       "AND source IN ('chat','api')", (bot_id,)).fetchone()[0] or ""
+    task = db.execute("SELECT MAX(created_at) FROM jobs WHERE bot_id=? AND source='assignment' AND auto_kind IS NULL "
+                      "AND priority=?", (bot_id, USER_PRIORITY)).fetchone()[0] or ""
+    return max(said, task)
 
 
 @dataclass(frozen=True)

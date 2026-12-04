@@ -636,7 +636,7 @@ class Assignments:
     def agent_start(self, assignment_id: UUID | str, bot_id: UUID | str, job_id: UUID | str) -> Assignment:
         """A bot starts a never-started task on its own list, or (1.0.13) resumes its own task that
         is ``blocked`` or ``waiting_on_bot`` (a controller outage, or another bot's answer that came by a
-        route no reply wake sees). The resumed turn is an automatic loop turn: the auto-continue caps
+        route no reply wake sees). The resumed turn is an automatic loop turn: pacing and the office ceiling
         and the task's budget still apply. A task the owner stopped, one waiting on the owner, or an
         open task that ran before stays with the owner; chat-only and retired bots start nothing."""
         with closing(self._tx()) as db:

@@ -21,7 +21,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
-from . import autocontinue, failures
+from . import autocontinue, failures, usage
 from .cron import to_cron_time
 
 KEY = "auto_continue"
@@ -258,6 +258,9 @@ def cap_gate(db: sqlite3.Connection, job_id: str, stamp: datetime) -> tuple[str,
     return None
 
 
+CEILING_NOTICE_KEY = "ceiling.notice."  # + bot id -> the New York day its office-pacing line was posted
+
+
 def cap_line(why: str, until: datetime) -> str:
     return (f"Automatic work slowed: {why}. Nothing is dropped: the next automatic turn waits until "
             f"{to_cron_time(until).strftime('%-d %b %-I:%M %p')} ET. You can raise the ceiling in Settings "
@@ -345,16 +348,24 @@ def held_bots(db: sqlite3.Connection, bot_id: str | None = None) -> dict[str, di
 
 
 def hold(db: sqlite3.Connection, job_id: str, why: str, until: datetime, stamp: datetime) -> None:
-    """Defer the job to *until* (claim skips it till then) with one chat line per held job. The job's
-    own failure_kind is kept in ``held_kind`` (``unhold`` puts it back) and no attempt or retry is
-    counted: a hold is not a run."""
+    """Defer the job to *until* (claim skips it till then). The job's own failure_kind is kept in
+    ``held_kind`` (``unhold`` puts it back) and no attempt or retry is counted: a hold is not a run.
+    1.0.13: the chat line is posted once per bot per New York day (``meta`` key ``ceiling.notice.<bot id>``),
+    like the pacing notice, not once per held job."""
     row = db.execute("SELECT bot_id, source, failure_kind FROM jobs WHERE id=?", (job_id,)).fetchone()
     db.execute("UPDATE jobs SET not_before=?, held_kind=CASE WHEN failure_kind=? THEN held_kind ELSE failure_kind END, "
                "failure_kind=?, error=?, held_at=COALESCE(held_at, ?) WHERE id=?",
                (until.isoformat(), HELD, HELD, f"held: {why}", stamp.isoformat(), job_id))
-    if row["failure_kind"] != HELD and db.execute("SELECT 1 FROM bots WHERE id=?", (row["bot_id"],)).fetchone():
-        db.execute("INSERT INTO messages (bot_id,role,source,text,job_id,created_at,attachments) VALUES (?,?,?,?,?,?,'[]')",
-                   (row["bot_id"], "system", row["source"], cap_line(why, until), job_id, stamp.isoformat()))
+    if row["failure_kind"] == HELD or not db.execute("SELECT 1 FROM bots WHERE id=?", (row["bot_id"],)).fetchone():
+        return
+    day, key = usage.day_key(stamp), CEILING_NOTICE_KEY + str(row["bot_id"])
+    seen = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    if seen and seen[0] == day:
+        return
+    db.execute("INSERT INTO meta (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+               (key, day))
+    db.execute("INSERT INTO messages (bot_id,role,source,text,job_id,created_at,attachments) VALUES (?,?,?,?,?,?,'[]')",
+               (row["bot_id"], "system", row["source"], cap_line(why, until), job_id, stamp.isoformat()))
 
 
 def unhold(db: sqlite3.Connection, job_id: str) -> None:

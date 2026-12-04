@@ -277,7 +277,7 @@ def test_bot_resumes_its_own_paused_task(tmp_path, status, was):
     item = _paused(store, tasks, bot, status, 'controller down')
     assert tasks.agent_start(item.id, bot.id, 'job').status == 'active'
     queued = _queued(store, item)
-    # one automatic loop turn: the auto-continue caps count it at claim
+    # one automatic loop turn: pacing and the office ceiling apply at claim
     assert len(queued) == 1 and queued[0]['auto_kind'] == 'loop'
     note = f'resumed by the bot (was {was}: controller down)'
     assert any(e['kind'] == 'status' and e['note'] == f'active: {note}' and e['actor'] == f'bot:{bot.id}'
@@ -289,10 +289,12 @@ def test_bot_resumes_its_own_paused_task(tmp_path, status, was):
     assert len(_queued(store, item)) == 1
 
 
-def test_resumed_turn_is_held_by_the_auto_continue_cap(tmp_path):
+def test_resumed_turn_is_held_by_the_office_ceiling_and_paced(tmp_path):
+    """1.0.13 smart limits: the per-bot daily cap is gone; the resumed turn is an automatic turn, so the
+    office ceiling (pacing only, never dropped) and no-progress pacing apply to it at claim."""
     import json
     from datetime import datetime, timezone
-    from botoffice import continuation
+    from botoffice import continuation, pacing
     store = JobStore(tmp_path / 'db.sqlite')
     bot = store.create_bot('Ada', '', 'codex', None)
     store.update_bot(bot.id, auto_start_tasks=0)
@@ -300,14 +302,20 @@ def test_resumed_turn_is_held_by_the_auto_continue_cap(tmp_path):
     item = _paused(store, tasks, bot, 'blocked', 'outage')
     with closing(store._connect()) as db:
         db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-                   (continuation.KEY, json.dumps({'per_bot_day': 1})))
+                   (continuation.KEY, json.dumps({'per_hour': 1})))
         db.execute("UPDATE jobs SET auto_kind='loop', started_at=? WHERE assignment_id=?",
                    (datetime.now(timezone.utc).isoformat(), str(item.id)))
+        db.commit()
     tasks.agent_start(item.id, bot.id, 'job')
     job_id = _queued(store, item)[0]['id']
     with closing(store._connect()) as db:
         held = continuation.cap_gate(db, job_id, datetime.now(timezone.utc))
-    assert held is not None and 'per-bot cap' in held[0]
+        assert held is not None and held[0].startswith('office pacing')
+        assert pacing.gate(db, job_id, datetime.now(timezone.utc)) is None  # no turns without progress yet
+    assert store.claim(['desktop-1'], {'codex'}) is None
+    with closing(store._connect()) as db:
+        row = db.execute("SELECT status, failure_kind FROM jobs WHERE id=?", (job_id,)).fetchone()
+    assert (row['status'], row['failure_kind']) == ('queued', continuation.HELD)  # waits, not dropped
 
 
 def test_bot_resume_still_refused(tmp_path):

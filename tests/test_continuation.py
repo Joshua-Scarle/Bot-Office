@@ -177,7 +177,9 @@ def test_office_ceiling_defers_the_turn_with_a_line_and_needs_you(settings):
     save(store, per_hour=3)
     assert run_next(store, scheduler).id == held.id
     assert run_next(store, scheduler) is None  # the next one is over the new ceiling
-    assert sum("office pacing" in text for text in system_lines(store, bot)) == 2  # held again at the new one only
+    # held again at the new one, but the bot's office-pacing line is once a day (1.0.13), so no second line
+    assert sum("office pacing" in text for text in system_lines(store, bot)) == 1
+    assert task_queued(store, item)[0].failure_kind == continuation.HELD
 
 
 def test_a_held_turn_is_checked_again_when_its_hold_ends(settings):
