@@ -86,9 +86,11 @@ def _mark_handoff_pending(bot_dir: Path) -> None:
 
 
 # 0.11.10 auto-continue: turns of these sources that end not_done are continued (assignment turns have
-# their own loop; bot-to-bot replies go back to the sender; watcher runs have their own quotas). The
-# continuation keeps the source, so it runs under the same attended/unattended rules as the turn it continues.
-AUTO_CONTINUE_SOURCES = ("chat", "api", "routine", "wakeup")
+# their own loop; watcher runs have their own quotas). The continuation keeps the source, so it runs under the
+# same attended/unattended rules as the turn it continues. 1.0.16: "inbox" too (another bot's message, how most
+# lead work arrives). Its reply routing is unchanged (the not_done reply goes back to the sender as always);
+# each continuation's reply is copied back as well (_copy_continued_reply).
+AUTO_CONTINUE_SOURCES = ("chat", "api", "routine", "wakeup", "inbox")
 AUTO_CONTINUE_FAILED = "Could not continue automatically. Reply to keep it going."
 AUTO_CONTINUE_LINE = "Continuing automatically ({n})"
 AUTO_CONTINUE_PROMPT = (
@@ -97,6 +99,14 @@ AUTO_CONTINUE_PROMPT = (
     "are stuck and need the user, or a rule or instruction tells you to stop. Do not start work beyond that "
     "task. If it is still unfinished when you stop, end with the BOT-OFFICE-STATUS line. The owner did not see "
     "your previous reply: your final reply reports the whole task.")
+# 1.0.16: an inbox turn's not_done reply already went back to the bot that asked (and the owner saw it)
+AUTO_CONTINUE_INBOX_PROMPT = (
+    "Automatic continuation {n}: your previous turn, answering another bot's message, ended not_done, so carry "
+    "on with the same task from where you stopped (WORKING.md and your last reply have the state). Keep going "
+    "until it is done, you are stuck and need the user, or a rule or instruction tells you to stop. Do not start "
+    "work beyond that task. If it is still unfinished when you stop, end with the BOT-OFFICE-STATUS line. Your "
+    "previous reply already went back to that bot; your final reply goes back to it too, so report what is new "
+    "since then and the result.")
 
 
 class _NotABreak(Exception):
@@ -1459,36 +1469,12 @@ class Scheduler:
             # 0.11.10: this turn read another bot's answer to a steer; the answer needs no answer back
             agent_message = None
         if agent_message:
-            sender = self.store.get_bot(agent_message["from_bot"])
-            target = self.store.get_bot(agent_message["to_bot"])
-            if sender and target:
-                if status == JobStatus.SUCCEEDED:
-                    text = full
-                elif status == JobStatus.INCOMPLETE:
-                    text = f"Message {error[0].lower()}{error[1:]}" + (f"\n\n{full}" if full else "")
-                else:
-                    # only the kind: the target's error text stays out of another bot's context
-                    text = f"Message failed ({failures.KIND_LABELS.get(kind or '', kind or status.value)})."
-                ids: list[str] = []
-                if status in (JobStatus.SUCCEEDED, JobStatus.INCOMPLETE) and text:
-                    # the reply's images travel with the copy, into the receiving bot's own store
-                    # (same limits and validation as a normal reply); attached markup is removed
-                    try:
-                        text, ids = attachments.collect_outgoing(
-                            self.settings.data_dir, sender.id, workspace, full, text,
-                            self.store.attachment_references(), source_bot_id=target.id,
-                            private_dir=self.settings.private_dir)
-                    except Exception:
-                        log.exception("Could not collect images for the inbox copy of job %s", job.id)
-                # dropped if the sender's ask ("to <target>" row of this job) was archived by an edit
-                with self.store.chat_lock:
-                    if self.store.publish_outcome(sender.id, job.id, "assistant", text or "(no reply)",
-                                                  sender=f"from {target.name}", source="inbox",
-                                                  attachments=ids) is not None and ids:
-                        with contextlib.suppress(Exception):
-                            _image_index(self.store, sender)
-                # the reply wakes the bot that asked (once; not while it is running: its turn end asks again)
-                self._wake_for_replies(sender.id)
+            self._reply_to_sender(agent_message, job, job.id, workspace, status, full, error, kind)
+        elif job.bot_id and job.source == "inbox" and job.continued_from:
+            try:
+                self._copy_continued_reply(job, workspace, status, full, error, kind)
+            except Exception:
+                log.exception("could not copy the reply of inbox continuation %s to its sender", job.id)
         if job.bot_id:
             with contextlib.suppress(Exception):
                 self._record_outcome(job, workspace, status, log_path, error, audit, kind=kind, reset=reset,
@@ -1517,6 +1503,60 @@ class Scheduler:
             with contextlib.suppress(Exception):
                 sink.emit("final", text=audit)
                 sink.emit("done", status=status.value, exit_code=exit_code, error=error)
+
+    def _reply_to_sender(self, agent_message: dict, job: Job, chat_job_id: UUID | str, workspace: Path,
+                         status: JobStatus, full: str, error: str | None, kind: str | None) -> bool:
+        """Copy the reply of *job*, which answered another bot's *agent_message*, into the sender's chat (under
+        *chat_job_id*: the message's turn) and wake the sender. Returns whether both bots still exist."""
+        sender = self.store.get_bot(agent_message["from_bot"])
+        target = self.store.get_bot(agent_message["to_bot"])
+        if not (sender and target):
+            return False
+        if status == JobStatus.SUCCEEDED:
+            text = full
+        elif status == JobStatus.INCOMPLETE:
+            text = f"Message {error[0].lower()}{error[1:]}" + (f"\n\n{full}" if full else "")
+        else:
+            # only the kind: the target's error text stays out of another bot's context
+            text = f"Message failed ({failures.KIND_LABELS.get(kind or '', kind or status.value)})."
+        ids: list[str] = []
+        if status in (JobStatus.SUCCEEDED, JobStatus.INCOMPLETE) and text:
+            # the reply's images travel with the copy, into the receiving bot's own store
+            # (same limits and validation as a normal reply); attached markup is removed
+            try:
+                text, ids = attachments.collect_outgoing(
+                    self.settings.data_dir, sender.id, workspace, full, text,
+                    self.store.attachment_references(), source_bot_id=target.id,
+                    private_dir=self.settings.private_dir)
+            except Exception:
+                log.exception("Could not collect images for the inbox copy of job %s", job.id)
+        # dropped if the sender's ask ("to <target>" row of this job) was archived by an edit
+        with self.store.chat_lock:
+            if self.store.publish_outcome(sender.id, chat_job_id, "assistant", text or "(no reply)",
+                                          sender=f"from {target.name}", source="inbox",
+                                          attachments=ids) is not None and ids:
+                with contextlib.suppress(Exception):
+                    _image_index(self.store, sender)
+        # the reply wakes the bot that asked (once; not while it is running: its turn end asks again)
+        self._wake_for_replies(sender.id)
+        return True
+
+    def _copy_continued_reply(self, job: Job, workspace: Path, status: JobStatus, full: str, error: str | None,
+                              kind: str | None) -> None:
+        """1.0.16: a continuation of an inbox turn (another bot's message) that ended not_done. That turn's reply
+        already went back to the sender as usual; this turn's reply goes back too, through the same routing (a
+        "from <bot>" row under the message's turn, then a reply wake-up of the sender), found through the chain
+        root (continued_from) and its agent message. Only a reply the bot wrote (succeeded / incomplete): a
+        continuation that failed or was stopped adds nothing, the sender keeps the interim reply. Skipped when
+        the root message is gone, and at most once per continuation (agent_message_followups)."""
+        if status not in (JobStatus.SUCCEEDED, JobStatus.INCOMPLETE) or not job.continued_from:
+            return
+        agent_message = self.store.agent_message_for_job(job.continued_from)
+        if not agent_message or agent_message.get("reply_to"):
+            return
+        if not self.store.claim_reply_follow_up(job.id, agent_message["id"]):
+            return
+        self._reply_to_sender(agent_message, job, job.continued_from, workspace, status, full, error, kind)
 
     # a reason that names the wait for another bot's reply (the bot's own words for it)
     _BOT_WAIT = re.compile(r"\b(?:repl(?:y|ies|ied)|asynchronous\w*|bot-msg|another bot|other bot|"
@@ -1557,11 +1597,17 @@ class Scheduler:
     def _auto_continue(self, job: Job) -> str:
         """0.11.10: a turn that ended ``not_done`` is continued in the same session when
         ``continuation.decide`` says so (the same rules as the task loop). Not for assignment turns (the
-        loop decides those), bot-to-bot or watcher turns, nor a turn whose chat line an edit withdrew.
+        loop decides those) or watcher turns, nor a turn whose chat line an edit withdrew.
         A message the owner steered into the turn starts a new chain. Decided once per job (a second
-        call returns "already decided"). Returns the decision code."""
+        call returns "already decided"). Returns the decision code.
+
+        1.0.16, inbox turns (another bot's message): continued like routine and wake-up turns (auto_kind 'chat',
+        so pacing.py paces it at claim; the hourly inbox caps apply when it is queued, as for any inbox turn).
+        The message is not delivered again (the continue prompt only) and no new bot message is created; the
+        not_done reply went back to the sender as usual, and each continuation's reply follows it there
+        (_copy_continued_reply, through the chain root's agent message)."""
         assert job.bot_id
-        if job.assignment_id or job.source not in AUTO_CONTINUE_SOURCES or self.store.agent_message_for_job(job.id):
+        if job.assignment_id or job.source not in AUTO_CONTINUE_SOURCES:
             return "not eligible"
         if not self.store.claim_auto_decision(job.id):
             return "already decided"
@@ -1612,7 +1658,8 @@ class Scheduler:
 
         try:
             self.turns.post_message(bot, text, source=job.source, sender="Bot-Office",
-                                    prompt=AUTO_CONTINUE_PROMPT.format(n=number), hook=mark)
+                                    prompt=(AUTO_CONTINUE_INBOX_PROMPT if job.source == "inbox"
+                                            else AUTO_CONTINUE_PROMPT).format(n=number), hook=mark)
         except TurnError as exc:
             self.store.add_message(bot.id, "system", f"Could not continue automatically: {exc}", source=job.source)
             self.store.set_auto_decision(job.id, "error")

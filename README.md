@@ -145,6 +145,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed (draft)
+
+- **Bot messages are now continued automatically.** Before, when a bot's turn on another bot's message (an inbox turn, which is how most lead work arrives) ended `BOT-OFFICE-STATUS: not_done`, nothing picked the work up again. Now it carries on in the same session, the same way routine and wake-up turns do. Replies work as before: the `not_done` reply still goes back to the sending bot straight away and wakes it. When the continuation finishes, its reply goes back to the sender as well and wakes it once more, so the sender normally gets two replies: the in-between one and the final one. If the continuation is cancelled or fails, the sender keeps the first reply. The continuation keeps the inbox source, so the unattended rules still apply, and it is an automatic turn: pacing slows it when the bot makes no progress (it waits and is never dropped), and your own message to that bot replaces it like any other continuation. The bot message is not delivered again and no new message is created. The hourly inbox caps still apply to continuations. The bot-to-bot usage safeguard counts the continuations' tokens.
+
 ## What changed in 1.0.14
 
 **Smart limits: no more hard caps on bot activity; a bot is slowed only when it makes no progress.** The owner, Dec 3 2026 (7:45 PM ET), on the 24 wake-ups a day: "No, I don't want a hard cap as that hurts productivity"; on the daily unattended budget: "Remove the hard cap and instead use some kind of smarter limit, but any sort of hard cap is too restrictive".
