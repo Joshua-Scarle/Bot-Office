@@ -199,12 +199,12 @@ def test_working_md_cap_keeps_head_and_newest_tail():
     assert "## Dec 2 note 1\n" not in capped
     marker = next(line for line in capped.splitlines() if WORKING_CUT_MARK in line)
     assert "older characters" in marker and str(WORKING_LIMIT) in marker
-    # cut on line boundaries: every kept line is a whole line of the original
+    # cut on line boundaries: every kept line is a whole line of the original (blank lines frame the marker)
     original = set(text.splitlines())
-    assert all(line in original for line in capped.splitlines() if line != marker)
+    assert all(line in original for line in capped.splitlines() if line and line != marker)
     # the reported count matches what was dropped
     cut = int(marker.removeprefix(WORKING_CUT_MARK).split()[0])
-    assert cut == len(text) - (len(capped) - len(marker) - 1)
+    assert cut == len(text) - (len(capped) - len(marker) - 3)  # marker framed by "\n" + marker + "\n\n"
     # capping again after more notes keeps a single marker
     again = cap_working(capped + "more\n" * 50)
     assert len(again) <= WORKING_LIMIT and again.count(WORKING_CUT_MARK) == 1
