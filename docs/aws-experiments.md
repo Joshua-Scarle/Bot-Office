@@ -79,7 +79,7 @@ baseline is no worse. Use your own paths; nothing here needs a secret, account I
 4. **Fast-forward only**: `git -C ~/printpilot-agentdesk merge --ff-only <reviewed commit>` (fetch it from the
    worktree first). If it is not a fast-forward, stop and rebase and re-review; never force or merge through a UI.
 5. **Import check** with the live venv: `~/printpilot-agentdesk/.venv/bin/python -c "import botoffice, agentdesk"`.
-6. **Restart paused**: `BOT_OFFICE_DATA_DIR=~/printpilot-agentdesk/data scripts/first_deploy_pause.sh`. It writes
+6. **Restart paused**: `cd ~/printpilot-agentdesk && BOT_OFFICE_DATA_DIR=~/printpilot-agentdesk/data ~/printpilot-agentdesk/scripts/first_deploy_pause.sh`. It writes
    `PAUSE`, waits for zero running or queued jobs, re-checks after a few seconds (aborts before stop if any
    appeared), stops and starts the unit. The new process starts paused.
 7. **Healthz**: `curl -fsS http://127.0.0.1:8787/healthz` must answer OK and the version must be the new one. Then
