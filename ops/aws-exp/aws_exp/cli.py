@@ -130,6 +130,10 @@ def warn(msg):
 
 # ---------------------------------------------------------------- aws cli wrapper
 
+AWS_TIMEOUT_SECS = 60  # per aws CLI call; bulk transfers (source upload, fetch) pass timeout=None
+_DEFAULT = object()
+
+
 class Aws:
     def __init__(self, profile=None):
         self.bin = (os.environ.get("AWS_EXP_AWS_BIN") or shutil.which("aws")
@@ -139,17 +143,22 @@ class Aws:
         if profile and not os.environ.get("AWS_PROFILE") and not os.environ.get("AWS_ACCESS_KEY_ID"):
             self.env = {**os.environ, "AWS_PROFILE": profile}
 
-    def run(self, *args, region=None, stdin=None):
+    def run(self, *args, region=None, stdin=None, timeout=_DEFAULT):
+        """The finished process. A call that runs past the timeout (AWS_TIMEOUT_SECS unless given; None = no limit)
+        is killed and raises AwsError code "Timeout", so a hung CLI never hangs aws-exp and callers fail closed."""
         cmd = [self.bin, *map(str, args), "--output", "json", "--no-cli-pager"]
         if region:
             cmd += ["--region", region]
+        timeout = AWS_TIMEOUT_SECS if timeout is _DEFAULT else timeout
         try:
-            return subprocess.run(cmd, capture_output=True, text=True, input=stdin, env=self.env)
+            return subprocess.run(cmd, capture_output=True, text=True, input=stdin, env=self.env, timeout=timeout)
         except FileNotFoundError:
             raise ExpError(f"AWS CLI v2 not found ({self.bin}); install it or set AWS_EXP_AWS_BIN")
+        except subprocess.TimeoutExpired:
+            raise AwsError([str(a) for a in args], f"(Timeout) no answer from the AWS CLI in {timeout:g} s")
 
-    def __call__(self, *args, region=None, stdin=None):
-        p = self.run(*args, region=region, stdin=stdin)
+    def __call__(self, *args, region=None, stdin=None, timeout=_DEFAULT):
+        p = self.run(*args, region=region, stdin=stdin, timeout=timeout)
         if p.returncode:
             raise AwsError([str(a) for a in args], redact(p.stderr.strip()))
         s = p.stdout.strip()
@@ -316,6 +325,20 @@ def s3_get_json(ctx, key):
     t = s3_get_text(ctx, key)
     try:
         return json.loads(t) if t else None
+    except json.JSONDecodeError:
+        return None
+
+
+def s3_get_json_or_absent(ctx, key):
+    """Parsed JSON at *key*; None when S3 says there is no such object, or it is not JSON. Any other read failure
+    (throttling, 5xx, expired credentials, timeout) raises: spend counting must fail closed, never skip a job."""
+    p = ctx.aws.run("s3", "cp", ctx.s3(key), "-", region=ctx.home)
+    if p.returncode:
+        if re.search(r"\(404\)|Not Found|NoSuchKey", p.stderr or ""):
+            return None
+        raise ExpError(f"cannot read {key}: {redact((p.stderr or '').strip())}")
+    try:
+        return json.loads(p.stdout) if p.stdout.strip() else None
     except json.JSONDecodeError:
         return None
 
@@ -731,7 +754,8 @@ def cmd_launch(ctx, a):
         if payload is not None:  # the instance fetches the source with curl via a presigned URL (no S3 read)
             with tempfile.TemporaryDirectory() as td:
                 Path(td, "in.tar.gz").write_bytes(payload)
-                ctx.aws("s3", "cp", Path(td, "in.tar.gz"), ctx.s3(src_key), "--only-show-errors", region=ctx.home)
+                ctx.aws("s3", "cp", Path(td, "in.tar.gz"), ctx.s3(src_key), "--only-show-errors", region=ctx.home,
+                        timeout=None)
             out(f"uploaded source ({len(payload) / 1e6:.1f} MB)")
         while True:
             wait_reason = None
@@ -831,7 +855,10 @@ def cmd_launch(ctx, a):
             time.sleep(QUOTA_POLL_SECS)
     except (ExpError, AwsError):
         if payload is not None:  # nothing will read the uploaded source
-            ctx.aws.run("s3", "rm", ctx.s3(src_key), "--only-show-errors", region=ctx.home)
+            try:
+                ctx.aws.run("s3", "rm", ctx.s3(src_key), "--only-show-errors", region=ctx.home)
+            except AwsError as e:  # best-effort cleanup: keep the original error
+                warn(f"could not delete {src_key} ({e.code})")
         raise
     out(f"launched {job_id}: {itype} spot in {region} ({inst}), "
         f"${iprice or 0:.3f}/h now, max ${maxp:.4f}/h; worst case ${worst:.2f} incl. disk, IPv4 and "
@@ -983,7 +1010,8 @@ def print_log_from(ctx, job_id, offset):
 
 def fetch(ctx, job_id, dest):
     Path(dest).mkdir(parents=True, exist_ok=True)
-    ctx.aws("s3", "sync", "--only-show-errors", ctx.s3(f"jobs/{job_id}/results/"), dest, region=ctx.home)
+    ctx.aws("s3", "sync", "--only-show-errors", ctx.s3(f"jobs/{job_id}/results/"), dest, region=ctx.home,
+            timeout=None)
     for name in ("status.json", "job.log"):
         t = s3_get_text(ctx, f"jobs/{job_id}/{name}")
         if t is not None:
@@ -1074,14 +1102,15 @@ def running_estimate(ctx, rows=None):
     return res
 
 
-JOB_MONTH_RE = re.compile(r"-(\d{2})\d{2}-\d{6}-[0-9a-f]{4}$")
 JOB_TIME_RE = re.compile(r"-(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-[0-9a-f]{4}$")  # new_job_id's MMDD-HHMMSS (UTC)
 # A launch refuses to start an instance more than this long after its job id was made (slot waits, uploads), so
 # the id time is never more than this before the real launch. recorded_spend relies on it to skip old jobs unread.
+# The check runs just before run_spot, so the launch stamp can be a little later still; job_cannot_overlap's extra
+# 1 h (plus the 20 min) covers that, on the assumption that run_spot takes well under an hour.
 MAX_LAUNCH_LAG_SECS = 48 * 3600
 SPEND_CACHE = "spend-cache.json"  # in alerts.state_dir(): final jobs' (launched, end, rate), see recorded_spend
 SPEND_CACHE_VERSION = 1
-SPEND_CACHE_KEEP_SECS = 75 * 86400  # entries that ended longer ago are dropped (the month filter skips them)
+SPEND_CACHE_KEEP_SECS = 75 * 86400  # entries that ended longer ago are dropped (job_cannot_overlap skips them)
 SPEND_CACHE_LOCK_SECS = 5
 SPEND_READ_WORKERS = 8
 
@@ -1181,10 +1210,10 @@ def save_spend_cache(bucket, new, now=None):
 
 def _read_job_record(ctx, job):
     """(meta, status) for one job from S3; status is only read when job.json has a launch time."""
-    meta = s3_get_json(ctx, f"jobs/{job}/job.json") or {}
+    meta = s3_get_json_or_absent(ctx, f"jobs/{job}/job.json") or {}
     if not isinstance(meta, dict) or not _ts(meta.get("launched", "")):
         return meta if isinstance(meta, dict) else {}, {}
-    st = s3_get_json(ctx, f"jobs/{job}/status.json") or {}
+    st = s3_get_json_or_absent(ctx, f"jobs/{job}/status.json") or {}
     return meta, st if isinstance(st, dict) else {}
 
 
@@ -1198,11 +1227,15 @@ def recorded_spend(ctx, since, active):
     Speed (reap runs every 15 min with a 400 s timeout): a job with a final status never changes, so its launch,
     end and recorded Spot price are kept in <state dir>/spend-cache.json and not read again; unfinished jobs are
     read every time. Jobs whose id proves they ended before `since` (job_cannot_overlap) are skipped unread unless
-    still active. The rest are read in parallel. The sum is the same as reading every job.
+    still active; ids that do not parse are always read. No month filter: a job made on the 30th and launched on
+    the 1st counts. The rest are read in parallel. The sum is the same as reading every job.
+
+    Fails closed: a read of job.json or status.json that fails for any reason other than "no such object" raises
+    (budget_check then fails), so a throttled or timed-out read never drops a job from the total. A job whose
+    instance is still live counts to now even if its status is final, and is not cached until it is gone.
     """
     now = time.time()
     live = {r["job"] for r in active}
-    months = {dt.datetime.fromtimestamp(since, dt.timezone.utc).month, dt.datetime.now(dt.timezone.utc).month}
     res = ctx.aws("s3api", "list-objects-v2", "--bucket", ctx.bucket, "--prefix", "jobs/", "--delimiter", "/",
                   region=ctx.home) or {}
     cache = load_spend_cache(ctx.bucket)
@@ -1210,11 +1243,9 @@ def recorded_spend(ctx, since, active):
     spans, to_read = {}, []  # job -> (launched, end, rate or None)
     for pre in res.get("CommonPrefixes", []):
         job = pre["Prefix"].split("/")[1]
-        if job not in live:
-            m = JOB_MONTH_RE.search(job)
-            if (m and int(m.group(1)) not in months) or job_cannot_overlap(job, since, now):
-                continue
-        if job in cache:
+        if job not in live and job_cannot_overlap(job, since, now):
+            continue
+        if job in cache and job not in live:
             c = cache[job]
             spans[job] = (c["launched"], c["end"], c["rate"])
         else:
@@ -1230,13 +1261,17 @@ def recorded_spend(ctx, since, active):
         if not launched:
             continue
         end = _ts(st.get("ts", "")) if st.get("state") in FINAL_STATES else None
-        rate = meta.get("spot_price_usd_h") or None
-        if end is not None:
+        rate = meta.get("spot_price_usd_h")
+        if isinstance(rate, bool) or not isinstance(rate, (int, float)) or not math.isfinite(rate) or rate <= 0:
+            rate = None  # missing, non-numeric or non-positive: priced at unpriced_usd_h
+        if job in live:  # instance still up (e.g. shutdown failed): counts to now, never cached while live
+            end = now
+        elif end is not None:
             entry = {"launched": launched, "end": end, "rate": rate}
             if _valid_cache_entry(entry):
                 new_final[job] = entry
         else:
-            end = now if job in live else min(now, (_ts(meta.get("deadline", "")) or now) + 1200)
+            end = min(now, (_ts(meta.get("deadline", "")) or now) + 1200)
         spans[job] = (launched, end, rate)
     total = 0.0
     for launched, end, rate in spans.values():

@@ -14,4 +14,5 @@ bounds, alerts fixes; and review 2: approvals off until user separation, IAM reg
 limits, fixed state dir, reap setup alerts and `reap-heartbeat`, claim after launch, per-recipient alerts). Copy them to the aws-runner repo before the next re-vendor, or the re-vendor will undo them.
 
 Also not yet ported back (fix/aws-spend-cache, Dec 4 2026): `recorded_spend` final-job cache
-(`spend-cache.json`), skip-by-job-id, parallel reads, and the 48 h job-id launch-lag guard in `launch`.
+(`spend-cache.json`), skip-by-job-id, parallel reads, fail-closed job reads, the 60 s `aws` CLI timeout, and the 48 h job-id launch-lag guard
+in `launch`.

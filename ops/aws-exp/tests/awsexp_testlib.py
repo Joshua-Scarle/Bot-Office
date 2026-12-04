@@ -50,7 +50,7 @@ class FakeAws:
     def _key(self, url):
         return re.sub(r"^s3://[^/]+/", "", url)
 
-    def run(self, *args, region=None, stdin=None):
+    def run(self, *args, region=None, stdin=None, timeout=None):
         args = [str(a) for a in args]
         self.calls.append(args)
         op = " ".join(args[:2])
@@ -109,7 +109,7 @@ class FakeAws:
             return Proc(0, "{}")
         raise AssertionError(f"unexpected aws call {args}")
 
-    def __call__(self, *args, region=None, stdin=None):
+    def __call__(self, *args, region=None, stdin=None, timeout=None):
         p = self.run(*args, region=region, stdin=stdin)
         if p.returncode:
             raise cli.AwsError([str(a) for a in args], p.stderr)

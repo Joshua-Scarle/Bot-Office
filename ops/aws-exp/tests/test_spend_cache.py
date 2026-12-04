@@ -2,11 +2,11 @@
 (and above all never lower) the spend figure."""
 import datetime as dt
 import json
-import re
+import subprocess
 import time
 
 import pytest
-from awsexp_testlib import FakeAws  # noqa: F401  (puts ops/aws-exp on sys.path)
+from awsexp_testlib import FakeAws, Proc  # noqa: F401  (puts ops/aws-exp on sys.path)
 
 from aws_exp import alerts, cli
 
@@ -32,18 +32,14 @@ def reads(fake, job):
 
 
 def reference_spend(ctx, since, active):
-    """The pre-cache algorithm: every job of the window's months read from S3, one by one."""
+    """The pre-cache algorithm without any filter: every job read from S3, one by one."""
     now = time.time()
     live = {r["job"] for r in active}
-    months = {dt.datetime.fromtimestamp(since, dt.timezone.utc).month, dt.datetime.now(dt.timezone.utc).month}
     res = ctx.aws("s3api", "list-objects-v2", "--bucket", ctx.bucket, "--prefix", "jobs/", "--delimiter", "/",
                   region=ctx.home) or {}
     total, seen = 0.0, set()
     for pre in res.get("CommonPrefixes", []):
         job = pre["Prefix"].split("/")[1]
-        m = cli.JOB_MONTH_RE.search(job)
-        if m and int(m.group(1)) not in months:
-            continue
         meta = cli.s3_get_json(ctx, f"jobs/{job}/job.json") or {}
         launched = cli._ts(meta.get("launched", ""))
         if not launched:
@@ -60,7 +56,7 @@ def reference_spend(ctx, since, active):
 
 @pytest.fixture
 def jobs(fake):
-    """A mixed set of jobs inside a 48 h window (all within the last 3 days, so the month filter keeps them)."""
+    """A mixed set of jobs inside a 48 h window."""
     now = time.time()
     j = {
         "done": jid("done", now - 10 * H),
@@ -137,14 +133,14 @@ def test_job_that_finishes_later_is_counted_to_its_final_ts_then_cached(fake, jo
     assert jobs["running"] in json.loads((alerts.state_dir() / cli.SPEND_CACHE).read_text())["jobs"]
 
 
-@pytest.mark.parametrize("garbage", ["{not json", "[]", '{"version": 1}', "\xff\xfe"])
+@pytest.mark.parametrize("garbage", [b"{not json", b"[]", b'{"version": 1}', b"\xff\xfe"])
 def test_corrupt_cache_is_ignored_and_rebuilt(fake, jobs, garbage):
     ctx = cli.Ctx()
     since = time.time() - 48 * H
     active = active_rows(ctx)
     d = alerts.state_dir()
     d.mkdir(parents=True, exist_ok=True)
-    (d / cli.SPEND_CACHE).write_text(garbage, errors="surrogateescape")
+    (d / cli.SPEND_CACHE).write_bytes(garbage)
     want, _ = reference_spend(ctx, since, active)
     fake.calls.clear()
     got, _ = cli.recorded_spend(ctx, since, active)
@@ -199,8 +195,7 @@ def test_unwritable_cache_still_gives_the_right_total(fake, jobs, monkeypatch):
     assert not list(alerts.state_dir().glob(".spend-cache.json.*.tmp"))
 
 
-def test_old_jobs_are_skipped_by_id_without_any_read(fake, monkeypatch):
-    monkeypatch.setattr(cli, "JOB_MONTH_RE", re.compile(r"(?!x)x"))  # month filter off: test the id rule alone
+def test_old_jobs_are_skipped_by_id_without_any_read(fake):
     ctx = cli.Ctx()
     now = time.time()
     since = now - 48 * H
@@ -262,3 +257,131 @@ def test_launch_refuses_a_job_id_older_than_the_launch_lag(fake, run_cli, job_di
     rc, _out, err = run_cli("launch", "--job-dir", job_dir, "--type", "tiny", "--max-hours", "2")
     assert rc == 2 and "re-run the launch" in err
     assert not fake.ran("ec2", "run-instances")
+
+
+def test_last_months_id_launched_this_month_is_counted(fake, monkeypatch):
+    """No month filter: an id made Nov 30 whose job launched Dec 1 (inside the launch lag) counts in December,
+    though it is not live any more and AWS Budgets may still lag."""
+    utc = dt.timezone.utc
+    now = dt.datetime(2026, 12, 2, 12, tzinfo=utc).timestamp()
+    monkeypatch.setattr(cli.time, "time", lambda: now)
+    since = dt.datetime(2026, 12, 1, tzinfo=utc).timestamp()  # budget_check's month start
+    job = "nov-job-1130-220000-ab12"
+    put_job(fake, job, since + 1 * H, hours=8, state="done", end=since + 5 * H)
+    ctx = cli.Ctx()
+    got, seen = cli.recorded_spend(ctx, since, [])
+    assert job in seen
+    assert got == pytest.approx(4 * 0.3 * 1.25, rel=1e-6)
+
+
+@pytest.mark.parametrize("which", ["job.json", "status.json"])
+@pytest.mark.parametrize("err", ["An error occurred (SlowDown) when calling the GetObject operation: Please reduce "
+                                 "your request rate", "(Timeout) no answer from the AWS CLI in 60 s"])
+def test_failed_job_read_fails_closed(fake, jobs, monkeypatch, which, err):
+    """A read error other than "no such object" must not drop the job: recorded_spend and budget_check raise."""
+    real = fake.run
+    bad = f"/jobs/{jobs['done']}/{which}"
+
+    def run(*args, **kw):
+        a = [str(x) for x in args]
+        if a[:2] == ["s3", "cp"] and a[2].endswith(bad):
+            if "Timeout" in err:
+                raise cli.AwsError(a, err)  # what Aws.run raises on a timeout
+            return Proc(254, "", err)
+        return real(*args, **kw)
+    monkeypatch.setattr(fake, "run", run)
+    ctx = cli.Ctx()
+    active = active_rows(ctx)
+    with pytest.raises(cli.ExpError):
+        cli.recorded_spend(ctx, time.time() - 48 * H, active)
+    with pytest.raises(cli.ExpError):
+        cli.budget_check(ctx)
+    assert not fake.ran("s3", "cp", "-")  # no kill-switch marker written from a partial figure
+
+
+def test_missing_status_is_absent_not_an_error(fake):
+    """404 on status.json is normal (not written yet): the job counts to deadline + 20 min, no error."""
+    ctx = cli.Ctx()
+    now = time.time()
+    job = jid("nostat", now - 10 * H)
+    put_job(fake, job, now - 10 * H, hours=4)
+    got, seen = cli.recorded_spend(ctx, now - 48 * H, [])
+    assert job in seen and got == pytest.approx((4 + 1200 / H) * 0.3 * 1.25, rel=1e-3)
+
+
+def test_live_job_with_final_status_counts_to_now_and_is_not_cached(fake):
+    ctx = cli.Ctx()
+    now = time.time()
+    since = now - 48 * H
+    job = jid("stuck", now - 6 * H)
+    put_job(fake, job, now - 6 * H, state="done", end=now - 5 * H)  # final status, but shutdown failed
+    fake.add_instance(job, launched_ago_h=6)
+    got, _ = cli.recorded_spend(ctx, since, active_rows(ctx))
+    assert got == pytest.approx(6 * 0.3 * 1.25, rel=1e-3)
+    cache = alerts.state_dir() / cli.SPEND_CACHE
+    assert not cache.exists() or job not in json.loads(cache.read_text())["jobs"]
+    # once gone, it is counted to its final ts and cached
+    fake.instances.clear()
+    got, _ = cli.recorded_spend(ctx, since, [])
+    assert got == pytest.approx(1 * 0.3 * 1.25, rel=1e-3)
+    assert job in json.loads(cache.read_text())["jobs"]
+
+
+def test_cached_job_that_is_live_again_is_read_and_counted_to_now(fake):
+    ctx = cli.Ctx()
+    now = time.time()
+    since = now - 48 * H
+    job = jid("back", now - 6 * H)
+    put_job(fake, job, now - 6 * H, state="done", end=now - 5 * H)
+    cli.recorded_spend(ctx, since, [])  # cached as final
+    fake.add_instance(job, launched_ago_h=6)
+    fake.calls.clear()
+    got, _ = cli.recorded_spend(ctx, since, active_rows(ctx))
+    assert reads(fake, job)
+    assert got == pytest.approx(6 * 0.3 * 1.25, rel=1e-3)
+
+
+@pytest.mark.parametrize("rate", [-0.5, 0, "0.3", True, None])
+def test_bad_spot_rate_is_priced_as_unpriced(fake, rate):
+    ctx = cli.Ctx()
+    now = time.time()
+    job = jid("rate", now - 4 * H)
+    put_job(fake, job, now - 4 * H, rate=None, state="done", end=now - 2 * H)
+    meta = json.loads(fake.objects[f"jobs/{job}/job.json"])
+    if rate is not None:
+        meta["spot_price_usd_h"] = rate
+    fake.objects[f"jobs/{job}/job.json"] = json.dumps(meta)
+    got, _ = cli.recorded_spend(ctx, now - 48 * H, [])
+    unpriced = float(ctx.cfg.get("unpriced_usd_h", 1.0))
+    assert got == pytest.approx(2 * unpriced * 1.25, rel=1e-3)
+
+
+def test_aws_run_times_out_with_a_clear_error(monkeypatch):
+    seen = {}
+
+    def hang(cmd, *a, **kw):
+        seen["timeout"] = kw.get("timeout")
+        raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+    monkeypatch.setattr(cli.subprocess, "run", hang)
+    aws = cli.Aws()
+    with pytest.raises(cli.AwsError) as e:
+        aws.run("s3", "cp", "s3://b/k", "-")
+    assert seen["timeout"] == cli.AWS_TIMEOUT_SECS == 60
+    assert e.value.code == "Timeout" and "60 s" in str(e.value)
+    with pytest.raises(cli.AwsError):
+        aws("sts", "get-caller-identity")
+    with pytest.raises(cli.AwsError):
+        aws.run("s3", "sync", "a", "b", timeout=None)
+    assert seen["timeout"] is None  # bulk transfers may opt out of the limit
+
+
+def test_kill_switch_check_fails_closed_on_timeout(fake, monkeypatch):
+    real = fake.run
+
+    def run(*args, **kw):
+        if [str(x) for x in args[:2]] == ["s3api", "head-object"]:
+            raise cli.AwsError(["s3api", "head-object"], "(Timeout) no answer from the AWS CLI in 60 s")
+        return real(*args, **kw)
+    monkeypatch.setattr(fake, "run", run)
+    with pytest.raises(cli.ExpError):
+        cli.killswitch_marker(cli.Ctx())
