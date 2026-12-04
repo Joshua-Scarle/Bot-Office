@@ -134,8 +134,12 @@ would end up in the URL. Results still upload with the instance role.
   under the launch lock): a *settled* job never changes, so its launch, end and Spot price go into
   `<state dir>/spend-cache.json` (temp file + rename under a short `flock`) and are not read from S3 again.
   Settled = its instance is not live and its end is fixed: a final `status.json` (end = its time), no final
-  status but deadline + 20 min already past (end = deadline + 20 min, never shortened later), or no `job.json`
-  while the id time is more than 48 h launch lag + 2 h old (it can never launch: zero). `job.json` is written once
+  status but deadline + 0.5 h reaper grace + 20 min already past (end = that bound, never shortened later), or
+  no `job.json` (S3 says 404) while the id time is more than 48 h launch lag + 2 h old (it can never launch:
+  zero); a `job.json` that exists but is not a valid record fails the budget check closed. Nothing is settled
+  while an instance with no `exp-job-id` tag is active, and the budget check scans every region a launch can
+  use (`region`, `candidate_regions` and `home_region`), so a job is never settled because its instance was
+  looked for in the wrong place. `job.json` is written once
   at launch, so its launch-time fields go into `<state dir>/job-meta-cache.json`: a live job costs no S3 read
   (it counts to now, so its status is not read), an unsettled one only its `status.json`, and the launch's
   remaining-worst-case check reads nothing. The `jobs/` listing, `describe-budget` and `describe-instances` run

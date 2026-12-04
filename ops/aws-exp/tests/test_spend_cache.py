@@ -11,6 +11,7 @@ from awsexp_testlib import FakeAws, Proc  # noqa: F401  (puts ops/aws-exp on sys
 from aws_exp import alerts, cli
 
 H = 3600
+PAD = 0.5 * H + 1200  # reaper grace + 20 min: an unfinished job whose instance is gone counts to deadline + PAD
 
 
 def jid(name, epoch, tail="ab12"):
@@ -48,7 +49,7 @@ def reference_spend(ctx, since, active):
         st = cli.s3_get_json(ctx, f"jobs/{job}/status.json") or {}
         end = cli._ts(st.get("ts", "")) if st.get("state") in cli.FINAL_STATES else None
         if end is None:
-            end = now if job in live else min(now, (cli._ts(meta.get("deadline", "")) or now) + 1200)
+            end = now if job in live else min(now, (cli._ts(meta.get("deadline", "")) or now) + PAD)
         rate = meta.get("spot_price_usd_h") or float(ctx.cfg.get("unpriced_usd_h", 1.0))
         total += rate * max(0.0, min(end, now) - max(launched, since)) / 3600
     return total * 1.25, seen
@@ -303,13 +304,13 @@ def test_failed_job_read_fails_closed(fake, jobs, monkeypatch, which, err):
 
 
 def test_missing_status_is_absent_not_an_error(fake):
-    """404 on status.json is normal (not written yet): the job counts to deadline + 20 min, no error."""
+    """404 on status.json is normal (not written yet): the job counts to deadline + PAD, no error."""
     ctx = cli.Ctx()
     now = time.time()
     job = jid("nostat", now - 10 * H)
     put_job(fake, job, now - 10 * H, hours=4)
     got, seen = cli.recorded_spend(ctx, now - 48 * H, [])
-    assert job in seen and got == pytest.approx((4 + 1200 / H) * 0.3 * 1.25, rel=1e-3)
+    assert job in seen and got == pytest.approx((4 + PAD / H) * 0.3 * 1.25, rel=1e-3)
 
 
 def test_live_job_with_final_status_counts_to_now_and_is_not_cached(fake):
@@ -398,18 +399,18 @@ def spend_cache():
 
 
 def test_settled_unfinished_job_is_cached_at_its_deadline_bound(fake):
-    """No final status, instance gone, deadline + 20 min past: end is fixed at deadline + 20 min, so it is cached
+    """No final status, instance gone, deadline + PAD past: end is fixed at deadline + PAD, so it is cached
     with that end and not read again; a final status written later (earlier ts) never shortens it."""
     ctx = cli.Ctx()
     now = time.time()
     since = now - 48 * H
     job = jid("lost", now - 20 * H)
     put_job(fake, job, now - 20 * H, hours=4)
-    want = (4 + 1200 / H) * 0.3 * 1.25
+    want = (4 + PAD / H) * 0.3 * 1.25
     got, seen = cli.recorded_spend(ctx, since, [])
     assert got == pytest.approx(want, rel=1e-3) and job in seen
     e = spend_cache()[job]
-    assert e["end"] == pytest.approx(cli._ts(cli.iso(now - 16 * H)) + 1200, abs=1)
+    assert e["end"] == pytest.approx(cli._ts(cli.iso(now - 16 * H)) + PAD, abs=1)
     put_job(fake, job, now - 20 * H, hours=4, state="done", end=now - 19 * H)
     fake.calls.clear()
     got, seen = cli.recorded_spend(ctx, since, [])
@@ -456,7 +457,7 @@ def test_live_job_past_its_deadline_is_not_cached_until_gone(fake):
     assert job not in spend_cache()
     fake.instances.clear()
     got, _ = cli.recorded_spend(ctx, since, [])
-    assert got == pytest.approx((4 + 1200 / H) * 0.3 * 1.25, rel=1e-3)
+    assert got == pytest.approx((4 + PAD / H) * 0.3 * 1.25, rel=1e-3)
     assert job in spend_cache()
 
 
@@ -624,7 +625,7 @@ def test_budget_check_makes_each_fixed_call_once(fake, jobs):
     assert st["source"] == "AWS Budgets"
     assert len(fake.ran("s3api", "list-objects-v2")) == 1
     assert len(fake.ran("budgets", "describe-budget")) == 1
-    assert len(fake.ran("ec2", "describe-instances")) == len(ctx.regions)
+    assert len(fake.ran("ec2", "describe-instances")) == len(ctx.spend_regions)
 
 
 def test_budget_check_parallel_matches_reference(fake, jobs):
@@ -642,3 +643,132 @@ def test_budget_check_unreadable_budget_still_falls_back(fake, jobs):
     ctx = cli.Ctx()
     st = cli.budget_check(ctx, trip=False)
     assert st["source"].startswith("local estimate") and st["actual"] == 0.0
+
+
+# ---------------------------------------------------------------- review 3: settle bound, 404-only zero, regions
+
+def test_pad_matches_the_reaper_grace():
+    assert cli.UNFINISHED_PAD_SECS == PAD == cli.GRACE_PAD_HOURS * H + 1200
+
+
+def test_unfinished_job_inside_the_reaper_grace_is_not_settled(fake):
+    """Deadline + 25 min past, no final status, instance not seen: the reaper may still have had it up until now
+    (grace 30 min), so it counts to now and is not cached."""
+    ctx = cli.Ctx()
+    now = time.time()
+    job = jid("grace", now - 4 * H - 25 * 60)
+    put_job(fake, job, now - 4 * H - 25 * 60, hours=4)
+    got, _ = cli.recorded_spend(ctx, now - 48 * H, [])
+    assert got == pytest.approx((4 * H + 25 * 60) / H * 0.3 * 1.25, rel=1e-2)
+    assert job not in spend_cache()
+
+
+def test_final_status_later_than_the_deadline_bound_is_honoured_not_cut(fake):
+    """The unsafe direction: a final status whose ts is past deadline + PAD (e.g. a stuck reaper) counts to that
+    ts, and is cached with that end, never cut to the deadline bound."""
+    ctx = cli.Ctx()
+    now = time.time()
+    since = now - 48 * H
+    job = jid("late", now - 20 * H)
+    late_end = now - 16 * H + 3 * H  # deadline + 3 h, well past deadline + PAD
+    put_job(fake, job, now - 20 * H, hours=4, state="done", end=late_end)
+    want = 7 * 0.3 * 1.25
+    got, _ = cli.recorded_spend(ctx, since, [])
+    assert got == pytest.approx(want, rel=1e-3)
+    assert spend_cache()[job]["end"] == pytest.approx(late_end, abs=1)
+    fake.calls.clear()
+    got, _ = cli.recorded_spend(ctx, since, [])
+    assert not reads(fake, job) and got == pytest.approx(want, rel=1e-3)
+
+
+@pytest.mark.parametrize("body", ["{not json", "[]", '{"job_id": "x"}', '{"launched": "not a time"}', ""])
+def test_present_but_invalid_job_json_fails_closed_and_is_never_cached(fake, body):
+    """Only a real 404 makes an old job folder a never-launched zero; a job.json that exists but is not a valid
+    record raises (budget_check fails closed) and nothing is cached for it."""
+    ctx = cli.Ctx()
+    now = time.time()
+    job = jid("broken", now - cli.NEVER_LAUNCHED_SECS - 1 * H)
+    fake.objects[f"jobs/{job}/job.json"] = body
+    with pytest.raises(cli.ExpError):
+        cli.recorded_spend(ctx, now - 48 * H, [])
+    with pytest.raises(cli.ExpError):
+        cli.budget_check(ctx, trip=False)
+    assert job not in spend_cache()
+    assert job not in cli.load_meta_cache(ctx.bucket)
+
+
+def test_spend_regions_cover_every_region_a_launch_can_use(fake):
+    text = fake.config_path.read_text()
+    text = text.replace('candidate_regions = ["us-east-1"]', 'candidate_regions = ["us-east-1", "us-east-2"]')
+    text = text.replace('home_region = "us-east-1"', 'home_region = "us-west-2"')
+    fake.config_path.write_text(text)
+    ctx = cli.Ctx()
+    assert set(ctx.spend_regions) == {"us-east-1", "us-east-2", "us-west-2"}
+    assert set(ctx.regions) <= set(ctx.spend_regions)
+    for region in ("cheapest", None):  # plan_candidates picks only from these
+        assert {c[0] for c in cli.plan_candidates(ctx, "c7a.4xlarge", region)} <= set(ctx.spend_regions)
+
+
+def test_budget_check_scans_every_launch_region(fake, monkeypatch):
+    text = fake.config_path.read_text()
+    fake.config_path.write_text(text.replace('home_region = "us-east-1"', 'home_region = "us-west-2"'))
+    ctx = cli.Ctx()
+    seen = []
+    real = cli.find_instances
+
+    def spy(ctx, *a, regions=None, **kw):
+        seen.append(list(regions or ctx.regions))
+        return real(ctx, *a, regions=regions, **kw)
+    monkeypatch.setattr(cli, "find_instances", spy)
+    cli.budget_check(ctx, trip=False)
+    assert seen and set(seen[0]) == set(ctx.spend_regions) == {"us-east-1", "us-west-2"}
+
+
+def test_untagged_live_instance_blocks_settling_and_is_counted(fake):
+    """An active printpilot-exp instance without an exp-job-id tag could be any job's: nothing new is cached
+    while it is up, and budget_check counts it itself (unrecorded, at least unpriced_usd_h)."""
+    ctx = cli.Ctx()
+    now = time.time()
+    since = now - 48 * H
+    done = jid("done", now - 10 * H)
+    lost = jid("lost", now - 20 * H)
+    put_job(fake, done, now - 10 * H, state="done", end=now - 8 * H)
+    put_job(fake, lost, now - 20 * H, hours=4)
+    fake.add_instance("x", launched_ago_h=3)
+    fake.instances[-1]["Tags"] = [t for t in fake.instances[-1]["Tags"] if t["Key"] != "exp-job-id"]
+    active = active_rows(ctx)
+    assert [r["job"] for r in active] == ["?"]
+    got, seen = cli.recorded_spend(ctx, since, active)
+    assert got == pytest.approx((2 + 4 + PAD / H) * 0.3 * 1.25, rel=1e-3) and {done, lost} <= seen
+    assert spend_cache() == {}
+    st = cli.budget_check(ctx, trip=False)
+    assert st["running"] >= 3 * 1.0 - 0.01  # the untagged instance: unpriced $1/h x 3 h at least
+    assert spend_cache() == {}
+    fake.instances.clear()
+    cli.recorded_spend(ctx, since, [])
+    assert {done, lost} <= set(spend_cache())
+
+
+def test_budget_check_resolves_the_account_once_before_its_threads(fake):
+    ctx = cli.Ctx()
+    cli.budget_check(ctx, trip=False)
+    sts = [i for i, c in enumerate(fake.calls) if c[:2] == ["sts", "get-caller-identity"]]
+    assert sts == [0]  # once, and before any of the parallel calls
+
+
+def test_concurrent_budget_checks_agree_with_the_reference(fake, jobs):
+    """Several budget checks at once (reap and launches; separate Ctx, shared state dir): each gets the uncached
+    figure, and the caches they write together stay valid."""
+    from concurrent.futures import ThreadPoolExecutor
+    ref_ctx = cli.Ctx()
+    since = max(cli.month_start().timestamp(), time.time() - 48 * H)
+    want, _ = reference_spend(ref_ctx, since, active_rows(ref_ctx))
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        sts = list(pool.map(lambda _: cli.budget_check(cli.Ctx(), trip=False), range(6)))
+    for st in sts:
+        assert st["running"] == pytest.approx(want, rel=1e-3)
+    st = cli.budget_check(cli.Ctx(), trip=False)  # warm, after the concurrent writes
+    assert st["running"] == pytest.approx(want, rel=1e-3)
+    cache = cli.load_spend_cache(ref_ctx.bucket)  # still valid as a whole after the concurrent merges
+    assert {jobs["done"], jobs["timeout"], jobs["unpriced"], jobs["lost"]} <= set(cache)
+    assert jobs["running"] not in cache

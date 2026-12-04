@@ -47,6 +47,9 @@ EBS_GP3_USD_GB_MONTH = 0.08
 IPV4_USD_H = 0.005
 GRACE_PAD_HOURS = 0.5
 MAX_REAP_GRACE_MIN = 15  # GRACE_PAD_HOURS = this + one 15-min cron period; a larger --grace-min voids it
+# recorded_spend counts a job with no final status whose instance is gone to deadline + this (reaper grace + 20 min
+# for the instance to stop), and only then treats that end as fixed (cacheable)
+UNFINISHED_PAD_SECS = GRACE_PAD_HOURS * 3600 + 1200
 LAUNCH_LOCK_TIMEOUT = 120  # seconds a launch waits for another launch on this machine, then fails closed
 LAG_WINDOW_SECS = 600  # a job launched here this recently counts as running even if describe-instances lags
 # Spot vCPU quota (L-34B43A08, us-east-1): 32 for the whole account, shared by MPG and MS. A launch that would not
@@ -284,6 +287,13 @@ class Ctx:
         if default != "cheapest" and default not in regs:
             regs.insert(0, default)
         return regs or ["us-east-1"]
+
+    @property
+    def spend_regions(self):
+        """Every region a launch can use: ctx.regions plus all candidate_regions and the home region (plan_candidates
+        picks from these; launch scans ctx.regions + plan regions). budget_check scans all of them, because
+        recorded_spend treats a job as finished (and may cache it for good) when its instance is not seen."""
+        return list(dict.fromkeys(self.regions + list(self.cfg.get("candidate_regions", [])) + [self.home]))
 
     @property
     def account(self):
@@ -1148,11 +1158,11 @@ def job_id_epoch(job, now=None):
 def job_cannot_overlap(job, since, now=None):
     """True only if the job id proves the job ended before `since`: launched at most MAX_LAUNCH_LAG_SECS after the
     id time, it ran at most the hard_max_hours ceiling + GRACE_PAD_HOURS, and recorded_spend counts an unfinished
-    job to its deadline + 20 min at most (a job still live is never skipped; see recorded_spend)."""
+    job to its deadline + UNFINISHED_PAD_SECS at most (a job still live is never skipped; see recorded_spend)."""
     t = job_id_epoch(job, now)
     if t is None:
         return False
-    latest_end = t + MAX_LAUNCH_LAG_SECS + (CEILINGS["hard_max_hours"] + GRACE_PAD_HOURS) * 3600 + 1200 + 3600
+    latest_end = t + MAX_LAUNCH_LAG_SECS + CEILINGS["hard_max_hours"] * 3600 + UNFINISHED_PAD_SECS + 3600
     return latest_end < since
 
 
@@ -1286,11 +1296,25 @@ def job_metas(ctx, jobs):
 
 def _read_job_record(ctx, job, metas, live):
     """(meta, status) for one job: job.json from *metas* (the meta cache) or S3, status.json from S3, read only
-    when job.json has a launch time and the job is not live (a live job counts to now whatever its status)."""
+    when job.json has a launch time and the job is not live (a live job counts to now whatever its status).
+    meta is {} only when S3 says job.json does not exist (404); a job.json that exists but is not JSON or has no
+    valid launch time raises (fails closed: it is never counted, or cached, as a never-launched zero)."""
     meta = metas.get(job)
     if meta is None:
-        meta = s3_get_json_or_absent(ctx, f"jobs/{job}/job.json")
-        meta = meta if isinstance(meta, dict) else {}
+        key = f"jobs/{job}/job.json"
+        p = ctx.aws.run("s3", "cp", ctx.s3(key), "-", region=ctx.home)
+        if p.returncode:
+            if not re.search(r"\(404\)|Not Found|NoSuchKey", p.stderr or ""):
+                raise ExpError(f"cannot read {key}: {redact((p.stderr or '').strip())}")
+            meta = {}  # no such object: nothing was launched under this record
+        else:
+            try:
+                meta = json.loads(p.stdout)
+            except (json.JSONDecodeError, TypeError):
+                meta = None
+            if meta_entry(meta) is None:  # written once at launch, always with a launch time: unreadable = unknown
+                raise ExpError(f"{key} exists but is not a valid job record; refusing to guess its spend "
+                               "(fix or remove it by hand)")
     if not _ts(meta.get("launched", "")) or job in live:
         return meta, {}
     st = s3_get_json_or_absent(ctx, f"jobs/{job}/status.json") or {}
@@ -1307,16 +1331,20 @@ def recorded_spend(ctx, since, active, jobs=None):
     """(usd, job_ids): Spot cost of every recorded job between `since` and now, from the job records in S3.
 
     A job counts from launch to its final status; with no final status, to now while its instance is still active
-    (`active` = find_instances rows), else to its deadline + 20 min. Unpriced jobs count at unpriced_usd_h ($1/h).
-    Times 1.25 for disk, public IPv4 and S3. *jobs* is list_job_prefixes(ctx) if the caller already has it.
+    (`active` = find_instances rows), else to its deadline + GRACE_PAD_HOURS + 20 min (UNFINISHED_PAD_SECS).
+    Unpriced jobs count at unpriced_usd_h ($1/h). Times 1.25 for disk, public IPv4 and S3. *jobs* is
+    list_job_prefixes(ctx) if the caller already has it.
 
     Speed (reap runs every 15 min with a 400 s timeout; every launch runs this under the launch lock): a job that
     is *settled* never changes, so its launch, end and recorded Spot price are kept in <state dir>/spend-cache.json
     and not read again. Settled = its instance is not live and its end is fixed: a final status (end = its ts), no
-    final status but deadline + 20 min already past (end = deadline + 20 min, as counted uncached; a later final
-    status never shortens it), or no job.json while the id time is older than NEVER_LAUNCHED_SECS (never
-    launched: zero, stored as a zero-length span). job.json itself comes from the meta cache (job_metas), so a
-    live job costs no read at all and an unsettled one only its status.json. Jobs whose id proves they ended
+    final status but deadline + UNFINISHED_PAD_SECS already past (end = that bound, as counted uncached; a later
+    final status never shortens it), or job.json absent (S3 404) while the id time is older than
+    NEVER_LAUNCHED_SECS (never launched: zero, stored as a zero-length span; a job.json that exists but is invalid
+    raises). Nothing is settled while an instance with no or a "?" exp-job-id tag is active (it could be any
+    job's); `active` must cover every region a launch can use (budget_check passes ctx.spend_regions). job.json
+    itself comes from the meta cache (job_metas), so a live job costs no read at all and an unsettled one only its
+    status.json. Jobs whose id proves they ended
     before `since` (job_cannot_overlap) are skipped unread unless still active; ids that do not parse are always
     read. No month filter: a job made on the 30th and launched on the 1st counts. The rest are read in parallel.
     The sum is the same as reading every job.
@@ -1328,6 +1356,10 @@ def recorded_spend(ctx, since, active, jobs=None):
     """
     now = time.time()
     live = {r["job"] for r in active}
+    # An instance with no (or a "?") exp-job-id tag could belong to any job: while one is up nothing new is
+    # settled (cached), as that job would otherwise be frozen with an end before its instance stops. budget_check
+    # counts such an instance itself (unrecorded, from its launch time).
+    untagged = any(r.get("job") in (None, "", "?") for r in active)
     jobs = list_job_prefixes(ctx) if jobs is None else jobs
     cache = load_spend_cache(ctx.bucket)
     metas = load_meta_cache(ctx.bucket)
@@ -1366,17 +1398,18 @@ def recorded_spend(ctx, since, active, jobs=None):
         if job in live:  # instance still up (e.g. shutdown failed): counts to now, never cached while live
             end = now
         elif end is None:
+            # The reaper may leave the instance up to GRACE_PAD_HOURS past its deadline, then + 20 min to stop
             deadline = _ts(meta.get("deadline", ""))
-            end = min(now, (deadline or now) + 1200)
-            if deadline and deadline + 1200 <= now:  # not live, past deadline + 20 min: that end is fixed
-                settled[job] = {"launched": launched, "end": deadline + 1200, "rate": rate}
+            end = min(now, (deadline or now) + UNFINISHED_PAD_SECS)
+            if deadline and deadline + UNFINISHED_PAD_SECS <= now:  # not live, past that bound: the end is fixed
+                settled[job] = {"launched": launched, "end": deadline + UNFINISHED_PAD_SECS, "rate": rate}
         else:
             settled[job] = {"launched": launched, "end": end, "rate": rate}
         spans[job] = (launched, end, rate)
     total = 0.0
     for launched, end, rate in spans.values():
         total += (rate or unpriced) * max(0.0, min(end, now) - max(launched, since)) / 3600
-    settled = {k: v for k, v in settled.items() if _valid_cache_entry(v)}
+    settled = {} if untagged else {k: v for k, v in settled.items() if _valid_cache_entry(v)}
     if settled:
         save_spend_cache(ctx.bucket, settled, now)
     if new_meta:
@@ -1405,8 +1438,9 @@ def budget_check(ctx, trip=True):
         except AwsError as e:
             return None, e
 
+    ctx.account, ctx.bucket  # resolved (and the account checked) once, before the threads share ctx
     with ThreadPoolExecutor(max_workers=3) as pool:
-        f_active = pool.submit(find_instances, ctx, states=ACTIVE_STATES)
+        f_active = pool.submit(find_instances, ctx, states=ACTIVE_STATES, regions=ctx.spend_regions)
         f_budget = pool.submit(read_budget)
         f_jobs = pool.submit(list_job_prefixes, ctx)
         active, (b, err), jobs = f_active.result(), f_budget.result(), f_jobs.result()
