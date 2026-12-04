@@ -107,7 +107,7 @@ def test_recent_local_launch_counts_while_describe_lags(fake, run_cli, job_dir, 
         fake.add_instance(f"exp-{j}")
     alerts.record_launch("exp-just-now", "bot", time.time() + 3 * 3600, itype="c7a.4xlarge")
     rc, _out, err = run_cli("launch", "--job-dir", job_dir, "--type", "cpu", "--max-hours", "1")
-    assert rc == 2 and "4 printpilot-exp instances already running" in err
+    assert rc == cli.EX_TEMPFAIL and "4 printpilot-exp instances already running" in err  # waits, never fails
     assert not fake.ran("ec2", "run-instances")
 
 

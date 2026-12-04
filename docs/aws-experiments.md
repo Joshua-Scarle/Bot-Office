@@ -28,7 +28,10 @@ aws-exp ls | logs JOB -f | status JOB | fetch JOB --out DIR | cost | kill JOB | 
 ```
 `JOB_DIR` follows the Railway runner contract (`run_job.sh`, `$OUT_DIR`, `$NPROCS`, `_job_meta.json`), so
 `job_pass.py JOB_DIR/_aws_out` works unchanged. Types: `tiny` (t3.micro, smoke tests), `cpu-small` 4 vCPU,
-`cpu` 16, `cpu-big` 32 (the account's Spot limit is 32 vCPUs in total, so one `cpu-big` at a time). `--python`
+`cpu` 16, `cpu-big` 32. The account's Spot limit is 32 vCPUs in total, shared by MPG and MS (two `cpu` jobs or
+one `cpu-big` fill it): a launch that does not fit waits for a free slot (`--quota-wait-min`, default 60; exit
+75 = nothing launched, re-run later), or with `--step-down` runs on the biggest smaller cpu class that fits. It
+never fails with MaxSpotInstanceCountExceeded. Do not ask AWS for a quota raise: only the owner can. `--python`
 installs the Railway image pins (numpy, pandas, scipy, scikit-learn 1.9.1, xgboost 3.4.1) so numbers stay
 comparable with earlier Railway runs. The job source reaches the instance through a short-lived presigned
 download link (the instance itself may only write results).

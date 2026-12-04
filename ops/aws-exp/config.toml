@@ -39,8 +39,15 @@ max_disk_gb = 200            # --disk above this is refused
 # Spot vCPU quotas in us-east-1 (Chief Of Staff, Dec 3 2026). The runner key cannot read Service Quotas, so
 # `doctor` shows "unknown" plus these values. gpu_spot_vcpus = 0 makes every gpu launch fail fast, before any
 # AWS call; raise it once AWS grants a G and VT Spot quota (L-3819A6DF).
+# The standard quota is shared by every team (MPG and MS): at launch aws-exp adds up the vCPUs of running
+# printpilot-exp jobs, and a job that would not fit waits for a free slot (up to quota_wait_min, default 60;
+# exit 75 = nothing launched, re-run later) or, with `launch --step-down`, runs on a smaller cpu class that fits.
+# It never fails with MaxSpotInstanceCountExceeded and never asks AWS for more: only the owner can.
+# A type whose vCPUs the size name does not give (e.g. *.metal) needs [vcpus] "type" = N, else it counts as
+# the whole quota.
 standard_spot_vcpus = 32
 gpu_spot_vcpus = 0
+# quota_wait_min = 60
 results_expire_days = 90     # S3 lifecycle on jobs/
 
 # Existing AWS Budgets budget (email alerts set up by Chief Of Staff).

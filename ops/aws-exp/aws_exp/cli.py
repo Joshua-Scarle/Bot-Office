@@ -48,6 +48,13 @@ GRACE_PAD_HOURS = 0.5
 MAX_REAP_GRACE_MIN = 15  # GRACE_PAD_HOURS = this + one 15-min cron period; a larger --grace-min voids it
 LAUNCH_LOCK_TIMEOUT = 120  # seconds a launch waits for another launch on this machine, then fails closed
 LAG_WINDOW_SECS = 600  # a job launched here this recently counts as running even if describe-instances lags
+# Spot vCPU quota (L-34B43A08, us-east-1): 32 for the whole account, shared by MPG and MS. A launch that would not
+# fit waits for a free slot (or steps down with --step-down) instead of failing with MaxSpotInstanceCountExceeded.
+DEFAULT_STANDARD_SPOT_VCPUS = 32
+DEFAULT_QUOTA_WAIT_MIN = 60
+QUOTA_POLL_SECS = 60
+QUOTA_NOTE_SECS = 600  # while waiting, repeat the "waiting for a slot" line this often
+EX_TEMPFAIL = 75  # exit code: nothing launched because no slot freed up in time; re-run later
 # Linux on-demand USD/h, us-east-1 (config [on_demand_usd_h] adds or overrides types). A type not listed gets
 # MaxPrice from the cap alone.
 ON_DEMAND_USD_H = {
@@ -61,7 +68,15 @@ ON_DEMAND_USD_H = {
 
 
 class ExpError(Exception):
-    pass
+    rc = 2
+
+
+class QuotaFull(ExpError):
+    """AWS refused every candidate with a Spot vCPU quota error: wait for a slot, do not fail the job."""
+
+
+class SlotWaitExpired(ExpError):
+    rc = EX_TEMPFAIL
 
 
 class AwsError(ExpError):
@@ -360,8 +375,89 @@ def check_gpu_quota(ctx, type_arg):
     if any(is_gpu(t) for t in types) and quota is not None and float(quota) <= 0:
         raise ExpError(f"--type {type_arg} needs a GPU, but the account's GPU Spot vCPU quota is 0 "
                        "(\"All G and VT Spot Instance Requests\", L-3819A6DF, us-east-1), so AWS would refuse it. "
-                       "Nothing was launched. Use a cpu class, or ask Chief Of Staff to request a GPU Spot quota "
-                       "increase and then set gpu_spot_vcpus in config.toml.")
+                       "Nothing was launched. Use a cpu class. Only the owner can ask AWS for a GPU Spot quota; "
+                       "once he has one, set gpu_spot_vcpus in config.toml.")
+
+
+# ---------------------------------------------------------------- Spot vCPU quota (shared by every team's jobs)
+
+SIZE_VCPUS = {"nano": 2, "micro": 2, "small": 2, "medium": 2, "large": 2, "xlarge": 4}
+
+
+def type_vcpus(cfg, itype):
+    """vCPUs of an EC2 type from config [vcpus] or its size name (Nxlarge = 4N), else None. Sizes that have 1 vCPU
+    on some families (m7a.medium) count 2: over-counting only makes a launch wait, never fail at AWS."""
+    v = (cfg.get("vcpus") or {}).get(itype)
+    if v:
+        return int(v)
+    m = re.fullmatch(r"[a-z][a-z0-9-]*\.(\d*)(nano|micro|small|medium|large|xlarge)", itype or "")
+    if not m or (m.group(1) and m.group(2) != "xlarge"):
+        return None
+    return SIZE_VCPUS[m.group(2)] * (int(m.group(1)) if m.group(1) else 1)
+
+
+def quota_vcpus(cfg, gpu):
+    """The account's Spot vCPU quota for standard or G/VT types (config; the key cannot read Service Quotas).
+    None for gpu when unset (no check). Never raised from here: only the owner can ask AWS for more."""
+    if gpu:
+        q = cfg.get("gpu_spot_vcpus")
+        return None if q is None else int(q)
+    return int(cfg.get("standard_spot_vcpus", DEFAULT_STANDARD_SPOT_VCPUS))
+
+
+def used_vcpus(cfg, rows, region, gpu):
+    """vCPUs that active jobs hold against *region*'s standard (or GPU) Spot quota. A row with no region (a launch
+    recorded here that describe-instances does not show yet) counts in every region; a type of unknown size
+    counts as the whole quota, so the launch waits rather than hitting MaxSpotInstanceCountExceeded."""
+    total = 0
+    for r in rows:
+        itype = r.get("type") or ""
+        if r.get("region") not in ("", None, region) or is_gpu(itype) != gpu:
+            continue
+        v = type_vcpus(cfg, itype)
+        total += v if v is not None else (quota_vcpus(cfg, gpu) or 0)
+    return total
+
+
+def quota_fit(cfg, plans, rows):
+    """(plans that fit the Spot vCPU quota now, plans that could fit once others finish, note)."""
+    fit, later, notes = [], [], []
+    for p in plans:
+        region, itype = p[0], p[1]
+        gpu = is_gpu(itype)
+        quota, need = quota_vcpus(cfg, gpu), type_vcpus(cfg, itype)
+        if quota is None:
+            fit.append(p)
+            continue
+        if need is None or need > quota:
+            notes.append(f"{itype} needs {need or '?'} vCPUs, above the {quota} vCPU Spot quota")
+            continue
+        used = used_vcpus(cfg, rows, region, gpu)
+        later.append(p)
+        if used + need <= quota:
+            fit.append(p)
+        else:
+            notes.append(f"{itype} in {region}: {used} + {need} vCPUs > the {quota} vCPU "
+                         f"{'GPU' if gpu else 'standard'} Spot quota")
+    return fit, later, "; ".join(dict.fromkeys(notes))
+
+
+def step_down_classes(cfg, type_arg):
+    """Smaller cpu classes than *type_arg*, biggest first: non-GPU, non-burstable classes from [types] whose
+    largest member has fewer vCPUs than *type_arg*'s largest."""
+    def size(types):
+        return max((type_vcpus(cfg, t) or 0) for t in types) if types else 0
+    classes = cfg.get("types") or {}
+    top = size(classes.get(type_arg) or [type_arg])
+    out_ = []
+    for name, types in classes.items():
+        if name == type_arg or not types or any(is_gpu(t) for t in types):
+            continue
+        if all(re.match(r"^t\d", t) for t in types):
+            continue  # burstable smoke-test types (tiny) are no place for a real job
+        if 0 < size(types) < top:
+            out_.append((size(types), name))
+    return [n for _, n in sorted(out_, reverse=True)]
 
 
 def spot_prices(ctx, region, types):
@@ -593,8 +689,9 @@ def cmd_launch(ctx, a):
     if a.dry_run:
         out(json.dumps({"job_id": job_id, "max_hours": hours, "priced_hours": hours + GRACE_PAD_HOURS,
                         "disk_gb": disk, "cap_usd": cap, "worst_case_usd": max(p[4] for p in plans),
-                        "candidates": [{"region": r, "type": t, "spot_usd_h": s, "max_price_usd_h": m,
-                                        "worst_case_usd": w} for r, t, s, m, w in plans], "cmd": cmd}, indent=1))
+                        "candidates": [{"region": r, "type": t, "vcpus": type_vcpus(cfg, t), "spot_usd_h": s,
+                                        "max_price_usd_h": m, "worst_case_usd": w} for r, t, s, m, w in plans],
+                        "standard_spot_vcpus": quota_vcpus(cfg, False), "cmd": cmd}, indent=1))
         return 0
 
     ctx.account  # wrong-account credentials stop here
@@ -615,73 +712,104 @@ def cmd_launch(ctx, a):
         raise ExpError("job source is over 2 GB; keep data in S3 and fetch it from the job")
     src_key, src_url = f"jobs/{job_id}/in.tar.gz", ""
     claimed, inst = False, None
+    wait_min = a.quota_wait_min if a.quota_wait_min is not None else float(
+        cfg.get("quota_wait_min", DEFAULT_QUOTA_WAIT_MIN))
+    wait_end = time.monotonic() + max(0.0, float(wait_min)) * 60
+    # --step-down: a smaller cpu class may stand in when the requested one does not fit the Spot vCPU quota now.
+    # Not for GPU jobs or approvals bound to one --type. The same per-job cap prices the smaller class.
+    can_step = bool(a.step_down) and not is_gpu(a.type) and not (approval is not None and approval.get("type"))
+    step_plans, next_note = {}, 0.0
     try:
-        if payload is not None:  # the instance fetches the source with curl via this URL (its role cannot read S3)
+        if payload is not None:  # the instance fetches the source with curl via a presigned URL (no S3 read)
             with tempfile.TemporaryDirectory() as td:
                 Path(td, "in.tar.gz").write_bytes(payload)
                 ctx.aws("s3", "cp", Path(td, "in.tar.gz"), ctx.s3(src_key), "--only-show-errors", region=ctx.home)
             out(f"uploaded source ({len(payload) / 1e6:.1f} MB)")
-            src_url, _ = presign_payload(ctx, src_key, hours)
-        # One launch at a time on this machine, from the budget check to job.json and the local record: two
-        # concurrent launches could otherwise both pass the budget and max_running checks or share one approval.
-        with launch_lock():
-            st = budget_check(ctx)
-            if st["tripped"]:
-                raise ExpError("budget limit reached: kill switch tripped, launches are blocked (see `aws-exp cost`)")
-            running = find_instances(ctx, regions=ctx.regions + [c[0] for c in plans if c[0] not in ctx.regions])
-            lagging = lagging_rows(running)  # launched here moments ago, not yet in describe-instances
-            if len(running) + len(lagging) >= int(limit(cfg, "max_running")):
-                raise ExpError(f"{len(running) + len(lagging)} printpilot-exp instances already running "
-                               f"(max_running={int(limit(cfg, 'max_running'))})")
-            remaining = remaining_worst(ctx, st["active"] + lagging)
-            new_worst = max(p[4] for p in plans)
-            if st["total"] + remaining + new_worst > st["threshold"]:
-                raise ExpError(
-                    f"month budget: spent ~${st['total']:.2f} [{st['source']}] + running jobs' remaining worst case "
-                    f"${remaining:.2f} + this job's worst case ${new_worst:.2f} = "
-                    f"${st['total'] + remaining + new_worst:.2f}, above the ${st['threshold']:.2f} stop line "
-                    f"({st['pct']:g}% of ${st['limit']:g}). Nothing was launched: wait for running jobs to finish, "
-                    "or lower --max-hours, --disk or --type.")
-
-            deadline = time.time() + hours * 3600
-            ud = render_userdata(job_id, ctx.bucket, deadline, cmd, src_kind, repo=repo, ref=a.ref or "",
-                                 setup_py=a.python, nprocs=a.nprocs or "", env=env, src_url=src_url)
-            if len(ud.encode()) > USERDATA_LIMIT:
-                raise ExpError(f"user-data is {len(ud.encode())} bytes (limit 16 KB); put the command in a script")
-            if approval is not None:
-                claim_approval(ctx, a.approval)  # single use (atomic); refuses one that was already used
-                claimed = True
-            with tempfile.TemporaryDirectory() as td:
-                Path(td, "ud.sh").write_text(ud)
-                inst, region, itype, iprice, maxp, worst = run_spot(ctx, a, plans, job_id, deadline, hours, disk,
-                                                                    Path(td, "ud.sh"))
-            payload = None  # launched: the instance reads the uploaded source
-            try:  # the kill switch may have tripped while we launched: fail closed
-                if killswitch_marker(ctx):
-                    raise ExpError("kill switch tripped during launch")
-            except Exception as e:
-                ctx.aws.ok("ec2", "terminate-instances", "--instance-ids", inst, region=region,
-                           ignore={"InvalidInstanceID.NotFound"})
-                raise ExpError(f"launch protection failed, instance {inst} terminated: {e}")
-
-            owner, owner_bot = job_owner()
-            fixed = fixed_usd_h(cfg, disk)
-            meta = {"job_id": job_id, "region": region, "instance_id": inst, "instance_type": itype,
-                    "spot_price_usd_h": iprice, "max_price_usd_h": maxp, "worst_usd_h": round(maxp + fixed, 5),
-                    "worst_case_usd": worst, "disk_gb": disk, "approval": a.approval or "",
-                    "launched": iso(time.time()), "deadline": iso(deadline),
-                    "max_hours": hours, "cmd": cmd, "repo": a.repo or "", "ref": a.ref or "",
-                    "job_dir": str(Path(a.job_dir).resolve()) if a.job_dir else "", "owner": owner}
-            try:
-                s3_put_text(ctx, f"jobs/{job_id}/job.json", json.dumps(meta, indent=1))
-            except AwsError as e:  # without the record the job is invisible to the spend estimate: fail closed
-                ctx.aws.ok("ec2", "terminate-instances", "--instance-ids", inst, region=region,
-                           ignore={"InvalidInstanceID.NotFound"})
-                raise ExpError(f"could not write jobs/{job_id}/job.json ({e.code}); instance {inst} terminated")
-            try:  # who to alert if the reaper fails while this job may still run; also the lag guard above
-                alerts.record_launch(job_id, owner_bot, deadline, itype=itype)
-            except OSError as e:
-                warn(f"could not record the launch locally for reap alerts: {e}")
+        while True:
+            wait_reason = None
+            # One launch at a time on this machine, from the budget and slot checks to job.json and the local
+            # record: two concurrent launches could otherwise both pass the budget, max_running and vCPU checks or
+            # share one approval. Waiting for a slot happens outside the lock.
+            with launch_lock():
+                st = budget_check(ctx)
+                if st["tripped"]:
+                    raise ExpError("budget limit reached: kill switch tripped, launches are blocked "
+                                   "(see `aws-exp cost`)")
+                running = find_instances(ctx, regions=ctx.regions + [c[0] for c in plans
+                                                                     if c[0] not in ctx.regions])
+                lagging = lagging_rows(running)  # launched here moments ago, not yet in describe-instances
+                active = running + lagging
+                use_type, (use_plans, could_fit, why_quota) = a.type, quota_fit(cfg, plans, active)
+                if not use_plans and can_step:
+                    for cls in step_down_classes(cfg, a.type):
+                        if cls not in step_plans:
+                            step_plans[cls] = price_plan(cfg, plan_candidates(ctx, cls, a.region), hours, disk,
+                                                         cap, a.max_price)[0]
+                        fit2, later2, _ = quota_fit(cfg, step_plans[cls], active)
+                        could_fit = could_fit or later2
+                        if fit2:
+                            use_type, use_plans = cls, fit2
+                            break
+                if not use_plans and not could_fit:
+                    raise ExpError(f"--type {a.type} can never fit the account's Spot vCPU quota ({why_quota}). "
+                                   "Nothing was launched: use a smaller --type"
+                                   + ("" if can_step or is_gpu(a.type) else " or add --step-down")
+                                   + ". Do not ask AWS for a bigger quota: only the owner can.")
+                n_max = int(limit(cfg, "max_running"))
+                if len(active) >= n_max:
+                    wait_reason = f"{len(active)} printpilot-exp instances already running (max_running={n_max})"
+                elif not use_plans:
+                    wait_reason = why_quota
+                else:
+                    if use_type != a.type:
+                        out(f"stepping down: {a.type} does not fit the Spot vCPU quota now ({why_quota}); "
+                            f"launching --type {use_type} instead")
+                    remaining = remaining_worst(ctx, st["active"] + lagging)
+                    new_worst = max(p[4] for p in use_plans)
+                    if st["total"] + remaining + new_worst > st["threshold"]:
+                        raise ExpError(
+                            f"month budget: spent ~${st['total']:.2f} [{st['source']}] + running jobs' remaining "
+                            f"worst case ${remaining:.2f} + this job's worst case ${new_worst:.2f} = "
+                            f"${st['total'] + remaining + new_worst:.2f}, above the ${st['threshold']:.2f} stop "
+                            f"line ({st['pct']:g}% of ${st['limit']:g}). Nothing was launched: wait for running "
+                            "jobs to finish, or lower --max-hours, --disk or --type.")
+                    try:
+                        if payload is not None:  # signed per attempt, so time spent waiting never shortens it
+                            src_url, _ = presign_payload(ctx, src_key, hours)
+                        deadline = time.time() + hours * 3600
+                        ud = render_userdata(job_id, ctx.bucket, deadline, cmd, src_kind, repo=repo, ref=a.ref or "",
+                                             setup_py=a.python, nprocs=a.nprocs or "", env=env, src_url=src_url)
+                        if len(ud.encode()) > USERDATA_LIMIT:
+                            raise ExpError(f"user-data is {len(ud.encode())} bytes (limit 16 KB); put the command "
+                                           "in a script")
+                        if approval is not None and not claimed:
+                            claim_approval(ctx, a.approval)  # single use (atomic); refuses one already used
+                            claimed = True
+                        with tempfile.TemporaryDirectory() as td:
+                            Path(td, "ud.sh").write_text(ud)
+                            inst, region, itype, iprice, maxp, worst = run_spot(
+                                ctx, a, use_plans, job_id, deadline, hours, disk, Path(td, "ud.sh"))
+                    except QuotaFull as e:  # vCPUs held by something aws-exp cannot see: wait like a full slot
+                        wait_reason = str(e)
+                    else:
+                        payload = None  # launched: the instance reads the uploaded source
+                        _record_launch(ctx, a, cfg, job_id, inst, region, itype, iprice, maxp, worst, disk,
+                                       deadline, hours, cmd, use_type)
+            if wait_reason is None:
+                break
+            now = time.monotonic()
+            if now >= wait_end:
+                raise SlotWaitExpired(
+                    f"no free Spot slot for --type {a.type} after {float(wait_min):g} min ({wait_reason}). Nothing "
+                    "was launched; re-run the same launch later" + ("" if can_step else
+                                                                   " (or add --step-down for a smaller class)")
+                    + ". Do not ask AWS for a bigger quota: only the owner can.")
+            if now >= next_note:
+                left = max(0.0, (wait_end - now) / 60)
+                out(f"waiting for a free Spot slot ({wait_reason}); checking every {QUOTA_POLL_SECS:g} s for up "
+                    f"to {left:.0f} more min")
+                next_note = now + QUOTA_NOTE_SECS
+            time.sleep(QUOTA_POLL_SECS)
     except (ExpError, AwsError):
         if payload is not None:  # nothing will read the uploaded source
             ctx.aws.run("s3", "rm", ctx.s3(src_key), "--only-show-errors", region=ctx.home)
@@ -698,10 +826,43 @@ def cmd_launch(ctx, a):
     return 0
 
 
+def _record_launch(ctx, a, cfg, job_id, inst, region, itype, iprice, maxp, worst, disk, deadline, hours, cmd,
+                   type_class):
+    """After run_spot, still under the launch lock: kill-switch recheck, job.json and the local launch record.
+    Terminates the instance (fail closed) if either of the first two fails."""
+    try:  # the kill switch may have tripped while we launched: fail closed
+        if killswitch_marker(ctx):
+            raise ExpError("kill switch tripped during launch")
+    except Exception as e:
+        ctx.aws.ok("ec2", "terminate-instances", "--instance-ids", inst, region=region,
+                   ignore={"InvalidInstanceID.NotFound"})
+        raise ExpError(f"launch protection failed, instance {inst} terminated: {e}")
+
+    owner, owner_bot = job_owner()
+    fixed = fixed_usd_h(cfg, disk)
+    meta = {"job_id": job_id, "region": region, "instance_id": inst, "instance_type": itype,
+            "type_requested": a.type, "type_class": type_class, "vcpus": type_vcpus(cfg, itype),
+            "spot_price_usd_h": iprice, "max_price_usd_h": maxp, "worst_usd_h": round(maxp + fixed, 5),
+            "worst_case_usd": worst, "disk_gb": disk, "approval": a.approval or "",
+            "launched": iso(time.time()), "deadline": iso(deadline),
+            "max_hours": hours, "cmd": cmd, "repo": a.repo or "", "ref": a.ref or "",
+            "job_dir": str(Path(a.job_dir).resolve()) if a.job_dir else "", "owner": owner}
+    try:
+        s3_put_text(ctx, f"jobs/{job_id}/job.json", json.dumps(meta, indent=1))
+    except AwsError as e:  # without the record the job is invisible to the spend estimate: fail closed
+        ctx.aws.ok("ec2", "terminate-instances", "--instance-ids", inst, region=region,
+                   ignore={"InvalidInstanceID.NotFound"})
+        raise ExpError(f"could not write jobs/{job_id}/job.json ({e.code}); instance {inst} terminated")
+    try:  # who to alert if the reaper fails while this job may still run; also the lag guard and vCPU count
+        alerts.record_launch(job_id, owner_bot, deadline, itype=itype)
+    except OSError as e:
+        warn(f"could not record the launch locally for reap alerts: {e}")
+
+
 def run_spot(ctx, a, plans, job_id, deadline, hours, disk, ud_path):
     """Try the priced candidates cheapest-first; return (instance_id, region, type, price, max_price, worst).
     Every request carries MaxPrice (price_plan), so a Spot price rise cannot take the job past its cap."""
-    last_err = None
+    last_err, quota_err = None, None
     for region, itype, iprice, maxp, worst in plans:
         ami, root = resolve_ami(ctx, region, is_gpu(a.type) or is_gpu(itype), a.ami)
         tags = ctx.tags + [
@@ -727,12 +888,21 @@ def run_spot(ctx, a, plans, job_id, deadline, hours, disk, ud_path):
             return res["Instances"][0]["InstanceId"], region, itype, iprice, maxp, worst
         except AwsError as e:
             last_err = e
+            if e.code in QUOTA_ERRORS:  # something aws-exp cannot see holds vCPUs: wait, never fail the job
+                quota_err = e
+                warn(f"{itype} in {region}: {e.code} (Spot vCPU quota full); trying next candidate")
+                continue
             if e.code in LAUNCH_HINTS:
                 raise ExpError(f"{e}\n{LAUNCH_HINTS[e.code]}")
             if e.code not in CAPACITY_ERRORS:
                 raise
             warn(f"{itype} in {region}: {e.code}; trying next candidate")
+    if quota_err is not None:
+        raise QuotaFull(f"AWS reports the Spot vCPU quota full ({quota_err.code})")
     raise ExpError(f"no Spot capacity for {a.type}: {last_err}")
+
+
+QUOTA_ERRORS = {"MaxSpotInstanceCountExceeded", "VcpuLimitExceeded"}
 
 
 LAUNCH_HINTS = {
@@ -740,10 +910,6 @@ LAUNCH_HINTS = {
         "The account has no EC2 Spot service-linked role yet and the runner key may not create it. An admin runs "
         "once: aws iam create-service-linked-role --aws-service-name spot.amazonaws.com (or grants the runner "
         "iam:CreateServiceLinkedRole with iam:AWSServiceName=spot.amazonaws.com).",
-    "MaxSpotInstanceCountExceeded": "Spot vCPU quota reached: request an increase in Service Quotas (L-34B43A08 "
-                                    "standard, L-3819A6DF GPU).",
-    "VcpuLimitExceeded": "vCPU quota reached: request an increase in Service Quotas (L-34B43A08 standard, "
-                         "L-3819A6DF GPU).",
     "UnauthorizedOperation": "IAM denied the launch: compare with `aws-exp policy` (tag project=printpilot-exp, "
                              "Spot, allowed types, iam:PassRole on the instance role).",
 }
@@ -1213,7 +1379,7 @@ def quota_report(ctx):
             v = ctx.aws("service-quotas", "get-service-quota", "--service-code", "ec2", "--quota-code", code,
                         region=ctx.cfg.get("region") if ctx.cfg.get("region") != "cheapest" else ctx.home)
             val = v["Quota"]["Value"]
-            out(f"  {label}: {val:g}" + ("  <- request an increase in the Service Quotas console" if val < 8 else ""))
+            out(f"  {label}: {val:g}" + ("  <- low; only the owner can ask AWS for more" if val < 8 else ""))
         except AwsError as e:
             known = ctx.cfg.get(cfg_key)
             out(f"  {label}: unknown ({e.code or 'error'}; the key has no servicequotas:GetServiceQuota)"
@@ -1388,6 +1554,13 @@ def build_parser():
     s.add_argument("--approval", "--allow-cost", dest="approval", metavar="ID",
                    help="an owner approval (approvals.py) for a job above max_job_usd; without one such a job is "
                         "refused and aws-exp prints the line that asks the owner")
+    s.add_argument("--step-down", action="store_true",
+                   help="if the Spot vCPU quota (standard_spot_vcpus, shared by all teams) has no room for --type "
+                        "now, launch the biggest smaller cpu class that fits (same per-job cap) instead of waiting")
+    s.add_argument("--quota-wait-min", type=float, metavar="MIN",
+                   help="when the vCPU quota or max_running is full, wait up to MIN minutes for a free slot "
+                        f"(default quota_wait_min in config, else {DEFAULT_QUOTA_WAIT_MIN}; 0 = do not wait). "
+                        f"Nothing launched in time exits {EX_TEMPFAIL}: re-run later")
     s.add_argument("--wait", action="store_true", help="stream the log, wait, then fetch results")
     s.add_argument("--out", help="with --wait: results dir (default JOB_DIR/_aws_out or ./JOB_ID)")
     s.add_argument("--dry-run", action="store_true", help="price the job and print the plan only")
@@ -1446,7 +1619,7 @@ def main(argv=None):
         return a.fn(Ctx(), a) or 0
     except ExpError as e:
         warn(str(e))
-        return 2
+        return e.rc
     except KeyboardInterrupt:
         return 130
 

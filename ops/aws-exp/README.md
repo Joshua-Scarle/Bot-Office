@@ -55,7 +55,19 @@ errors. `--python` provisions Python 3.13 with uv from the job's `requirements.t
 in `aws_exp/requirements-ml.txt` so numbers stay comparable. Anything written to `$OUT_DIR` is uploaded.
 
 The GPU Spot vCPU quota is 0 on this account (`gpu_spot_vcpus = 0` in `config.toml`), so `--type gpu`,
-`gpu-big` or any g/p type fails at once with a message, before any AWS call. Standard Spot is 32 vCPUs.
+`gpu-big` or any g/p type fails at once with a message, before any AWS call. Standard Spot is 32 vCPUs
+(`standard_spot_vcpus`), shared by MPG and MS.
+
+Spot vCPU quota at launch (under the launch lock): the vCPUs of running `printpilot-exp` jobs (plus jobs launched
+here in the last 10 minutes that describe-instances does not show yet) + the new job's must fit the quota per
+region (GPU types count against `gpu_spot_vcpus` instead). vCPUs come from the size name (`Nxlarge` = 4N) or
+`[vcpus]` in config; an unknown size counts as the whole quota. If the job does not fit, or `max_running` is
+reached, aws-exp releases the lock and checks again every 60 s for up to `--quota-wait-min` (config
+`quota_wait_min`, default 60) and exits 75 if nothing freed up (nothing launched; re-run later). `--step-down`
+launches the biggest smaller cpu class that fits now instead (not for GPU jobs or type-bound approvals; same
+per-job cap). A job that could never fit (bigger than the quota) is refused at once. If AWS still answers
+MaxSpotInstanceCountExceeded (something untagged holds vCPUs), the launch waits the same way. aws-exp never
+suggests a quota raise: only the owner can request one.
 
 Job source delivery: the instance role (`printpilot-exp-instance`) may only write objects
 (PutObject/AbortMultipartUpload), so it cannot read its own source from S3. aws-exp uploads `in.tar.gz`, signs a

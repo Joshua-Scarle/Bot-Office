@@ -34,6 +34,9 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(subprocess, "run", _no_subprocess(subprocess.run))
     # sudo posture: a user without sudo unless a test says otherwise (tests never run real sudo)
     monkeypatch.setattr(approvals, "_sudo_list", lambda: (1, "Sorry, user test may not run sudo on host.\n"))
+    # a launch with no free Spot slot exits at once in tests unless a test sets a wait (and never sleeps long)
+    monkeypatch.setattr(cli, "DEFAULT_QUOTA_WAIT_MIN", 0)
+    monkeypatch.setattr(cli, "QUOTA_POLL_SECS", 0.01)
 
 
 @pytest.fixture
