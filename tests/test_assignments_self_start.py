@@ -248,7 +248,7 @@ def test_migration_leaves_existing_bots_off(tmp_path):
     assert store.get_bot(store.find_bot('New').id).auto_start_tasks is True
 
 
-# --- 1.0.8 (draft): a bot resumes its own blocked or waiting_on_bot task ---
+# --- 1.0.13: a bot resumes its own blocked or waiting_on_bot task ---
 
 def _paused(store, tasks, bot, status, note):
     """A task of *bot* that ran one turn and is now *status* (its turn settled, nothing queued)."""
@@ -366,7 +366,7 @@ def test_bot_resume_refused_for_chat_only_and_retired(tmp_path):
     assert tasks.get(item.id).status == 'blocked' and not _queued(store, item)
 
 
-# --- 1.0.8 review fixes ---
+# --- 1.0.13 review fixes ---
 
 @pytest.mark.parametrize('card', ['approval', 'question'])
 def test_bot_resume_refused_while_the_owner_has_a_card_open(tmp_path, card):

@@ -228,7 +228,7 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .agent-chat-foot { display: flex; justify-content: center; padding: 10px; }
 .msg.flash .body { animation: msgflash 1.8s ease-out; }
 @keyframes msgflash { 0%, 40% { box-shadow: 0 0 0 3px var(--accent); } 100% { box-shadow: 0 0 0 3px transparent; } }
-/* 1.0.7: reply to a message (like iMessage): a Reply button on each bubble (on hover with a mouse, always
+/* 1.0.13: reply to a message (like iMessage): a Reply button on each bubble (on hover with a mouse, always
    shown on touch screens, the main touch path; also a swipe right), a quote chip above the composer, and a quoted
    preview on the reply's bubble that jumps to the original. No long-press: it is the native text selection.
    pan-y: a sideways move on a bubble is the swipe, not a page pan (a wide table or code block inside still
@@ -3776,7 +3776,7 @@ function echoStillNeeded(echo, messages, botId) {
   return !!echo && echo.bot === botId && messages.filter((m) => m.id > echo.baseId && isOwnerMessage(m)).length < echo.need;
 }
 
-/* ---- 1.0.7: reply to a message. state.reply = {bot, id, who, line} while the chip shows; the post sends
+/* ---- 1.0.13: reply to a message. state.reply = {bot, id, who, line} while the chip shows; the post sends
    reply_to: its id and the server checks it is a message of this bot's chat. ---- */
 function firstLine(text) {
   const line = String(text || "").split("\n").map((part) => part.trim()).find(Boolean) || "";

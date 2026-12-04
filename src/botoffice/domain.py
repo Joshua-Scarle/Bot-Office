@@ -340,7 +340,7 @@ class MessageCreate(BaseModel):
     text: str = Field(min_length=1, max_length=100_000)
     reason: str | None = Field(default=None, max_length=1000)
     mode: Literal["steer", "queue"] | None = None
-    # 1.0.7: id of an earlier message of this bot's chat the owner replies to
+    # 1.0.13: id of an earlier message of this bot's chat the owner replies to
     reply_to: int | None = Field(default=None, ge=1)
 
 
@@ -417,7 +417,7 @@ class Message(BaseModel):
     # decided_at, resumed}); the chat shows Approve / Deny while status is pending
     approval_id: int | None = None
     approval: dict | None = None
-    # 1.0.7: the owner's reply to an earlier message of this chat; reply_preview is what the bubble shows
+    # 1.0.13: the owner's reply to an earlier message of this chat; reply_preview is what the bubble shows
     # of it ({id, sender, author, text (first line, clipped), created_at, archived}, or {id, missing})
     reply_to: int | None = None
     reply_preview: dict | None = None

@@ -34,7 +34,7 @@ CHAIN_MAX_LIMIT = 50
 AUTO_KINDS = ("chat", "loop", "verify", "evidence", "wakeup")
 HELD = "auto_cap"  # jobs.failure_kind of a turn a cap holds until its window slides
 CONTINUE_STATES = ("continue", "not_done")
-# task statuses the loop does not continue: the owner's reply or Start resumes them; 1.0.8 (draft): the
+# task statuses the loop does not continue: the owner's reply or Start resumes them; 1.0.13: the
 # assigned bot may also resume its own blocked task (bot-task start) while the owner has no card open
 PAUSED_STATES = ("waiting_on_user", "blocked")
 DEFAULTS: dict[str, object] = {

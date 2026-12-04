@@ -630,10 +630,10 @@ class Assignments:
     RETIRED_SQL = ("EXISTS (SELECT 1 FROM bot_section_members m JOIN bot_sections s ON s.id=m.section_id "
                    "WHERE m.bot_id={0} AND lower(s.name)='retired')")
 
-    SELF_RESUMABLE = ("blocked", "waiting_on_bot")  # 1.0.8 (draft): statuses the assigned bot may resume itself
+    SELF_RESUMABLE = ("blocked", "waiting_on_bot")  # 1.0.13: statuses the assigned bot may resume itself
 
     def agent_start(self, assignment_id: UUID | str, bot_id: UUID | str, job_id: UUID | str) -> Assignment:
-        """A bot starts a never-started task on its own list, or (1.0.8 draft) resumes its own task that
+        """A bot starts a never-started task on its own list, or (1.0.13) resumes its own task that
         is ``blocked`` or ``waiting_on_bot`` (a controller outage, or another bot's answer that came by a
         route no reply wake sees). The resumed turn is an automatic loop turn: the auto-continue caps
         and the task's budget still apply. A task the owner stopped, one waiting on the owner, or an
@@ -684,7 +684,7 @@ class Assignments:
 
     @staticmethod
     def _owner_card_open(db: sqlite3.Connection, row: sqlite3.Row) -> str | None:
-        """1.0.8 review: what the owner still has to act on for *row* or its bot (a pending approval card,
+        """1.0.13 review: what the owner still has to act on for *row* or its bot (a pending approval card,
         alone or in a batch, or an open question card), else None. While one is open a block the bot
         reported for the owner's help stays the owner's: the bot cannot resume the task itself."""
         if db.execute("SELECT 1 FROM approvals WHERE status='pending' AND (assignment_id=? OR bot_id=?) LIMIT 1",
