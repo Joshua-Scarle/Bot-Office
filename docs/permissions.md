@@ -229,7 +229,7 @@ release retires them.
 
 - **No card:** `aws-exp launch/ls/logs/status/fetch/cost/kill/reap/doctor/policy`, `aws-exp killswitch
   status|trip` (tripping only stops spend), also run as `python3 .../aws-exp`. aws-exp enforces max-hours (hard
-  cap 24), $15 per job, 4 running jobs, and the $55/month budget kill switch itself. Raw `aws` reads:
+  cap 24), $5 per job, 4 running jobs, and the $55/month budget kill switch itself. Raw `aws` reads:
   `describe-*`, `list-*`, `get-*`, `head-*`, `wait`, `s3 ls`, `s3 presign`, `s3 cp/sync` to a local path,
   `configure list/get`.
 - **Asks (`deploy`):** `aws-exp setup` (verify-only, same as `doctor`), `aws-exp killswitch reset`,

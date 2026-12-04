@@ -1599,7 +1599,7 @@ def _aws_cli(program: str, args: list[str]) -> Verdict | None:
             return _ask("deploy", "aws-exp with an argument filled in at run time")
         if verb in _AWS_EXP_ASKS:
             return _ask("deploy", _AWS_EXP_ASKS[verb])
-        if verb == "killswitch" and "reset" in exp_args[1:]:
+        if verb == "killswitch" and any("reset" in a or "$" in a or "`" in a for a in exp_args[1:]):
             return _ask("deploy", "aws-exp killswitch reset (reopens launches after the budget stop)")
         for flag, why in (("--allow-cost", "past the per-job cost guard"),
                           ("--allow-secret-env", "secret-looking --env values")):
@@ -1618,6 +1618,8 @@ def _aws_cli(program: str, args: list[str]) -> Verdict | None:
         if not word.startswith("-"):
             words.append(word)
         index += 1
+    if any("$" in w or "`" in w for w in words[:2]):
+        return _ask("deploy", "aws with a command word filled in at run time")
     if words and words[0].lower() == "configure" and len(words) == 1:
         return _ask("credentials", "aws configure (an interactive wizard that writes the AWS credentials)")
     if len(words) < 2:
