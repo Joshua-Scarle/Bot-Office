@@ -145,7 +145,7 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
-## What changed (draft)
+## What changed in 1.0.16
 
 - **/healthz retries its database probe once and logs the error** (Bot-Office#9): a single transient error no longer pages the watchdog as "database unreachable", and the error class is logged.
 - **Bot desktops get 1 GB shared memory** (was 256 MB): Chrome crashed heavy pages such as AP Classroom. Applies to desktops created after the update.
