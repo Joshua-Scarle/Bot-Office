@@ -5,7 +5,9 @@ Every call goes through the official AWS CLI v2. Credentials come only from the 
 """
 import argparse
 import base64
+import contextlib
 import datetime as dt
+import fcntl
 import io
 import json
 import math
@@ -43,6 +45,9 @@ CEILINGS = {"max_job_usd": 5.0, "budget_usd": 55.0, "killswitch_pct": 85.0, "har
 EBS_GP3_USD_GB_MONTH = 0.08
 IPV4_USD_H = 0.005
 GRACE_PAD_HOURS = 0.5
+MAX_REAP_GRACE_MIN = 15  # GRACE_PAD_HOURS = this + one 15-min cron period; a larger --grace-min voids it
+LAUNCH_LOCK_TIMEOUT = 120  # seconds a launch waits for another launch on this machine, then fails closed
+LAG_WINDOW_SECS = 600  # a job launched here this recently counts as running even if describe-instances lags
 # Linux on-demand USD/h, us-east-1 (config [on_demand_usd_h] adds or overrides types). A type not listed gets
 # MaxPrice from the cap alone.
 ON_DEMAND_USD_H = {
@@ -566,6 +571,8 @@ def cmd_launch(ctx, a):
         if approval.get("type") and approval["type"] != a.type:
             raise ExpError(f"--approval {a.approval} is for --type {approval['type']}, not {a.type}")
         cap = max(cap, float(approval["max_usd"]))
+        if w := approvals.trust_warning():
+            warn(w)
     job_id = new_job_id(a.name or (Path(a.job_dir).resolve().name if a.job_dir else
                                    Path(a.repo.rstrip("/")).stem if a.repo else "cmd"))
     cands = plan_candidates(ctx, a.type, a.region)
@@ -593,24 +600,7 @@ def cmd_launch(ctx, a):
     ctx.account  # wrong-account credentials stop here
     if killswitch_marker(ctx):
         raise ExpError("budget kill switch is tripped; see `aws-exp killswitch status` (only the owner can reset it)")
-    st = budget_check(ctx)
-    if st["tripped"]:
-        raise ExpError("budget limit reached: kill switch tripped, launches are blocked (see `aws-exp cost`)")
-    running = find_instances(ctx, regions=ctx.regions + [c[0] for c in plans if c[0] not in ctx.regions])
-    if len(running) >= int(limit(cfg, "max_running")):
-        raise ExpError(f"{len(running)} printpilot-exp instances already running "
-                       f"(max_running={int(limit(cfg, 'max_running'))})")
-    remaining = remaining_worst(ctx, st["active"])
-    new_worst = max(p[4] for p in plans)
-    if st["total"] + remaining + new_worst > st["threshold"]:
-        raise ExpError(
-            f"month budget: spent ~${st['total']:.2f} [{st['source']}] + running jobs' remaining worst case "
-            f"${remaining:.2f} + this job's worst case ${new_worst:.2f} = "
-            f"${st['total'] + remaining + new_worst:.2f}, above the ${st['threshold']:.2f} stop line "
-            f"({st['pct']:g}% of ${st['limit']:g}). Nothing was launched: wait for running jobs to finish, or lower "
-            "--max-hours, --disk or --type.")
-
-    deadline = time.time() + hours * 3600
+    # source first, outside the launch lock (packing and uploading can be slow); removed again on any refusal
     if a.job_dir:
         src_kind, payload, repo = "url", pack_dir(a.job_dir), ""
     elif not a.repo:
@@ -621,59 +611,83 @@ def cmd_launch(ctx, a):
         src_kind, payload, repo = "git", None, a.repo
     if repo and has_userinfo(repo):
         raise ExpError("refusing a --repo URL with embedded credentials; push a public repo or pass a local path")
+    if payload is not None and len(payload) > 2 * 1024 ** 3:
+        raise ExpError("job source is over 2 GB; keep data in S3 and fetch it from the job")
     src_key, src_url = f"jobs/{job_id}/in.tar.gz", ""
-    if payload is not None:  # the instance fetches the source with curl via this URL (its role cannot read S3)
-        src_url, _ = presign_payload(ctx, src_key, hours)
-    ud = render_userdata(job_id, ctx.bucket, deadline, cmd, src_kind, repo=repo, ref=a.ref or "",
-                         setup_py=a.python, nprocs=a.nprocs or "", env=env, src_url=src_url)
-    if len(ud.encode()) > USERDATA_LIMIT:
-        raise ExpError(f"user-data is {len(ud.encode())} bytes (limit 16 KB); put the command in a script")
-
-    if approval is not None:
-        claim_approval(ctx, a.approval)  # single use; refuses one that was already used
-    with tempfile.TemporaryDirectory() as td:
-        try:
-            if payload is not None:
-                if len(payload) > 2 * 1024 ** 3:
-                    raise ExpError("job source is over 2 GB; keep data in S3 and fetch it from the job")
+    claimed, inst = False, None
+    try:
+        if payload is not None:  # the instance fetches the source with curl via this URL (its role cannot read S3)
+            with tempfile.TemporaryDirectory() as td:
                 Path(td, "in.tar.gz").write_bytes(payload)
                 ctx.aws("s3", "cp", Path(td, "in.tar.gz"), ctx.s3(src_key), "--only-show-errors", region=ctx.home)
-                out(f"uploaded source ({len(payload) / 1e6:.1f} MB)")
-            Path(td, "ud.sh").write_text(ud)
-            inst, region, itype, iprice, maxp, worst = run_spot(ctx, a, plans, job_id, deadline, hours, disk,
-                                                                Path(td, "ud.sh"))
-        except (ExpError, AwsError):
-            if payload is not None:  # nothing will read the uploaded source
-                ctx.aws.run("s3", "rm", ctx.s3(src_key), "--only-show-errors", region=ctx.home)
-            if approval is not None:  # nothing launched: the approval stays usable
-                ctx.aws.run("s3", "rm", ctx.s3(f"control/approvals-used/{a.approval}"), "--only-show-errors",
-                            region=ctx.home)
-            raise
-    try:  # the kill switch may have tripped while we launched: fail closed
-        if killswitch_marker(ctx):
-            raise ExpError("kill switch tripped during launch")
-    except Exception as e:
-        ctx.aws.ok("ec2", "terminate-instances", "--instance-ids", inst, region=region, ignore={"InvalidInstanceID.NotFound"})
-        raise ExpError(f"launch protection failed, instance {inst} terminated: {e}")
+            out(f"uploaded source ({len(payload) / 1e6:.1f} MB)")
+            src_url, _ = presign_payload(ctx, src_key, hours)
+        # One launch at a time on this machine, from the budget check to job.json and the local record: two
+        # concurrent launches could otherwise both pass the budget and max_running checks or share one approval.
+        with launch_lock():
+            st = budget_check(ctx)
+            if st["tripped"]:
+                raise ExpError("budget limit reached: kill switch tripped, launches are blocked (see `aws-exp cost`)")
+            running = find_instances(ctx, regions=ctx.regions + [c[0] for c in plans if c[0] not in ctx.regions])
+            lagging = lagging_rows(running)  # launched here moments ago, not yet in describe-instances
+            if len(running) + len(lagging) >= int(limit(cfg, "max_running")):
+                raise ExpError(f"{len(running) + len(lagging)} printpilot-exp instances already running "
+                               f"(max_running={int(limit(cfg, 'max_running'))})")
+            remaining = remaining_worst(ctx, st["active"] + lagging)
+            new_worst = max(p[4] for p in plans)
+            if st["total"] + remaining + new_worst > st["threshold"]:
+                raise ExpError(
+                    f"month budget: spent ~${st['total']:.2f} [{st['source']}] + running jobs' remaining worst case "
+                    f"${remaining:.2f} + this job's worst case ${new_worst:.2f} = "
+                    f"${st['total'] + remaining + new_worst:.2f}, above the ${st['threshold']:.2f} stop line "
+                    f"({st['pct']:g}% of ${st['limit']:g}). Nothing was launched: wait for running jobs to finish, "
+                    "or lower --max-hours, --disk or --type.")
 
-    owner, owner_bot = job_owner()
-    fixed = fixed_usd_h(cfg, disk)
-    meta = {"job_id": job_id, "region": region, "instance_id": inst, "instance_type": itype,
-            "spot_price_usd_h": iprice, "max_price_usd_h": maxp, "worst_usd_h": round(maxp + fixed, 5),
-            "worst_case_usd": worst, "disk_gb": disk, "approval": a.approval or "",
-            "launched": iso(time.time()), "deadline": iso(deadline),
-            "max_hours": hours, "cmd": cmd, "repo": a.repo or "", "ref": a.ref or "",
-            "job_dir": str(Path(a.job_dir).resolve()) if a.job_dir else "", "owner": owner}
-    try:
-        s3_put_text(ctx, f"jobs/{job_id}/job.json", json.dumps(meta, indent=1))
-    except AwsError as e:  # without the record the job is invisible to the spend estimate: fail closed
-        ctx.aws.ok("ec2", "terminate-instances", "--instance-ids", inst, region=region,
-                   ignore={"InvalidInstanceID.NotFound"})
-        raise ExpError(f"could not write jobs/{job_id}/job.json ({e.code}); instance {inst} terminated")
-    try:  # who to alert if the reaper later fails while this job may still run
-        alerts.record_launch(job_id, owner_bot, deadline)
-    except OSError as e:
-        warn(f"could not record the launch locally for reap alerts: {e}")
+            deadline = time.time() + hours * 3600
+            ud = render_userdata(job_id, ctx.bucket, deadline, cmd, src_kind, repo=repo, ref=a.ref or "",
+                                 setup_py=a.python, nprocs=a.nprocs or "", env=env, src_url=src_url)
+            if len(ud.encode()) > USERDATA_LIMIT:
+                raise ExpError(f"user-data is {len(ud.encode())} bytes (limit 16 KB); put the command in a script")
+            if approval is not None:
+                claim_approval(ctx, a.approval)  # single use (atomic); refuses one that was already used
+                claimed = True
+            with tempfile.TemporaryDirectory() as td:
+                Path(td, "ud.sh").write_text(ud)
+                inst, region, itype, iprice, maxp, worst = run_spot(ctx, a, plans, job_id, deadline, hours, disk,
+                                                                    Path(td, "ud.sh"))
+            payload = None  # launched: the instance reads the uploaded source
+            try:  # the kill switch may have tripped while we launched: fail closed
+                if killswitch_marker(ctx):
+                    raise ExpError("kill switch tripped during launch")
+            except Exception as e:
+                ctx.aws.ok("ec2", "terminate-instances", "--instance-ids", inst, region=region,
+                           ignore={"InvalidInstanceID.NotFound"})
+                raise ExpError(f"launch protection failed, instance {inst} terminated: {e}")
+
+            owner, owner_bot = job_owner()
+            fixed = fixed_usd_h(cfg, disk)
+            meta = {"job_id": job_id, "region": region, "instance_id": inst, "instance_type": itype,
+                    "spot_price_usd_h": iprice, "max_price_usd_h": maxp, "worst_usd_h": round(maxp + fixed, 5),
+                    "worst_case_usd": worst, "disk_gb": disk, "approval": a.approval or "",
+                    "launched": iso(time.time()), "deadline": iso(deadline),
+                    "max_hours": hours, "cmd": cmd, "repo": a.repo or "", "ref": a.ref or "",
+                    "job_dir": str(Path(a.job_dir).resolve()) if a.job_dir else "", "owner": owner}
+            try:
+                s3_put_text(ctx, f"jobs/{job_id}/job.json", json.dumps(meta, indent=1))
+            except AwsError as e:  # without the record the job is invisible to the spend estimate: fail closed
+                ctx.aws.ok("ec2", "terminate-instances", "--instance-ids", inst, region=region,
+                           ignore={"InvalidInstanceID.NotFound"})
+                raise ExpError(f"could not write jobs/{job_id}/job.json ({e.code}); instance {inst} terminated")
+            try:  # who to alert if the reaper fails while this job may still run; also the lag guard above
+                alerts.record_launch(job_id, owner_bot, deadline, itype=itype)
+            except OSError as e:
+                warn(f"could not record the launch locally for reap alerts: {e}")
+    except (ExpError, AwsError):
+        if payload is not None:  # nothing will read the uploaded source
+            ctx.aws.run("s3", "rm", ctx.s3(src_key), "--only-show-errors", region=ctx.home)
+        if claimed and inst is None:  # nothing launched: try to give the approval back
+            release_approval(ctx, a.approval)
+        raise
     out(f"launched {job_id}: {itype} spot in {region} ({inst}), "
         f"${iprice or 0:.3f}/h now, max ${maxp:.4f}/h; worst case ${worst:.2f} incl. disk, IPv4 and "
         f"{GRACE_PAD_HOURS:g} h reaper grace; hard stop {iso(deadline)}")
@@ -964,15 +978,71 @@ def remaining_worst(ctx, rows, now=None):
     return total
 
 
+@contextlib.contextmanager
+def launch_lock(timeout=None):
+    """Exclusive flock on <state dir>/launch.lock; fails closed (ExpError) after *timeout* seconds or if the
+    state dir is unusable. Serialises launches on this machine only (state dirs are per user and machine)."""
+    timeout = LAUNCH_LOCK_TIMEOUT if timeout is None else timeout
+    try:
+        d = alerts.state_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        fd = os.open(d / "launch.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as e:
+        raise ExpError(f"cannot open the launch lock ({e}); nothing was launched")
+    try:
+        end = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    raise ExpError(f"another aws-exp launch on this machine held the launch lock for {timeout:g} s; "
+                                   "nothing was launched, try again")
+                time.sleep(0.5)
+        yield
+    finally:
+        os.close(fd)  # releases the lock
+
+
+def lagging_rows(running, now=None):
+    """Rows for jobs launched from this machine in the last LAG_WINDOW_SECS that describe-instances does not show
+    yet (it is eventually consistent), so a launch right after another one still counts it."""
+    now = time.time() if now is None else now
+    seen = {r["job"] for r in running}
+    try:
+        recent = alerts.recent_launches(now - LAG_WINDOW_SECS)
+    except OSError:
+        return []
+    return [{"job": j, "type": v.get("type", ""), "region": "", "deadline": iso(float(v.get("deadline", now))),
+             "launched": iso(float(v.get("launched", now)))} for j, v in sorted(recent.items()) if j not in seen]
+
+
 def claim_approval(ctx, approval_id):
-    """Mark an owner approval used (S3 control/approvals-used/ID); refuse one already used. Fails closed."""
+    """Mark an owner approval used: an S3 conditional put (If-None-Match: *) of control/approvals-used/ID, so of two
+    concurrent claims exactly one wins. Refuses one already used; fails closed on any other error."""
     key = f"control/approvals-used/{approval_id}"
-    p = ctx.aws.run("s3api", "head-object", "--bucket", ctx.bucket, "--key", key, region=ctx.home)
+    with tempfile.TemporaryDirectory() as td:
+        body = Path(td, "used.json")
+        body.write_text(json.dumps({"used_at": iso(time.time()), "by": job_owner()[0]}))
+        p = ctx.aws.run("s3api", "put-object", "--bucket", ctx.bucket, "--key", key, "--body", body,
+                        "--content-type", "application/json", "--if-none-match", "*", region=ctx.home)
     if p.returncode == 0:
+        return
+    err = p.stderr or ""
+    if re.search(r"PreconditionFailed|\(412\)|ConditionalRequestConflict|\(409\)", err):
         raise ExpError(f"approval {approval_id} was already used; each owner approval is good for one action")
-    if not re.search(r"\(404\)|Not Found|NoSuchKey", p.stderr or ""):
-        raise ExpError(f"cannot check whether approval {approval_id} was used: {redact((p.stderr or '').strip())}")
-    s3_put_text(ctx, key, json.dumps({"used_at": iso(time.time()), "by": job_owner()[0]}))
+    raise ExpError(f"cannot mark approval {approval_id} used: {redact(err.strip())}")
+
+
+def release_approval(ctx, approval_id):
+    """Undo claim_approval after a launch that started nothing. The owner-only reference policy denies the runner
+    key any delete under control/, so there the approval stays used and the owner approves again."""
+    p = ctx.aws.run("s3", "rm", ctx.s3(f"control/approvals-used/{approval_id}"), "--only-show-errors",
+                    region=ctx.home)
+    if p.returncode:
+        warn(f"approval {approval_id} stays used (this key cannot delete control/ markers); ask the owner again "
+             "if the job is still wanted")
 
 
 def cmd_cost(ctx, a):
@@ -1044,12 +1114,16 @@ def _reap(ctx, a):
     its own, and the budget check runs even if a sweep failed.
     """
     ctx.account  # wrong-account credentials stop here, before any sweep
+    grace_min = min(max(int(a.grace_min), 0), MAX_REAP_GRACE_MIN)
+    if grace_min != a.grace_min:
+        warn(f"--grace-min {a.grace_min} clamped to {grace_min} (0..{MAX_REAP_GRACE_MIN}: jobs are priced for "
+             f"{GRACE_PAD_HOURS:g} h past their deadline)")
     now = time.time()
     late, failed = [], []
     for region in ctx.regions:
         try:
             rows = [r for r in find_instances(ctx, states="pending,running,stopping,stopped", regions=[region])
-                    if now > (_ts(r["deadline"]) or 0) + a.grace_min * 60]  # no deadline tag = overdue
+                    if now > (_ts(r["deadline"]) or 0) + grace_min * 60]  # no deadline tag = overdue
             terminate(ctx, rows)
             late += rows
         except AwsError as e:
@@ -1109,11 +1183,20 @@ def cmd_killswitch(ctx, a):
             approvals.read(a.approval, "killswitch-reset")
         except approvals.ApprovalError as e:
             raise ExpError(f"--approval {a.approval}: {e}")
+        if w := approvals.trust_warning():
+            warn(w)
         if not killswitch_marker(ctx):
             out("kill switch is not tripped; nothing to reset (the approval was not used)")
             return 0
         claim_approval(ctx, a.approval)
-        ctx.aws("s3", "rm", ctx.s3("control/KILLSWITCH"), "--only-show-errors", region=ctx.home)
+        p = ctx.aws.run("s3", "rm", ctx.s3("control/KILLSWITCH"), "--only-show-errors", region=ctx.home)
+        if p.returncode:
+            if re.search(r"AccessDenied|\(403\)|Forbidden", p.stderr or ""):
+                raise ExpError("this key may not delete control/KILLSWITCH (the owner-only reference policy: "
+                               "`aws-exp policy`). The owner deletes it with the owner's own AWS login (S3 console, or "
+                               f"`aws s3 rm s3://{ctx.bucket}/control/KILLSWITCH` from the owner's machine); approval "
+                               f"{a.approval} is now used")
+            raise ExpError(f"could not delete control/KILLSWITCH: {redact((p.stderr or '').strip())}")
         out(f"kill switch reset with owner approval {a.approval}; launches allowed")
     return 0
 
@@ -1170,7 +1253,7 @@ def cmd_doctor(ctx, a):
         out(f"credentials: FAILED - {e}")
         return 1
     region = ctx.cfg.get("region") if ctx.cfg.get("region") != "cheapest" else ctx.home
-    probe = f"control/doctor-probe-{uuid.uuid4().hex[:8]}"
+    probe = f"jobs/.doctor-probe-{uuid.uuid4().hex[:8]}"  # jobs/: the runner key may not delete under control/
 
     def s3_rw():
         s3_put_text(ctx, probe, "ok")
@@ -1205,6 +1288,9 @@ def cmd_doctor(ctx, a):
             ok = False
             out(f"{label}: FAILED ({getattr(e, 'code', '') or e})")
     out("kill switch: " + ("TRIPPED" if killswitch_marker(ctx) else "armed"))
+    state, detail = approvals.sudo_posture()
+    out(f"owner approvals: {'NOT a hard gate - ' if state == 'nopasswd-all' else ''}{detail} [{state}]"
+        + (" (README: Owner approvals and sudo)" if state == "nopasswd-all" else ""))
     quota_report(ctx)
     return 0 if ok else 1
 
@@ -1251,8 +1337,16 @@ def operator_policies(cfg):
          "Condition": {"StringEquals": {"iam:PassedToService": "ec2.amazonaws.com"}}},
         {"Sid": "BucketList", "Effect": "Allow", "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
          "Resource": f"arn:aws:s3:::{b}"},
-        {"Sid": "Objects", "Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
-         "Resource": f"arn:aws:s3:::{b}/*"},
+        # control/ holds the kill switch marker and the used-approval markers: the runner key may write them but
+        # never delete them, so a bot holding the key cannot reopen launches or replay an approval. Resetting the
+        # kill switch is the owner's own AWS login.
+        {"Sid": "ObjectsRead", "Effect": "Allow", "Action": "s3:GetObject", "Resource": f"arn:aws:s3:::{b}/*"},
+        {"Sid": "JobObjects", "Effect": "Allow", "Action": ["s3:PutObject", "s3:DeleteObject"],
+         "Resource": f"arn:aws:s3:::{b}/jobs/*"},
+        {"Sid": "ControlMarkersWriteOnly", "Effect": "Allow", "Action": "s3:PutObject", "Resource": [
+            f"arn:aws:s3:::{b}/control/KILLSWITCH", f"arn:aws:s3:::{b}/control/approvals-used/*"]},
+        {"Sid": "NeverDeleteControl", "Effect": "Deny",
+         "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion"], "Resource": f"arn:aws:s3:::{b}/control/*"},
         {"Sid": "BudgetRead", "Effect": "Allow", "Action": "budgets:ViewBudget",
          "Resource": f"arn:aws:budgets::*:budget/{cfg.get('budget_name', p)}"},
     ]
@@ -1328,7 +1422,8 @@ def build_parser():
     s.set_defaults(fn=cmd_kill)
 
     s = sub.add_parser("reap", help="terminate instances past their deadline, then the budget check (cron-safe)")
-    s.add_argument("--grace-min", type=int, default=15)
+    s.add_argument("--grace-min", type=int, default=MAX_REAP_GRACE_MIN,
+                   help=f"minutes past a deadline before reaping (0..{MAX_REAP_GRACE_MIN})")
     s.add_argument("--no-budget", action="store_true", help="skip the budget kill switch check")
     s.set_defaults(fn=cmd_reap)
 

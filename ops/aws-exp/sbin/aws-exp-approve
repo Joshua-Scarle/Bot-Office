@@ -1,0 +1,160 @@
+#!/usr/bin/python3 -I
+"""aws-exp-approve: the only writer of aws-exp owner approvals (root-owned helper; NOT installed yet).
+
+Design (README "Owner approvals and sudo"): the Bot-Office controller runs this through one narrow sudoers rule,
+and only after the owner pressed Approve on an aws-exp approval card in the owner's own session (not YOLO, a
+relay, a batch or the sudo auto-reviewer). Bots never get a sudo rule for it. Once bots also lose passwordless
+sudo for everything, an approval file under /etc/bot-office/aws-exp/approvals can only come from here or from
+the owner at a root shell.
+
+    sudo -n /usr/local/sbin/aws-exp-approve write ID < body.json
+
+body.json: {"action": "launch", "max_usd": 12, "max_hours": 10, "type": "cpu"?, "expires": "...Z", "note"?}
+       or  {"action": "killswitch-reset", "expires": "...Z", "note"?}
+
+It validates the body (same limits as aws_exp/approvals.py read()), refuses an ID that exists (one approval per
+ID; the used markers live in S3 where the runner key cannot delete them), writes the file 0644 root:root with
+O_EXCL|O_NOFOLLOW under root-owned, non-writable directories, and appends an audit line.
+
+Self-contained on purpose: run as root it must not import anything from the bot-writable repo. `-I` ignores
+PYTHON* variables, the user site and the script's directory. Exit codes: 0 written, 2 bad input, 3 ID exists,
+4 not root or unsafe directories.
+
+Install (root, once):
+    install -o root -g root -m 0755 ops/aws-exp/sbin/aws-exp-approve /usr/local/sbin/aws-exp-approve
+    install -d -o root -g root -m 0755 /etc/bot-office/aws-exp/approvals
+"""
+import datetime as dt
+import json
+import os
+import re
+import stat
+import sys
+import time
+from pathlib import Path
+
+APPROVAL_DIR = Path("/etc/bot-office/aws-exp/approvals")
+TRUST_TOP = Path("/")
+TRUSTED_UID = 0
+LOG = Path("/var/log/aws-exp-approvals.log")
+MAX_VALID_DAYS = 14
+MAX_USD = 46.75
+MAX_HOURS = 24.0
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{3,63}$")
+TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,31}$")
+ACTIONS = ("launch", "killswitch-reset")
+FIELDS = {"launch": {"action", "max_usd", "max_hours", "type", "expires", "note"},
+          "killswitch-reset": {"action", "expires", "note"}}
+_euid = os.geteuid  # tests replace this
+
+
+class Refused(Exception):
+    def __init__(self, msg, code=2):
+        super().__init__(msg)
+        self.code = code
+
+
+def _num(v, name, top):
+    if not isinstance(v, (int, float)) or isinstance(v, bool) or not 0 < v <= top:
+        raise Refused(f"{name} must be a number in (0, {top:g}]")
+    return v
+
+
+def validate(approval_id, raw, now=None):
+    """The canonical approval dict, or Refused."""
+    if not ID_RE.match(approval_id or ""):
+        raise Refused(f"bad approval id {approval_id!r} (lowercase letters, digits and dashes, 4-64)")
+    if len(raw) > 4096:
+        raise Refused("body over 4096 bytes")
+    try:
+        body = json.loads(raw)
+    except (ValueError, TypeError):
+        raise Refused("body is not JSON")
+    if not isinstance(body, dict) or body.get("action") not in ACTIONS:
+        raise Refused(f"action must be one of {ACTIONS}")
+    action = body["action"]
+    extra = set(body) - FIELDS[action]
+    if extra:
+        raise Refused(f"unexpected fields for {action}: {sorted(extra)}")
+    now = time.time() if now is None else now
+    try:
+        exp = dt.datetime.fromisoformat(str(body.get("expires", "")).replace("Z", "+00:00"))
+    except ValueError:
+        raise Refused("expires must be an ISO time like 2026-12-05T18:00:00Z")
+    if exp.tzinfo is None:
+        raise Refused("expires needs a time zone (end it with Z)")
+    if not now < exp.timestamp() <= now + MAX_VALID_DAYS * 86400:
+        raise Refused(f"expires must be in the future and at most {MAX_VALID_DAYS} days away")
+    if action == "launch":
+        _num(body.get("max_usd"), "max_usd", MAX_USD)
+        _num(body.get("max_hours"), "max_hours", MAX_HOURS)
+        if "type" in body and not (isinstance(body["type"], str) and TYPE_RE.match(body["type"])):
+            raise Refused("type must be an instance class or EC2 type name")
+    if "note" in body and not (isinstance(body["note"], str) and len(body["note"]) <= 300):
+        raise Refused("note must be a string of at most 300 characters")
+    return body
+
+
+def _check_dirs(path):
+    top = Path(TRUST_TOP)
+    cur = top
+    for part in ("", *path.relative_to(top).parts):
+        cur = cur / part if part else cur
+        st = os.lstat(cur)
+        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            raise Refused(f"{cur} is not a plain directory", 4)
+        if st.st_uid != TRUSTED_UID or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise Refused(f"{cur} is not root-owned or is group/world-writable", 4)
+
+
+def write(approval_id, raw, now=None):
+    if _euid() != TRUSTED_UID:
+        raise Refused("must run as root (sudo -n /usr/local/sbin/aws-exp-approve ...)", 4)
+    body = validate(approval_id, raw, now)
+    os.umask(0o022)
+    APPROVAL_DIR.mkdir(parents=True, exist_ok=True, mode=0o755)
+    _check_dirs(APPROVAL_DIR)
+    text = json.dumps(body, separators=(",", ":"), sort_keys=True) + "\n"
+    dfd = os.open(APPROVAL_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fd = os.open(f"{approval_id}.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644,
+                         dir_fd=dfd)
+        except FileExistsError:
+            raise Refused(f"approval {approval_id} already exists; use a new ID", 3)
+        try:
+            os.write(fd, text.encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dfd)
+    line = {"ts": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "id": approval_id,
+            "body": body, "sudo_user": os.environ.get("SUDO_USER", "")}
+    fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o640)
+    try:
+        os.write(fd, (json.dumps(line, sort_keys=True) + "\n").encode())
+    finally:
+        os.close(fd)
+    return APPROVAL_DIR / f"{approval_id}.json"
+
+
+def main(argv=None, stdin=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) != 2 or argv[0] != "write":
+        print("usage: aws-exp-approve write ID < body.json", file=sys.stderr)
+        return 2
+    try:
+        path = write(argv[1], (stdin or sys.stdin).read(8193))
+    except Refused as e:
+        print(f"aws-exp-approve: refused: {e}", file=sys.stderr)
+        return e.code
+    except OSError as e:
+        print(f"aws-exp-approve: {e}", file=sys.stderr)
+        return 4
+    print(path)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

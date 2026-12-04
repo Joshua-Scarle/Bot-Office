@@ -13,6 +13,7 @@ may be running when AWS itself cannot be read (expired key, IAM change).
 import json
 import os
 import stat
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -26,24 +27,38 @@ def state_dir():
 
 def _load(name):
     try:
-        return json.loads((state_dir() / name).read_text())
-    except (OSError, json.JSONDecodeError):
+        data = json.loads((state_dir() / name).read_text())
+    except (OSError, ValueError):  # missing, unreadable, not JSON or not UTF-8
         return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _save(name, data):
     d = state_dir()
     d.mkdir(parents=True, exist_ok=True)
-    tmp = d / f".{name}.tmp"
-    tmp.write_text(json.dumps(data, indent=1))
-    tmp.replace(d / name)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=f".{name}.", suffix=".tmp")  # one temp file per writer
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(data, indent=1))
+        os.replace(tmp, d / name)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
-def record_launch(job_id, owner_bot, deadline_epoch, keep_secs=86400):
+def record_launch(job_id, owner_bot, deadline_epoch, keep_secs=86400, itype=""):
+    """Called under cli.launch_lock, so read-modify-write here does not race another launch."""
     jobs = {k: v for k, v in _load("jobs.json").items()
             if float(v.get("deadline", 0)) + keep_secs > time.time()}
-    jobs[job_id] = {"owner": owner_bot or "", "deadline": float(deadline_epoch)}
+    jobs[job_id] = {"owner": owner_bot or "", "deadline": float(deadline_epoch), "launched": time.time(),
+                    "type": itype or ""}
     _save("jobs.json", jobs)
+
+
+def recent_launches(since_epoch):
+    """{job_id: record} for launches recorded on this machine at or after *since_epoch*."""
+    return {k: v for k, v in _load("jobs.json").items()
+            if isinstance(v, dict) and float(v.get("launched", 0)) >= since_epoch}
 
 
 def recent_owners(pad_secs=1800):
@@ -70,7 +85,7 @@ def send(cfg, recipients, text, post=None):
     """Send *text* to each recipient once; returns {name: "sent" | error}. Never raises."""
     try:
         creds = _credentials(cfg)
-    except OSError as e:
+    except (OSError, ValueError) as e:  # ValueError covers a token file that is not UTF-8
         return {"*": f"not sent: notify_token_file unusable ({e})"}
     if not creds:
         return {"*": "not sent: no Bot-Office credentials (set notify_token_file and notify_from in config)"}

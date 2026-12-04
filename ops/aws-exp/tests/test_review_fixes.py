@@ -5,7 +5,7 @@ import os
 import time
 
 import pytest
-from conftest import write_approval
+from awsexp_testlib import write_approval
 
 from aws_exp import alerts, approvals, cli
 

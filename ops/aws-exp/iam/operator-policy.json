@@ -139,14 +139,37 @@
       "Resource": "arn:aws:s3:::printpilot-exp-*"
     },
     {
-      "Sid": "Objects",
+      "Sid": "ObjectsRead",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::printpilot-exp-*/*"
+    },
+    {
+      "Sid": "JobObjects",
       "Effect": "Allow",
       "Action": [
-        "s3:GetObject",
         "s3:PutObject",
         "s3:DeleteObject"
       ],
-      "Resource": "arn:aws:s3:::printpilot-exp-*/*"
+      "Resource": "arn:aws:s3:::printpilot-exp-*/jobs/*"
+    },
+    {
+      "Sid": "ControlMarkersWriteOnly",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": [
+        "arn:aws:s3:::printpilot-exp-*/control/KILLSWITCH",
+        "arn:aws:s3:::printpilot-exp-*/control/approvals-used/*"
+      ]
+    },
+    {
+      "Sid": "NeverDeleteControl",
+      "Effect": "Deny",
+      "Action": [
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion"
+      ],
+      "Resource": "arn:aws:s3:::printpilot-exp-*/control/*"
     },
     {
       "Sid": "BudgetRead",

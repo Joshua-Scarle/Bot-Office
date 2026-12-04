@@ -78,39 +78,118 @@ would end up in the URL. Results still upload with the instance role.
   `--dry-run` prints the dollar worst case per candidate.
 - Above the cap needs the owner: `launch --approval ID` (alias `--allow-cost ID`) reads
   `/etc/bot-office/aws-exp/approvals/ID.json`, which must be root-owned and not group/world-writable all the
-  way up from `/`, not a symlink, `{"action": "launch", "max_usd", "max_hours", "type"?, "expires"}`, unexpired
-  (at most 14 days) and unused (S3 `control/approvals-used/ID`). Without one, an over-cap launch is refused and
-  aws-exp prints the exact `sudo tee` line that asks the owner: writing under `/etc/bot-office` is a Bot-Office
-  sudo hard stop, so it is the owner's card even in YOLO. A bot running as the same user can still edit this
-  code; the gate closes the flag path, not that.
+  way up from `/`, not a symlink, `{"action": "launch", "max_usd" (at most $46.75), "max_hours" (at most 24),
+  "type"?, "expires"}`, unexpired (at most 14 days) and unused. Use is recorded by an S3 conditional put
+  (`If-None-Match: *`) of `control/approvals-used/ID`, so two launches can never share one approval. Without an
+  approval, an over-cap launch is refused and aws-exp prints the exact `sudo tee` line that asks the owner:
+  writing under `/etc/bot-office` is a Bot-Office sudo hard stop, so it is the owner's card even in YOLO.
+  **This is not a hard gate on the VPS today**: see "Owner approvals and sudo" below.
 - At launch: month spend + the remaining worst case of running jobs (to deadline + 0.5 h) + the new job's worst
   case must stay under the kill switch line (85% of $55 = $46.75), or the launch is refused.
+- One launch at a time per machine: `flock` on `<state dir>/launch.lock` (`~/.local/state/aws-exp`) from the
+  budget check through `job.json` and the local launch record; a launch that waits 120 s fails closed. The job
+  source is packed and uploaded before the lock. A job launched from this machine in the last 10 minutes counts
+  as running (for `max_running` and the remaining worst case) even if describe-instances has not shown it yet.
+  Two different machines or Unix users do not share the lock; run aws-exp from one place.
 - Budget kill switch, run by `aws-exp reap` / `aws-exp killswitch check` (and before every launch): spend =
   the `printpilot-exp` budget's actual (budgets:ViewBudget) + every recorded job in the last 48 h (Budgets lags)
   + active tagged instances with no job record. That double-counts on purpose. At `killswitch_pct` (85%) of
   $55 it writes `control/KILLSWITCH`, terminates every `project=printpilot-exp` instance (even if the marker
   write fails) and blocks launches until the owner resets it (`killswitch reset --approval ID`, a
-  `{"action": "killswitch-reset", "expires"}` approval as above). If the budget cannot be read it fails open
+  `{"action": "killswitch-reset", "expires"}` approval as above). With the reference policy (below) the runner
+  key cannot delete the marker at all, and the reset is the owner deleting `control/KILLSWITCH` with the
+  owner's own AWS login; `killswitch reset` then says so. If the budget cannot be read it fails open
   to the month's recorded jobs (Spot price x hours x 1.25). A launch whose `job.json` cannot be written is
   terminated, so no job escapes the estimate. Budgets also sends email alerts.
   No Lambda (the account grants none); `aws_exp/killswitch.py` is the Lambda variant for later, not deployed.
 - A failing `reap` (expired key, IAM change, any error) sends one Bot-Office chat line per failure streak to the
   bots whose jobs may still run (recorded at launch from `AWS_EXP_OWNER` or `BOT_OFFICE_BOT_NAME`) and to
   `notify_hod`, through the agent message API (`aws_exp/alerts.py`). From cron it needs `notify_token_file` and
-  `notify_from` in the machine-local config; without them the reap log says "not sent".
+  `notify_from` in the machine-local config; without them the reap log says "not sent" (the live cron does
+  this until they are set). Use a minimal-scope agent token for one bot, never the master or owner token: any
+  process of the same Unix user can read it. Each alert is a `steer` wake and counts against the 24-a-day wake
+  cap. A stale or missing reap log raises no alert yet.
+- `reap --grace-min` is clamped to 0..15: the 0.5 h pad in every worst case is 15 min of grace plus one 15-min
+  cron period.
 - Spot interruption: the instance polls the interruption notice and uploads partial results.
 - No SSH key and the default security group; logs and results go to S3 only.
 - Spend without Cost Explorer: `aws-exp cost` and the kill switch use the budget figure (budgets:ViewBudget)
   plus recent job runtime x Spot price; if the budget is unreadable, the whole month's job runtime x Spot
   price (x1.25). `--by-service` needs ce:GetCostAndUsage and is skipped with a warning without it.
 
+## Owner approvals and sudo
+
+The approval file is only a hard gate if no bot can become root. Checked Dec 4 2026 on the VPS with `sudo -n -l`
+(lists rules, reads no secrets): the Unix user that every bot, the Bot-Office controller and aws-exp run as has
+passwordless sudo for every command (`NOPASSWD: ALL`). So:
+
+- Any process of a bot can run `sudo tee /etc/bot-office/aws-exp/approvals/X.json` without a password. The
+  Bot-Office sudo hard stop is a text match on the bot's own Bash command; a script file, `python -c`, or a child
+  CLI that runs sudo never shows that text, so it never reaches the owner's card.
+- The same user can read `~/.aws` and call AWS directly, and can edit aws-exp. On this box the limits that
+  hold against a bot that sets out to get around aws-exp are only the AWS-side ones: the IAM policy (Spot only,
+  listed types, tagged resources; no deletes under `control/` once the policy below is applied), the instance's
+  own power-off, the cron reaper and the AWS budget.
+
+Until that changes, approvals are a deterrent with an audit trail (the card, `job.json` `approval`, S3
+`control/approvals-used/`), not a hard stop. `aws-exp doctor` prints the sudo posture ("owner approvals: NOT a
+hard gate") and every use of an approval prints an `approval trust` warning while it holds.
+
+Recommended design (needs root and the owner):
+
+1. **Bots run as their own Unix user with no sudo.** E.g. `bo-bot`: no sudoers rules, no read access to the
+   controller's data dir or tokens. The controller and the owner keep the current user. This split is required: any
+   `NOPASSWD` rule the controller's user has, a bot on that same user has too, including one for the helper.
+   (Keeping one user and only making sudo ask for a password also stops forging, but then no card can write an
+   approval; the owner would type `sudo` in a terminal. Any `NOPASSWD` rule for a shell, editor, `tee`, `cp`,
+   `install`, `python` or similar is the same as `ALL`.)
+2. **A root-owned helper is the only writer of approvals.** `sbin/aws-exp-approve` (in this repo, not
+   installed): stdlib Python run with `python3 -I`, imports nothing from the repo, validates the body with the
+   same limits as `approvals.read` (action, `max_usd` <= 46.75, `max_hours` <= 24, `type` name, expiry <= 14
+   days, no unknown fields), refuses an existing ID, writes 0644 root:root with `O_EXCL|O_NOFOLLOW` under
+   root-owned, non-writable directories, and appends a line to `/var/log/aws-exp-approvals.log`. Install:
+   ```
+   install -o root -g root -m 0755 ops/aws-exp/sbin/aws-exp-approve /usr/local/sbin/aws-exp-approve
+   install -d -o root -g root -m 0755 /etc/bot-office/aws-exp/approvals
+   echo 'CONTROLLER_USER ALL=(root) NOPASSWD: /usr/local/sbin/aws-exp-approve write *' \
+     > /etc/sudoers.d/aws-exp-approve
+   chmod 0440 /etc/sudoers.d/aws-exp-approve && visudo -c
+   ```
+   (CONTROLLER_USER is the controller's user after step 1; bots on `bo-bot` get no such rule. The trailing `*`
+   lets only `write <anything>` through; the helper validates the ID itself.)
+3. **The controller calls it only on the owner's own decision.** A Bot-Office card kind "aws-exp approval"
+   whose Approve, pressed in the owner session (not YOLO, a relay, a batch card or the sudo auto-reviewer), runs
+   `sudo -n /usr/local/sbin/aws-exp-approve write ID` with the body on stdin. Not built yet (controller change).
+   Until then the owner's card on the printed `sudo tee` line remains the path.
+4. **Then turn on the strict check**: set `approvals.REQUIRE_SUDO_SEPARATION = True` so `approvals.read`
+   refuses every approval if passwordless sudo for everything ever comes back.
+5. **For a gate that also covers raw `aws` calls and edits to aws-exp**: a dedicated `aws-exp` Unix user owns
+   `~/.aws` (0600) and a root-owned install of this code, and bots run it with
+   `sudo -u aws-exp /usr/local/bin/aws-exp ...`. Larger change; only needed if bots must not hold the runner key.
+
+The used markers need no root helper: with the reference IAM policy the runner key can create
+`control/approvals-used/ID` but never delete it, so an approval cannot be replayed.
+
+## IAM: what the runner key may do under control/
+
+`aws-exp policy` (and `iam/operator-policy.json`) is the reference policy. Since Dec 4 2026 it splits S3 object
+access: read everything; write and delete under `jobs/`; write only (no delete) `control/KILLSWITCH` and
+`control/approvals-used/*`; and an explicit Deny on `s3:DeleteObject`/`s3:DeleteObjectVersion` under
+`control/*`. A bot holding the key therefore cannot reopen launches by deleting the kill switch marker or
+replay an approval by deleting its used marker. Consequences: a launch that claimed an approval and then
+started nothing keeps the approval used (ask the owner again), and resetting the kill switch is the owner
+deleting the marker with the owner's own AWS login. **The live runner policy is managed by Chief Of Staff and
+has not been changed**; until it is, the old whole-bucket delete still applies.
+
 ## Layout
 
 - `bin/aws-exp`: entry point. `aws_exp/cli.py`: commands. `aws_exp/bootstrap.sh`: user-data body.
   `aws_exp/approvals.py`: owner approvals. `aws_exp/alerts.py`: reap-failure alerts.
+  `sbin/aws-exp-approve`: the root-owned approval writer (design above; not installed).
 - `iam/operator-policy.json`: reference policy (`aws-exp policy`). `iam/setup-policy.json` and
   `aws_exp/killswitch.py`: from the original design (aws-exp created its own resources); not used on this account.
-- S3: `jobs/<id>/{job.json,in.tar.gz,job.log,status.json,DONE.json,out.tar.gz,results/}`, `control/KILLSWITCH`.
+- S3: `jobs/<id>/{job.json,in.tar.gz,job.log,status.json,DONE.json,out.tar.gz,results/}`, `control/KILLSWITCH`,
+  `control/approvals-used/<id>`.
 
 ## Tests
 
@@ -118,8 +197,11 @@ would end up in the URL. Results still upload with the instance role.
 .venv/bin/pytest -q tests/    # moto server + real AWS CLI, local bootstrap runs, kill switch, secrets
 ```
 
-In this repo, `ops/aws-exp/tests/` holds unit tests with a fake AWS CLI layer (no AWS calls, no credentials):
-`pytest -q ops/aws-exp/tests`.
+In this repo, `ops/aws-exp/tests/` holds unit tests with a fake AWS CLI layer (no AWS calls, no credentials,
+no real sudo). They run alone or together with the Bot-Office suite:
+`PYTHONPATH=src pytest -q ops/aws-exp/tests tests/test_policy_aws_exp.py`. Shared helpers live in
+`tests/awsexp_testlib.py`; import them from there, never `from conftest` (the repo root `tests/conftest.py`
+would win).
 
 `tests/test_live.py` runs only with real credentials and `AWS_EXP_LIVE=1`: one `tiny` Spot job (well under a
 cent) that writes a unique marker, checked in S3, then waits for the instance to terminate itself.

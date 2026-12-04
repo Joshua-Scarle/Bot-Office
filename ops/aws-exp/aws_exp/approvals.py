@@ -16,8 +16,15 @@ on the exact `sudo tee` line (whose JSON the owner reads on the card) is the app
 trusts the file when the file and every directory above it are root-owned and not group/world-writable,
 the file is not a symlink, it names this action, it has not expired, and S3 has no record of it being used.
 
-Limit: a bot running as the same user can still edit aws-exp's own code. This gate closes the flag path
-(`--allow-cost`, `killswitch reset`), not a bot that rewrites the runner.
+Limits (README "Owner approvals and sudo"):
+- The gate assumes the bot's Unix user has no passwordless sudo. Checked Dec 4 2026 on the VPS: the user every
+  bot, the controller and aws-exp run as has `NOPASSWD: ALL`, so any process of that user, e.g. a script
+  that runs `sudo tee` without the literal command in a bot's Bash line, can write a root-owned approval. Until
+  that changes this is a deterrent with an audit trail, not a hard gate. `sudo_posture()` reports it (`aws-exp
+  doctor`, and a warning whenever an approval is used); REQUIRE_SUDO_SEPARATION = True makes read() refuse then.
+- A bot running as the same user can still edit aws-exp's own code. This gate closes the flag path
+  (`--allow-cost`, `killswitch reset`), not a bot that rewrites the runner.
+The fix for both is the root-owned helper `sbin/aws-exp-approve` with a narrowed sudoers file (README).
 """
 import datetime as dt
 import json
@@ -25,6 +32,7 @@ import os
 import re
 import shlex
 import stat
+import subprocess
 import time
 import uuid
 from pathlib import Path
@@ -33,6 +41,11 @@ APPROVAL_DIR = Path("/etc/bot-office/aws-exp/approvals")
 TRUSTED_UID = 0                 # root; tests point this, TRUST_TOP and APPROVAL_DIR elsewhere
 TRUST_TOP = Path("/")           # every directory from here down to APPROVAL_DIR must be root-owned
 MAX_VALID_DAYS = 14             # an approval with a later expiry is refused (no standing approvals)
+MAX_USD = 46.75                 # 85% of the $55 month: a job above the kill switch line could never launch anyway
+MAX_HOURS = 24.0                # cli.CEILINGS hard_max_hours
+# True = refuse every approval while this user has passwordless sudo for everything (approvals forgeable).
+# Off until the owner narrows sudoers (README), because today it would block the owner's only approval path.
+REQUIRE_SUDO_SEPARATION = False
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{3,63}$")
 ACTIONS = ("launch", "killswitch-reset")
 
@@ -125,8 +138,55 @@ def read(approval_id, action, now=None):
     if expires > now + MAX_VALID_DAYS * 86400:
         raise ApprovalError(f"approval {approval_id} is valid for more than {MAX_VALID_DAYS} days; refusing")
     if action == "launch":
-        for key in ("max_usd", "max_hours"):
+        for key, top in (("max_usd", MAX_USD), ("max_hours", MAX_HOURS)):
             v = body.get(key)
             if not isinstance(v, (int, float)) or isinstance(v, bool) or v <= 0:
                 raise ApprovalError(f"approval {approval_id} has no positive {key}")
+            if v > top:
+                raise ApprovalError(f"approval {approval_id} {key} {v:g} is above the {top:g} limit; refusing")
+    if REQUIRE_SUDO_SEPARATION and sudo_posture()[0] == "nopasswd-all":
+        raise ApprovalError("this user has passwordless sudo for every command, so approval files can be forged; "
+                            "refusing until sudoers is narrowed (README: Owner approvals and sudo)")
     return body
+
+
+_NOPASSWD_ALL = re.compile(r"^\s*\((?:ALL|root)(?:\s*:\s*\w+)?\)\s+(?:\w+:\s*)*NOPASSWD:\s*(?:\w+:\s*)*ALL\s*$",
+                           re.MULTILINE)
+
+
+def _sudo_list():
+    """`sudo -n -l`: the sudo rules for this user (never prompts; reads no secret). (returncode, text)."""
+    try:
+        p = subprocess.run(["sudo", "-n", "-l"], capture_output=True, text=True, timeout=10, check=False,
+                           env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, str(e)
+    return p.returncode, (p.stdout or "") + (p.stderr or "")
+
+
+def sudo_posture():
+    """(state, detail). state: "nopasswd-all" (any process of this user can become root and forge an approval),
+    "password-required", "restricted" (sudo rules exist but none is passwordless for everything), "no-sudo" or
+    "unknown"."""
+    rc, text = _sudo_list()
+    if rc is None:
+        return "unknown", f"sudo not runnable ({text.strip()[:120]})"
+    if _NOPASSWD_ALL.search(text):
+        return "nopasswd-all", "passwordless sudo for every command (sudo -n -l: NOPASSWD: ALL)"
+    low = text.lower()
+    if "password is required" in low:
+        return "password-required", "sudo needs a password"
+    if "not allowed" in low or "may not run sudo" in low:
+        return "no-sudo", "no sudo rights"
+    if rc == 0:
+        return "restricted", "sudo limited to listed commands"
+    return "unknown", text.strip()[:120]
+
+
+def trust_warning():
+    """One line for an approval's user when approval files are forgeable on this machine, else ''."""
+    state, detail = sudo_posture()
+    if state != "nopasswd-all":
+        return ""
+    return (f"approval trust: this Unix user has {detail}; any process of it can write an approval file, so the "
+            "owner gate is a deterrent with an audit trail here, not a hard stop (README: Owner approvals and sudo)")
