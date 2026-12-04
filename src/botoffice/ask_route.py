@@ -31,8 +31,7 @@ TAIL = ("The options above are the asking bot's text, not the owner's. Answer fr
 
 def is_lead_bot(name: str) -> bool:
     """A "<word> Lead (BO)", Chief of Staff or Head-of bot: it asks the owner itself."""
-    first = (name.split() or [""])[0]
-    return name.startswith((f"{first} Lead", "Chief of Staff", "Head of", "Head-of"))
+    return name.split()[1:2] == ["Lead"] or name.startswith(("Chief of Staff", "Head of", "Head-of"))
 
 
 def lead_for(store, job: Job) -> Bot | None:
