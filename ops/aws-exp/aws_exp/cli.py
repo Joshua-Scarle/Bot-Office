@@ -938,7 +938,8 @@ def run_spot(ctx, a, plans, job_id, deadline, hours, disk, ud_path):
                     "DeleteOnTermination": True}}]),
                 "--tag-specifications", json.dumps([{"ResourceType": rt, "Tags": tags}
                                                     for rt in ("instance", "volume", "spot-instances-request")]),
-                "--user-data", f"file://{ud_path}", region=region)
+                "--user-data", f"file://{ud_path}", region=region,
+                timeout=None)  # no limit: a timed-out call may still have started an instance; a retry would double it
             return res["Instances"][0]["InstanceId"], region, itype, iprice, maxp, worst
         except AwsError as e:
             last_err = e
