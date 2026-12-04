@@ -269,7 +269,29 @@ def test_off_switch_posts_nothing_new_too(settings, monkeypatch):
 
 
 def test_nothing_new_rule():
-    for reason in ("nothing new", "Nothing  New.", "— nothing new; CI green", "- nothing new"):
+    for reason in ("nothing new", "Nothing  New.", "— nothing new.", "- nothing new"):
         assert quiet.nothing_new(reason), reason
-    for reason in ("", "nothing", "nothing newsworthy", "fixed X; nothing new otherwise"):
+    for reason in ("", "nothing", "nothing newsworthy", "fixed X; nothing new otherwise", "nothing new; build red"):
         assert not quiet.nothing_new(reason), reason
+
+
+def test_silent_only_on_unattended_non_assignment_turns():
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from botoffice import quiet
+
+    class Store:
+        def delivered_steers(self, _): return []
+        def pending_approval(self, _): return None
+        def has_open_question(self, _): return False
+
+    def decide(source, auto_kind):
+        job = SimpleNamespace(id=uuid4(), bot_id=uuid4(), source=source, auto_kind=auto_kind)
+        return quiet.decide(Store(), job, data_dir=None, state="done", reason="nothing new", from_reply=True,
+                            has_card=False, has_files=False)
+
+    assert decide("wakeup", "wakeup") == "silent"
+    assert decide("routine", "chat") == "silent"
+    for kind in ("loop", "evidence", "verify"):
+        assert decide("assignment", kind) != "silent"
+        assert decide("wakeup", kind) != "silent"

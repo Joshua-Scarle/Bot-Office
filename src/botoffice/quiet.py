@@ -4,8 +4,8 @@ The owner reads only the chat (and the unread badge that brings him to a chat). 
 start (a routine, a wake-up, a watch trigger, another bot's message, an assignment step the loop queued, a
 Bot-Office machinery turn) it decides how the final chat line is posted:
 
-- ``silent``: ``done`` whose reason starts with "nothing new" (lowercase, whitespace collapsed, leading
-  dashes and punctuation trimmed), with or without a body. Nothing shows in the chat: the line is stored
+- ``silent``: on a routine, wake-up, trigger or inbox turn (not an assignment, verify or evidence step), ``done``
+  whose reason is exactly "nothing new" (case, spacing and surrounding punctuation ignored), with or without a body. Nothing shows in the chat: the line is stored
   hidden (like other hidden rows), the job record keeps the reply and the memory write happens as usual.
 - ``quiet``: a status-only ``done`` reply (no body beyond the BOT-OFFICE-STATUS line, posted as
   "Done — reason") is shown in the chat but does not count as unread (no badge, no tab-title count).
@@ -30,6 +30,7 @@ from pathlib import Path
 OFF_FILE = "QUIET_UPDATES_OFF"
 # a turn of these sources is never started by the owner
 NON_OWNER_SOURCES = ("routine", "wakeup", "inbox", "trigger")
+ASSIGNMENT_STEPS = ("loop", "evidence", "verify")  # task steps: their end may be the only trace of the work
 MACHINERY_SENDER = "Bot-Office"  # the sender of a chat line Bot-Office posted itself (continuations, steps)
 
 
@@ -59,9 +60,10 @@ def _norm(text: str) -> str:
 
 
 def nothing_new(reason: str) -> bool:
-    """The status reason says "nothing new" (case, spacing and leading dashes or punctuation ignored)."""
-    text = re.sub(r"^[\W_]+", "", _norm(reason).lower())
-    return re.match(r"nothing new\b", text) is not None
+    """The status reason is exactly "nothing new" (case, spacing, and leading or trailing dashes or punctuation
+    ignored): "nothing new; build red" is not, so a problem riding along is never silenced."""
+    text = re.sub(r"^[\W_]+|[\W_]+$", "", _norm(reason).lower())
+    return text == "nothing new"
 
 
 def repeated_wait(store, bot_id, job_id, reason: str) -> bool:
@@ -95,7 +97,7 @@ def decide(store, job, *, data_dir, state: str, reason: str, from_reply: bool,
         return "show"
     if has_card or has_files or store.pending_approval(job.id) or store.has_open_question(job.id):
         return "show"
-    if state == "done" and nothing_new(reason):
+    if state == "done" and job.source in NON_OWNER_SOURCES and job.auto_kind not in ASSIGNMENT_STEPS and nothing_new(reason):
         return "silent"  # a routine check that found nothing: the chat gets nothing
     if state == "waiting_on_user":
         return "fold" if repeated_wait(store, job.bot_id, job.id, reason) else "show"
