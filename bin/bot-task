@@ -16,7 +16,8 @@ HELP = """bot-task: your assignments, wake-ups and routines (works only inside a
         P: urgent | high | normal | low (default normal); a task for another bot waits for that bot to start it,
         at most normal priority and at the end of its list (--first applies to your own list only)
   bot-task start ID|current | block ID --note TEXT | wait ID --on user|BOT --note TEXT
-        start a not-started task on your own list; continue an active task from its current turn
+        start a not-started task on your own list, or resume your own blocked or waiting_on_bot task
+        (not one the owner stopped, one waiting on the owner, or while the owner has a card open); continue an active task from its current turn
   bot-task done ID|current --evidence "how you verified it" [--note TEXT]
         a task counts as done only with evidence: tests run, a check, a command's result, a file
   bot-task drop ID --note TEXT | edit ID --version N [--title T] [--goal G] [--done-when D] [--due DATE] [--position N] [--priority P]

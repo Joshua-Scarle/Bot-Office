@@ -145,6 +145,18 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.0.8 (draft)
+
+**A bot can resume its own blocked or waiting-on-bot task.** Reported by MPG Lead, Dec 2 2026. `bot-task start ID` used to accept only a never-started task and answered anything else with 409 "only a not-started task can be started; resume other tasks with the owner". Two real cases got stuck: a task went `blocked` during a controller outage and its worker could not unblock it afterwards; and a task went `waiting_on_bot`, the other bot's answer arrived by a route other than a reply to the worker's message, so no reply wake fired. The creating bot gets a 403 (only the assignee changes a task), so the only way out was to drop the task and add it again, losing its history.
+
+- **Now.** The assigned bot's `bot-task start ID` moves its own `blocked` or `waiting_on_bot` task back to `active` and queues its next turn, as a resume does. The event reads "resumed by the bot (was blocked: <note>)" (or "was waiting on bot").
+- **Not while you have a card open (review fix).** While an approval card or a question card of that bot or task is open, the resume is refused (409, "not resumed: the owner has an approval card open ...") and the task stays blocked with you, so a block the bot reported because it needs your help stays yours until you answer. With no card open (a block from an outage, the watchdog or a failed turn) the bot may resume it.
+- **You see it.** The event stays in the task history, and the bot's chat gets one line: "<bot> resumed its blocked task "<title>"". A `start` from inside the task's own running turn queues nothing more; the event adds "it continues after the current turn" and that turn's status line decides the next step.
+- **Same limits.** The resumed turn is an automatic loop turn: the per-bot daily and all-bots hourly caps (80/80) apply at claim, and a task whose turn or minute budget is used up is refused (409).
+- **Still refused (409).** A task the owner stopped, a task `waiting_on_user` (only the owner's answer resumes it), an open task that ran before, chat-only and retired bots, and the bot's write restrictions. Another bot still gets 403.
+- **Text.** The `bot-task` help line, SELF.md's task rules, RULES rule 4 (resume it yourself when the answer came another way) and the 409 messages say so; `bot-task status ID continue` on a blocked or waiting-on-bot task now points to `bot-task start ID`.
+- Rollback: no schema change.
+
 ## What changed (usage fixes, version TBD)
 
 Joshua approved items 1, 2, 5 and 7 of the Dec 3 2026 usage-waste report (Dec 2 2026). Items 3, 4 and 6 are not part of this change.

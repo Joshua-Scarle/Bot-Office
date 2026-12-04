@@ -630,9 +630,14 @@ class Assignments:
     RETIRED_SQL = ("EXISTS (SELECT 1 FROM bot_section_members m JOIN bot_sections s ON s.id=m.section_id "
                    "WHERE m.bot_id={0} AND lower(s.name)='retired')")
 
+    SELF_RESUMABLE = ("blocked", "waiting_on_bot")  # 1.0.8 (draft): statuses the assigned bot may resume itself
+
     def agent_start(self, assignment_id: UUID | str, bot_id: UUID | str, job_id: UUID | str) -> Assignment:
-        """A bot starts a never-started task on its own list. A task that ran before (resume) or
-        that the owner stopped stays with the owner; chat-only and retired bots start nothing."""
+        """A bot starts a never-started task on its own list, or (1.0.8 draft) resumes its own task that
+        is ``blocked`` or ``waiting_on_bot`` (a controller outage, or another bot's answer that came by a
+        route no reply wake sees). The resumed turn is an automatic loop turn: the auto-continue caps
+        and the task's budget still apply. A task the owner stopped, one waiting on the owner, or an
+        open task that ran before stays with the owner; chat-only and retired bots start nothing."""
         with closing(self._tx()) as db:
             try:
                 row = self._assignee_row(db, assignment_id, bot_id)
@@ -644,14 +649,51 @@ class Assignments:
                 self._check_writes(db, actor_of(bot_id))
                 if self._owner_stopped(db, row):
                     raise AssignmentError(409, "the owner stopped this task; only the owner starts it again")
+                if row["status"] in self.SELF_RESUMABLE:
+                    if card := self._owner_card_open(db, row):
+                        raise AssignmentError(409, f"not resumed: the owner has {card} open for this task or bot; "
+                                                   "the task stays with the owner until it is answered")
+                    was = row["status"].replace("_", " ")
+                    why = (row["status_note"] or "").strip()
+                    note = f"resumed by the bot (was {was}" + (f": {why[:300]})" if why else ")")
+                    if self._has_open_job(db, row["id"]):
+                        # e.g. called from the task's own running turn: nothing new is queued; that turn's
+                        # status line decides the next step when it settles (the task is active again)
+                        note += "; it continues after the current turn"
+                    self._start(db, row, priority=LOOP_PRIORITY, actor=actor_of(bot_id), note=note,
+                                text=f'Resume assignment "{row["title"]}"')
+                    name = db.execute("SELECT name FROM bots WHERE id=?", (row["bot_id"],)).fetchone()["name"]
+                    self._system_line(db, row["bot_id"], f'{name} resumed its {was} task "{row["title"]}"')
+                    db.commit()
+                    return self.get(assignment_id)
+                if row["status"] == "waiting_on_user":
+                    raise AssignmentError(409, "the task is waiting on the owner; only the owner's answer resumes it")
+                if row["status"] == "active":
+                    raise AssignmentError(409, "the task is already active; continue it from its own turn")
                 if row["status"] != "open" or row["next_turn"]:
-                    raise AssignmentError(409, "only a not-started task can be started; resume other tasks with the owner")
+                    raise AssignmentError(409, "only a not-started, blocked or waiting-on-bot task can be started "
+                                               f"by its bot; this one is {row['status'].replace('_', ' ')}"
+                                               + (" and ran before" if row["status"] == "open" else "")
+                                               + "; ask the owner to resume it")
                 self._start(db, row, priority=LOOP_PRIORITY, actor=actor_of(bot_id))
                 db.commit()
             except BaseException:
                 db.rollback()
                 raise
         return self.get(assignment_id)
+
+    @staticmethod
+    def _owner_card_open(db: sqlite3.Connection, row: sqlite3.Row) -> str | None:
+        """1.0.8 review: what the owner still has to act on for *row* or its bot (a pending approval card,
+        alone or in a batch, or an open question card), else None. While one is open a block the bot
+        reported for the owner's help stays the owner's: the bot cannot resume the task itself."""
+        if db.execute("SELECT 1 FROM approvals WHERE status='pending' AND (assignment_id=? OR bot_id=?) LIMIT 1",
+                      (row["id"], row["bot_id"])).fetchone():
+            return "an approval card"
+        if db.execute("SELECT 1 FROM questions WHERE status='open' AND (assignment_id=? OR bot_id=?) LIMIT 1",
+                      (row["id"], row["bot_id"])).fetchone():
+            return "a question card"
+        return None
 
     def hold_auto_start(self, bot_id: UUID | str, db: sqlite3.Connection | None = None) -> None:
         """The owner stopped the bot: tasks already on its list no longer start automatically
@@ -1097,11 +1139,13 @@ class Assignments:
         it would start or revive work the owner did not: refused (409)."""
         if not own_turn:
             raise AssignmentError(409, "not continued: a bot continues a task only from that task's own turn. "
-                                       "Start a not-started task on your list with bot-task start ID, "
-                                       "or ask the owner to resume it.")
+                                       "Start a not-started task, or resume your own blocked or waiting_on_bot task, "
+                                       "with bot-task start ID; ask the owner to resume any other.")
         if row["status"] != "active":
+            hint = ("resume it with bot-task start ID" if row["status"] in Assignments.SELF_RESUMABLE
+                    else "only the owner resumes it")
             raise AssignmentError(409, f"not continued: the task is {row['status'].replace('_', ' ')}, not active; "
-                                       "only the owner resumes it")
+                                       + hint)
         current = db.execute("SELECT id FROM jobs WHERE assignment_id=? AND status='running' "
                              "ORDER BY assignment_turn DESC LIMIT 1", (row["id"],)).fetchone()
         if current is None or current["id"] != job_id:
