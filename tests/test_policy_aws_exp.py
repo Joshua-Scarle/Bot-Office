@@ -16,7 +16,7 @@ def judge(tmp_path, command):
 
 ALLOWED = [
     "aws-exp launch --job-dir /tmp/ms-run --type cpu-big --python --max-hours 3 --wait",
-    "aws-exp launch --repo https://github.com/acme/app --ref main --cmd 'python train.py --out $OUT_DIR' --type gpu",
+    "aws-exp launch --repo https://github.com/acme/app --ref main --cmd 'python train.py --out results' --type gpu",
     "aws-exp launch --repo . --cmd 'bash sweep.sh' --type cpu --region cheapest --dry-run",
     "aws-exp ls --all",
     "aws-exp logs exp-20261203-abc -f",
@@ -82,8 +82,12 @@ ASKED = [
     ("aws-exp launch --job-dir d --allow-$(echo secret-env)", "deploy", "run time"),
     ("aws s3 cp s3://printpilot-exp-123/jobs/x/o.tgz \"$DEST\"", "deploy", "s3 cp"),
     ("aws s3 sync s3://printpilot-exp-123/jobs/x/ ${DEST}", "deploy", "s3 sync"),
-    ("aws-exp killswitch \"$action\"", "deploy", "run time"),
+    ("aws-exp killswitch \"$action\"", "deploy", "reset"),
     ("aws-exp launch --job-dir d $FLAGS", "deploy", "run time"),
+    ("aws --region=$ARGS s3 ls", "deploy", "run time"),
+    ("aws --profile=`echo x` s3 ls", "deploy", "run time"),
+    ("aws-exp launch --job-dir d --env FOO=x$FLAGS", "deploy", "run time"),
+    ("aws-exp launch --job-dir d --cmd \"run `echo --allow-secret-env`\"", "deploy", "run time"),
 ]
 
 

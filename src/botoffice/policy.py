@@ -1595,8 +1595,6 @@ def _aws_cli(program: str, args: list[str]) -> Verdict | None:
         verb = exp_args[0] if exp_args else ""
         if "$" in verb or "`" in verb:
             return _ask("deploy", "aws-exp with a command word filled in at run time")
-        if any(a.startswith(("$", "`")) or (a.startswith("-") and ("$" in a or "`" in a)) for a in exp_args):
-            return _ask("deploy", "aws-exp with an argument filled in at run time")
         if verb in _AWS_EXP_ASKS:
             return _ask("deploy", _AWS_EXP_ASKS[verb])
         if verb == "killswitch" and any("reset" in a or "$" in a or "`" in a for a in exp_args[1:]):
@@ -1605,9 +1603,13 @@ def _aws_cli(program: str, args: list[str]) -> Verdict | None:
                           ("--allow-secret-env", "secret-looking --env values")):
             if any(len(w) >= 6 and flag.startswith(w) for w in (a.split("=", 1)[0] for a in exp_args)):
                 return _ask("deploy", f"aws-exp {flag} ({why})")
+        if any("$" in a or "`" in a for a in exp_args):  # also FOO=x$FLAGS: it could add --allow-secret-env
+            return _ask("deploy", "aws-exp with an argument filled in at run time")
         return None
     if program != "aws":
         return None
+    if any(a.startswith("--") and "=" in a and ("$" in a or "`" in a) for a in args):
+        return _ask("deploy", "aws with a global option value filled in at run time")
     words: list[str] = []
     index = 0
     while index < len(args):

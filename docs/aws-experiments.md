@@ -22,7 +22,7 @@ in `~/.local/bin`, the `printpilot-exp` profile in `~/.aws`, and the machine-loc
 results go to the experiments bucket under `jobs/<id>/`; the instance always terminates.
 ```bash
 aws-exp launch --job-dir JOB_DIR --type cpu-big --python --max-hours 3 --wait   # results -> JOB_DIR/_aws_out
-aws-exp launch --repo https://github.com/org/repo --ref main --cmd 'python train.py --out $OUT_DIR' --type cpu
+aws-exp launch --repo https://github.com/org/repo --ref main --cmd 'python train.py --out results' --type cpu
 aws-exp launch ... --dry-run      # price it first (Spot $/h, max price and dollar worst case per candidate)
 aws-exp ls | logs JOB -f | status JOB | fetch JOB --out DIR | cost | kill JOB | reap | doctor
 ```
@@ -83,24 +83,31 @@ baseline is no worse. Use your own paths; nothing here needs a secret, account I
    `PAUSE`, waits for zero running or queued jobs, re-checks after a few seconds (aborts before stop if any
    appeared), stops and starts the unit. The new process starts paused.
 7. **Healthz**: `curl -fsS http://127.0.0.1:8787/healthz` must answer OK and the version must be the new one. Then
-   `rm ~/printpilot-agentdesk/data/PAUSE` to resume.
+   `rm ~/printpilot-agentdesk/data/PAUSE` to resume (after a final recheck that no job is running).
 8. **Machine setup** (not part of the git deploy): the machine-local `~/.config/aws-exp/config.toml`, the
    `printpilot-exp` profile, and the reap cron (`*/15 * * * * aws-exp reap`, plus the `reap-heartbeat` check).
    Verify with `aws-exp doctor` and a tiny `aws-exp launch --type tiny --dry-run`, then one real `tiny` job.
 
-**Rollback** (any failed healthz, import error or regression):
-1. `touch data/PAUSE` first, wait until no job is running or queued, and check again right before each restart.
-2. Return the code to the backup tag: `git -C ~/printpilot-agentdesk reset --hard <backup tag>` (the tag points at the
-   previous HEAD; only do this on the live checkout whose tree is clean, and never push it). Or check out the
-   previous commit in a second directory and point the unit at it.
-3. Restart with `systemctl --user restart bot-office`, check `/healthz` shows the previous version, remove `PAUSE`.
-4. Restore the database only if the new code changed it badly: stop the unit, copy the verified backup over
-   `data/agentdesk.sqlite3` (keep the broken file aside, and remove stale `-wal`/`-shm` files), start, check healthz.
-   The aws-exp changes add no database migration, so normally the code rollback alone is enough.
-5. aws-exp itself is independent of the service, so a Bot Office rollback does not stop AWS jobs. To switch AWS
-   experiments off, keep or trip the kill switch (never delete `control/KILLSWITCH`: that reopens launches), run
-   `aws-exp kill JOB` for every running job, check with `aws-exp ls` that none is left, and only then remove the
-   reap cron if desired (until then it is the deadline backstop).
+**Rollback** (any failed healthz, import error or regression). The runner entry points exist only on the branch, so
+never reset the code while AWS jobs may still run:
+1. **Pause and trip the kill switch first.** `cd ~/printpilot-agentdesk && touch ~/printpilot-agentdesk/data/PAUSE`
+   (the absolute live data path, not a relative `data/PAUSE` from some other directory). Trip the aws-exp kill switch
+   (`aws-exp killswitch trip`, never delete `control/KILLSWITCH`: that reopens launches).
+2. **Kill and verify jobs**: wait until no Bot Office job is running or queued; run `aws-exp kill JOB` for every
+   running AWS job and check with `aws-exp ls` that none is left (or keep an independent runner/reaper until they
+   end). Keep the reap cron until then: it is the deadline backstop.
+3. **Only then return the code** to the backup tag: `cd ~/printpilot-agentdesk && git reset --hard <backup tag>` (the
+   tag points at the previous HEAD; only on the live checkout whose tree is clean, and never push it). Or check out
+   the previous commit in a second directory and point the unit at it.
+4. Recheck for running or queued jobs immediately before each restart, then `systemctl --user restart bot-office`.
+   `PAUSE` stays in place.
+5. Restore the database only if the new code changed it badly: stop the unit, copy the verified backup over
+   `data/agentdesk.sqlite3` (keep the broken file aside, remove stale `-wal`/`-shm` files), start. `PAUSE` stays
+   through the restore. The aws-exp changes add no database migration, so normally the code rollback alone is enough.
+6. **Resume last**: recheck that no job is running or queued, confirm `curl -fsS http://127.0.0.1:8787/healthz`
+   answers OK with the previous version after the final restart, and only then `rm ~/printpilot-agentdesk/data/PAUSE`.
+7. aws-exp is independent of the service, so a Bot Office rollback alone does not stop AWS jobs (step 2 does). Remove
+   the reap cron only after `aws-exp ls` shows no job.
 
 ## Reporting
 Report AWS runs like Railway runs: job id, instance type and region, wall time, the `aws-exp cost` figure, and
