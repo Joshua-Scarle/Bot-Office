@@ -145,7 +145,9 @@ def _inbox_limit(db: sqlite3.Connection, caps: tuple[int, int], *, sender: str |
     per_sender, overall = caps
     since = (now() - timedelta(hours=1)).isoformat()
     # 0.11.10: bot messages steered into a running turn count like inbox turns (until one becomes a turn)
-    turns = db.execute("SELECT (SELECT count(*) FROM jobs WHERE source='inbox' AND created_at>=?) + "
+    # 1.0.16: inbox continuations (continued_from set) are paced by pacing.py, not counted here
+    turns = db.execute("SELECT (SELECT count(*) FROM jobs WHERE source='inbox' AND continued_from IS NULL "
+                       "AND created_at>=?) + "
                        "(SELECT count(*) FROM agent_messages WHERE job_id LIKE 'steer:%' AND created_at>=?)",
                        (since, since)).fetchone()[0]
     if turns >= overall:
@@ -156,7 +158,8 @@ def _inbox_limit(db: sqlite3.Connection, caps: tuple[int, int], *, sender: str |
     else:
         count = db.execute(
             "SELECT count(*) FROM messages m JOIN jobs j ON j.id=m.job_id WHERE m.role='user' "
-            "AND m.source='inbox' AND j.source='inbox' AND COALESCE(m.sender,'')=? AND j.created_at>=? "
+            "AND m.source='inbox' AND j.source='inbox' AND j.continued_from IS NULL AND COALESCE(m.sender,'')=? "
+            "AND j.created_at>=? "
             "AND j.id NOT IN (SELECT job_id FROM agent_messages)", (sender or "", since)).fetchone()[0]
     if count >= per_sender:
         raise InboxLimit(f"inbox limit of {per_sender} turns per hour from this sender reached")
@@ -1119,6 +1122,14 @@ class JobStore:
                 message_id TEXT PRIMARY KEY, origin_job TEXT NOT NULL, woke_at TEXT, wake_decision TEXT
             )""")
             db.execute("CREATE INDEX IF NOT EXISTS agent_message_origin_job ON agent_message_origin (origin_job)")
+            # 1.0.16: a reply of an auto-continued inbox turn's continuation (job_id) copied back to the sender of
+            # message_id, on top of the message's own reply; woke_at claims its one reply wake-up (like
+            # agent_message_origin.woke_at). A row per continuation: a copy is made at most once.
+            db.execute("""CREATE TABLE IF NOT EXISTS agent_message_followups (
+                job_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, created_at TEXT NOT NULL, woke_at TEXT,
+                wake_decision TEXT
+            )""")
+            db.execute("CREATE INDEX IF NOT EXISTS agent_message_followups_message ON agent_message_followups (message_id)")
             db.execute("CREATE INDEX IF NOT EXISTS agent_message_links_steered ON agent_message_links (steered_into)")
             db.execute("CREATE INDEX IF NOT EXISTS agent_message_links_reply ON agent_message_links (reply_to)")
             db.execute("CREATE INDEX IF NOT EXISTS agent_message_links_sent ON agent_message_links (sender_message_id)")
@@ -1168,6 +1179,8 @@ class JobStore:
             db.execute("CREATE INDEX IF NOT EXISTS jobs_bot ON jobs(bot_id, status, created_at)")
             # 1.0.5: a bot's latest job (GET /v1/bots status) without reading every job
             db.execute("CREATE INDEX IF NOT EXISTS jobs_bot_latest ON jobs(bot_id, created_at, id)")
+            # 1.0.16: a chain's turns (chain_turns, msg_guard's exchange usage of inbox continuations)
+            db.execute("CREATE INDEX IF NOT EXISTS jobs_continued_from ON jobs(continued_from)")
             db.execute("CREATE TABLE IF NOT EXISTS agent_tokens (token_hash TEXT PRIMARY KEY, job_id TEXT NOT NULL, bot_id TEXT NOT NULL)")
 
             # Unread state per bot. revision changes on every "mark as unread" so a stale
@@ -3131,12 +3144,29 @@ class JobStore:
         reply ended, its text)."""
         with closing(self._connect()) as db:
             rows = db.execute(
-                "SELECT m.id, o.origin_job, b.name AS target, j.status, j.error, j.failure_kind, j.reply_text, j.id AS reply_job "
+                "SELECT * FROM (SELECT m.id, o.origin_job, b.name AS target, j.status, j.error, j.failure_kind, "
+                "j.reply_text, j.id AS reply_job, NULL AS follow_up, m.created_at AS sent_at, 0 AS step "
                 "FROM agent_message_origin o JOIN agent_messages m ON m.id=o.message_id "
                 "JOIN jobs j ON j.id=m.job_id LEFT JOIN bots b ON b.id=m.to_bot "
                 "WHERE m.from_bot=? AND o.woke_at IS NULL AND m.created_at>? "
-                "AND j.status NOT IN ('queued','running') ORDER BY m.created_at", (str(bot_id), since)).fetchall()
+                "AND j.status NOT IN ('queued','running') "
+                # 1.0.16: the copied reply of each continuation of an auto-continued inbox turn wakes once as well
+                "UNION ALL SELECT m.id, o.origin_job, b.name, j.status, j.error, j.failure_kind, j.reply_text, j.id, "
+                "f.job_id, m.created_at, 1 + COALESCE(j.continue_count, 0) "
+                "FROM agent_message_followups f JOIN agent_messages m ON m.id=f.message_id "
+                "JOIN agent_message_origin o ON o.message_id=m.id JOIN jobs j ON j.id=f.job_id "
+                "LEFT JOIN bots b ON b.id=m.to_bot "
+                "WHERE m.from_bot=? AND f.woke_at IS NULL AND m.created_at>? "
+                "AND j.status NOT IN ('queued','running')) ORDER BY sent_at, step",
+                (str(bot_id), since, str(bot_id), since)).fetchall()
         return [dict(row) for row in rows]
+
+    def claim_reply_follow_up(self, job_id: UUID | str, message_id: str) -> bool:
+        """1.0.16: record that continuation *job_id*'s reply goes back to the sender of *message_id* (its wake-up
+        pending). False if it already was: each continuation's reply is copied and wakes at most once."""
+        with closing(self._connect()) as db:
+            return db.execute("INSERT OR IGNORE INTO agent_message_followups (job_id, message_id, created_at) "
+                              "VALUES (?,?,?)", (str(job_id), message_id, now().isoformat())).rowcount > 0
 
     def claim_reply_wake(self, message_id: str, decision: str | None = None) -> bool:
         """Mark a reply as having woken its asker; False if it already had (a reply wakes once)."""

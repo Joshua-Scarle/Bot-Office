@@ -1886,10 +1886,14 @@ class Assignments:
         return woken
 
     def _wake_for_reply(self, bot_id: str, reply: dict) -> int:
+        # 1.0.16: a continuation's copied reply (follow_up) has its own claim and decision; the same rules apply
+        follow_up = reply.get("follow_up")
+        table, key, value = (("agent_message_followups", "job_id", follow_up) if follow_up
+                             else ("agent_message_origin", "message_id", reply["id"]))
         with closing(self._tx()) as db:
             try:
-                claimed = db.execute("UPDATE agent_message_origin SET woke_at=? WHERE message_id=? AND woke_at IS NULL",
-                                     (now().isoformat(), reply["id"])).rowcount
+                claimed = db.execute(f"UPDATE {table} SET woke_at=? WHERE {key}=? AND woke_at IS NULL",
+                                     (now().isoformat(), value)).rowcount
                 origin = db.execute("SELECT status, outcome, assignment_id FROM jobs WHERE id=?",
                                     (reply["origin_job"],)).fetchone()
                 state = ((origin["outcome"] or "unverified").partition(":")[0] if origin else "")
@@ -1898,18 +1902,16 @@ class Assignments:
                 elif origin is None or origin["status"] not in ("succeeded", "incomplete") \
                         or state not in self.REPLY_WAKE_AFTER:
                     # it did not stop to wait for the reply (blocked, waiting on the owner, failed): no wake
-                    db.execute("UPDATE agent_message_origin SET wake_decision='not waiting' WHERE message_id=?",
-                               (reply["id"],))
+                    db.execute(f"UPDATE {table} SET wake_decision='not waiting' WHERE {key}=?", (value,))
                     fired = 0
                 elif self._reply_as_context(db, bot_id, reply, origin["assignment_id"]):
                     # usage fixes: an acknowledgement / nothing-for-me reply goes to the next real turn, no wake
-                    db.execute("UPDATE agent_message_origin SET wake_decision='queued as context' WHERE message_id=?",
-                               (reply["id"],))
+                    db.execute(f"UPDATE {table} SET wake_decision='queued as context' WHERE {key}=?", (value,))
                     fired = 0
                 else:
                     fired = self._queue_reply_wake(db, bot_id, reply, origin["assignment_id"])
-                    db.execute("UPDATE agent_message_origin SET wake_decision=? WHERE message_id=?",
-                               ("woke" if fired else "skipped", reply["id"]))
+                    db.execute(f"UPDATE {table} SET wake_decision=? WHERE {key}=?",
+                               ("woke" if fired else "skipped", value))
                 db.commit()
             except BaseException:
                 db.rollback()

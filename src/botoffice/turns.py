@@ -136,6 +136,7 @@ class Turns:
         prompt: str | None = None,
         hook: Callable[[sqlite3.Connection, Job], None] | None = None,
         urgent: bool = False,
+        continuation: bool = False,
         reply: tuple[int, str] | None = None,
     ) -> tuple[Message, Job]:
         """*prompt* (default: *text*) is what the bot gets when it differs from the chat line;
@@ -148,7 +149,7 @@ class Turns:
             message, job = self.store.enqueue_message(
                 bot, prompt, text, reason, source, sender, routine_id, attachments,
                 routine_scan=routine_scan, notice=notice, bridge_hop=bridge_hop, hook=hook,
-                inbox_caps=self._inbox_caps() if source == "inbox" and not urgent else None,
+                inbox_caps=self._inbox_caps() if source == "inbox" and not urgent and not continuation else None,
                 priority=URGENT_PRIORITY if urgent else None, reply=reply if sender is None else None)
         except InboxLimit as exc:
             raise InboxLimitError(str(exc)) from exc

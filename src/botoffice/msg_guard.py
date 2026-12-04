@@ -291,8 +291,11 @@ def check(db: sqlite3.Connection, sender: str, target: str, text: str, stamp: da
                               (sender, since)).fetchone()[0] + 1
     woke = db.execute("SELECT count(*) FROM agent_messages WHERE from_bot=? AND created_at>=? "
                       "AND job_id NOT LIKE 'steer:%'", (sender, since)).fetchone()[0] + 1
+    # 1.0.16: an auto-continued inbox turn's continuations (continued_from = the message's turn) are the same
+    # exchange's work, so their tokens count too (a continuation sends no message, so the counts above do not move)
     used = sum(usage_tokens(_usage(r[0])) or 0 for r in db.execute(
-        "SELECT j.usage_json FROM agent_messages a JOIN jobs j ON j.id=a.job_id WHERE "
+        "SELECT j.usage_json FROM agent_messages a JOIN jobs j ON (j.id=a.job_id OR (j.continued_from=a.job_id "
+        "AND j.source='inbox')) WHERE "
         "((a.from_bot=? AND a.to_bot=?) OR (a.from_bot=? AND a.to_bot=?)) AND a.created_at>=? "
         "AND j.usage_json IS NOT NULL", (*args, since)))
     measures = (
