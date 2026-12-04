@@ -73,6 +73,9 @@ ASKED = [
     ("aws s3 sync s3://printpilot-exp-123/a s3://other-bucket/b", "deploy", "s3 sync"),
     ("aws s3 mv s3://printpilot-exp-123/a ./a", "deploy", "s3 mv"),
     ("aws configure set aws_access_key_id AKIAEXAMPLE", "credentials", "configure"),
+    ("aws configure", "credentials", "configure"),
+    ("aws-exp killswitch \"$action\"", "deploy", "run time"),
+    ("aws-exp launch --job-dir d $FLAGS", "deploy", "run time"),
 ]
 
 

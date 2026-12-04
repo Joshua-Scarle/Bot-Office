@@ -229,7 +229,10 @@ def job_owner():
 
 
 def load_config():
-    path = Path(os.environ.get("AWS_EXP_CONFIG", ROOT / "config.toml"))
+    path = os.environ.get("AWS_EXP_CONFIG")
+    if not path:  # the machine-local config (outside the repo) wins over the repository template
+        local = Path.home() / ".config/aws-exp/config.toml"
+        path = local if local.is_file() else ROOT / "config.toml"
     with open(path, "rb") as f:
         cfg = tomllib.load(f)
     cfg.setdefault("types", {})
@@ -364,7 +367,7 @@ def terminate(ctx, rows):
 
 
 def is_gpu(type_or_class):
-    return type_or_class.startswith("gpu") or bool(re.match(r"^(g|p)\d", type_or_class))
+    return type_or_class.startswith("gpu") or bool(re.match(r"^(g|gr|p|vt|dl)\d", type_or_class))
 
 
 def check_gpu_quota(ctx, type_arg):
@@ -372,8 +375,9 @@ def check_gpu_quota(ctx, type_arg):
     is 0. The runner key cannot read Service Quotas, so the value comes from config.toml."""
     types = [type_arg] + list(ctx.cfg["types"].get(type_arg) or [])
     quota = ctx.cfg.get("gpu_spot_vcpus")
-    if any(is_gpu(t) for t in types) and quota is not None and float(quota) <= 0:
-        raise ExpError(f"--type {type_arg} needs a GPU, but the account's GPU Spot vCPU quota is 0 "
+    # fail safe: a config without gpu_spot_vcpus counts as 0 (only a positive value opens GPU launches)
+    if any(is_gpu(t) for t in types) and (quota is None or float(quota) <= 0):
+        raise ExpError(f"--type {type_arg} needs a GPU, but the account's GPU Spot vCPU quota is 0 or not set "
                        "(\"All G and VT Spot Instance Requests\", L-3819A6DF, us-east-1), so AWS would refuse it. "
                        "Nothing was launched. Use a cpu class. Only the owner can ask AWS for a GPU Spot quota; "
                        "once he has one, set gpu_spot_vcpus in config.toml.")
