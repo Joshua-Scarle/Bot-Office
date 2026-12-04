@@ -33,6 +33,7 @@ from .quiet import OWNER_MESSAGE_SQL
 REASONS = {"approval": "approval", "question": "question", "task": "decision", "reply": "waiting on you"}
 PROMPT_ITEMS = 5
 PROMPT_BUDGET = 600  # characters of listed asks in one prompt
+ITEM_CHARS = 400  # one ask's text, cut before its age so the age always shows
 
 
 def _flat(text: str, limit: int) -> str:
@@ -102,14 +103,16 @@ def open_asks(db: sqlite3.Connection, bot_id: str | None = None,
     bots_where, bots_args = _scope("b.id", bot)
     rows = db.execute(
         "WITH latest AS (SELECT j.id, j.bot_id, j.outcome, j.finished_at, j.assignment_id, "
-        "(SELECT MAX(m.id) FROM messages m WHERE m.bot_id=j.bot_id AND m.job_id=j.id) AS line "
+        # the turn's own chat line (not the owner's message that started it); messages_job index
+        "(SELECT MAX(m.id) FROM messages m WHERE m.job_id=j.id AND m.role IN ('assistant','system')) AS line "
         "FROM bots b JOIN jobs j ON j.id=(SELECT x.id FROM jobs x WHERE x.bot_id=b.id "
         "AND x.status NOT IN ('queued','running','cancelled') ORDER BY x.created_at DESC, x.id DESC LIMIT 1) "
         f"WHERE 1=1{bots_where}) "
         "SELECT * FROM latest l WHERE l.outcome LIKE 'waiting_on_user%' "
         # unqualified columns resolve to messages (latest has none of them)
         f"AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.bot_id=l.bot_id AND {OWNER_MESSAGE_SQL} "
-        "AND (messages.id>l.line OR (l.line IS NULL AND messages.created_at>l.finished_at))) "
+        # no chat line: compare times as times (julianday reads 'T'/' ', 'Z'/'+00:00'), the same moment counts
+        "AND (messages.id>l.line OR (l.line IS NULL AND julianday(messages.created_at)>=julianday(l.finished_at)))) "
         "AND NOT EXISTS (SELECT 1 FROM questions q WHERE q.bot_id=l.bot_id AND q.answered_at>l.finished_at) "
         "AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.bot_id=l.bot_id AND a.decided_at>l.finished_at)",
         bots_args).fetchall()
@@ -141,10 +144,10 @@ def prompt_block(asks: list[dict], moment: datetime | None = None) -> str:
     lines: list[str] = []
     used = 0
     for item in asks[:PROMPT_ITEMS]:
-        line = f"- {item['what']} (open {age(item['since'], moment)})"
+        line = f"- {_flat(item['what'], ITEM_CHARS)} (open {age(item['since'], moment)})"
         if lines and used + len(line) > PROMPT_BUDGET:
             break
-        lines.append(line[:PROMPT_BUDGET])
+        lines.append(line)
         used += len(line)
     more = len(asks) - len(lines)
     tail = f"\n- … and {more} more (`bot-task asks` lists all)" if more else ""

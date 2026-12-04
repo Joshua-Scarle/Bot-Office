@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import secrets
 import sqlite3
 import threading
@@ -23,6 +24,7 @@ from . import usage as budgets
 from .catalog import DEFAULT_ICON, DEFAULT_ICONS, default_effort, default_model
 from .domain import Bot, Job, JobStatus, Message, Routine
 
+log = logging.getLogger("botoffice.store")
 BOT_DATES = ("created_at", "updated_at")
 # 0.11.6: shown on a message that could not steer the running turn and became the next one
 BUSY_WITH_BOT_NOTE = ("The bot is answering another bot, and a message to that turn would go to the other bot, "
@@ -1057,6 +1059,8 @@ class JobStore:
                 ("quiet", "INTEGER NOT NULL DEFAULT 0"),
             ))
             db.execute("CREATE INDEX IF NOT EXISTS messages_bot ON messages (bot_id, id)")
+            # Dec 4: owner_asks finds each waiting turn's chat line on the polled bot list
+            db.execute("CREATE INDEX IF NOT EXISTS messages_job ON messages (job_id) WHERE job_id IS NOT NULL")
             # 1.0.5: every running turn polls its pending steers every 50 ms on the event loop; without this
             # index each poll scanned the whole messages table, which starved uploads and every other request
             db.execute("CREATE INDEX IF NOT EXISTS messages_steer ON messages (steer_job_id, steer_status) "
@@ -2670,6 +2674,7 @@ class JobStore:
         try:
             return owner_asks.open_asks(db, str(bot_id) if bot_id else None)
         except sqlite3.Error:
+            log.warning("owner asks query failed; needs-you badges are off for this read", exc_info=True)
             return {}
 
     def self_peers(self, bot_id, limit: int = 20):

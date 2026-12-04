@@ -160,6 +160,28 @@ def test_unanswered_waiting_on_user_turn_is_red_until_the_owner_writes(settings,
     assert office.badge() == (False, None)
 
 
+def test_a_wait_without_a_chat_line_is_answered_by_an_owner_message_in_the_same_second(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    job = office.turn("BOT-OFFICE-STATUS: waiting_on_user — pick W1 or W2", text="which one?")
+    # the turn left no chat line of its own; the owner's message that started it still has its job_id
+    office.sql("UPDATE messages SET job_id=NULL WHERE job_id=? AND role<>'user'", (str(job.id),))
+    with closing(office.store._connect()) as db:
+        assert db.execute("SELECT COUNT(*) FROM messages WHERE job_id=? AND role='user'", (str(job.id),)).fetchone()[0]
+    assert office.badge() == (True, "waiting on you")  # the message that started the turn is not an answer
+    finished = office.store.get(job.id).finished_at.astimezone(UTC)
+
+    def owner_wrote(at):
+        office.sql("INSERT INTO messages (bot_id, role, sender, source, text, created_at) VALUES (?,?,?,?,?,?)",
+                   (str(office.bot.id), "user", None, "chat", "W2", at))
+
+    owner_wrote((finished - timedelta(seconds=1)).isoformat())  # before the turn ended
+    assert office.badge() == (True, "waiting on you")
+    # 1 ms after, in the same second as a rule, and in the other timestamp style ('Z', milliseconds) than the
+    # job's '+00:00' microseconds: compared as times, not strings
+    owner_wrote((finished + timedelta(milliseconds=1)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z")
+    assert office.badge() == (False, None)
+
+
 def test_a_later_turn_in_another_state_clears_the_wait(settings, monkeypatch):
     office = Office(settings, monkeypatch)
     office.turn("BOT-OFFICE-STATUS: waiting_on_user — pick W1 or W2", source="routine")
@@ -210,6 +232,14 @@ def test_prompt_block_lists_asks_with_ages_and_the_rule():
     text = owner_asks.prompt_block([_ask(1, hours=3), _ask(2, hours=50)])
     assert "Still waiting on the owner" in text and "(open 3h)" in text and "(open 2d)" in text
     assert "do not ask again in new words" in text and "act on the answer" in text and "do not drop the work" in text
+
+
+def test_prompt_block_cuts_a_long_ask_but_keeps_its_age():
+    long = {**_ask(1, hours=3), "what": "y" * 2000}
+    text = owner_asks.prompt_block([long, _ask(2, hours=5)])
+    [line] = [line for line in text.splitlines() if line.startswith("- y")]
+    assert line.endswith("(open 3h)") and len(line) < owner_asks.ITEM_CHARS + 20
+    assert "(open 5h)" not in text and "and 1 more" in text  # counted at its cut length: 400 + 170 > 600
 
 
 def test_prompt_block_is_capped():
@@ -279,5 +309,27 @@ state.bots = [{ unread_count: 0, needs_owner: true }]; updateTitle(); assert.str
 
 
 def test_collapsed_section_badge_turns_red():
-    code = PAGE[PAGE.index("  const needing = sec.bots.filter"):PAGE.index("  toggle.onclick = () => toggleSection(sec);")]
-    assert 'needing ? "unread needs-owner" : "unread"' in code and 'unread ? String(unread) : "!"' in code
+    first = PAGE.index("function sectionHead(")
+    code = PAGE[first:PAGE.index("\n}\n", first) + 3]
+    _run(r'''
+const assert = require("assert");
+function el(tag, cls, text) { const attrs = {}; const node = { tag, className: cls, textContent: text, title: "",
+  dataset: {}, children: [], append: (...kids) => node.children.push(...kids), addEventListener: () => {},
+  setAttribute: (k, v) => { attrs[k] = v; }, getAttribute: (k) => attrs[k] }; return node; }
+const state = { renaming: null, drag: null };
+''' + code + r'''
+function badge(bots, open = false) {
+  const toggle = sectionHead({}, { id: "s1", name: "Research", bots }, open, false).children[0];
+  return toggle.children.find((kid) => kid.className && kid.className.startsWith("unread")) || null;
+}
+assert.strictEqual(badge([{ unread_count: 0 }]), null);
+let b = badge([{ unread_count: 2 }, { marked_unread: true }]);
+assert.strictEqual(b.className, "unread"); assert.strictEqual(b.textContent, "3");      // plain unread stays accent
+b = badge([{ unread_count: 0, needs_owner: true }]);
+assert.strictEqual(b.className, "unread needs-owner"); assert.strictEqual(b.textContent, "!");
+assert.strictEqual(b.getAttribute("aria-label"), "1 bot needs you in Research"); assert.strictEqual(b.title, b.getAttribute("aria-label"));
+b = badge([{ unread_count: 2, needs_owner: true }, { unread_count: 0, needs_owner: true }]);
+assert.strictEqual(b.className, "unread needs-owner"); assert.strictEqual(b.textContent, "2");
+assert.strictEqual(b.getAttribute("aria-label"), "2 unread, 2 bots need you in Research");
+assert.strictEqual(badge([{ unread_count: 2, needs_owner: true }], true), null);     // an open section has no badge
+''')
