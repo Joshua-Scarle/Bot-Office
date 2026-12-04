@@ -1,0 +1,93 @@
+"""Quiet updates: fewer needless unread badges for the owner (owner request, Dec 3).
+
+The owner reads only the chat (and the unread badge that brings him to a chat), so this never hides a
+final reply. On a turn the owner did not start (a routine, a wake-up, a watch trigger, another bot's
+message, an assignment step the loop queued, a Bot-Office machinery turn) it only decides whether the
+final chat line counts as unread:
+
+- ``quiet``: a status-only ``done`` reply (no body beyond the BOT-OFFICE-STATUS line, posted as
+  "Done — reason") is shown in the chat but does not count as unread (no badge, no tab-title count).
+- ``fold``: a ``waiting_on_user`` whose reason is the same (whitespace normalised) as the bot's previous
+  ``waiting_on_user`` reason the owner has not answered yet (no chat, API or task-Reply message of the
+  owner since) is also shown but not unread: the earlier ask already says it.
+- ``show``: everything else, exactly as before: any reply with a body, ``not_done``, ``continue``,
+  ``blocked``, a new ``waiting_on_user``, failures, a reply with an ask card, a pending approval, an open
+  question, images or files, and every owner-started turn (a chat/API message of the owner, the owner's
+  Start/Reply on a task, a turn the owner steered into, and the automatic continuations of the owner's own
+  chat request).
+
+Office-wide off switch, no UI: create the file ``QUIET_UPDATES_OFF`` in the data directory. It changes how
+new rows are posted only; rows already written keep their ``quiet`` flag.
+"""
+from __future__ import annotations
+
+from contextlib import closing
+from pathlib import Path
+
+OFF_FILE = "QUIET_UPDATES_OFF"
+# a turn of these sources is never started by the owner
+NON_OWNER_SOURCES = ("routine", "wakeup", "inbox", "trigger")
+MACHINERY_SENDER = "Bot-Office"  # the sender of a chat line Bot-Office posted itself (continuations, steps)
+
+
+def enabled(data_dir: Path | str | None) -> bool:
+    return not (data_dir and (Path(data_dir) / OFF_FILE).exists())
+
+
+def owner_started(store, job) -> bool:
+    """True when the owner started *job* (or took part in it): those turns post as before."""
+    if store.delivered_steers(job.id):
+        return True  # the owner steered a message into it
+    if job.source in NON_OWNER_SOURCES:
+        return False
+    if job.auto_kind == "chat" and job.source in ("chat", "api"):
+        return True  # an automatic continuation of the owner's own chat request: its final line answers them
+    if job.auto_kind:
+        return False  # assignment loop, verify, evidence, wake-up turns
+    if job.source in ("chat", "api") and job.bot_id:
+        line = store.job_message(job.bot_id, job.id)
+        if line is not None and line.sender == MACHINERY_SENDER:
+            return False
+    return True
+
+
+def _norm(text: str) -> str:
+    return " ".join((text or "").split())
+
+
+def repeated_wait(store, bot_id, job_id, reason: str) -> bool:
+    """The bot's previous waiting_on_user ask still shown in the chat has the same reason and the owner
+    has not written to this bot since it (a chat or API message, or a Reply on a task)."""
+    want = _norm(reason)
+    if not want:
+        return False
+    with closing(store._connect()) as db:
+        row = db.execute(
+            "SELECT m.id, j.outcome FROM messages m JOIN jobs j ON j.id=m.job_id WHERE m.bot_id=? AND j.id!=? "
+            "AND m.role IN ('assistant','system') AND m.hidden=0 AND m.archived_at IS NULL "
+            "AND j.outcome LIKE 'waiting_on_user%' ORDER BY m.id DESC LIMIT 1",
+            (str(bot_id), str(job_id))).fetchone()
+        if row is None:
+            return False
+        state, _, previous = (row["outcome"] or "").partition(": ")
+        if state != "waiting_on_user" or _norm(previous) != want:
+            return False
+        answered = db.execute(
+            "SELECT 1 FROM messages WHERE bot_id=? AND role='user' AND sender IS NULL AND archived_at IS NULL "
+            "AND source IN ('chat','api','assignment') AND id>? LIMIT 1", (str(bot_id), row["id"])).fetchone()
+    return answered is None
+
+
+def decide(store, job, *, data_dir, state: str, reason: str, from_reply: bool,
+           has_card: bool, has_files: bool) -> str:
+    """'show', 'quiet' or 'fold' for the final chat line of a finished (or incomplete) turn. Never hides it:
+    'quiet' and 'fold' are both shown in the chat and only left out of the unread count."""
+    if not job.bot_id or not enabled(data_dir) or owner_started(store, job):
+        return "show"
+    if has_card or has_files or store.pending_approval(job.id) or store.has_open_question(job.id):
+        return "show"
+    if state == "waiting_on_user":
+        return "fold" if repeated_wait(store, job.bot_id, job.id, reason) else "show"
+    if state == "done" and not from_reply:
+        return "quiet"  # a status-only "Done — reason": nothing beyond the status line
+    return "show"

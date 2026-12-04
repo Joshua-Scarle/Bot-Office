@@ -1065,6 +1065,8 @@ class JobStore:
                 # bot got with it, as sent (so a later edit or rewind of the original does not change it)
                 ("reply_to", "INTEGER"),
                 ("reply_quote", "TEXT"),
+                # quiet updates: shown in the chat but never counted as unread (quiet.py)
+                ("quiet", "INTEGER NOT NULL DEFAULT 0"),
             ))
             db.execute("CREATE INDEX IF NOT EXISTS messages_bot ON messages (bot_id, id)")
             # 1.0.5: every running turn polls its pending steers every 50 ms on the event loop; without this
@@ -2700,7 +2702,7 @@ class JobStore:
         " AND EXISTS (SELECT 1 FROM agent_messages_x a WHERE (a.job_id=m.job_id OR a.sender_message_id=m.id)"
         " AND a.from_bot=m.bot_id))"
         " OR (m.role='user' AND m.source='assignment' AND m.sender LIKE 'to %'))"
-        " AND m.archived_at IS NULL AND m.hidden=0"
+        " AND m.archived_at IS NULL AND m.hidden=0 AND m.quiet=0"
         " AND m.id > COALESCE(r.last_read_message_id, 0)"
         " AND NOT EXISTS (SELECT 1 FROM usage_notices n JOIN jobs j ON j.id=n.job_id WHERE n.message_id=m.id"
         f" AND NOT ({PARKED_SQL} AND n.attempt=j.attempts))"
@@ -3704,11 +3706,11 @@ class JobStore:
     def publish_outcome(
         self, bot_id: UUID | str, job_id: UUID | str, role: str, text: str, *,
         sender: str | None = None, source: str = "chat", attachments: list[str] | None = None,
-        hidden: bool = False, cut_chars: int = 0,
+        hidden: bool = False, cut_chars: int = 0, quiet: bool = False,
     ) -> Message | None:
         """Add a job's result to *bot_id*'s chat unless the turn that asked for it has been
         archived by an edit (checked and inserted in one transaction). Returns None if
-        dropped; the job record keeps the reply either way."""
+        dropped; the job record keeps the reply either way. *quiet*: shown, never counted as unread."""
         ids = attachments or []
         if len(ids) > 6 or any(not attachment_files.is_valid_id(name) for name in ids):
             raise ValueError("invalid attachment ids")
@@ -3725,10 +3727,10 @@ class JobStore:
                     db.rollback()
                     return None
                 cursor = db.execute(
-                    "INSERT INTO messages (bot_id,role,sender,source,text,job_id,created_at,attachments,hidden,cut_chars)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO messages (bot_id,role,sender,source,text,job_id,created_at,attachments,hidden,cut_chars,"
+                    "quiet) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (key, role, sender, source, text, job_key, now().isoformat(), json.dumps(ids), int(hidden),
-                     max(0, cut_chars)),
+                     max(0, cut_chars), int(quiet)),
                 )
                 row = db.execute("SELECT * FROM messages WHERE id=?", (cursor.lastrowid,)).fetchone()
                 db.commit()
