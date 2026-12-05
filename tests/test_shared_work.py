@@ -172,25 +172,102 @@ def test_sync_refuses_unless_repo_verified_private(tmp_path: Path, remote) -> No
     assert git(bare, "branch", "--list").strip() == ""
 
 
+def _diverge(tmp_path: Path, bare: Path, clone: Path, theirs: str, ours: str) -> None:
+    """Another writer pushes *theirs*; the clone has an unpushed commit of *ours* (both 'x.md'-style paths)."""
+    other = tmp_path / "other"
+    subprocess.run([GIT, "clone", "-q", str(bare), str(other)], check=True, capture_output=True)
+    write(other / theirs, "theirs\n")
+    git(other, "add", theirs)
+    git(other, "commit", "-qm", "elsewhere")
+    git(other, "push", "-q", "origin", "main")
+    write(clone / ours, "ours\n")
+    git(clone, "add", ours)
+    git(clone, "commit", "-qm", "local")
+
+
 @needs_gitleaks
-def test_sync_never_forces_on_diverged_clone(tmp_path: Path, remote) -> None:
+def test_sync_rebases_onto_another_writer_without_forcing(tmp_path: Path, remote) -> None:
     bare, clone = remote
     src = tmp_path / "work"
     write(src / "bot" / "a.md")
     assert sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare)).state == "ok"
-    other = tmp_path / "other"
-    subprocess.run([GIT, "clone", "-q", str(bare), str(other)], check=True, capture_output=True)
-    write(other / "x.md")
-    git(other, "add", "x.md")
-    git(other, "commit", "-qm", "elsewhere")
-    git(other, "push", "-q", "origin", "main")
-    write(clone / "local.md")
-    git(clone, "add", "local.md")
-    git(clone, "commit", "-qm", "local")
+    _diverge(tmp_path, bare, clone, "grok-bots/x.md", "local.md")
+    theirs = git(bare, "rev-parse", "main").strip()
+    result = sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare))
+    assert result.state == "ok" and result.pushed, result.detail
+    assert any("rebased" in note for note in result.notes)
+    head = git(bare, "rev-parse", "main").strip()
+    assert git(bare, "merge-base", "--is-ancestor", theirs, head) == ""  # their commit kept: never forced
+    assert git(bare, "show", "main:local.md") == "ours\n"
+
+
+@needs_gitleaks
+def test_sync_never_forces_on_conflicting_clone(tmp_path: Path, remote) -> None:
+    bare, clone = remote
+    src = tmp_path / "work"
+    write(src / "bot" / "a.md")
+    assert sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare)).state == "ok"
+    _diverge(tmp_path, bare, clone, "same.md", "same.md")
     before = git(bare, "rev-parse", "main")
+    local = git(clone, "rev-parse", "HEAD")
     result = sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare))
     assert result.state == "failed" and "diverged" in result.detail
     assert git(bare, "rev-parse", "main") == before
+    assert git(clone, "rev-parse", "HEAD") == local  # the rebase was aborted, nothing lost
+    assert not (clone / ".git" / "rebase-merge").exists()
+
+
+@needs_gitleaks
+def test_index_keeps_another_writers_marked_block(tmp_path: Path, remote) -> None:
+    bare, clone = remote
+    src = tmp_path / "work"
+    write(src / "bot" / "a.md")
+    assert sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare)).state == "ok"
+    block = "<!-- grok-bots:start -->\n## Grok bots\n\nSee grok-bots/.\n<!-- grok-bots:end -->"
+    other = tmp_path / "other"
+    subprocess.run([GIT, "clone", "-q", str(bare), str(other)], check=True, capture_output=True)
+    readme = other / "README.md"
+    readme.write_text(readme.read_text() + "\n" + block + "\n")
+    git(other, "commit", "-qam", "grok block")
+    git(other, "push", "-q", "origin", "main")
+    write(src / "bot" / "b.md")
+    result = sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare))
+    assert result.state == "ok", result.detail
+    text = git(bare, "show", "main:README.md")
+    assert block in text and "b.md" in text
+    assert text.count("grok-bots:start") == 1
+
+
+@needs_gitleaks
+def test_sync_rebases_through_a_readme_only_conflict(tmp_path: Path, remote) -> None:
+    bare, clone = remote
+    src = tmp_path / "work"
+    write(src / "bot" / "a.md")
+    assert sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare)).state == "ok"
+    block = "<!-- grok-bots:start -->\nG\n<!-- grok-bots:end -->"
+    other = tmp_path / "other"
+    subprocess.run([GIT, "clone", "-q", str(bare), str(other)], check=True, capture_output=True)
+    (other / "README.md").write_text((other / "README.md").read_text() + "\n" + block + "\n")
+    write(other / "grok-bots" / "g.md")
+    git(other, "add", "-A")
+    git(other, "commit", "-qm", "grok")
+    git(other, "push", "-q", "origin", "main")
+    (clone / "README.md").write_text((clone / "README.md").read_text() + "\nlocal tail\n")
+    write(clone / "bots" / "bot" / "local.md")
+    git(clone, "add", "-A")
+    git(clone, "commit", "-qm", "local index + work")
+    result = sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare))
+    assert result.state == "ok" and result.pushed, result.detail
+    text = git(bare, "show", "main:README.md")
+    assert block in text and "local tail" not in text
+    assert git(bare, "show", "main:bots/bot/local.md") == "x\n"
+    assert git(bare, "show", "main:grok-bots/g.md")
+
+
+def test_foreign_blocks() -> None:
+    text = "x\n<!-- a:start -->1<!-- a:end -->\n<!-- b-2:start -->\n2\n<!-- b-2:end -->\n<!-- c:start -->open"
+    assert sw.foreign_blocks(text) == ["<!-- a:start -->1<!-- a:end -->", "<!-- b-2:start -->\n2\n<!-- b-2:end -->"]
+    assert sw.foreign_blocks("") == []
 
 
 @needs_gitleaks

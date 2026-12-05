@@ -516,7 +516,36 @@ def _remote_head(clone: Path) -> str | None:
     return found.stdout.strip() or None
 
 
+def _rebase_onto(clone: Path, remote: str, result: Result) -> bool:
+    """1.0.19: another writer (the Grok bots' sync) pushes to the same repo, so a pass can find the clone both
+    ahead and behind. Replay our unpushed sync commits onto GitHub's head (never forced); a conflict aborts the
+    rebase and leaves the clone as it was. True when the clone now contains *remote*. When README.md is the only
+    file both sides changed (the generated index; the other writer keeps a marked block in it), GitHub's copy wins
+    the replay and the index phase of this pass rebuilds it with that block kept."""
+    done = _git(clone, "rebase", "-q", remote, check=False, timeout=600)
+    if done.returncode != 0:
+        _git(clone, "rebase", "--abort", check=False)
+        ours = set(_git(clone, "diff", "--name-only", f"{remote}...HEAD", check=False).stdout.splitlines())
+        theirs = set(_git(clone, "diff", "--name-only", f"HEAD...{remote}", check=False).stdout.splitlines())
+        if not (ours & theirs) or not (ours & theirs) <= {"README.md"}:
+            return False
+        done = _git(clone, "rebase", "-q", "-X", "ours", remote, check=False, timeout=600)
+        if done.returncode != 0:
+            _git(clone, "rebase", "--abort", check=False)
+            return False
+    result.notes.append("rebased unpushed sync commits onto GitHub (another writer pushed)")
+    return True
+
+
 # ---------------------------------------------------------------- index
+
+FOREIGN_BLOCK = re.compile(r"<!-- ([a-z0-9][a-z0-9-]*):start -->.*?<!-- \1:end -->", re.DOTALL)
+
+
+def foreign_blocks(text: str) -> list[str]:
+    """Marked sections another writer keeps in README.md (``<!-- name:start -->`` ... ``<!-- name:end -->``,
+    e.g. the Grok bots' ``grok-bots`` block): kept, in order, when the index is rebuilt."""
+    return [m.group(0) for m in FOREIGN_BLOCK.finditer(text or "")]
 
 def _md(text: str) -> str:
     """A file name safe inside a Markdown table cell and link text."""
@@ -743,7 +772,7 @@ def _sync(clone: Path, data_dir: Path, sources, push: bool, check_private, drive
         remote = _remote_head(clone)
         if remote:
             merged = _git(clone, "merge", "-q", "--ff-only", remote, check=False)
-            if merged.returncode != 0:
+            if merged.returncode != 0 and not _rebase_onto(clone, remote, result):
                 result.state, result.detail = "failed", "the clone has diverged from GitHub (not forced; needs a look)"
                 return
     quarantine = _read_json(data_dir / QUARANTINE_FILE, {})
@@ -757,6 +786,9 @@ def _sync(clone: Path, data_dir: Path, sources, push: bool, check_private, drive
         if phase == "index":
             index = clone / "README.md"
             text = build_index(clone)
+            kept = foreign_blocks(index.read_text()) if index.exists() else []
+            if kept:
+                text = text.rstrip("\n") + "\n\n" + "\n\n".join(kept) + "\n"
             if index.exists() and index.read_text() == text:
                 break
             index.write_text(text)
