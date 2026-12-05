@@ -508,3 +508,19 @@ def test_an_empty_reply_is_not_a_wake_up_for_the_sender():
         assert msg_guard.is_empty_reply(text)
     for text in ("Done, merged.", "Which branch?", "ok thanks"):
         assert not msg_guard.is_empty_reply(text)
+
+
+@pytest.mark.parametrize("outcome,as_context", [("done", True), ("done: nothing new", True),
+                                                ("done: merged the change", False)])
+def test_an_empty_reply_wakes_the_sender_only_when_its_status_says_something(tmp_path, outcome, as_context):
+    store = JobStore(tmp_path / "db.sqlite3")
+    sender = store.create_bot("Lead", "", "codex", None)
+    job_id = str(uuid4())
+    with closing(store._connect()) as db:
+        db.execute("INSERT INTO jobs (id,prompt,status,provider,created_at,outcome) VALUES (?,?,'succeeded','codex',?,?)",
+                   (job_id, "p", now().isoformat(), outcome))
+        db.commit()
+    reply = {"status": "succeeded", "reply_text": "", "id": "m1", "target": "Worker", "origin_job": job_id,
+             "reply_job": job_id}
+    with closing(store._connect()) as db:
+        assert Assignments(store)._reply_as_context(db, str(sender.id), reply, None) is as_context

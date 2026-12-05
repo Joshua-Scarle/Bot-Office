@@ -228,14 +228,17 @@ def state(db: sqlite3.Connection, bot_id: str, stamp: datetime, settings: dict[s
     rows = db.execute("SELECT id, prompt, reply_text, outcome, auto_kind, finished_at FROM jobs "
                       "WHERE bot_id=? AND auto_kind IS NOT NULL AND status IN ('succeeded','incomplete') "
                       "AND finished_at IS NOT NULL AND finished_at>? ORDER BY finished_at DESC LIMIT ?",
-                      (str(bot_id), since, LOOK_BACK_TURNS + RECENT)).fetchall()
-    streak, why = 0, ""
-    for i, row in enumerate(rows[:LOOK_BACK_TURNS]):
+                      (str(bot_id), since, 3 * (LOOK_BACK_TURNS + RECENT))).fetchall()
+    streak, why, judged = 0, "", 0
+    for i, row in enumerate(rows):
+        if judged >= LOOK_BACK_TURNS:
+            break
         verdict = judge(db, row, rows[i + 1:])
+        if verdict.neutral:
+            continue  # a quiet reactive turn neither breaks the streak nor uses up the look-back
+        judged += 1
         if verdict.progress:
             break
-        if verdict.neutral:
-            continue
         streak += 1
         why = why or verdict.why
     last = datetime.fromisoformat(rows[0]["finished_at"]) if rows else None

@@ -1925,7 +1925,17 @@ class Assignments:
         or request the bot asked (msg_guard.is_ask), or to a turn that ended waiting on the other bot, still wakes."""
         text = reply["reply_text"] or ""
         # an empty (quiet) reply carries nothing: waking the sender for it only starts a no-progress streak
-        if reply["status"] != "succeeded" or not (msg_guard.is_empty_reply(text) or msg_guard.is_context_only(text)):
+        if reply["status"] != "succeeded":
+            return False
+        if msg_guard.is_empty_reply(text):
+            # the status line is stripped from reply_text: "done: merged the change" is also empty, and must wake.
+            # Only a reply whose status reason is empty or exactly "nothing new" carries nothing.
+            from . import quiet  # late: avoid an import cycle
+            done = db.execute("SELECT outcome FROM jobs WHERE id=?", (reply.get("reply_job"),)).fetchone()
+            reason = ((done["outcome"] or "") if done else "x").partition(": ")[2].strip()
+            if reason and not quiet.nothing_new(reason):
+                return False
+        elif not msg_guard.is_context_only(text):
             return False
         task = db.execute("SELECT status FROM assignments WHERE id=?", (assignment_id,)).fetchone() if assignment_id else None
         if task is not None and task["status"] not in CLOSED_STATUSES:
