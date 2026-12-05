@@ -55,6 +55,9 @@ BOUNDS = {"stuck_after": (1, 100), "base_minutes": (1, 240), "max_minutes": (1, 
 LOOK_BACK_TURNS = 16  # the most turns judged (the wait stops growing long before)
 RECENT = 3  # a reply is compared with this many earlier ones
 SHORT_REPLY = 20  # characters of prose: shorter is an empty reply ("ok", "Nothing new.") when it used no tool
+# a wake-up the bot did not schedule itself: another bot's reply, or a background watch firing. Answering one
+# with the quiet "nothing new" line is correct (owner Dec 4 2026: no useless messages), so it is not a stuck turn.
+_REACTIVE = re.compile(r"^(?:.{0,200}?\breplied to the message you sent\.|Background watch \S+ fired)", re.DOTALL)
 PREFIX = "paced: "  # jobs.error of a pacing hold is "held: paced: <why>"
 
 # a tool call that changes files or history (Claude, Codex, Cursor, Gemini/antigravity, opencode names)
@@ -143,6 +146,7 @@ def update(store, changes: dict[str, object]) -> dict[str, object]:
 class Verdict:
     progress: bool
     why: str = ""  # for a turn without progress: what it looked like
+    neutral: bool = False  # a reactive turn that rightly had nothing to do: neither progress nor a stuck turn
 
 
 def _tools(db: sqlite3.Connection, job_id: str) -> list[tuple[str, str]]:
@@ -180,6 +184,8 @@ def judge(db: sqlite3.Connection, row: sqlite3.Row, earlier: list[sqlite3.Row]) 
     reply = row["reply_text"] or ""
     prose = " ".join(autocontinue.prose(reply).split())
     if not tools and len(prose) < SHORT_REPLY:
+        if row["auto_kind"] == "wakeup" and _REACTIVE.match((row["prompt"] or "").lstrip()):
+            return Verdict(False, "", neutral=True)
         return Verdict(False, "empty turns (no tool use, next to no reply)")
     recent = earlier[:RECENT]
     if any(autocontinue.similarity(reply, old["reply_text"] or "") >= autocontinue.REPEAT_SIMILARITY for old in recent):
@@ -228,6 +234,8 @@ def state(db: sqlite3.Connection, bot_id: str, stamp: datetime, settings: dict[s
         verdict = judge(db, row, rows[i + 1:])
         if verdict.progress:
             break
+        if verdict.neutral:
+            continue
         streak += 1
         why = why or verdict.why
     last = datetime.fromisoformat(rows[0]["finished_at"]) if rows else None

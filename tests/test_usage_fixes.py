@@ -500,3 +500,11 @@ def test_requested_compaction_trigger_labels_and_slash_round_trip():
     assert slash_mod.decode_slash(encoded)["trigger"] == "idle"
     assert smart_compact.status_line("idle", 200_000, 30_000) == (
         "Conversation compacted (on a wake after an idle hour, 200k → 30k tokens)")
+
+
+def test_an_empty_reply_is_not_a_wake_up_for_the_sender():
+    from botoffice import msg_guard
+    for text in ("", "BOT-OFFICE-STATUS: done: nothing new", "(no reply)", "  \n"):
+        assert msg_guard.is_empty_reply(text)
+    for text in ("Done, merged.", "Which branch?", "ok thanks"):
+        assert not msg_guard.is_empty_reply(text)
