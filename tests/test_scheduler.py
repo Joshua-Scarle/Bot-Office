@@ -50,7 +50,7 @@ class TrackingFake(FakeAdapter):
 
 def test_three_lanes_run_parallel_and_each_desktop_has_one_job(settings):
     # 0.9.0: concurrency is the lane count (3); the two desktops are leased while free
-    # (1.0.20.6: the default is 4 general + 2 owner lanes; this test pins 3 general lanes and no owner lanes)
+    # (1.1.0: the default is 4 general + 2 owner lanes; this test pins 3 general lanes and no owner lanes)
     lanes = replace(settings, run_lanes=3, owner_lanes=0)
 
     async def scenario():

@@ -57,7 +57,7 @@ HUNG_GRACE_SECONDS = 60
 # draft: a RUNNING row no lane task runs (an orphan) is finished or requeued by the watchdog after this long
 ORPHAN_GRACE_SECONDS = 120
 ORPHAN_FINISH_DELAYS = (0.5, 1.0, 2.0, 4.0)  # _reap_tasks retries failing an orphan while the database is locked
-# 1.0.20.6: owner lanes only claim jobs at or below this priority: the owner's chat, edits and API jobs and priority
+# 1.1.0: owner lanes only claim jobs at or below this priority: the owner's chat, edits and API jobs and priority
 # messages (<= 0), and the owner's task start/reply and approval resume turns (assignments.USER_PRIORITY, 1).
 # Inbox, wake-up, task-loop (2), routine and trigger (3) turns never run on them.
 OWNER_LANE_MAX_PRIORITY = 1
@@ -155,7 +155,7 @@ class Scheduler:
         self.on_needs_login: Callable[[], None] | None = None  # 0.12.8: the engine sign-in cache hooks in here
         self.memory = Memory(settings.data_dir)
         self.turns = Turns(store, settings, providers)
-        self.turns.on_owner_turn = self.kick  # 1.0.20.6: an owner turn wakes the run loop at once
+        self.turns.on_owner_turn = self.kick  # 1.1.0: an owner turn wakes the run loop at once
         self.assignments = Assignments(store)
         self.assignments.watch_private_dir = settings.private_dir
         self.assignments.cancel_running = self._cancel_dropped
@@ -190,7 +190,7 @@ class Scheduler:
         self._finishing: set[str] = set()
         self._orphans: set[str] = set()  # changed on the loop thread only (see _discard_orphan)
         self._loop: asyncio.AbstractEventLoop | None = None  # the loop start() runs on
-        self._wake: asyncio.Event | None = None  # 1.0.20.6: set by kick(), ends the run loop's pause between passes
+        self._wake: asyncio.Event | None = None  # 1.1.0: set by kick(), ends the run loop's pause between passes
         self._orphan_tasks: set[asyncio.Task[None]] = set()
         self._orphan_thread: threading.Thread | None = None
         self.orphan_runner: Callable[[Callable[[], None]], None] = self._orphan_thread_runner
@@ -259,7 +259,7 @@ class Scheduler:
         return {"alive": bool(task and not task.done()), "last_tick_age_seconds": age}
 
     def kick(self) -> None:
-        """1.0.20.6: wake the run loop now (an owner turn was queued) instead of after its pause between passes.
+        """1.1.0: wake the run loop now (an owner turn was queued) instead of after its pause between passes.
         Safe from any thread, and a no-op while the scheduler is not running (unit tests, before start)."""
         loop, wake = self._loop, self._wake
         if loop is None or wake is None or loop.is_closed():
@@ -288,14 +288,14 @@ class Scheduler:
         wake.clear()
 
     def lane_count(self) -> int:
-        """General run lanes plus the owner lanes (1.0.20.6)."""
+        """General run lanes plus the owner lanes (1.1.0)."""
         return self.settings.run_lanes + self.settings.owner_lanes
 
     def is_owner_lane(self, lane: int) -> bool:
         return lane >= self.settings.run_lanes
 
     def lane_occupancy(self, live: dict[str, int] | None = None) -> dict[str, int]:
-        """1.0.20.6, for /healthz and bot-task admin jobs: general lanes (``total``/``busy``) and owner lanes
+        """1.1.0, for /healthz and bot-task admin jobs: general lanes (``total``/``busy``) and owner lanes
         (``owner_total``/``owner_busy``) with a lane task still running. *live*: job id -> lane, if already read.
         Safe off the loop thread (a copy of the lane map is read)."""
         if live is None:
@@ -318,34 +318,42 @@ class Scheduler:
             except Exception:
                 # review P3: reaping reads the database and starts finishers; an error there must not end the loop
                 log.exception("reaping finished run tasks failed; the next pass retries")
-            lane_free_seen = False
-            # 1.0.20.6: general lanes first (they take any turn, the owner's first), then the owner lanes, which only
-            # take the owner's turns (OWNER_LANE_MAX_PRIORITY): the owner never waits behind background work that fills the general lanes
-            for lane in range(self.lane_count()):
-                task = self._tasks.get(lane)
-                if task and not task.done():
-                    continue
-                if self._stopping or self._pause_seen:
-                    break
-                if lane_free_seen is False:
-                    lane_free_seen = True
-                    try:  # usage fixes: before a claim, a wake after an idle hour compacts first
-                        self._idle_wake_compactions()
+            # 1.1.0: the owner lanes first (they only take the owner's turns, OWNER_LANE_MAX_PRIORITY, never an
+            # automatic /compact), then the general lanes (any turn, the owner's first). Owner turns use the owner
+            # lanes before they spill onto general lanes, which stay free for background work; and the owner never
+            # waits behind background work that fills the general lanes.
+            general_free_seen = False
+            for owner_pass, lanes in ((True, range(self.settings.run_lanes, self.lane_count())),
+                                      (False, range(self.settings.run_lanes))):
+                for lane in lanes:
+                    task = self._tasks.get(lane)
+                    if task and not task.done():
+                        continue
+                    if self._stopping or self._pause_seen:
+                        break
+                    if not owner_pass and not general_free_seen:
+                        general_free_seen = True
+                        # usage fixes: before a claim, a wake after an idle hour compacts first. 1.1.0: only with a
+                        # general lane free, the only lanes such a background compaction turn may run on
+                        try:
+                            self._idle_wake_compactions()
+                        except Exception:
+                            log.exception("idle-wake compaction check failed")
+                    try:
+                        job = self.store.claim(self.settings.desktops, self._enabled_providers(),
+                                               max_priority=OWNER_LANE_MAX_PRIORITY if owner_pass else None)
                     except Exception:
-                        log.exception("idle-wake compaction check failed")
-                try:
-                    job = self.store.claim(self.settings.desktops, self._enabled_providers(),
-                                           max_priority=OWNER_LANE_MAX_PRIORITY if self.is_owner_lane(lane) else None)
-                except Exception:
-                    # draft: a claim error (e.g. "database is locked") must never end the run loop
-                    log.exception("claim failed; the run loop retries in %s s", CLAIM_ERROR_SLEEP)
-                    claim_failed = True
+                        # draft: a claim error (e.g. "database is locked") must never end the run loop
+                        log.exception("claim failed; the run loop retries in %s s", CLAIM_ERROR_SLEEP)
+                        claim_failed = True
+                        break
+                    if not job:
+                        break  # no owner turn left: on to the general lanes; none at all: this pass is done
+                    task = asyncio.create_task(self._execute(lane, job), name=f"job-{job.id}")
+                    self._tasks[lane] = task
+                    self._job_ids[lane] = str(job.id)
+                if claim_failed or self._stopping or self._pause_seen:
                     break
-                if not job:
-                    break
-                task = asyncio.create_task(self._execute(lane, job), name=f"job-{job.id}")
-                self._tasks[lane] = task
-                self._job_ids[lane] = str(job.id)
             if time.monotonic() - self._last_tick >= TICK_SECONDS:
                 self._last_tick = time.monotonic()
                 try:
@@ -1314,7 +1322,8 @@ class Scheduler:
             db.execute("UPDATE messages SET hidden=1 WHERE job_id=? AND role='user'", (str(new_job.id),))
 
         try:
-            self.turns.post_message(bot, "/compact", source="chat", sender="Bot-Office", prompt="/compact", hook=mark)
+            self.turns.post_message(bot, "/compact", source="chat", sender="Bot-Office", prompt="/compact", hook=mark,
+                                    kick=False)
         except _NotABreak as exc:
             why = f"not at a natural break: {exc}"
             return self._compaction_held(bot, job, why, asked, nudged, owed) if requested else skipped(why)
@@ -1407,12 +1416,16 @@ class Scheduler:
                     or not db.execute("SELECT 1 FROM jobs WHERE id=? AND status='queued'", (job_id,)).fetchone():
                 raise _NotABreak("the wake already started")
             _queue_ahead(db, bot_id, str(new_job.id), None)
-            db.execute("UPDATE jobs SET slash=? WHERE id=?", (encoded, str(new_job.id)))
+            # 1.1.0: background work at the priority of the wake turn it runs ahead of (not the chat 0 it was
+            # queued with); like every automatic compaction it never runs on an owner lane (store.claim)
+            db.execute("UPDATE jobs SET slash=?, priority=(SELECT priority FROM jobs WHERE id=?) WHERE id=?",
+                       (encoded, job_id, str(new_job.id)))
             new_job.slash = encoded
             db.execute("UPDATE messages SET hidden=1 WHERE job_id=? AND role='user'", (str(new_job.id),))
 
         try:
-            self.turns.post_message(bot, "/compact", source="chat", sender="Bot-Office", prompt="/compact", hook=mark)
+            self.turns.post_message(bot, "/compact", source="chat", sender="Bot-Office", prompt="/compact", hook=mark,
+                                    kick=False)
         except (_NotABreak, TurnError, InboxLimitError) as exc:
             return f"not queued ({exc})"
         log.info("queued an idle-wake compaction for bot %s before job %s (%.0f s idle, %s tokens)", bot_id, job_id,
@@ -2127,7 +2140,7 @@ class Scheduler:
     async def claim_view(self, bot_id: UUID | str) -> dict:
         """bot-task admin jobs, read-only: the bot's queued and running jobs with why claim skips
         each now (store.claim_blockers), plus the run lanes as this process sees them. ``busy`` counts lane
-        tasks still running on the general lanes, ``owner_busy`` on the owner lanes (1.0.20.6: ``owner_total`` of
+        tasks still running on the general lanes, ``owner_busy`` on the owner lanes (1.1.0: ``owner_total`` of
         them, which only take the owner's turns); ``running_rows`` counts RUNNING rows in the database (what
         /healthz shows, all lanes).
         A running job with ``lane`` None has no lane task here: nothing will finish it before a restart.

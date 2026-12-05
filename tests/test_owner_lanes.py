@@ -1,4 +1,4 @@
-"""1.0.20.6: dedicated owner lanes and the immediate run-loop wake (kick).
+"""1.1.0: dedicated owner lanes and the immediate run-loop wake (kick).
 
 Background turns (wake-up, inbox, task loop, routine) fill the general run lanes; the owner's own turns
 (chat, edits, API jobs, priority messages, task start/reply) also get owner lanes that nothing else may use."""
@@ -10,6 +10,7 @@ from dataclasses import replace
 
 import pytest
 
+from botoffice import slash as slash_mod
 from botoffice.config import Settings
 from botoffice.domain import JobStatus
 from botoffice.providers.fake import FakeAdapter
@@ -28,14 +29,15 @@ def make(settings, adapter=None):
 
 
 class Gated(FakeAdapter):
-    """Background turns ("bg ..." prompts) block until released; every other turn finishes at once."""
+    """Background turns (a BACKGROUND source) block until released; every other turn finishes at once.
+    (Gated on the source, not the prompt: a bot turn's prompt is wrapped by prepare_bot_workspace.)"""
 
     def __init__(self):
         super().__init__()
         self.release: asyncio.Event | None = None
 
     async def run(self, job, workspace, log_path, timeout):
-        if job.prompt.startswith("bg") and self.release is not None:
+        if job.source in BACKGROUND and self.release is not None:
             await self.release.wait()
         return await super().run(job, workspace, log_path, timeout)
 
@@ -209,3 +211,100 @@ def test_owner_turns_kick_the_run_loop_and_background_turns_do_not(settings):
 def test_scheduler_wires_owner_turns_to_kick(settings):
     _, scheduler = make(settings)
     assert scheduler.turns.on_owner_turn == scheduler.kick
+
+
+def _auto_compaction(store, bot, trigger):
+    """A queued Bot Office compaction turn as Scheduler._queue_compaction / _idle_wake_compact leave it: a chat
+    turn (priority 0) with a "trigger" slash."""
+    job = store.create("/compact", "codex", bot_id=bot.id, source="chat")
+    with closing(store._connect()) as db:
+        db.execute("UPDATE jobs SET slash=? WHERE id=?",
+                   (slash_mod.encode_slash("compact", "", "raw", trigger=trigger), str(job.id)))
+        db.commit()
+    return store.get(job.id)
+
+
+def test_owner_lane_claim_never_takes_an_automatic_compaction(settings):
+    store, _ = make(settings)
+    bots = [store.create_bot(name, "", "codex", None) for name in ("S", "B", "I")]
+    compactions = [_auto_compaction(store, bot, trigger) for bot, trigger in zip(bots, ("smart", "bot", "idle"))]
+    with closing(store._connect()) as db:  # an owner priority (chat, 0), yet excluded
+        assert {row[0] for row in db.execute("SELECT priority FROM jobs")} == {0}
+    assert store.claim(DESKTOPS, ENABLED, max_priority=OWNER_LANE_MAX_PRIORITY) is None
+    # the owner's own /compact (no trigger) is an owner turn and may use an owner lane
+    owner = store.create_bot("Owner", "", "codex", None)
+    typed = store.create("/compact", "codex", bot_id=owner.id, source="chat")
+    with closing(store._connect()) as db:
+        db.execute("UPDATE jobs SET slash=? WHERE id=?", (slash_mod.encode_slash("compact", "", "raw"), str(typed.id)))
+        db.commit()
+    assert store.claim(DESKTOPS, ENABLED, max_priority=OWNER_LANE_MAX_PRIORITY).id == typed.id
+    # a general lane still runs them
+    claimed = {store.claim(DESKTOPS, ENABLED).id for _ in compactions}
+    assert claimed == {job.id for job in compactions}
+
+
+def test_auto_compact_does_not_steal_an_owner_lane_while_background_fills_the_general_lanes(settings):
+    lanes = replace(settings, run_lanes=1, owner_lanes=1, job_timeout=30)
+    adapter = Gated()
+    store, scheduler = make(lanes, adapter)
+    kicks = []
+    scheduler.turns.on_owner_turn = lambda: (kicks.append(1), scheduler.kick())
+    a, c, d = (store.create_bot(name, "", "codex", None) for name in ("A", "C", "D"))
+
+    async def scenario():
+        adapter.release = asyncio.Event()
+        bg = store.create("bg wakeup", "codex", bot_id=a.id, source="wakeup")
+        await scheduler.start()
+        try:
+            assert await wait_for(lambda: store.get(bg.id).status == JobStatus.RUNNING)
+            assert scheduler._job_ids.get(0) == str(bg.id)  # the general lane; the owner lane never takes it
+            # Bot Office queues an automatic compaction for C while the general lane is busy
+            def mark(db, new_job):
+                db.execute("UPDATE jobs SET slash=? WHERE id=?",
+                           (slash_mod.encode_slash("compact", "", "raw", trigger="smart"), str(new_job.id)))
+            _, compaction = scheduler.turns.post_message(c, "/compact", source="chat", sender="Bot-Office",
+                                                         prompt="/compact", hook=mark, kick=False)
+            assert kicks == []  # an automatic compaction does not wake the run loop for an owner lane
+            await asyncio.sleep(0.3)  # many loop passes: the free owner lane never takes the compaction
+            assert store.get(compaction.id).status == JobStatus.QUEUED
+            assert scheduler.lane_occupancy()["owner_busy"] == 0
+            # the owner's own turn still starts at once on the owner lane
+            _, owner_job = scheduler.turns.post_message(d, "owner asks D")
+            assert kicks == [1]
+            assert await wait_for(lambda: store.get(owner_job.id).status == JobStatus.SUCCEEDED, 3)
+            assert store.get(compaction.id).status == JobStatus.QUEUED
+            adapter.release.set()  # the general lane frees up and runs the compaction there
+            assert await wait_for(lambda: store.get(compaction.id).status != JobStatus.QUEUED)
+            assert store.get(compaction.id).started_at is not None
+        finally:
+            adapter.release.set()
+            await scheduler.stop()
+
+    asyncio.run(scenario())
+
+
+def test_owner_turns_take_the_owner_lanes_first(settings):
+    lanes = replace(settings, run_lanes=2, owner_lanes=2, job_timeout=30)
+    store, scheduler = make(lanes, Gated())
+    bots = [store.create_bot(name, "", "codex", None) for name in ("A", "B")]
+
+    async def scenario():
+        gate = asyncio.Event()
+
+        async def slow(job, workspace, log_path, timeout):
+            await gate.wait()
+            return await FakeAdapter.run(scheduler.providers["codex"], job, workspace, log_path, timeout)
+        scheduler.providers["codex"].run = slow
+        jobs = [scheduler.turns.post_message(bot, "owner asks")[1] for bot in bots]
+        await scheduler.start()
+        try:
+            assert await wait_for(lambda: all(store.get(job.id).status == JobStatus.RUNNING for job in jobs))
+            # both owner turns sit on the owner lanes (2, 3); the general lanes stay free for background work
+            assert sorted(int(lane) for lane, job_id in scheduler._job_ids.items()
+                          if job_id in {str(job.id) for job in jobs}) == [2, 3]
+            assert scheduler.lane_occupancy() == {"total": 2, "busy": 0, "owner_total": 2, "owner_busy": 2}
+        finally:
+            gate.set()
+            await scheduler.stop()
+
+    asyncio.run(scenario())

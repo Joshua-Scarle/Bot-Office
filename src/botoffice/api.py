@@ -3529,7 +3529,7 @@ def create_app(
     async def start_assignment(assignment_id: UUID, body: AssignmentStart | None = None) -> Assignment:
         body = body or AssignmentStart()
         started = _assignment_call(assignments.start, assignment_id, body.add_turns, body.add_minutes)
-        scheduler.kick()  # 1.0.20.6: an owner turn, claimed at once on an owner lane
+        scheduler.kick()  # 1.1.0: an owner turn, claimed at once on an owner lane
         return started
 
     # --- 0.11.4 task lists (master token): assignments with version, stage and actor ---
@@ -3652,7 +3652,7 @@ def create_app(
     async def start_task(task_id: UUID, body: AssignmentStart | None = None) -> Task:
         body = body or AssignmentStart()
         assignments.start(task_id, body.add_turns, body.add_minutes)
-        scheduler.kick()  # 1.0.20.6
+        scheduler.kick()  # 1.1.0
         return assignments.task(task_id)
 
     @app.post("/v1/tasks/{task_id}/stop", response_model=Task, dependencies=[Depends(auth)])
@@ -3663,7 +3663,7 @@ def create_app(
     @app.post("/v1/tasks/{task_id}/reply", dependencies=[Depends(auth)])
     async def reply_task(task_id: UUID, body: AssignmentReply) -> dict:
         job_id = assignments.reply(task_id, body.text)
-        scheduler.kick()  # 1.0.20.6
+        scheduler.kick()  # 1.1.0
         return {"job_id": job_id, "task": assignments.task(task_id).model_dump(mode="json")}
 
     @app.post("/v1/tasks/{task_id}/note", status_code=204, dependencies=[Depends(auth)])
@@ -4122,7 +4122,7 @@ def create_app(
     @app.post("/v1/assignments/{assignment_id}/reply", dependencies=[Depends(auth)])
     async def reply_assignment(assignment_id: UUID, body: AssignmentReply) -> dict:
         job_id = _assignment_call(assignments.reply, assignment_id, body.text)
-        scheduler.kick()  # 1.0.20.6
+        scheduler.kick()  # 1.1.0
         return {"job_id": job_id, "assignment": assignments.get(assignment_id).model_dump(mode="json")}
 
     @app.get("/v1/bots/{bot_id}/wakeups", response_model=list[Wakeup], dependencies=[Depends(auth)])

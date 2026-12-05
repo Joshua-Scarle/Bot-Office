@@ -31,7 +31,7 @@ class Turns:
         self.store = store
         self.settings = settings
         self.providers = providers
-        # 1.0.20.6: called after an owner turn (chat, edit, API job: priority <= 0) is queued; the scheduler
+        # 1.1.0: called after an owner turn (chat, edit, API job: priority <= 0) is queued; the scheduler
         # wakes its run loop
         self.on_owner_turn: Callable[[], None] | None = None
 
@@ -149,11 +149,13 @@ class Turns:
         urgent: bool = False,
         continuation: bool = False,
         reply: tuple[int, str] | None = None,
+        kick: bool = True,
     ) -> tuple[Message, Job]:
         """*prompt* (default: *text*) is what the bot gets when it differs from the chat line;
         *hook* runs inside the enqueue transaction (JobStore.enqueue_message). *urgent* (0.12.39, a
         priority inbox message): claimed before every other queued turn, past the hourly inbox caps and
-        the daily-budget hold (store.URGENT_PRIORITY)."""
+        the daily-budget hold (store.URGENT_PRIORITY). *kick* False (1.1.0: Bot Office's own automatic
+        compaction turns): never wakes the run loop for an owner lane, as such a turn is background work."""
         provider, reason = self._validate(bot.default_provider, reason, bot)
         prompt = prompt or (f"(from {sender}) {text}" if sender else with_reply(reply[1] if reply else None, text))
         try:
@@ -166,7 +168,8 @@ class Turns:
             raise InboxLimitError(str(exc)) from exc
         if provider == "claude":
             self._log_claude_use(job)
-        self._queued(URGENT_PRIORITY if urgent else SOURCE_PRIORITY.get(source or "", 0))
+        if kick:
+            self._queued(URGENT_PRIORITY if urgent else SOURCE_PRIORITY.get(source or "", 0))
         return message, job
 
     def edit_message(

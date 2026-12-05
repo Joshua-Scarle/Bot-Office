@@ -2104,14 +2104,18 @@ class JobStore:
         """Start the next due queued job (lowest priority value, then oldest) and lease it the
         first free desktop of *desktops*; with none free it runs without a desktop (slot NULL).
         How many jobs run at once is the scheduler's lane count, not the desktop count.
-        1.0.20.6: *max_priority* only considers queued jobs with priority <= it; the owner lanes pass
-        scheduler.OWNER_LANE_MAX_PRIORITY (1), so they never start a wake-up, inbox, routine or task-loop turn.
+        1.1.0: *max_priority* only considers queued jobs with priority <= it and no automatic compaction turn;
+        the owner lanes pass scheduler.OWNER_LANE_MAX_PRIORITY (1), so they never start a wake-up, inbox, routine,
+        task-loop or automatic /compact turn.
         One job per bot still holds."""
         if not enabled_providers:
             return None
         desktops = [desktops] if isinstance(desktops, str) else list(desktops)
         placeholders = ",".join("?" for _ in enabled_providers)
-        ceiling = "" if max_priority is None else "AND priority <= ? "
+        # 1.1.0: an owner lane also never takes Bot Office's automatic compaction turns (a slash with a
+        # "trigger"): they are queued as chat turns but are background work and run on the general lanes only
+        ceiling = "" if max_priority is None else ("AND priority <= ? AND (slash IS NULL OR slash NOT LIKE "
+                                                   "'%\"trigger\"%') ")
         ceiling_args = () if max_priority is None else (int(max_priority),)
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")

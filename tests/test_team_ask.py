@@ -81,7 +81,7 @@ def test_never_waits_with_a_single_lane_but_still_sends(settings):
 
 
 def test_wait_slots_are_lanes_minus_one_and_a_waiting_bot_is_not_asked_to_wait(settings):
-    with Desk(replace(settings, run_lanes=3)) as d:  # 3 lanes (1.0.20.6: the default became 4)
+    with Desk(replace(settings, run_lanes=3)) as d:  # 3 lanes (1.1.0: the default became 4)
         a1, a2, a3, t = d.bot("A1"), d.bot("A2"), d.bot("A3"), d.bot("T")
         j1, h1 = run_job(d.store, a1)
         j2, h2 = run_job(d.store, a2)

@@ -55,8 +55,9 @@ class Settings:
     catchup_hours: int = 24
     # jobs that may run at once (one per bot); desktops are leased to them while free
     run_lanes: int = 4
-    # 1.0.20.6: extra lanes that only start the owner's own turns (priority <= 0: chat, edits, API jobs,
-    # priority messages), so background wake-ups, inbox, routine and task turns can never make the owner wait
+    # 1.1.0: extra lanes that only start the owner's own turns (priority <= 1, scheduler.OWNER_LANE_MAX_PRIORITY: chat,
+    # edits, API jobs, priority messages, task start/reply and approval resumes; never an automatic /compact), so
+    # background wake-ups, inbox, routine, task-loop and compaction turns can never make the owner wait
     owner_lanes: int = 2
     desktops: tuple[str, ...] = ("desktop-1", "desktop-2")
     # remote-desktop: each bot's own desktop (docs/REMOTE-DESKTOPS.md); "pool" = the old lease only

@@ -212,7 +212,7 @@ def build(app_state: Any, backup_path: Path | None = None) -> dict[str, Any]:
                         str(exc)[:200])
             if attempt == 0:
                 time.sleep(0.2)
-    try:  # 1.0.20.6: lane occupancy as this process sees it (general + owner lanes); running_jobs counts them all
+    try:  # 1.1.0: lane occupancy as this process sees it (general + owner lanes); running_jobs counts them all
         lanes = scheduler.lane_occupancy()
     except Exception:  # noqa: BLE001 - never a 500
         lanes = None
