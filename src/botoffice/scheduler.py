@@ -127,6 +127,15 @@ def _queue_ahead(db, bot_id: str, new_job_id: str, floor: datetime | None) -> No
                    ((first - timedelta(microseconds=1)).isoformat(), new_job_id))
 
 
+
+def _used_tokens(result: RunResult | None) -> bool:
+    """1.0.20.2: the run reported a model call (some ``*tokens`` count above 0 in RunResult.usage)."""
+    usage = result.usage if result else None
+    if not isinstance(usage, dict):
+        return False
+    return any(key.endswith("tokens") and isinstance(value, int | float) and not isinstance(value, bool) and value > 0
+               for key, value in usage.items())
+
 class Scheduler:
     def __init__(
         self,
@@ -1396,7 +1405,12 @@ class Scheduler:
             audit = compact_line  # a compaction turn reports one line, never the checkpoint's "OK"
         with contextlib.suppress(OSError):
             log_path.chmod(0o600)
-        ran = status == JobStatus.SUCCEEDED  # the provider answered (also when the bot then says not done)
+        # 1.0.20.2: the provider answered with a real model call (also when the bot then says not done); a
+        # compaction turn or a run that reported no tokens proves nothing about the usage limit
+        turn_slash = slash_mod.decode_slash(job.slash)
+        compaction = bool(compact_line) or bool(
+            job.provider in smart_compact.ENGINES and (turn_slash or {}).get("trigger"))
+        ran = status == JobStatus.SUCCEEDED and not compaction and _used_tokens(result)
         outcome = None
         verified, evidence = None, ""  # 0.12.16: did a done say how it was checked (failures.judge_evidence)
         stated = ("", "")  # the status line the bot ended with, if any (state, reason)
@@ -1420,7 +1434,14 @@ class Scheduler:
             next_try = failures.login_probe_retry_at(job.probe_attempts, now())
             cap = failures.LOGIN_PROBE_MAX_PER_HOUR
         else:
-            next_try = failures.retry_at(kind, job.attempts, reset, now()) if status == JobStatus.FAILED and kind and retryable else None
+            retries_done = job.attempts
+            if kind == failures.USAGE_LIMIT and status == JobStatus.FAILED:
+                # 1.0.20.2: each early release (store.release_usage_parked) refunds one usage-limit retry
+                try:
+                    retries_done = max(job.attempts - self.store.usage_releases(job.id), 0)
+                except Exception:
+                    log.exception("could not count the usage-limit releases of job %s", job.id)
+            next_try = failures.retry_at(kind, retries_done, reset, now()) if status == JobStatus.FAILED and kind and retryable else None
             cap = self.settings.max_retries_per_hour
         if sink is not None:
             self._queue_pending_steers(job.id, sink)  # before the terminal state a client may poll
@@ -1456,8 +1477,8 @@ class Scheduler:
             usage=result.usage if result else None,
             outcome=outcome, verified=verified, evidence=evidence,
         )
-        if ran:
-            self._release_usage_parked(job.provider)
+        if ran and job.started_at is not None:
+            self._release_usage_parked(job)
         if job.bot_id and status != JobStatus.CANCELLED:  # a turn the owner stopped leaves nothing to resume
             from . import run_watch
             with contextlib.suppress(Exception):
@@ -1507,18 +1528,19 @@ class Scheduler:
                 sink.emit("final", text=audit)
                 sink.emit("done", status=status.value, exit_code=exit_code, error=error)
 
-    def _release_usage_parked(self, provider: str) -> None:
-        """1.0.20.2 (Bot-Office#13): a turn on *provider* succeeded, so its usage limit is back before the reset
-        time the provider gave. Jobs still parked on that limit are released now (staggered; store.release_usage_parked).
-        Never raises into _finish."""
+    def _release_usage_parked(self, job: Job) -> None:
+        """1.0.20.2 (Bot-Office#13): *job* made a real model call on its provider and model, so that usage limit is
+        back before the reset time the provider gave. Jobs parked on it before *job* started are released now
+        (staggered; store.release_usage_parked). Never raises into _finish."""
         try:
-            released = self.store.release_usage_parked(provider)
+            released = self.store.release_usage_parked(job.provider, job.model, started_at=job.started_at,
+                                                       after_job=job.id)
         except Exception:
-            log.exception("could not release jobs parked on the %s usage limit", provider)
+            log.exception("could not release jobs parked on the %s usage limit", job.provider)
             return
         if released:
             log.info("%s usage is back (a turn succeeded): released %d job(s) parked on its usage limit",
-                     provider, released)
+                     job.provider, released)
 
     def _reply_to_sender(self, agent_message: dict, job: Job, chat_job_id: UUID | str, workspace: Path,
                          status: JobStatus, full: str, error: str | None, kind: str | None) -> bool:

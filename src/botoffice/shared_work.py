@@ -78,6 +78,9 @@ DRIVE_STALE_TMP_SECONDS = 6 * 3600  # bo-drive-* temp dirs left by a killed pass
 IDENTITY = ("Bot Office", "bot-office@users.noreply.github.com")
 STATUS_FILE = "shared-work-status.json"
 DRIVE_STATUS_FILE = "shared-work-drive-status.json"  # 1.0.20.2: the background Drive copy's own outcome
+# 1.0.20.2: a Drive copy still running after this long is reported stuck (health "failed"); a new one starts only
+# once its thread has ended
+DRIVE_MAX_RUN_SECONDS = 6 * 3600
 QUARANTINE_FILE = "shared-work-quarantine.json"
 PENDING_FILE = "shared-work.pending"
 SOON_SECONDS = 120  # a save or a finished task syncs within about this long
@@ -169,7 +172,13 @@ def status(data_dir: Path) -> dict:
     copy = drive_run(data_dir)
     if copy:
         data = {**data, "drive_run": copy}
-        if copy.get("last"):
+        if copy.get("stuck"):  # still running past DRIVE_MAX_RUN_SECONDS
+            data["drive"] = "failed"
+            data["drive_detail"] = f"stuck: the Drive copy has run for over {DRIVE_MAX_RUN_SECONDS // 3600} h"
+        elif copy.get("interrupted") and not copy.get("last"):  # a restart killed the first copy
+            data["drive"] = "failed"
+            data["drive_detail"] = "interrupted: the Drive copy stopped (restart) before it finished"
+        elif copy.get("last"):
             data["drive"] = copy["last"]
         elif copy.get("state") == "running":
             data["drive"] = "running"
@@ -178,13 +187,26 @@ def status(data_dir: Path) -> dict:
 
 def drive_run(data_dir: Path) -> dict:
     """The background Drive copy's status file ({} when none ran yet). A "running" record whose process is gone
-    (a restart killed it) reads as not running."""
+    (a restart killed it) reads as not running ("interrupted": true; state = the last outcome, else "failed"); one
+    running for over DRIVE_MAX_RUN_SECONDS gets "stuck": true."""
     data = _read_json(Path(data_dir) / DRIVE_STATUS_FILE, {})
     if not isinstance(data, dict):
         return {}
-    if data.get("state") == "running" and not _drive_busy.is_set() and not _pid_alive(data.get("pid")):
-        data["state"] = data.get("last") or "interrupted"
+    if data.get("state") == "running":
+        if not _drive_busy.is_set() and not _pid_alive(data.get("pid")):
+            data["state"] = data.get("last") or "failed"
+            data["interrupted"] = True
+        elif _run_age(data) > DRIVE_MAX_RUN_SECONDS:
+            data["stuck"] = True
     return data
+
+
+def _run_age(record: dict) -> float:
+    """Seconds since a Drive copy record started (0 when unknown)."""
+    started = record.get("started_epoch")
+    if not isinstance(started, (int, float)) or isinstance(started, bool):
+        return 0.0
+    return max(time.time() - started, 0.0)
 
 
 def _pid_alive(pid) -> bool:
@@ -237,7 +259,7 @@ def health(data_dir: Path | None, clone: Path | None, interval_minutes: int) -> 
     age = round((time.time() - finished) / 60, 1) if isinstance(finished, (int, float)) else None
     drive = data.get("drive") if data.get("drive") in {"ok", "failed", "not_configured"} else "not_configured"
     if data.get("drive") == "running":  # 1.0.20.2: the first background copy is still running: Drive is on
-        drive = "ok"
+        drive = "ok"  # (status() already turned a stuck or interrupted copy into "failed")
     return {"state": state, "age_minutes": age, "drive": drive,
             "stale": state != "ok" or age is None or age > max(3 * interval_minutes, 90)}
 
@@ -893,15 +915,25 @@ def _start_drive(clone: Path, large: list[tuple[Path, str]], data_dir: Path, hea
     global _drive_thread
     with _drive_lock:
         if _drive_busy.is_set():
-            result.notes.append("drive: previous copy still running")
-            result.drive = drive_run(data_dir).get("last") or "running"
-            return
+            old = _drive_thread
+            if old is not None and old.ident is not None and not old.is_alive():
+                # the thread is gone but its flag stayed (it never got to its finally): start a new copy
+                log.warning("shared work: the previous Drive copy's thread ended without clearing its flag")
+                _drive_busy.clear()
+            else:
+                current = drive_run(data_dir)
+                stuck = bool(current.get("stuck"))
+                result.notes.append("drive: previous copy still running" + (
+                    f" (stuck: over {DRIVE_MAX_RUN_SECONDS // 3600} h)" if stuck else ""))
+                result.drive = "failed" if stuck else (current.get("last") or "running")
+                return
         _drive_busy.set()
     try:
         previous = drive_run(data_dir)
         result.drive = previous.get("last") or "running"
         args = (Path(clone), list(large), Path(data_dir), head)
         if inline:
+            _drive_thread = None
             _run_drive(*args)
             result.drive = drive_run(data_dir).get("last") or result.drive
             return
@@ -929,7 +961,8 @@ def _run_drive(clone: Path, large: list[tuple[Path, str]], data_dir: Path, head:
         started = time.time()
         base = {k: before[k] for k in ("last", "finished", "finished_epoch") if k in before}
         with contextlib.suppress(OSError):
-            _write_json(path, {**base, "state": "running", "started": _now(), "sha": head, "pid": os.getpid()})
+            _write_json(path, {**base, "state": "running", "started": _now(), "started_epoch": started, "sha": head,
+                               "pid": os.getpid()})
         notes: list[str] = []
         try:
             outcome = _drive_mirror(clone, large, notes, data_dir, head=head or "")

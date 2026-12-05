@@ -488,6 +488,8 @@ def _priority(source: str | None) -> int:
 PARKED_SQL = "j.status='queued' AND j.failure_kind='usage_limit' AND j.not_before IS NOT NULL"
 # 1.0.20.2 (#13): seconds between the new start times of jobs released early from a usage-limit wait
 USAGE_RELEASE_STAGGER_SECONDS = 5
+# ... and only jobs whose retry time is further away than this are released (a job due sooner just waits)
+USAGE_RELEASE_HORIZON = timedelta(minutes=15)
 
 
 def clip_error(error: str | None) -> str | None:
@@ -2441,32 +2443,71 @@ class JobStore:
             return db.execute("UPDATE usage_notices SET dismissed_at=? WHERE job_id=? AND dismissed_at IS NULL",
                               (now().isoformat(), str(job_id))).rowcount > 0
 
-    def release_usage_parked(self, provider: str, stagger_seconds: float = USAGE_RELEASE_STAGGER_SECONDS) -> int:
-        """1.0.20.2 (Bot-Office#13): a turn on *provider* just succeeded, so its usage limit is back. Every job
-        still parked on that provider's usage limit with a retry time in the future may run now: not_before is
-        set to now, staggered *stagger_seconds* apart (oldest job first) so they do not all launch at once, and
-        their open usage notices are closed. Attempt counts are unchanged. Jobs parked on other providers and
-        jobs whose retry time is already past are untouched. One transaction; returns the number released."""
+    def release_usage_parked(self, provider: str, model: str | None, *, started_at: datetime,
+                             after_job: UUID | str | None = None,
+                             stagger_seconds: float = USAGE_RELEASE_STAGGER_SECONDS) -> int:
+        """1.0.20.2 (Bot-Office#13): a turn on *provider* and *model* that started at *started_at* just made a real
+        model call, so that usage limit is back. Every job parked on it may run now: not_before is set to now,
+        staggered *stagger_seconds* apart (oldest job first) so they do not all launch at once; their open usage
+        notices are closed and each gets a ``retry`` event {released: true} (the UI's hold time follows it; the
+        scheduler counts these as refunds of the usage-limit retry budget, usage_releases).
+
+        Only jobs that were parked (their last usage-limit attempt finished) before *started_at*, with the same
+        model (None/"" match only None/""; Claude has separate per-model limits), and whose retry time is more
+        than USAGE_RELEASE_HORIZON away; a job due sooner just waits (so the staggered times of an earlier
+        release are never released again). Times compare with julianday(), so any UTC offset works. Attempt
+        counts are unchanged. One transaction; returns the number released."""
         stamp = now()
+        model = model or None
+        since = started_at.isoformat()
+        horizon = (stamp + USAGE_RELEASE_HORIZON).isoformat()
+        query = (f"SELECT j.id, j.attempts, j.restart_attempts, j.probe_attempts, j.not_before FROM jobs j "
+                 f"WHERE {PARKED_SQL} AND j.provider=? AND NULLIF(j.model,'') IS ? "
+                 "AND julianday(j.not_before) > julianday(?) "
+                 "AND (SELECT MAX(julianday(a.finished_at)) FROM job_attempts a WHERE a.job_id=j.id "
+                 "     AND a.automatic=1 AND a.kind=?) <= julianday(?) ")
+        params = (provider, model, horizon, failures.USAGE_LIMIT, since)
         with closing(self._connect()) as db:
             # cheap check first: no write lock when nothing is parked (the common case)
-            if not db.execute(f"SELECT 1 FROM jobs j WHERE {PARKED_SQL} AND j.provider=? AND j.not_before>? LIMIT 1",
-                              (provider, stamp.isoformat())).fetchone():
+            if not db.execute(query + "LIMIT 1", params).fetchone():
                 return 0
             db.execute("BEGIN IMMEDIATE")
             try:
-                rows = db.execute(f"SELECT j.id FROM jobs j WHERE {PARKED_SQL} AND j.provider=? AND j.not_before>? "
-                                  "ORDER BY j.created_at, j.id", (provider, stamp.isoformat())).fetchall()
+                rows = db.execute(query + "ORDER BY j.created_at, j.id", params).fetchall()
                 for index, row in enumerate(rows):
-                    db.execute("UPDATE jobs SET not_before=? WHERE id=?",
-                               ((stamp + timedelta(seconds=stagger_seconds * index)).isoformat(), row["id"]))
+                    key = row["id"]
+                    when = (stamp + timedelta(seconds=stagger_seconds * index)).isoformat()
+                    db.execute("UPDATE jobs SET not_before=? WHERE id=?", (when, key))
                     db.execute("UPDATE usage_notices SET dismissed_at=? WHERE job_id=? AND dismissed_at IS NULL",
-                               (stamp.isoformat(), row["id"]))
+                               (stamp.isoformat(), key))
+                    seq = db.execute("SELECT COALESCE(MAX(seq),0) FROM job_events WHERE job_id=?", (key,)).fetchone()[0]
+                    db.execute(
+                        "INSERT INTO job_events (job_id,seq,kind,data,created_at) VALUES (?,?,?,?,?)",
+                        (key, seq + 1, "retry", json.dumps({
+                            "attempt": execution(row), "not_before": when, "released": True,
+                            "held_until": row["not_before"], "provider": provider, "model": model,
+                            "after_job": str(after_job) if after_job else None}), stamp.isoformat()),
+                    )
                 db.commit()
             except BaseException:
                 db.rollback()
                 raise
         return len(rows)
+
+    def usage_releases(self, job_id: UUID | str) -> int:
+        """1.0.20.2: how often *job_id* was released early from a usage-limit wait (release_usage_parked). Each
+        release refunds one usage-limit retry (Scheduler._finish), so a job released on a success that re-hits
+        the limit keeps its budget; jobs.attempts (which attempt rows and notices key on) is unchanged."""
+        with closing(self._connect()) as db:
+            rows = db.execute("SELECT data FROM job_events WHERE job_id=? AND kind='retry'", (str(job_id),)).fetchall()
+        count = 0
+        for row in rows:
+            try:
+                data = json.loads(row["data"])
+            except (TypeError, ValueError):
+                continue
+            count += isinstance(data, dict) and data.get("released") is True
+        return count
 
     def list_attempts(self, job_id: UUID | str) -> list[dict]:
         with closing(self._connect()) as db:

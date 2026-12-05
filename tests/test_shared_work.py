@@ -1009,3 +1009,104 @@ def test_sync_returns_while_the_drive_copy_runs(monkeypatch, tmp_path: Path, rem
 
 def test_drive_flush_timeout_is_three_hours() -> None:
     assert sw.DRIVE_FLUSH_TIMEOUT == 3 * 3600
+
+
+# ---------------------------------------------------------------- 1.0.20.2 review: stuck, interrupted, timeouts
+
+def _set_up_repo(monkeypatch, tmp_path: Path) -> Path:
+    """A clone dir health() accepts (REPO set, .git present)."""
+    clone = tmp_path / "clone"
+    (clone / ".git").mkdir(parents=True)
+    monkeypatch.setattr(sw, "REPO", "owner/work")
+    return clone
+
+
+def test_interrupted_first_copy_reports_failed_not_running(monkeypatch, tmp_path: Path) -> None:
+    clone = _set_up_repo(monkeypatch, tmp_path)
+    sw._write_json(tmp_path / sw.STATUS_FILE, {"state": "ok", "finished_epoch": time.time(), "drive": "running"})
+    sw._write_json(tmp_path / sw.DRIVE_STATUS_FILE, {"state": "running", "pid": 2 ** 22 + 12345,
+                                                     "started_epoch": time.time() - 60})
+    run = sw.drive_run(tmp_path)
+    assert run["state"] == "failed" and run["interrupted"] is True
+    status = sw.status(tmp_path)
+    assert status["drive"] == "failed" and status["drive_detail"].startswith("interrupted")
+    assert sw.health(tmp_path, clone, 30)["drive"] == "failed"
+
+
+def test_copy_running_past_the_maximum_age_is_stuck(monkeypatch, tmp_path: Path) -> None:
+    clone = _set_up_repo(monkeypatch, tmp_path)
+    data = tmp_path / "data"
+    data.mkdir()
+    calls, release, started = _blocking_mirror(monkeypatch)
+    try:
+        sw._start_drive(tmp_path, [], data, "abc123", sw.Result())
+        assert started.wait(10)
+        assert not sw.drive_run(data).get("stuck") and sw.health(data, clone, 30)["drive"] == "ok"
+        record = json.loads((data / sw.DRIVE_STATUS_FILE).read_text())
+        assert record["state"] == "running" and isinstance(record["started_epoch"], float)
+        record["started_epoch"] = time.time() - sw.DRIVE_MAX_RUN_SECONDS - 60
+        sw._write_json(data / sw.DRIVE_STATUS_FILE, record)
+        assert sw.drive_run(data)["stuck"] is True
+        status = sw.status(data)
+        assert status["drive"] == "failed" and status["drive_detail"].startswith("stuck")
+        assert sw.health(data, clone, 30)["drive"] == "failed"
+        again = sw.Result()  # the old thread is still alive: no second copy
+        sw._start_drive(tmp_path, [], data, "def456", again)
+        assert again.drive == "failed" and len(calls) == 1
+        assert any(note.startswith("drive: previous copy still running (stuck") for note in again.notes)
+    finally:
+        release.set()
+    assert sw.wait_for_drive(10)
+    assert sw.status(data)["drive"] == "ok" and "drive_detail" not in sw.status(data)
+
+
+def test_flag_left_by_a_dead_thread_does_not_block_the_next_copy(monkeypatch, tmp_path: Path) -> None:
+    import threading
+
+    data = tmp_path / "data"
+    data.mkdir()
+    calls: list[str] = []
+
+    def fake(clone, large, notes, data_dir=None, head=None):
+        calls.append(head)
+        return "ok"
+
+    monkeypatch.setattr(sw, "_drive_mirror", fake)
+    dead = threading.Thread(target=lambda: None)
+    dead.start()
+    dead.join()
+    monkeypatch.setattr(sw, "_drive_thread", dead)
+    sw._drive_busy.set()
+    try:
+        result = sw.Result()
+        sw._start_drive(tmp_path, [], data, "abc", result, inline=True)
+        assert calls == ["abc"] and result.drive == "ok" and not sw.drive_busy()
+    finally:
+        sw._drive_busy.clear()
+
+
+def test_every_drive_subprocess_has_a_timeout(monkeypatch, tmp_path: Path, remote) -> None:
+    _, clone = remote
+    data = tmp_path / "data"
+    data.mkdir()
+    _drive_repo(clone, 3)
+    big = tmp_path / "big.bin"
+    big.write_bytes(b"x" * 1024)
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+    monkeypatch.setattr(sw, "_free_bytes", lambda path: 100 * 1024 ** 3)
+    monkeypatch.setattr(sw, "_gitleaks", lambda: "/usr/bin/gitleaks")
+    seen: list[tuple[str, object]] = []
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        seen.append((Path(str(cmd[0])).name, kwargs.get("timeout")))
+        if str(cmd[0]).endswith(("rclone", "gitleaks")):
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(sw.subprocess, "run", fake_run)
+    head = git(clone, "rev-parse", "HEAD").strip()
+    assert sw._drive_mirror(clone, [(big, "bots/b/big.bin")], [], data, head=head) == "ok"
+    names = {name for name, _ in seen}
+    assert {"rclone", "gitleaks", "tar"} <= names and any(n.startswith("git") for n in names)
+    assert all(isinstance(timeout, (int, float)) and timeout > 0 for _, timeout in seen), seen
