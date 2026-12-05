@@ -145,6 +145,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.0.19
+
+- **Bot-work sync survives a second writer.** The Grok bots now push `grok-bots/` and a marked block in `README.md` to the same private work repo. Until now the sync only fast-forwarded, so from Dec 4 1:28 PM ET it stopped with "the clone has diverged from GitHub" and nothing reached GitHub for hours. Now a diverged pass replays its unpushed sync commits onto GitHub's head, and still never force-pushes. When README.md is the only conflict, GitHub's copy wins and the index is rebuilt in the same pass. Any other conflict, a timeout, or a clone with uncommitted changes aborts the rebase cleanly and leaves the clone as it was. The status detail then says why. The rebuilt index keeps another writer's `<!-- name:start --> ... <!-- name:end -->` blocks (Bot-Office#12).
+
 ## What changed in 1.0.18
 
 - **`aws-exp --on-demand` asks first.** The owner, Dec 4 2026: on-demand AWS machines "Only for cheap jobs, for large, expensive ones, you need my permission." A bot that runs `aws-exp launch --on-demand` now gets a deploy approval card, like `--allow-cost`. aws-exp's own fallback for cheap jobs (on-demand after 30 minutes waiting for Spot, worst case $1 or less) and `--on-demand-ok` for relaunching a Spot-interrupted job need no card.
