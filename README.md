@@ -145,6 +145,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.0.20
+
+- **The Drive copy of bot work no longer fills the server disk.** Once the Drive remote existed, each sync pass exported the whole work repo (about 11 GB) into a temp folder before uploading it. On Dec 4 that pushed the disk to 97% while the nightly backup was also staging its archive. A failed or killed pass also left its temp folder behind. Now the export stages about 512 MB at a time: it uploads that piece, empties the folder and goes on. It pauses, and retries next pass, whenever the disk has less than 10 GiB free. Temp folders an interrupted pass left behind are removed after 6 hours. rclone skips files that are already on Drive, so a retried export doesn't upload them again.
+
 ## What changed in 1.0.19
 
 - **Bot-work sync survives a second writer.** The Grok bots now push `grok-bots/` and a marked block in `README.md` to the same private work repo. Until now the sync only fast-forwarded, so from Dec 4 1:28 PM ET it stopped with "the clone has diverged from GitHub" and nothing reached GitHub for hours. Now a diverged pass replays its unpushed sync commits onto GitHub's head, and still never force-pushes. When README.md is the only conflict, GitHub's copy wins and the index is rebuilt in the same pass. Any other conflict, a timeout, or a clone with uncommitted changes aborts the rebase cleanly and leaves the clone as it was. The status detail then says why. The rebuilt index keeps another writer's `<!-- name:start --> ... <!-- name:end -->` blocks (Bot-Office#12).

@@ -6,6 +6,7 @@ import os
 import secrets
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -426,6 +427,7 @@ def test_drive_mirror_uploads_committed_content_only(monkeypatch, tmp_path: Path
     calls: list[list[str]] = []
     real_run = subprocess.run
     monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+    monkeypatch.setattr(sw, "_free_bytes", lambda path: 100 * 1024 ** 3)
 
     def fake_run(cmd, **kwargs):
         if str(cmd[0]).endswith("rclone"):
@@ -453,6 +455,91 @@ def test_drive_mirror_uploads_committed_content_only(monkeypatch, tmp_path: Path
     git(clone, "commit", "-qm", "c2")
     assert sw._drive_mirror(clone, [], [], data) == "ok"
     assert uploads[-1] == {"bots/b/saved/p/new.md": "not committed\n"}  # only what changed
+
+
+def _drive_repo(clone: Path, files: int) -> None:
+    for n in range(files):
+        write(clone / f"bots/b/saved/p/f{n:03d}.md", f"{n}\n" * 50)
+    git(clone, "add", "-A")
+    git(clone, "commit", "-qm", "many")
+
+
+def test_drive_export_stages_in_bounded_pieces(monkeypatch, tmp_path: Path, remote) -> None:
+    _, clone = remote
+    data = tmp_path / "data"
+    data.mkdir()
+    _drive_repo(clone, 250)  # three archives of up to 100 files
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+    monkeypatch.setattr(sw, "DRIVE_STAGE_BYTES", 1)  # flush after every archive
+    monkeypatch.setattr(sw, "_free_bytes", lambda path: 100 * 1024 ** 3)
+    uploads: list[set[str]] = []
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        if str(cmd[0]).endswith("rclone"):
+            src = Path(cmd[2])
+            uploads.append({p.relative_to(src).as_posix() for p in src.rglob("*") if p.is_file()})
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(sw.subprocess, "run", fake_run)
+    assert sw._drive_mirror(clone, [], [], data) == "ok"
+    assert len(uploads) == 3 and max(len(u) for u in uploads) == 100  # never more than one piece staged
+    assert set().union(*uploads) == {f"bots/b/saved/p/f{n:03d}.md" for n in range(250)}
+    assert json.loads((data / sw.DRIVE_STATE).read_text())["sha"] == git(clone, "rev-parse", "HEAD").strip()
+
+
+def test_drive_export_pauses_on_low_disk(monkeypatch, tmp_path: Path, remote) -> None:
+    _, clone = remote
+    data = tmp_path / "data"
+    data.mkdir()
+    _drive_repo(clone, 5)
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+    monkeypatch.setattr(sw, "_free_bytes", lambda path: 1024 ** 3)  # 1 GiB free
+    calls: list[list[str]] = []
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        if str(cmd[0]).endswith("rclone") or cmd[:4] == [sw.GIT, "-C", str(clone), "archive"]:
+            calls.append(cmd)
+        if str(cmd[0]).endswith("rclone"):
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(sw.subprocess, "run", fake_run)
+    notes: list[str] = []
+    assert sw._drive_mirror(clone, [], notes, data) == "failed"
+    assert calls == [] and any("under 10 GiB free" in n for n in notes)
+    assert not (data / sw.DRIVE_STATE).exists()  # retried in full next pass
+
+
+def test_drive_copy_failure_is_reported_and_not_recorded(monkeypatch, tmp_path: Path, remote) -> None:
+    _, clone = remote
+    data = tmp_path / "data"
+    data.mkdir()
+    _drive_repo(clone, 3)
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+    monkeypatch.setattr(sw, "_free_bytes", lambda path: 100 * 1024 ** 3)
+    real_run = subprocess.run
+    monkeypatch.setattr(sw.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 5, "", "")
+                        if str(cmd[0]).endswith("rclone") else real_run(cmd, **kw))
+    notes: list[str] = []
+    assert sw._drive_mirror(clone, [], notes, data) == "failed"
+    assert any("rclone exit 5" in n for n in notes) and not (data / sw.DRIVE_STATE).exists()
+
+
+def test_stale_drive_temp_dirs_are_removed(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(sw.tempfile, "gettempdir", lambda: str(tmp_path))
+    old, fresh, other = tmp_path / "bo-drive-old", tmp_path / "bo-drive-new", tmp_path / "keep-me"
+    for d in (old, fresh, other):
+        write(d / "x.md")
+    past = time.time() - sw.DRIVE_STALE_TMP_SECONDS - 60
+    os.utime(old, (past, past))
+    os.utime(other, (past, past))
+    notes: list[str] = []
+    sw._clean_stale_drive_tmp(notes)
+    assert not old.exists() and fresh.exists() and other.exists()
+    assert notes == ["removed a stale Drive temp dir bo-drive-old"]
 
 
 def test_drive_mirror_skips_a_large_file_the_scan_flags(monkeypatch, tmp_path: Path) -> None:

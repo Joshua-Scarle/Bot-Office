@@ -64,6 +64,12 @@ SAVE_MAX_FILES = 500
 DRIVE_REMOTE = os.environ.get("BOT_OFFICE_DRIVE_REMOTE", "bo-drive")
 DRIVE_FOLDER = os.environ.get("BOT_OFFICE_DRIVE_FOLDER", "Bot Office Work")
 DRIVE_MAX_LARGE_BYTES = 500 * 1024 * 1024
+# 1.0.20: the Drive export stages at most this much in the temp dir before copying it up and emptying it
+# (the first export is the whole repo, ~11 GB on Dec 4, which nearly filled the VPS disk) ...
+DRIVE_STAGE_BYTES = 512 * 1024 * 1024
+# ... and stops (state not advanced, retried next pass) while the temp dir's disk has less than this free.
+DRIVE_MIN_FREE_BYTES = 10 * 1024 * 1024 * 1024
+DRIVE_STALE_TMP_SECONDS = 6 * 3600  # bo-drive-* temp dirs left by a killed pass are removed after this
 IDENTITY = ("Bot Office", "bot-office@users.noreply.github.com")
 STATUS_FILE = "shared-work-status.json"
 QUARANTINE_FILE = "shared-work-quarantine.json"
@@ -659,21 +665,52 @@ def drive_configured(remote: str = DRIVE_REMOTE) -> bool:
 DRIVE_STATE = "shared-work-drive.json"
 
 
-def _export_committed(clone: Path, since: str | None, dest: Path) -> int:
+class LowDisk(Exception):
+    """The Drive export stopped because the temp dir's disk is nearly full."""
+
+
+def _free_bytes(path: Path) -> int:
+    return shutil.disk_usage(path).free
+
+
+def _clean_stale_drive_tmp(notes: list[str]) -> None:
+    """Remove bo-drive-* temp dirs a killed pass left behind (only our own, only old ones)."""
+    base = Path(tempfile.gettempdir())
+    for old in base.glob("bo-drive-*"):
+        with contextlib.suppress(OSError):
+            st = old.stat()
+            if old.is_dir() and not old.is_symlink() and st.st_uid == os.getuid() \
+                    and time.time() - st.st_mtime > DRIVE_STALE_TMP_SECONDS:
+                shutil.rmtree(old)
+                notes.append(f"removed a stale Drive temp dir {old.name}")
+
+
+def _export_committed(clone: Path, since: str | None, dest: Path, flush=None) -> int:
     """Write the HEAD version (committed, so scanned) of every file changed since *since* (all when None) into
-    *dest*; never the working tree, which a later `bot-work save` may already have changed."""
+    *dest*; never the working tree, which a later `bot-work save` may already have changed. 1.0.20: when *flush*
+    is given, it is called (and must empty *dest*) each time about DRIVE_STAGE_BYTES are staged and at the end,
+    so the temp dir never holds the whole repo; LowDisk is raised while the disk has under DRIVE_MIN_FREE_BYTES."""
     if since and _git(clone, "cat-file", "-e", f"{since}^{{commit}}", check=False).returncode == 0:
         out = _git(clone, "diff", "-z", "--name-only", "--diff-filter=AMR", since, "HEAD", check=False).stdout
     else:
         out = _git(clone, "ls-tree", "-r", "-z", "--name-only", "HEAD", check=False).stdout
     paths = [p for p in out.split("\0") if p and p != ".gitignore"]
+    staged = 0
     for i in range(0, len(paths), 100):  # bounded memory: at most 100 files of <= MAX_FILE_BYTES per archive
+        if flush is not None and _free_bytes(dest) < DRIVE_MIN_FREE_BYTES:
+            raise LowDisk
         chunk = paths[i:i + 100]
         archive = subprocess.run([GIT, "-C", str(clone), "archive", "--format=tar", "HEAD", "--", *chunk],
                                  capture_output=True, timeout=CMD_TIMEOUT, check=True,
                                  env={**os.environ, "GIT_LITERAL_PATHSPECS": "1"})
         subprocess.run(["tar", "-x", "-C", str(dest)], input=archive.stdout, capture_output=True,
                        timeout=CMD_TIMEOUT, check=True)
+        staged += len(archive.stdout)
+        if flush is not None and staged >= DRIVE_STAGE_BYTES:
+            flush()
+            staged = 0
+    if flush is not None and staged:
+        flush()
     return len(paths)
 
 
@@ -688,18 +725,30 @@ def _drive_mirror(clone: Path, large: list[tuple[Path, str]], notes: list[str], 
     state_file = Path(data_dir) / DRIVE_STATE if data_dir else None
     since = _read_json(state_file, {}).get("sha") if state_file else None
     head = _git(clone, "rev-parse", "-q", "--verify", "HEAD", check=False).stdout.strip()
+    _clean_stale_drive_tmp(notes)
     if head and head != since:
         with tempfile.TemporaryDirectory(prefix="bo-drive-") as tmp:
+            def flush() -> None:  # copy what is staged up to Drive, then empty the temp dir
+                run = subprocess.run([rclone, "copy", tmp, target], capture_output=True, text=True, timeout=3600,
+                                     check=False)
+                if run.returncode != 0:
+                    raise RuntimeError(f"rclone exit {run.returncode}")
+                for child in Path(tmp).iterdir():
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink()
             try:
-                _export_committed(clone, since, Path(tmp))
+                _export_committed(clone, since, Path(tmp), flush)
+            except LowDisk:
+                notes.append("drive export paused: under 10 GiB free on the temp disk (retried next pass)")
+                return "failed"
+            except RuntimeError as exc:
+                notes.append(f"drive copy failed ({exc})")
+                return "failed"
             except (subprocess.SubprocessError, OSError):
                 notes.append("drive export of committed files failed")
                 return "failed"
-            run = subprocess.run([rclone, "copy", tmp, target], capture_output=True, text=True, timeout=3600,
-                                 check=False)
-        if run.returncode != 0:
-            notes.append(f"drive copy failed (rclone exit {run.returncode})")
-            return "failed"
         if state_file:
             _write_json(state_file, {"sha": head, "at": _now()})
     state = "ok"
