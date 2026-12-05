@@ -235,14 +235,14 @@ def gate(args, event, env, raw=None, timeout=60):
 
 
 def denied(provider, code, out):
+    if provider == "antigravity":
+        return code == 0 and json.loads(out)["decision"] == "deny"
     if code != 2:
         return False
     if provider == "cursor":
         return json.loads(out)["permission"] == "deny"
     if provider in ("claude", "codex"):
         return json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
-    if provider == "antigravity":
-        return json.loads(out)["decision"] == "deny"
     return True
 
 
@@ -326,9 +326,12 @@ def test_a_crash_in_the_gate_denies(provider, monkeypatch, capsys):
         raise RuntimeError("bug")
 
     monkeypatch.setitem(main.__globals__, "_decide", boom)
-    assert main(["bot-office-gate", provider]) == 2
+    expected_code = 0 if provider == "antigravity" else 2
+    assert main(["bot-office-gate", provider]) == expected_code
     captured = capsys.readouterr()
     assert "check failed (RuntimeError)" in captured.err + captured.out
+    if provider == "antigravity":
+        assert json.loads(captured.out)["decision"] == "deny"
 
 
 def test_the_shim_fails_closed_and_stays_on_for_children(tmp_path, monkeypatch, capsys):

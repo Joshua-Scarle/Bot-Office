@@ -162,7 +162,8 @@ SECRET_MARKERS = ("agentdesk.sqlite3", "grok_webhook.json", "/data/token", "bot-
                   ".config/bot-office/token", "gate-capabilities.json")
 # tool-input fields that carry content or search text, not a location: the tripwire skips them
 CONTENT_KEYS = frozenset({"content", "contents", "new_string", "old_string", "new_source", "text", "pattern",
-                          "prompt", "description", "query", "message", "body", "edits", "todos"})
+                          "prompt", "description", "query", "message", "body", "edits", "todos",
+                          "Content", "Edits", "Replacement"})
 _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _OTHER_BOT_DIR = re.compile(rf"\bbots/({_UUID})\b")
 
@@ -341,7 +342,9 @@ class Action:
 
 
 # shell tool-input fields that do not change what runs (a retry may word them differently)
-_SHELL_COSMETIC = frozenset({"command", "description", "timeout", "run_in_background", "justification"})
+_SHELL_COSMETIC = frozenset({"command", "description", "timeout", "run_in_background", "justification",
+                             "CommandLine", "toolSummary", "WaitMsBeforeAsync", "NotificationTimeoutSeconds",
+                             "IsDaemon"})
 
 
 def _canonical(value: Any) -> str:
@@ -439,15 +442,21 @@ def parse_event(event: dict) -> Action:
     data = event.get("tool_input") or event.get("input") or event.get("toolInput") or tool_call.get("args") or {}
     if not isinstance(data, dict):
         data = {"input": data}
+    if tool == "call_mcp_tool":
+        # Antigravity routes MCP calls through call_mcp_tool({ServerName, ToolName, Arguments});
+        # normalize to mcp__<server>__<tool> so all MCP/connector/outbound/repo-delete gates apply.
+        server = data.get("ServerName")
+        mcp_tool = data.get("ToolName")
+        if isinstance(server, str) and server and isinstance(mcp_tool, str) and mcp_tool:
+            tool = f"mcp__{server}__{mcp_tool}"
+        else:
+            tool = "mcp__unknown"
+        mcp_args = data.get("Arguments")
+        data = mcp_args if isinstance(mcp_args, dict) else ({"input": mcp_args} if mcp_args is not None else {})
     hook = str(event.get("hook_event_name") or event.get("hookEventName") or "")
     if not tool:
         tool = {"beforeShellExecution": "Shell", "beforeReadFile": "Read", "beforeMCPExecution": "MCP"}.get(hook, "")
-    if "command" in data:
-        command = data.get("command")
-    elif "CommandLine" in data:
-        command = data.get("CommandLine")
-    else:
-        command = event.get("command")
+    command = data.get("command") or data.get("CommandLine") or event.get("command")
     if isinstance(command, list):
         command = shlex.join(str(part) for part in command)
     command = str(command or "")
@@ -471,7 +480,7 @@ def parse_event(event: dict) -> Action:
 
 
 def _is_shell(action: Action) -> bool:
-    return bool(action.command) or action.tool.lower() in ("bash", "shell", "exec_command", "run_shell_command")
+    return bool(action.command) or action.tool.lower() in ("bash", "shell", "exec_command", "run_shell_command", "run_command")
 
 
 def readable(event: Any) -> bool:

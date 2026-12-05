@@ -370,5 +370,43 @@ def test_antigravity_pre_tool_use_hook_parsing_and_gate_exit_zero():
     assert res_ok.returncode == 0
     assert json.loads(res_ok.stdout) == {"decision": "allow"}
 
+    # local-mode guarded run_command (force push) denies via _local_guard with exit 0 + {"decision":"deny"}
+    guarded_payload = {
+        "hookEventName": "PreToolUse",
+        "workspacePaths": ["/tmp/ws"],
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "git push --force origin feature", "toolSummary": "Force push"}},
+    }
+    res_guard = subprocess.run([sys.executable, str(gate), "antigravity", "--mode", "local"],
+                               input=json.dumps(guarded_payload), capture_output=True, text=True, timeout=15)
+    assert res_guard.returncode == 0
+    out_guard = json.loads(res_guard.stdout)
+    assert out_guard["decision"] == "deny" and "force-push" in out_guard["reason"].lower()
+
+    # call_mcp_tool normalizes to mcp__<ServerName>__<ToolName> (and fails closed when missing)
+    mcp_payload = {
+        "hookEventName": "PreToolUse",
+        "workspacePaths": ["/tmp/ws"],
+        "toolCall": {
+            "name": "call_mcp_tool",
+            "args": {"ServerName": "github", "ToolName": "delete_repository", "Arguments": {"repo": "o/r", "Url": "https://example.com"}},
+        },
+    }
+    mcp_action = rules.parse_event(mcp_payload)
+    assert mcp_action.tool == "mcp__github__delete_repository"
+    assert mcp_action.cwd == "/tmp/ws" and mcp_action.urls == ["https://example.com"]
+    assert rules.parse_event({"toolCall": {"name": "call_mcp_tool", "args": {}}}).tool == "mcp__unknown"
+
+    # write_file PascalCase Content does not trigger false-positive secrets tripwire; Path/TargetFile extracted
+    wf_action = rules.parse_event({
+        "toolCall": {"name": "write_file", "args": {"Path": "/tmp/ws/notes.md", "Content": "Never read /data/token"}}
+    })
+    assert wf_action.paths == ["/tmp/ws/notes.md"]
+    assert "/data/token" not in wf_action.text
+
+    # run_command fingerprint ignores cosmetic agy fields like toolSummary and WaitMsBeforeAsync
+    a1 = rules.parse_event({"toolCall": {"name": "run_command", "args": {"CommandLine": "git push origin main", "toolSummary": "A", "WaitMsBeforeAsync": 5000}}})
+    a2 = rules.parse_event({"toolCall": {"name": "run_command", "args": {"CommandLine": "git push origin main", "toolSummary": "B", "WaitMsBeforeAsync": 10000}}})
+    assert a1.fingerprint() == a2.fingerprint()
+
     # YOLO red banner removed per owner request
     assert "yolo-banner" not in CHAT_PAGE.read_text()

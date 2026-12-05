@@ -462,8 +462,11 @@ def run_script(script, args, event=None, env=None, cwd=None):
 def test_the_hook_refuses_a_guarded_command_when_the_controller_cannot_be_asked():
     dead = {"BOT_OFFICE_AGENT_TOKEN": "t", "BOT_OFFICE_API_URL": "http://127.0.0.1:9"}
     for provider in ("claude", "codex", "cursor", "antigravity"):
-        code, _, err = run_script("bot-office-gate", [provider, "--mode", "attended"], bash("git push origin main", WORK), dead)
-        assert code == 2, provider
+        code, out, err = run_script("bot-office-gate", [provider, "--mode", "attended"], bash("git push origin main", WORK), dead)
+        if provider == "antigravity":
+            assert code == 0 and json.loads(out)["decision"] == "deny", (provider, out)
+        else:
+            assert code == 2, provider
     code, _, err = run_script("bot-office-gate", ["claude", "--mode", "attended"], bash("gh pr merge 5 -R o/r", WORK), dead)
     assert code == 2 and "unreachable" in err
     # with no token at all in an attended run: same
