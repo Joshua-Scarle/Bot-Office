@@ -145,7 +145,7 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
-## What changed in 1.0.21
+## What changed in 1.0.20.1
 
 - **The Drive copy no longer holds up GitHub pushes for hours.** Each sync pass also copied every big file behind a pointer (about 470 of them) to Drive one at a time, with a secret scan first, even when nothing had changed. On Dec 5 the first pass with Drive on spent hours on this, and no new bot work reached GitHub meanwhile. Now a big file is copied only when it changed since its last good copy (path, size, modification and change time). This step stops after about 10 minutes and the rest goes in the next pass. A failed copy is retried next pass. A file the secret scan flags is never uploaded and is not rescanned until it changes.
 
