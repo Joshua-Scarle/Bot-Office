@@ -110,6 +110,18 @@ def now() -> datetime:
     return datetime.now(UTC)
 
 
+def _after(stored: str, stamp: datetime) -> bool:
+    """1.1.2: is the stored ISO time *stored* later than *stamp*, as instants (a -05:00 row and a UTC stamp
+    do not sort as text); a naive value is taken as UTC, an unreadable one falls back to text order."""
+    try:
+        moment = datetime.fromisoformat(stored)
+    except ValueError:
+        return stored > stamp.isoformat()
+    moment = moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment
+    stamp = stamp.replace(tzinfo=UTC) if stamp.tzinfo is None else stamp
+    return moment > stamp
+
+
 # job status -> agent message status (bot-msg / message-agent)
 AGENT_STATUS = {"succeeded": "done", "failed": "failed", "cancelled": "failed", "needs_login": "failed",
                 "incomplete": "not_done"}
@@ -2127,7 +2139,8 @@ class JobStore:
                     f"SELECT id FROM jobs AS queued WHERE status=? AND provider IN ({placeholders}) "
                     "AND (bot_id IS NULL OR NOT EXISTS (SELECT 1 FROM jobs AS active "
                     "WHERE active.bot_id=queued.bot_id AND active.status='running')) "
-                    "AND (not_before IS NULL OR not_before <= ?) " + ceiling +
+                    # 1.1.2: instants, not text (an older row may hold a -05:00 not_before)
+                    "AND (not_before IS NULL OR julianday(not_before) <= julianday(?)) " + ceiling +
                     # among equal job priorities, the turn of the more urgent task goes first
                     # 0.12.39: a priority message (-1) ties with the owner's own chat (0), oldest first: it jumps
                     # all other work, but a stream of them can never starve the owner
@@ -2232,7 +2245,7 @@ class JobStore:
             why.append(f"another job of the bot is running ({', '.join(others)})")
         if row["provider"] not in enabled_providers:
             why.append(f"the provider {row['provider']} is not enabled")
-        if row["not_before"] and row["not_before"] > stamp.isoformat():
+        if row["not_before"] and _after(row["not_before"], stamp):
             kind = {continuation.HELD: "a pacing hold" if pacing.is_paced(row["error"]) else "office pacing",
                     failures.BUDGET: "a daily-budget hold made before 1.0.14",
                     failures.USAGE_LIMIT: "a usage-limit park"}.get(row["failure_kind"] or "", "a retry wait")
@@ -2314,6 +2327,9 @@ class JobStore:
         1.0.2: ``login_probe`` (the login-status probe got no answer) records the attempt with kind
         failures.LOGIN_PROBE and counts it in jobs.probe_attempts, not attempts; *max_per_hour* is then
         the cap on such re-queues, and they never count against the shared automatic-retry cap.
+        1.1.2: a usage-limit park (*kind* failures.USAGE_LIMIT) likewise has its own rolling-hour bucket
+        (the scheduler passes failures.USAGE_PARK_MAX_PER_HOUR), so a quota outage parking every bot never
+        uses up the shared cap of the other retry kinds. *not_before* is stored in UTC.
 
         The rolling-hour cap is checked, the attempt recorded and the ``retry`` event written
         in the same transaction, so a crash never leaves a re-queued job without its event.
@@ -2321,14 +2337,21 @@ class JobStore:
         """
         stamp = now()
         error = clip_error(error)
+        not_before = not_before.replace(tzinfo=UTC) if not_before.tzinfo is None else not_before.astimezone(UTC)
+        if login_probe:
+            bucket, bucket_args = "= ?", (failures.LOGIN_PROBE,)
+        elif kind == failures.USAGE_LIMIT:
+            bucket, bucket_args = "= ?", (failures.USAGE_LIMIT,)
+        else:
+            bucket, bucket_args = "NOT IN (?, ?)", (failures.LOGIN_PROBE, failures.USAGE_LIMIT)
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 row = db.execute("SELECT attempts, restart_attempts, probe_attempts, started_at FROM jobs "
                                  "WHERE id=? AND status=?", (str(job_id), JobStatus.RUNNING.value)).fetchone()
                 used = db.execute("SELECT COUNT(*) FROM job_attempts WHERE automatic=1 AND finished_at>? AND "
-                                  f"COALESCE(kind,'') {'=' if login_probe else '!='} ?",
-                                  ((stamp - timedelta(hours=1)).isoformat(), failures.LOGIN_PROBE)).fetchone()[0]
+                                  f"COALESCE(kind,'') {bucket}",
+                                  ((stamp - timedelta(hours=1)).isoformat(), *bucket_args)).fetchone()[0]
                 if not row or used >= max_per_hour:
                     db.rollback()
                     return False

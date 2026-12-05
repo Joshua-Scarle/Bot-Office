@@ -1506,6 +1506,7 @@ class Scheduler:
         early = self._early_replies.get(str(job.id), [])
         full = "\n\n".join([*early, audit] if audit else early)
         probe = bool(result and result.login_probe) and status == JobStatus.FAILED
+        usage_park = False
         if probe:  # 1.0.2: an unanswered login probe has its own budget, never a provider-error retry
             next_try = failures.login_probe_retry_at(job.probe_attempts, now())
             cap = failures.LOGIN_PROBE_MAX_PER_HOUR
@@ -1518,7 +1519,9 @@ class Scheduler:
                 except Exception:
                     log.exception("could not count the usage-limit releases of job %s", job.id)
             next_try = failures.retry_at(kind, retries_done, reset, now()) if status == JobStatus.FAILED and kind and retryable else None
-            cap = self.settings.max_retries_per_hour
+            # 1.1.2: usage-limit parks have their own hourly bucket (store.requeue), never the shared one
+            usage_park = kind == failures.USAGE_LIMIT and status == JobStatus.FAILED
+            cap = failures.USAGE_PARK_MAX_PER_HOUR if usage_park else self.settings.max_retries_per_hour
         if sink is not None:
             self._queue_pending_steers(job.id, sink)  # before the terminal state a client may poll
         if next_try is not None:
@@ -1539,6 +1542,8 @@ class Scheduler:
             if probe:  # worded like the last attempt (cli._run), then why it stopped early
                 error = (f"{error}{failures.login_probe_gave_up(job.execution + 1)} (not retried: limit of {cap} "
                          "login-status re-queues per hour reached)")
+            elif usage_park:
+                error = f"{error or kind} (not retried: limit of {cap} usage-limit re-queues per hour reached)"
             else:
                 error = f"{error or kind} (not retried: limit of {cap} automatic retries per hour reached)"
         self.store.finish(

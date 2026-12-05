@@ -323,7 +323,13 @@ def is_held(failure_kind: str | None, not_before: str | None, stamp: datetime | 
     if failure_kind == HELD:
         return True
     if failure_kind in (failures.BUDGET, failures.USAGE_LIMIT) and not_before:
-        return not_before > (stamp or datetime.now(UTC)).isoformat()
+        stamp = stamp or datetime.now(UTC)
+        try:  # 1.1.2: compare instants (an older row may hold a -05:00 not_before)
+            moment = datetime.fromisoformat(not_before)
+        except ValueError:
+            return not_before > stamp.isoformat()
+        moment = moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment
+        return moment > (stamp.replace(tzinfo=UTC) if stamp.tzinfo is None else stamp)
     return False
 
 
@@ -335,7 +341,7 @@ def held_bots(db: sqlite3.Connection, bot_id: str | None = None) -> dict[str, di
     kinds = ",".join("?" * len(HOLD_KINDS))
     # held: a cap hold, or a budget/usage-limit hold whose not_before is still ahead (is_held, in SQL)
     held_sql = (f"(COALESCE({{t}}.failure_kind,'')=? OR (COALESCE({{t}}.failure_kind,'') IN ({kinds}) "
-                f"AND {{t}}.not_before > ?))")
+                f"AND julianday({{t}}.not_before) > julianday(?)))")
     held_args = (HELD, *HOLD_KINDS, stamp)
     out: dict[str, dict[str, str | None]] = {}
     for row in db.execute(f"SELECT bot_id, not_before, error, failure_kind FROM jobs j WHERE status='queued' "
