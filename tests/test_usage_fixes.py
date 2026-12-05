@@ -510,9 +510,8 @@ def test_an_empty_reply_is_not_a_wake_up_for_the_sender():
         assert not msg_guard.is_empty_reply(text)
 
 
-@pytest.mark.parametrize("outcome,as_context", [("done", True), ("done: nothing new", True),
-                                                ("done: merged the change", False)])
-def test_an_empty_reply_wakes_the_sender_only_when_its_status_says_something(tmp_path, outcome, as_context):
+@pytest.mark.parametrize("outcome,as_context", [("done", True), ("waiting_on_bot: its answer", False)])
+def test_an_empty_reply_wakes_the_sender_only_when_it_waits_on_it(tmp_path, outcome, as_context):
     store = JobStore(tmp_path / "db.sqlite3")
     sender = store.create_bot("Lead", "", "codex", None)
     job_id = str(uuid4())

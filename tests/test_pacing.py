@@ -375,3 +375,12 @@ def test_many_quiet_reactive_turns_do_not_hide_a_real_streak(store):
         finished(store, bot, "", ago=timedelta(minutes=50 - n), prompt=REPLY_WAKE)
     with closing(store._connect()) as db:
         assert pacing.state(db, str(bot.id), now()).streak == 5
+
+
+def test_a_short_real_reply_to_a_reactive_wake_is_still_judged(store):
+    bot = store.create_bot("Ada", "", "codex", None)
+    for n in range(4):
+        finished(store, bot, "ok", ago=timedelta(minutes=20 - n), prompt=f"Bot-Office wakeup: poll {n}")
+    finished(store, bot, "fixed it", ago=timedelta(minutes=5), prompt=REPLY_WAKE)
+    with closing(store._connect()) as db:
+        assert pacing.state(db, str(bot.id), now()).streak == 5
