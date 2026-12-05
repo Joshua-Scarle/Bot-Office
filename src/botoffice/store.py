@@ -1134,6 +1134,15 @@ class JobStore:
                 wake_decision TEXT
             )""")
             db.execute("CREATE INDEX IF NOT EXISTS agent_message_followups_message ON agent_message_followups (message_id)")
+            # 1.0.20.4 (review #3): the reply wake-up job each woken or merged reply went into (kind 'origin': key is
+            # agent_message_origin.message_id; 'followup': agent_message_followups.job_id). A side table, so a
+            # rollback build finds the old tables unchanged. When that job is cancelled before it ever started,
+            # the reply is woken again once (``Assignments.requeue_cancelled_replies``); ``settled`` marks it done.
+            db.execute("""CREATE TABLE IF NOT EXISTS reply_wake_jobs (
+                kind TEXT NOT NULL, key TEXT NOT NULL, bot_id TEXT NOT NULL, job_id TEXT NOT NULL,
+                requeued INTEGER NOT NULL DEFAULT 0, settled INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (kind, key)
+            )""")
+            db.execute("CREATE INDEX IF NOT EXISTS reply_wake_jobs_open ON reply_wake_jobs (settled, bot_id)")
             db.execute("CREATE INDEX IF NOT EXISTS agent_message_links_steered ON agent_message_links (steered_into)")
             db.execute("CREATE INDEX IF NOT EXISTS agent_message_links_reply ON agent_message_links (reply_to)")
             db.execute("CREATE INDEX IF NOT EXISTS agent_message_links_sent ON agent_message_links (sender_message_id)")

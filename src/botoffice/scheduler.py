@@ -168,6 +168,7 @@ class Scheduler:
         self._last_tick = 0.0
         self._last_watchdog = 0.0
         self._last_run_watch = 0.0
+        self._last_reply_requeue = 0.0  # 1.0.20.4: replies of reply wake-ups cancelled before they started
         self._run_watch_thread: threading.Thread | None = None
         self._last_sweep = 0.0  # 0.12.39 stall sweep and the daily rules sync (every SWEEP_SECONDS)
         self._pause_seen = False
@@ -315,6 +316,9 @@ class Scheduler:
             self._fire_routines()
             self._read_inboxes()
             self.assignments.fire_due()
+            if time.monotonic() - self._last_reply_requeue >= 60:
+                self._last_reply_requeue = time.monotonic()
+                self._requeue_cancelled_replies()
             if time.monotonic() - self._last_run_watch >= 60:
                 self._last_run_watch = time.monotonic()
                 self._start_run_watch_poll()
@@ -1645,6 +1649,17 @@ class Scheduler:
         if job.assignment_id:
             return "waiting_on_bot", reason
         return "done", reason
+
+    def _requeue_cancelled_replies(self) -> None:
+        """1.0.20.4 (review #3): a reply wake-up cancelled before it started (task gate, stop, cleanup) does not
+        lose its replies: they are made unwoken again and each bot concerned is asked to wake for them."""
+        try:
+            bots = self.assignments.requeue_cancelled_replies()
+        except Exception:
+            log.exception("could not requeue the replies of cancelled reply wake-ups")
+            return
+        for bot_id in bots:
+            self._wake_for_replies(bot_id)
 
     def _wake_for_replies(self, bot_id: UUID | str) -> None:
         try:

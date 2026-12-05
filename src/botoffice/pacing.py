@@ -20,6 +20,8 @@ How it works (model-free and deterministic; checked in the claim transaction, ``
 * 1.0.20.3 (Bot-Office#11): a turn that answered a wake-up or another bot's message with a quiet status-only
   line (``done`` with no reply text, or ``done — nothing new`` with next to none) did what it was asked: it is
   left out of the streak (it neither counts nor ends it). The same wake-up firing again is still judged.
+  1.0.20.4: only an answer to another bot (an inbox turn, a reply wake-up) is left out; a quiet answer to a
+  wake-up the bot scheduled itself counts as usual, and "the same wake-up" ignores the time it was scheduled.
 * ``streak`` = the newest turns in a row without progress. Below ``stuck_after`` nothing is slowed. From
   ``stuck_after`` on, the next automatic turn waits ``base_minutes`` after the last one finished: a flat wait
   that never grows (1.0.20.3, the owner on Dec 5: no exponential backoff; it used to double up to
@@ -43,7 +45,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from . import autocontinue, usage
-from .quiet import nothing_new
+from .quiet import REPLY_WAKE_HEAD, nothing_new
 from .cron import to_cron_time
 
 KEY = "pacing"
@@ -174,21 +176,40 @@ def _reason(outcome: str | None) -> str:
 
 
 ANSWER_SOURCES = ("wakeup", "inbox")  # turns that answer a wake-up or another bot's message
+# 1.0.20.4 (review #1): a self-scheduled wake-up's prompt starts with the minute it was made ("You scheduled this
+# wake-up at 5 Dec 3:04 PM ET: <note>", assignments._fire); compared without it, a bot that keeps rescheduling the
+# same note is "the same wake-up firing again"
+_SCHEDULED_AT = re.compile(r"^You scheduled this wake-up at [^\n]*? [AP]M ET: ")
+
+
+def _wake_key(prompt: str | None) -> str:
+    """A wake-up prompt with the self-scheduled wake-up's creation time taken out."""
+    return _SCHEDULED_AT.sub("You scheduled this wake-up: ", prompt or "", count=1)
+
+
+def _answers_someone(row: sqlite3.Row) -> bool:
+    """1.0.20.4 (review #1): the turn answers another bot: its message (an inbox turn or its continuation) or
+    its reply (a reply wake-up, ``quiet.REPLY_WAKE_HEAD`` in the prompt). A wake-up the bot scheduled itself
+    (or a watch or stall wake-up) is not: a quiet answer to it still counts, so a bot that keeps scheduling
+    wake-ups and answering "done, nothing new" is paced."""
+    source = row["source"] if "source" in row.keys() else None
+    if source == "inbox":
+        return True
+    return row["auto_kind"] == "wakeup" and source in ANSWER_SOURCES and REPLY_WAKE_HEAD in (row["prompt"] or "")
 
 
 def _quiet_answer(row: sqlite3.Row, prose: str) -> bool:
-    """1.0.20.3 (Bot-Office#11): the turn answered a wake-up or another bot's message with a quiet status-only
-    line: it ended ``done`` with no reply text, or ``done — nothing new`` with next to no text. That is the
-    right answer when nothing is left to do, not a sign of a stuck bot."""
-    keys = row.keys()
-    source = row["source"] if "source" in keys else None
-    if source not in ANSWER_SOURCES and row["auto_kind"] != "wakeup":
+    """1.0.20.3 (Bot-Office#11): the turn answered another bot's message or reply (``_answers_someone``; 1.0.20.4:
+    not a wake-up it scheduled itself) with a quiet status-only line: it ended ``done`` with no reply text, or
+    ``done — nothing new`` with next to no text. That is the right answer when nothing is left to do, not a sign
+    of a stuck bot."""
+    if not _answers_someone(row):
         return False
     if (row["outcome"] or "") != "done":  # a done keeps no reason in outcome; any other state is not quiet
         return False
     if not prose or prose == "(no reply)":
         return True
-    evidence = (row["evidence"] if "evidence" in keys else None) or ""
+    evidence = (row["evidence"] if "evidence" in row.keys() else None) or ""
     return len(prose) < SHORT_REPLY and nothing_new(evidence)
 
 
@@ -208,7 +229,7 @@ def judge(db: sqlite3.Connection, row: sqlite3.Row, earlier: list[sqlite3.Row]) 
     prose = " ".join(autocontinue.prose(reply).split())
     recent = earlier[:RECENT]
     same_wake = row["auto_kind"] == "wakeup" and bool(recent) and recent[0]["auto_kind"] == "wakeup" \
-        and (row["prompt"] or "") == (recent[0]["prompt"] or "")
+        and _wake_key(row["prompt"]) == _wake_key(recent[0]["prompt"])
     if not same_wake and _quiet_answer(row, prose):
         return Verdict(False, excluded=True)
     if not tools and len(prose) < SHORT_REPLY:

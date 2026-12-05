@@ -9,13 +9,23 @@ from uuid import uuid4
 import pytest
 from test_continuation import fresh, run_all, system_lines, task_setup
 
-from botoffice import continuation, pacing
+from botoffice import continuation, pacing, quiet
 from botoffice.assignments import Assignments
 from botoffice.domain import JobStatus
 from botoffice.store import JobStore, now
 
 OLD_WAKE_LIMIT, OLD_BUDGET_TURNS, OLD_AUTO_PER_BOT = 24, 40, 80  # the retired hard caps
 SAME = "Checked the build again; it is still running, nothing new to report yet."
+
+
+def reply_wake(n, who="Bea"):
+    """1.0.20.4: the prompt of a reply wake-up (assignments._reply_wake): another bot answered."""
+    return f"{who} {quiet.REPLY_WAKE_HEAD}\n<reply from {who}>answer {n}</reply from {who}>"
+
+
+def self_wake(note, minute):
+    """The prompt of a wake-up the bot scheduled itself (assignments._fire): stamped with the minute it was made."""
+    return f"You scheduled this wake-up at 5 Dec 3:{minute:02d} PM ET: {note}"
 
 
 @pytest.fixture
@@ -173,7 +183,7 @@ def test_a_quiet_answer_to_a_wake_up_is_left_out_of_the_streak(store, reply, out
         finished(store, bot, ago=timedelta(minutes=10 - n))
     for n in range(5):  # ... then five quiet answers to different wake-ups
         finished(store, bot, reply, ago=timedelta(minutes=6 - n), outcome=outcome, evidence=evidence,
-                 source=source, kind=kind, prompt=f"reply {n}")
+                 source=source, kind=kind, prompt=reply_wake(n))
     with closing(store._connect()) as db:
         assert pacing.state(db, str(bot.id), now()).streak == 2  # not counted, and the streak is not reset
     wake = queue_wake(store, bot)
@@ -184,7 +194,7 @@ def test_a_quiet_answer_does_not_end_a_streak_and_a_real_reply_still_counts(stor
     bot = store.create_bot("Ada", "", "codex", None)
     for n in range(4):  # three turns without progress
         finished(store, bot, ago=timedelta(minutes=7 - n))
-    finished(store, bot, "", ago=timedelta(minutes=2), outcome="done", evidence="nothing new", prompt="new wake")
+    finished(store, bot, "", ago=timedelta(minutes=2), outcome="done", evidence="nothing new", prompt=reply_wake(9))
     with closing(store._connect()) as db:
         state = pacing.state(db, str(bot.id), now())
     assert state.streak == 3 and state.why.startswith("near-identical")  # still paced: the quiet turn is skipped
@@ -201,17 +211,48 @@ def test_the_same_wake_up_answered_quietly_again_still_counts(store):
     bot = store.create_bot("Ada", "", "codex", None)
     for n in range(3):
         finished(store, bot, "", ago=timedelta(minutes=3 - n), outcome="done", evidence="nothing new",
-                 prompt="You scheduled this wake-up: check the deploy")
+                 prompt=reply_wake(1))
     with closing(store._connect()) as db:
         state = pacing.state(db, str(bot.id), now())
     # judged as usual (empty turns), not left out; the oldest has nothing to compare, so it is a quiet answer
     assert state.streak == 2 and state.why.startswith("empty turns")
 
 
+def test_a_self_scheduled_quiet_wake_up_loop_is_paced(store):
+    """1.0.20.4 (review #1): a bot that schedules a wake-up, answers "done — nothing new" and schedules the next
+    gets a differently stamped prompt each time. Those quiet answers are not left out of the streak (only answers
+    to another bot are), so the loop is paced."""
+    bot = store.create_bot("Ada", "", "codex", None)
+    for n in range(4):
+        finished(store, bot, "", ago=timedelta(seconds=30 * (4 - n)), outcome="done", evidence="nothing new",
+                 prompt=self_wake("check the deploy", n))
+    with closing(store._connect()) as db:
+        state = pacing.state(db, str(bot.id), now())
+    assert state.streak == 4 and state.why.startswith("empty turns")
+    wake = queue_wake(store, bot, prompt=self_wake("check the deploy", 9))
+    assert store.claim(["desktop-1"], {"codex"}) is None  # paced: it waits
+    assert row(store, wake)["status"] == "queued"
+
+
+def test_a_self_scheduled_wake_up_is_the_same_wake_up_whatever_its_stamp(store):
+    """1.0.20.4 (review #1): "the same wake-up firing again" ignores the minute the wake-up was scheduled."""
+    bot = store.create_bot("Ada", "", "codex", None)
+    variants = ["Looked at the deploy log, the rollout is still at step two of five.",
+                "Deploy is at step three now, the health checks are green so far.",
+                "Deploy finished step four; waiting for the canary to report back."]
+    for n in range(3):
+        finished(store, bot, variants[n], ago=timedelta(minutes=3 - n), outcome="done",
+                 tools=[("Bash", f"kubectl rollout status deploy/web --step {n}")], prompt=self_wake("check the deploy", n))
+    with closing(store._connect()) as db:
+        rows = db.execute("SELECT * FROM jobs WHERE bot_id=? ORDER BY finished_at DESC", (str(bot.id),)).fetchall()
+        assert pacing.judge(db, rows[0], rows[1:]).why == "the same wake-up firing again"
+    assert pacing._wake_key(self_wake("a", 1)) == pacing._wake_key(self_wake("a", 59)) != pacing._wake_key(self_wake("b", 1))
+
+
 def test_the_owner_writing_ends_the_pacing(store):
     bot = store.create_bot("Ada", "", "codex", None)
     for n in range(6):
-        finished(store, bot, ago=timedelta(minutes=10 - n))
+        finished(store, bot, ago=timedelta(seconds=30 * (6 - n)))  # newest 30 s ago: inside the flat 5-minute wait
     wake = queue_wake(store, bot)
     assert store.claim(["desktop-1"], {"codex"}) is None
     store.add_message(bot.id, "user", "try the other build server", source="chat")
@@ -272,7 +313,7 @@ def test_the_owners_task_reply_or_start_ends_the_pacing(store, priority, paced):
     streak like a chat message; a bot's or the system's own start (loop priority) does not."""
     bot = store.create_bot("Ada", "", "codex", None)
     for n in range(6):
-        finished(store, bot, ago=timedelta(minutes=10 - n))
+        finished(store, bot, ago=timedelta(seconds=30 * (6 - n)))  # newest 30 s ago: inside the flat 5-minute wait
     wake = queue_wake(store, bot)
     assert store.claim(["desktop-1"], {"codex"}) is None
     owner_task_turn(store, bot, priority)
