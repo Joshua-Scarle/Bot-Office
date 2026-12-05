@@ -1878,13 +1878,13 @@ def _launch(words: list[str]) -> list[list[str]]:
     found: list[list[str]] = []
     for index, word in enumerate(words[1:], 1):
         base = git_guard._base(word)
-        if base in BANNED_MODEL_CLIS:
+        if any(c.isspace() for c in word):
+            found.append(["sh", "-c", word])
+        elif base in BANNED_MODEL_CLIS:
             found.append(words[index:])
         elif base in git_guard.SHELLS or word.endswith(".sh"):
             found.append(words[index:])
             break  # the rest are that shell's / script's own arguments
-        elif any(c.isspace() for c in word):
-            found.append(["sh", "-c", word])
     return found
 
 

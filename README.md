@@ -1587,7 +1587,7 @@ The compaction is a turn of its own, between turns, never inside one: Claude Cod
 `GET /v1/model-choices` lists enabled engines reporting available (`login_status == ok`); OpenCode authentication is verified by the CLI when a turn runs, each with model ids and labels such as "Codex · gpt-6.1-terra" or "Claude · Opus 5.5". Grok is never listed. Catalogs:
 
 - Codex: `gpt-6.1-terra` (default; the CLI has no cheap list command).
-- Claude: `claude-opus-5-5` (default), `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-2` (Fable 5.1 and the Gemini Carbon models are refused since 1.0.20.6).
+- Claude: `claude-opus-5-5` (default), `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-2` (Fable 5.1 and the Gemini Carbon models are refused since 1.1.1).
 - Cursor: read from `cursor-agent models` (no chat run, cached 10 minutes); default `auto`.
 - Antigravity: read from `agy models` (also the login check); default `gemini-3.8-flash-high`.
 - OpenCode: read from `opencode models` (no chat run, cached 10 minutes; `GET /v1/model-choices?refresh=1` or **Refresh model list** in bot settings asks again; if the CLI fails, the last good list, else the example IDs). Any other `provider/model` ID can be typed in bot settings; default `opencode/big-pickle`.
