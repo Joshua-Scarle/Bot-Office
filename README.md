@@ -145,6 +145,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.0.21
+
+- **The Drive copy no longer holds up GitHub pushes for hours.** Each sync pass also copied every big file behind a pointer (about 470 of them) to Drive one at a time, with a secret scan first, even when nothing had changed. On Dec 5 the first pass with Drive on spent hours on this, and no new bot work reached GitHub meanwhile. Now a big file is copied only when its size or modification time changed since its last good copy, and this step stops after 10 minutes. Whatever's left goes in the next pass. A failed copy is retried on the next pass.
+
 ## What changed in 1.0.20
 
 - **The Drive copy of bot work no longer fills the server disk.** Once the Drive remote existed, each sync pass exported the whole work repo (about 11 GB) into a temp folder before uploading it. On Dec 4 that pushed the disk to 97% while the nightly backup was also staging its archive. A failed or killed pass also left its temp folder behind. Now the export stages about 512 MB at a time: it uploads that piece, empties the folder and goes on. It pauses, and retries next pass, whenever the disk has less than 3 GiB free. Each piece is taken from one pinned commit, so a long export never mixes versions. Temp folders an interrupted pass left behind are removed after 6 hours. rclone skips files that are already on Drive, so a retried export doesn't upload them again.

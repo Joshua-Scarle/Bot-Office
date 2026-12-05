@@ -664,6 +664,12 @@ def drive_configured(remote: str = DRIVE_REMOTE) -> bool:
 
 
 DRIVE_STATE = "shared-work-drive.json"
+# 1.0.21: big originals behind pointer files (~470 on Dec 5) were scanned and copied one by one on every pass,
+# which held the sync (and so every GitHub push) for hours. Now a file is copied only when its size or mtime
+# changed since its last good copy, and the large-file step stops after DRIVE_LARGE_SECONDS; the rest waits
+# for the next pass.
+DRIVE_LARGE_STATE = "shared-work-drive-large.json"
+DRIVE_LARGE_SECONDS = 600
 
 
 class LowDisk(Exception):
@@ -763,21 +769,48 @@ def _drive_mirror(clone: Path, large: list[tuple[Path, str]], notes: list[str], 
             state = "failed"  # the recorded sha stays: the next pass exports the same range again
         elif state_file:
             _write_json(state_file, {"sha": head, "at": _now()})
-    for src, rel in large:
-        with contextlib.suppress(OSError):
-            if src.stat().st_size > DRIVE_MAX_LARGE_BYTES:
-                continue
+    large_file = Path(data_dir) / DRIVE_LARGE_STATE if data_dir else None
+    copied: dict = _read_json(large_file, {}) if large_file else {}
+    if not isinstance(copied, dict):
+        copied = {}
+    deadline = time.monotonic() + DRIVE_LARGE_SECONDS
+    for i, (src, rel) in enumerate(large):
+        sig = _sig(src)
+        if not sig or int(sig.split(":")[0]) > DRIVE_MAX_LARGE_BYTES:
+            continue
+        if copied.get(rel) == sig:
+            continue  # unchanged since its last good copy
+        if time.monotonic() > deadline:
+            left = sum(1 for s, r in large[i:] if copied.get(r) != _sig(s) and _sig(s))
+            notes.append(f"drive: {left} large files left for the next pass (time budget)")
+            break
         if gitleaks is None or subprocess.run([gitleaks, "dir", "--redact", "--no-banner", "-l", "error", str(src)],
                                               capture_output=True, text=True, timeout=CMD_TIMEOUT,
                                               check=False).returncode != 0:
             notes.append(f"large file not copied to Drive (secret scan flagged or failed): {rel}")
             continue
-        one = subprocess.run([rclone, "copyto", "--update", str(src), f"{target}/{rel}"], capture_output=True,
-                             text=True, timeout=3600, check=False)
-        if one.returncode != 0:
+        try:
+            one = subprocess.run([rclone, "copyto", "--update", str(src), f"{target}/{rel}"], capture_output=True,
+                                 text=True, timeout=3600, check=False)
+            ok = one.returncode == 0
+        except (subprocess.TimeoutExpired, OSError):
+            ok = False
+        if not ok:
             state = "failed"
             notes.append(f"drive copy of a large file failed: {rel}")
+            continue
+        copied[rel] = sig
+        if large_file:  # saved after every copy so a killed pass keeps its progress
+            _write_json(large_file, copied)
     return state
+
+
+def _sig(src: Path) -> str:
+    try:
+        st = src.stat()
+    except OSError:
+        return ""
+    return f"{st.st_size}:{st.st_mtime_ns}"
 
 
 # ---------------------------------------------------------------- sync

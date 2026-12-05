@@ -768,3 +768,69 @@ def test_healthz_reports_shared_work_enums(api_setup) -> None:
     client = api_setup[0]
     body = client.get("/healthz").json()
     assert body["shared_work"] == {"state": "off", "drive": "off"}
+
+
+def _large_fake(monkeypatch, calls: list[list[str]]):
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1 if cmd[1:2] == ["rev-parse"] else 0, "", "")  # git: no HEAD
+
+    monkeypatch.setattr(sw.subprocess, "run", fake_run)
+    monkeypatch.setattr(sw, "_gitleaks", lambda: "/usr/bin/gitleaks")
+
+
+def test_unchanged_large_files_are_not_copied_again(monkeypatch, tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+    _large_fake(monkeypatch, calls)
+    data = tmp_path / "data"
+    a, b = write(tmp_path / "a.csv", size=10), write(tmp_path / "b.csv", size=10)
+    large = [(a, "bots/x/a.csv"), (b, "bots/x/b.csv")]
+    assert sw._drive_mirror(tmp_path, large, [], data) == "ok"
+    assert sum(c[1] == "copyto" for c in calls) == 2
+    calls.clear()
+    assert sw._drive_mirror(tmp_path, large, [], data) == "ok"
+    assert not any(c[1] in ("copyto", "dir") for c in calls)  # no scan, no copy
+    write(b, size=20)
+    assert sw._drive_mirror(tmp_path, large, [], data) == "ok"
+    assert [c[-1].rsplit("/", 1)[-1] for c in calls if c[1] == "copyto"] == ["b.csv"]
+
+
+def test_failed_large_copy_is_retried_next_pass(monkeypatch, tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+    monkeypatch.setattr(sw, "_gitleaks", lambda: "/usr/bin/gitleaks")
+    fail = {"on": True}
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[1:2] == ["copyto"] and fail["on"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "boom")
+        return subprocess.CompletedProcess(cmd, 1 if cmd[1:2] == ["rev-parse"] else 0, "", "")
+
+    monkeypatch.setattr(sw.subprocess, "run", fake_run)
+    data = tmp_path / "data"
+    a = write(tmp_path / "a.csv", size=10)
+    notes: list[str] = []
+    assert sw._drive_mirror(tmp_path, [(a, "bots/x/a.csv")], notes, data) == "failed"
+    assert "drive copy of a large file failed: bots/x/a.csv" in notes
+    fail["on"] = False
+    calls.clear()
+    assert sw._drive_mirror(tmp_path, [(a, "bots/x/a.csv")], [], data) == "ok"
+    assert sum(c[1] == "copyto" for c in calls) == 1
+
+
+def test_large_file_step_stops_at_its_time_budget(monkeypatch, tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+    _large_fake(monkeypatch, calls)
+    monkeypatch.setattr(sw, "DRIVE_LARGE_SECONDS", -1)  # already over budget: nothing copied this pass
+    data = tmp_path / "data"
+    files = [(write(tmp_path / f"f{i}.csv", size=10), f"bots/x/f{i}.csv") for i in range(3)]
+    notes: list[str] = []
+    assert sw._drive_mirror(tmp_path, files, notes, data) == "ok"
+    assert not any(c[1] == "copyto" for c in calls)
+    assert notes == ["drive: 3 large files left for the next pass (time budget)"]
+    monkeypatch.setattr(sw, "DRIVE_LARGE_SECONDS", 600)
+    assert sw._drive_mirror(tmp_path, files, [], data) == "ok"
+    assert sum(c[1] == "copyto" for c in calls) == 3
