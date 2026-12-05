@@ -147,7 +147,7 @@ In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS u
 
 ## What changed in 1.0.21
 
-- **The Drive copy no longer holds up GitHub pushes for hours.** Each sync pass also copied every big file behind a pointer (about 470 of them) to Drive one at a time, with a secret scan first, even when nothing had changed. On Dec 5 the first pass with Drive on spent hours on this, and no new bot work reached GitHub meanwhile. Now a big file is copied only when its size or modification time changed since its last good copy, and this step stops after 10 minutes. Whatever's left goes in the next pass. A failed copy is retried on the next pass.
+- **The Drive copy no longer holds up GitHub pushes for hours.** Each sync pass also copied every big file behind a pointer (about 470 of them) to Drive one at a time, with a secret scan first, even when nothing had changed. On Dec 5 the first pass with Drive on spent hours on this, and no new bot work reached GitHub meanwhile. Now a big file is copied only when it changed since its last good copy (path, size, modification and change time). This step stops after about 10 minutes and the rest goes in the next pass. A failed copy is retried next pass. A file the secret scan flags is never uploaded and is not rescanned until it changes.
 
 ## What changed in 1.0.20
 

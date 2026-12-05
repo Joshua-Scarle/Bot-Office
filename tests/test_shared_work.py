@@ -834,3 +834,81 @@ def test_large_file_step_stops_at_its_time_budget(monkeypatch, tmp_path: Path) -
     monkeypatch.setattr(sw, "DRIVE_LARGE_SECONDS", 600)
     assert sw._drive_mirror(tmp_path, files, [], data) == "ok"
     assert sum(c[1] == "copyto" for c in calls) == 3
+
+
+def test_flagged_large_file_is_never_uploaded_nor_rescanned(monkeypatch, tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+    monkeypatch.setattr(sw, "_gitleaks", lambda: "/usr/bin/gitleaks")
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1 if cmd[1:2] in (["dir"], ["rev-parse"]) else 0, "", "")
+
+    monkeypatch.setattr(sw.subprocess, "run", fake_run)
+    data = tmp_path / "data"
+    a = write(tmp_path / "a.csv", size=10)
+    for _ in range(2):
+        notes: list[str] = []
+        sw._drive_mirror(tmp_path, [(a, "bots/x/a.csv")], notes, data)
+        assert notes == ["large file not copied to Drive (secret scan flagged): bots/x/a.csv"]
+    assert sum(c[1] == "dir" for c in calls) == 1 and not any(c[1] == "copyto" for c in calls)
+    state = json.loads((data / sw.DRIVE_LARGE_STATE).read_text())
+    assert state["copied"] == {} and "bots/x/a.csv" in state["flagged"]
+
+
+def test_scan_timeout_skips_the_file_without_failing_the_pass(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+    monkeypatch.setattr(sw, "_gitleaks", lambda: "/usr/bin/gitleaks")
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[1:2] == ["dir"]:
+            raise subprocess.TimeoutExpired(cmd, 900)
+        return subprocess.CompletedProcess(cmd, 1 if cmd[1:2] == ["rev-parse"] else 0, "", "")
+
+    monkeypatch.setattr(sw.subprocess, "run", fake_run)
+    notes: list[str] = []
+    a = write(tmp_path / "a.csv", size=10)
+    assert sw._drive_mirror(tmp_path, [(a, "bots/x/a.csv")], notes, tmp_path / "data") == "ok"
+    assert notes == ["large file not copied to Drive (secret scan failed): bots/x/a.csv"]
+    assert not any(c[1] == "copyto" for c in calls)
+
+
+def test_large_copy_is_unconditional_and_mtime_change_recopies(monkeypatch, tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+    _large_fake(monkeypatch, calls)
+    data = tmp_path / "data"
+    a = write(tmp_path / "a.csv", size=10)
+    sw._drive_mirror(tmp_path, [(a, "bots/x/a.csv")], [], data)
+    past = time.time() - 86400
+    os.utime(a, (past, past))  # same size, older mtime (e.g. restored with cp -p)
+    sw._drive_mirror(tmp_path, [(a, "bots/x/a.csv")], [], data)
+    copies = [c for c in calls if c[1] == "copyto"]
+    assert len(copies) == 2 and not any("--update" in c for c in copies)
+
+
+def test_budget_running_out_mid_loop_keeps_what_was_copied(monkeypatch, tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+    _large_fake(monkeypatch, calls)
+    clock = {"t": 0.0}
+    monkeypatch.setattr(sw.time, "monotonic", lambda: clock["t"])
+    real = sw.subprocess.run
+
+    def ticking(cmd, **kwargs):
+        if cmd[1:2] == ["copyto"]:
+            clock["t"] += sw.DRIVE_LARGE_SECONDS + 1  # the first upload uses up the whole budget
+        return real(cmd, **kwargs)
+
+    monkeypatch.setattr(sw.subprocess, "run", ticking)
+    data = tmp_path / "data"
+    files = [(write(tmp_path / f"f{i}.csv", size=10), f"bots/x/f{i}.csv") for i in range(3)]
+    notes: list[str] = []
+    assert sw._drive_mirror(tmp_path, files, notes, data) == "ok"
+    assert notes == ["drive: 2 large files left for the next pass (time budget)"]
+    assert list(json.loads((data / sw.DRIVE_LARGE_STATE).read_text())["copied"]) == ["bots/x/f0.csv"]
+    calls.clear()
+    monkeypatch.setattr(sw.subprocess, "run", real)
+    sw._drive_mirror(tmp_path, files, [], data)
+    assert [c[-1].rsplit("/", 1)[-1] for c in calls if c[1] == "copyto"] == ["f1.csv", "f2.csv"]
