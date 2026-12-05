@@ -145,7 +145,7 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
-## What changed in 1.0.20.6
+## What changed in 1.1.0
 
 - **Your messages no longer wait behind background work.** Since Dec 1, the owner's chat turns waited a median 4.7 s to start, but 1 in 10 waited over 4 minutes: all three run lanes were busy with wake-ups, inbox messages, routines and task-loop turns. Your chat still went first in the queue, but it could not start until one of those turns ended. Now there are two **owner lanes** (`BOT_OFFICE_OWNER_LANES`, default 2, 0 to 8) that only start your own turns. That means chat messages, edits, API jobs, priority messages, and turns from starting or replying to a task or approving an action. Background turns never use them. The general lanes go from 3 to 4 (`BOT_OFFICE_RUN_LANES`). One bot still runs one turn at a time: a message to a bot that is busy waits for that bot (or steers into its running turn) as before, while a message to any other bot starts at once.
 - **The run loop wakes as soon as you write.** Queuing an owner turn now wakes the scheduler right away instead of at its next pass.
