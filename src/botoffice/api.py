@@ -1004,6 +1004,8 @@ def create_app(
         provider = body.provider
         if bot and "provider" not in body.model_fields_set:
             provider = bot.default_provider
+        if body.model:
+            _check_model(provider, body.model)  # 1.0.20.6: an explicit model may not be a banned one
         try:
             return scheduler.turns.create_job(
                 body.prompt,

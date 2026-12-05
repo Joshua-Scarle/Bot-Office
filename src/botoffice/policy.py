@@ -1839,6 +1839,17 @@ _MODEL_FLAGS = ("--model", "-m")
 _BANNED_MODEL_TEXT = re.compile(r"\b(?:claude-fable-5-1(?![0-9])|gemini-4-carbon\b|gemini-pro-orchestrator(?:-carbon)?(?![\w-]))",
                                 re.I)
 _AGENT_WORD = re.compile(r"\b(?:claude|opencode|agy|antigravity|gemini)\b(?!-)")
+# 1.0.20.6 review: inline code only launches a CLI through a process call (as in repo_delete.py)
+_EXEC_CALL = re.compile(r"\b(?:system|popen|run|call|check_call|check_output|Popen|exec[lv]?p?e?|execSync|spawn|spawnSync|"
+                        r"execFile|execFileSync|create_subprocess_exec|create_subprocess_shell)[\s(]|`")
+# `NAME=value`, also after export / local / readonly / declare / typeset (shell scripts set models this way)
+_SHELL_ASSIGN = re.compile(r"(?:^|[\s;&|(])(?:(?:export|local|readonly|declare|typeset)(?:\s+-\w+)*\s+)?"
+                           r"([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|[^\s;&|)]*)")
+_SHELL_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)[^}]*\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+# shell options that take a value (`bash -o pipefail run.sh`): the value is not the script
+_SHELL_VALUE_OPTS = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
+SCRIPT_READ_LIMIT = 4 * 1024 * 1024  # a script read for the banned-model check (parse() judges SCAN_LIMIT)
+_BANNED_REFUSAL = "; launching an agent CLI on it is never allowed"
 
 
 def _model_values(args: list[str]) -> list[str]:
@@ -1857,62 +1868,136 @@ def _model_values(args: list[str]) -> list[str]:
 _LAUNCHERS = frozenset({"systemd-run", "tmux", "screen", "dtach", "unbuffer", "script", "npx", "bunx", "uvx"})
 
 
-def _launch(words: list[str]) -> list[str]:
-    """The command *words* starts: itself, or for a launcher (`systemd-run --user -u x bash r.sh`) the
-    first agent CLI, shell or .sh script after its options. Never a word inside echo/cat/grep text."""
-    if words and git_guard._base(words[0]) in _LAUNCHERS:
-        for index, word in enumerate(words[1:], 1):
-            base = git_guard._base(word)
-            if base in BANNED_MODEL_CLIS or base in git_guard.SHELLS or word.endswith(".sh"):
-                return words[index:]
-        return []
-    return words
+def _launch(words: list[str]) -> list[list[str]]:
+    """The commands *words* may start: itself, or for a launcher (`systemd-run --user -u x bash r.sh`) every
+    slice from an agent CLI, shell or .sh script after its options, so an option value that happens to be
+    `claude` (`--unit claude`, `tmux new -s claude`) does not shadow the real command; a launcher word with
+    spaces (`tmux new 'bash r.sh'`) is a shell command of its own. Never a word inside echo/cat/grep text."""
+    if not words or git_guard._base(words[0]) not in _LAUNCHERS:
+        return [words] if words else []
+    found: list[list[str]] = []
+    for index, word in enumerate(words[1:], 1):
+        base = git_guard._base(word)
+        if base in BANNED_MODEL_CLIS:
+            found.append(words[index:])
+        elif base in git_guard.SHELLS or word.endswith(".sh"):
+            found.append(words[index:])
+            break  # the rest are that shell's / script's own arguments
+        elif any(c.isspace() for c in word):
+            found.append(["sh", "-c", word])
+    return found
 
 
-def banned_model_launch(command: str, scope: Scope, depth: int = 0) -> str | None:
+def _read_script(cmd: Cmd, scope: Scope, value: str) -> str | None:
+    """A script a command runs, read whole up to SCRIPT_READ_LIMIT (None when it cannot be read here)."""
+    path = _path(cmd.cwd, value, scope) if value not in ("", "-") and "$" not in value else None
+    if not path or not os.path.isfile(path):  # a FIFO or /dev/stdin would block the gate
+        return None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return handle.read(SCRIPT_READ_LIMIT)
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _assignments(text: str) -> dict[str, set[str]]:
+    found: dict[str, set[str]] = {}
+    for name, value in _SHELL_ASSIGN.findall(text):
+        found.setdefault(name, set()).add(value.strip("\"'"))
+    return found
+
+
+def _banned_value(value: str, variables: dict[str, set[str]], text: str) -> str | None:
+    """Why a --model *value* is banned. `$NAME` / `${NAME}` anywhere in it is filled in with every value
+    the script (or a caller) assigns NAME; a name assigned nowhere fails closed when the text names a
+    banned model."""
+    from .catalog import banned_model
+    candidates = {value}
+    for _ in range(3):  # nested references (A=$B)
+        expanded: set[str] = set()
+        for candidate in candidates:
+            refs = list(_SHELL_REF.finditer(candidate))
+            if not refs:
+                expanded.add(candidate)
+                continue
+            options = [""]
+            last = 0
+            for ref in refs:
+                name = ref.group(1) or ref.group(2)
+                values = variables.get(name) or {ref.group(0)}
+                options = [o + candidate[last:ref.start()] + v for o in options for v in values][:64]
+                last = ref.end()
+            expanded.update(o + candidate[last:] for o in options)
+        candidates = expanded
+    for candidate in candidates:
+        if why := banned_model(candidate.strip("\"'")):
+            return why
+        if found := _BANNED_MODEL_TEXT.search(candidate):  # ${MODEL:-claude-fable-5-1}, quoted pieces
+            return banned_model(found.group(0)) or f"{found.group(0)} is banned"
+    if any(("$" in c or "`" in c) for c in candidates) and (found := _BANNED_MODEL_TEXT.search(text)):
+        return f"{banned_model(found.group(0)) or found.group(0)} (named in the script; --model {value} is set at run time)"
+    return None
+
+
+def banned_model_launch(command: str, scope: Scope, depth: int = 0,
+                        variables: dict[str, set[str]] | None = None) -> str | None:
     """Why *command* is refused because it starts an agent CLI on a banned model (None if it does not).
 
-    Checks every simple command (runners, `sh -c`, `systemd-run ...` and literal variables unwrapped)
-    and the shell scripts it runs (read from disk, two levels deep), so a delegated script such as
-    run-r9.sh cannot launch `claude --model claude-fable-5-1`. Prose (echo text, commit messages,
-    here-documents written to files, `cat run-r9.sh`) is data and is never matched."""
+    Checks every simple command (runners, `sh -c`, launchers such as `systemd-run`/`tmux` and shell
+    variables, also `export X=` and `--model=$X`) and the shell scripts it runs (read from disk, two levels
+    deep, whether or not the outer script names the model), so a delegated script such as run-r9.sh cannot
+    launch `claude --model claude-fable-5-1`. Fails closed: text that names a banned model but cannot be
+    read part by part (too long, unbalanced here-document) is refused. Prose (echo text, commit messages,
+    here-documents written to files, `cat run-r9.sh`, print() in inline code) is data and is never matched."""
     from .catalog import banned_model
     if not command or depth > 2:
         return None
+    variables = {k: set(v) for k, v in (variables or {}).items()}
+    for name, values in _assignments(command).items():
+        variables.setdefault(name, set()).update(values)
     parsed = parse(command, scope)
+    if parsed.unreadable and _AGENT_WORD.search(command) and (found := _BANNED_MODEL_TEXT.search(command)):
+        return (f"{banned_model(found.group(0)) or found.group(0)}; a command or script that names it could not be "
+                f"read part by part, and launching an agent CLI on it is never allowed")
     for cmd in parsed.commands:
-        words = _launch(cmd.words)
-        if not words:
-            continue
-        program = git_guard._base(words[0])
-        nested: str | None = None  # a command string or script text to judge in turn
-        where = ""
-        if program in BANNED_MODEL_CLIS:
-            for value in _model_values(words[1:]):
-                if why := banned_model(value):
-                    return f"{why}; launching an agent CLI on it is never allowed"
-            continue
-        if words[0].endswith(".sh"):
-            where = words[0]
-        elif program in git_guard.SHELLS or program in ("source", "."):
-            for position, word in enumerate(words[1:], 1):
-                if word.startswith("-") and not word.startswith("--") and "c" in word[1:]:
-                    nested = words[position + 1] if position + 1 < len(words) else None
-                    break
-                if not word.startswith("-"):
-                    where = word
-                    break
-        if where:
-            nested = _read_text(cmd, scope, where)
-        if nested and _BANNED_MODEL_TEXT.search(nested):
-            inner = banned_model_launch(nested, Scope(**{**scope.__dict__, "cwd": cmd.cwd}), depth + 1)
-            if inner:
-                return f"{inner} (in {where})" if where else inner
+        for words in _launch(cmd.words):
+            program = git_guard._base(words[0])
+            nested: str | None = None  # a command string or script text to judge in turn
+            where = ""
+            if program in BANNED_MODEL_CLIS:
+                for value in _model_values(words[1:]):
+                    if why := _banned_value(value, variables, command):
+                        return f"{why}{_BANNED_REFUSAL}"
+                continue
+            if words[0].endswith(".sh"):
+                where = words[0]
+            elif program in git_guard.SHELLS or program in ("source", "."):
+                skip = False
+                for position, word in enumerate(words[1:], 1):
+                    if skip:
+                        skip = False
+                        continue
+                    if word in _SHELL_VALUE_OPTS:
+                        skip = True
+                        continue
+                    if word.startswith("-") and not word.startswith("--") and "c" in word[1:]:
+                        nested = words[position + 1] if position + 1 < len(words) else None
+                        break
+                    if not word.startswith(("-", "+")):
+                        where = word
+                        break
+            if where:
+                nested = _read_script(cmd, scope, where)
+            if nested:
+                inner = banned_model_launch(nested, Scope(**{**scope.__dict__, "cwd": cmd.cwd}), depth + 1, variables)
+                if inner:
+                    return f"{inner} (in {where})" if where else inner
     for code in parsed.code:
-        # inline code that both names an agent CLI and a banned model id (subprocess.run([...]))
-        if _AGENT_WORD.search(code) and (found := _BANNED_MODEL_TEXT.search(code)):
+        # inline code that runs a process, names an agent CLI and a banned model id (subprocess.run([...]));
+        # print('claude ... claude-fable-5-1') or a read-only audit one-liner is data
+        if _EXEC_CALL.search(code) and _AGENT_WORD.search(code) and (found := _BANNED_MODEL_TEXT.search(code)):
             if why := banned_model(found.group(0)):
-                return f"{why}; launching an agent CLI on it is never allowed"
+                return f"{why}{_BANNED_REFUSAL}"
     return None
 
 

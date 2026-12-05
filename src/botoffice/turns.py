@@ -6,7 +6,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from .catalog import default_effort, effective_effort, valid_effort
+from .catalog import banned_model, default_effort, effective_effort, valid_effort
 from . import msg_guard
 from .config import Settings
 from .domain import Bot, Job, Message, Routine
@@ -78,6 +78,10 @@ class Turns:
         effort: str | None = None,
     ) -> Job:
         provider, reason = self._validate(provider, reason, bot)
+        # an explicit model (POST /v1/jobs, routines) is refused when banned; a bot's saved model is checked
+        # when the bot is created or edited
+        if model is not None and (why := banned_model(model)):
+            raise TurnError(why)
         if model is None and bot is not None and provider == bot.default_provider:
             model = bot.model
         # the job records the effort it was queued with; later bot edits never rewrite it

@@ -699,8 +699,10 @@ def admin_listing(assignments, bot_id, since=None, limit=200):
     out = []
     for r in rows:
         reason, detail, ended = r['end_reason'], r['end_detail'], r['ended_at']
-        if r['status'] == 'pending' and _held_until(r) is not None and r['result']:
-            how = f'pending, held by the {WATCH_COALESCE_MINUTES}-minute same-watch cooldown (fires after held_until)'
+        held = _held_until(r)
+        if r['status'] == 'pending' and held is not None and r['result']:
+            how = (f'pending, held by the {WATCH_COALESCE_MINUTES}-minute same-watch cooldown '
+                   f'(fires after {held.isoformat()})')
         elif r['status'] == 'pending':
             how = ('pending, restart wake-up deferred (pre-1.0.14 daily wake-up limit; fires at the next poll)'
                    if r['deferred_at'] and r['result'] == RESTART_RESULT
@@ -720,7 +722,7 @@ def admin_listing(assignments, bot_id, since=None, limit=200):
         out.append({
             'id': r['id'], 'created_at': r['created_at'], 'kind': _kind(r), 'auto': bool(r['auto']),
             'status': r['status'], 'ended_at': ended, 'how_ended': how, 'detail': (detail or '')[:WHY_CAP] or None,
-            'deferred_at': r['deferred_at'], 'result': _result_label(r['result']), 'deadline': r['deadline'],
+            'deferred_at': r['deferred_at'], 'held_until': held.isoformat() if held else None, 'result': _result_label(r['result']), 'deadline': r['deadline'],
             'assignment_id': r['assignment_id'], 'job_id': r['job_id'],
             'wakeup': ({'id': r['wakeup_id'], 'status': r['wake_status'], 'job_id': r['wake_job']}
                        if r['wakeup_id'] else None),

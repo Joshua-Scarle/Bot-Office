@@ -135,6 +135,10 @@ def test_same_regex_watch_is_held_until_the_cooldown_ends(settings, tmp_path):
         assert timedelta(minutes=4) < held - now() <= timedelta(minutes=run_watch.WATCH_COALESCE_MINUTES)
         listed = {w['id']: w for w in run_watch.admin_listing(a, bot['id'])}
         assert listed[again]['how_ended'].startswith('pending, held')
+        # 1.0.20.6 review: the listing carries held_until and names the time instead of a missing field
+        assert listed[again]['held_until'] == held.isoformat()
+        assert held.isoformat() in listed[again]['how_ended'] and 'held_until' not in listed[again]['how_ended']
+        assert listed[first]['held_until'] is None
         assert run_watch.poll(a) == 0  # still held
         # the cooldown ends: it fires with its kept result, even if the log has moved on
         log.write_text('')
