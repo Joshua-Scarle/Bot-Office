@@ -347,3 +347,69 @@ def test_a_merge_names_the_reply_in_the_turns_chat_line(settings):
         book._reply_wake(db, str(bot.id), _reply(2, "Dee"), None)
         db.commit()
         assert db.execute("SELECT text FROM messages WHERE id=?", (line["id"],)).fetchone()[0] == "x" * 500
+
+
+# --- 1.0.20.5 (Dec 5 usage audit): a pure acknowledgement or thanks wakes no one ---
+
+PURE_ACKS = ["Thanks!", "Got it, thanks.", "Noted.", "Acknowledged.", "Sounds good, thanks.", "Roger",
+             "Copy that.", "Understood, thanks.", "OK, thanks", "Got it — thanks 👍"]
+SUBSTANCE = ["Thanks, but the build is red", "Noted — can you check #12?", "Thanks?", "Thanks! Next step: rerun it",
+             "Noted, blocked on access", "Got it, the deploy failed", "Thanks for report.md", "The number is 7.",
+             "Noted. " + "Thanks a lot. " * 8, "", "(no reply)"]
+
+
+@pytest.mark.parametrize("text", PURE_ACKS + [f"{PURE_ACKS[0]}\nBOT-OFFICE-STATUS: done — nothing new"])
+def test_pure_ack(text):
+    assert quiet.pure_ack(text) is True
+
+
+@pytest.mark.parametrize("text", SUBSTANCE)
+def test_not_a_pure_ack(text):
+    assert quiet.pure_ack(text) is False
+
+
+DONE = "\nBOT-OFFICE-STATUS: done — replied to Test Bot"
+
+
+@pytest.mark.parametrize("peer", ["Thanks!", "Got it, thanks.", "Copy that."])
+def test_a_pure_ack_reply_is_copied_but_does_not_wake(settings, peer):
+    ref = [None]
+    desk = ref[0] = Desk(settings, _asker(ref), peer=peer + DONE)
+    desk.start_chat()
+    desk.all()
+    assert not desk.jobs_of(desk.asker_bot, source="wakeup")
+    [copy] = _copies(desk)  # the record stays in the asker's chat
+    assert copy.sender == "from Peer" and peer in copy.text
+    assert _decisions(desk) == ["ack only"]
+    assert any("acknowledged the message you sent" in line for line in _context(desk, desk.asker_bot))
+
+
+@pytest.mark.parametrize("peer", ["Thanks, but the build is red", "Noted — can you check #12?",
+                                  "Thanks! The run failed, see out/log.txt"])
+def test_a_reply_with_substance_or_a_question_still_wakes(settings, peer):
+    ref = [None]
+    desk = ref[0] = Desk(settings, _asker(ref), peer=peer + DONE)
+    desk.start_chat()
+    desk.all()
+    [wake] = desk.jobs_of(desk.asker_bot, source="wakeup")
+    assert wake.auto_kind == "wakeup"
+    assert _decisions(desk) == ["woke"]
+
+
+def test_a_task_waiting_on_the_bot_is_still_resumed_by_a_pure_ack(settings):
+    ref = [None]
+    desk = ref[0] = Desk(settings, _asker(ref), peer="Thanks!" + DONE)
+    save(desk.store, evidence=False)
+    item = desk.book.create(desk.asker_bot.id, {"title": "Report", "goal": "write it", "start": True})
+    desk.next()
+    assert desk.book.get(item.id).status == "waiting_on_bot"
+    desk.next()  # the peer's "Thanks!": the task waits on it, so it resumes the task
+    woken = [j for j in desk.store.list() if j.assignment_id == item.id and j.source == "wakeup"]
+    assert len(woken) == 1 and desk.book.get(item.id).status == "active"
+
+
+def test_a_failed_pure_ack_reply_is_not_silenced(settings):
+    book = Desk(settings, "x").book
+    with closing(book.store._connect()) as db:
+        for status in ("failed", "incomplete", "cancelled"):
+            assert not book._reply_pure_ack(db, "b", {"status": status, "reply_text": "Thanks!", "target": "Peer"}, None)

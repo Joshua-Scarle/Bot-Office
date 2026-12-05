@@ -55,7 +55,7 @@ def messages(client, bot_id):
 
 
 def test_version_is_0_7_0():
-    assert botoffice.__version__ == "1.1.0"
+    assert botoffice.__version__ == "1.1.1"
 
 
 def test_model_choices_lists_only_signed_in_engines(settings):
@@ -90,7 +90,7 @@ def test_model_choices_claude_labels(settings):
     displays = [m["display"] for m in choices[0]["models"]]
     assert displays[0] == "Claude · Opus 5.5"
     assert {m["id"] for m in choices[0]["models"]} == {
-        "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1",
+        "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2",
     }
 
 

@@ -12,7 +12,8 @@ day-to-day commands run without a card (its own guards cap time, cost and runnin
 `aws-exp killswitch reset`, `--allow-cost` and `--allow-secret-env` ask, and so does any raw `aws` call
 that is not a read.
 
-Order in rules.Rules.evaluate (strictest first): the secrets tripwire (never) > repo deletion (never) > never rules > the git
+Order in rules.Rules.evaluate (strictest first): the secrets tripwire (never) > repo deletion (never) > an agent CLI
+on a banned model (never, 1.0.20.5: ``banned_model_launch``) > never rules > the git
 guard (git_guard.py: default-branch pushes, merges, force-push, deletes outside the bot's scope, repo
 settings, and since 0.12.45 any push to a public or unverified GitHub repo) > the send class (email,
 texts, DMs) > THIS POLICY (``judge``) > the owner's own ask rules > the sudo auto-review > allow rules
@@ -1827,6 +1828,91 @@ def _nested_agent(command: str, parsed: Parsed, scope: Scope) -> Verdict | None:
             return _ask("nested-agent", f"{found}, in a directory not known here")
         if _guarded(place, scope) or not any(_within(place, root) for root in scope.roots):
             return _ask("nested-agent", f"{found}, run in {place} (outside the workspace and the work roots)")
+    return None
+
+
+# --- 1.0.20.5: banned / outdated models (a never rule, like repository deletion) -------------------
+
+# agent CLIs whose --model / -m is checked against catalog.banned_model (Antigravity's CLI is `agy`)
+BANNED_MODEL_CLIS = frozenset({"claude", "opencode", "agy", "antigravity", "gemini"})
+_MODEL_FLAGS = ("--model", "-m")
+_BANNED_MODEL_TEXT = re.compile(r"\b(?:claude-fable-5-1(?![0-9])|gemini-4-carbon\b|gemini-pro-orchestrator(?:-carbon)?(?![\w-]))",
+                                re.I)
+_AGENT_WORD = re.compile(r"\b(?:claude|opencode|agy|antigravity|gemini)\b(?!-)")
+
+
+def _model_values(args: list[str]) -> list[str]:
+    values = []
+    for index, arg in enumerate(args):
+        if arg in _MODEL_FLAGS and index + 1 < len(args):
+            values.append(args[index + 1])
+        elif arg.startswith("--model="):
+            values.append(arg.split("=", 1)[1])
+        elif arg.startswith("-m") and not arg.startswith("--") and len(arg) > 2:
+            values.append(arg[2:].lstrip("="))
+    return values
+
+
+# programs that start the command after their own options (not unwrapped by parse)
+_LAUNCHERS = frozenset({"systemd-run", "tmux", "screen", "dtach", "unbuffer", "script", "npx", "bunx", "uvx"})
+
+
+def _launch(words: list[str]) -> list[str]:
+    """The command *words* starts: itself, or for a launcher (`systemd-run --user -u x bash r.sh`) the
+    first agent CLI, shell or .sh script after its options. Never a word inside echo/cat/grep text."""
+    if words and git_guard._base(words[0]) in _LAUNCHERS:
+        for index, word in enumerate(words[1:], 1):
+            base = git_guard._base(word)
+            if base in BANNED_MODEL_CLIS or base in git_guard.SHELLS or word.endswith(".sh"):
+                return words[index:]
+        return []
+    return words
+
+
+def banned_model_launch(command: str, scope: Scope, depth: int = 0) -> str | None:
+    """Why *command* is refused because it starts an agent CLI on a banned model (None if it does not).
+
+    Checks every simple command (runners, `sh -c`, `systemd-run ...` and literal variables unwrapped)
+    and the shell scripts it runs (read from disk, two levels deep), so a delegated script such as
+    run-r9.sh cannot launch `claude --model claude-fable-5-1`. Prose (echo text, commit messages,
+    here-documents written to files, `cat run-r9.sh`) is data and is never matched."""
+    from .catalog import banned_model
+    if not command or depth > 2:
+        return None
+    parsed = parse(command, scope)
+    for cmd in parsed.commands:
+        words = _launch(cmd.words)
+        if not words:
+            continue
+        program = git_guard._base(words[0])
+        nested: str | None = None  # a command string or script text to judge in turn
+        where = ""
+        if program in BANNED_MODEL_CLIS:
+            for value in _model_values(words[1:]):
+                if why := banned_model(value):
+                    return f"{why}; launching an agent CLI on it is never allowed"
+            continue
+        if words[0].endswith(".sh"):
+            where = words[0]
+        elif program in git_guard.SHELLS or program in ("source", "."):
+            for position, word in enumerate(words[1:], 1):
+                if word.startswith("-") and not word.startswith("--") and "c" in word[1:]:
+                    nested = words[position + 1] if position + 1 < len(words) else None
+                    break
+                if not word.startswith("-"):
+                    where = word
+                    break
+        if where:
+            nested = _read_text(cmd, scope, where)
+        if nested and _BANNED_MODEL_TEXT.search(nested):
+            inner = banned_model_launch(nested, Scope(**{**scope.__dict__, "cwd": cmd.cwd}), depth + 1)
+            if inner:
+                return f"{inner} (in {where})" if where else inner
+    for code in parsed.code:
+        # inline code that both names an agent CLI and a banned model id (subprocess.run([...]))
+        if _AGENT_WORD.search(code) and (found := _BANNED_MODEL_TEXT.search(code)):
+            if why := banned_model(found.group(0)):
+                return f"{why}; launching an agent CLI on it is never allowed"
     return None
 
 

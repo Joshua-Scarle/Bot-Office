@@ -34,6 +34,16 @@ Review fixes (0.12.61):
 1.0.14 (smart limits): the daily wake-up limit is gone, so a watch is never deferred any more: it fires its
 wake-up at once, and the wake-up's turn waits only if ``pacing.gate`` paces the bot for making no progress.
 Watches deferred by an older version (deferred_at set) still fire at the next poll with their kept result.
+
+1.0.20.5 (Dec 5 usage audit: `launch.log` regex watches woke a 200k-context bot every 30-60 s):
+- same-watch cooldown: a manual file or regex watch whose (bot, path, pattern) already fired within the last
+  WATCH_COALESCE_MINUTES is held, not fired: its result is kept (``result``, ``held_until``) so the match is never
+  lost, and it fires at the first poll after the cooldown ends. PID watches, auto watches and other paths or
+  patterns fire at once as before.
+- queued watch wake-up merge: when the bot already has a queued, never-started watch wake-up on the same task
+  (prompt starting "Background watch "), a new fire is appended to that turn's prompt (capped at
+  WATCH_WAKE_MAX_CHARS: past it log lines are dropped, then only a one-line mention is added; once even that
+  does not fit, the fire gets a turn of its own) instead of queuing a second turn.
 """
 from contextlib import closing
 from datetime import datetime, timedelta
@@ -59,6 +69,9 @@ READ_CAP = 4 * 1024 * 1024  # bytes of new log text matched per poll; further be
 LINE_CAP = 65536  # characters of one line given to the regex
 REGEX_SECONDS = 5.0
 REGEX_CPU_SECONDS = 10  # 0.12.79: hard CPU cap for the matcher child
+WATCH_COALESCE_MINUTES = 5  # 1.0.20.5: a file/regex watch on the same (bot, path, pattern) fires at most this often
+WATCH_WAKE_PREFIX = 'Background watch '  # how a watch wake-up's prompt starts (merge finds it by this)
+WATCH_WAKE_MAX_CHARS = 60_000  # a merged watch wake-up prompt stops growing here
 
 # runs in a child process (python -I -S): a catastrophic regex is killed by the timeout
 _MATCHER = (
@@ -83,7 +96,8 @@ def init(db):
     if "offset" not in have:
         db.execute("ALTER TABLE run_watches ADD COLUMN offset INTEGER NOT NULL DEFAULT 0")
     # 1.0.12: how a watch ended (see END_LABELS), and a fire held back by the daily wake-up limit (gone in 1.0.14)
-    for column in ("ended_at", "end_reason", "end_detail", "result", "deferred_at"):
+    # 1.0.20.5: held_until = a fire held by the same-watch cooldown (result kept) fires at or after this time
+    for column in ("ended_at", "end_reason", "end_detail", "result", "deferred_at", "held_until"):
         if column not in have:
             db.execute(f"ALTER TABLE run_watches ADD COLUMN {column} TEXT")
 
@@ -375,20 +389,38 @@ def poll(assignments):
         rows = db.execute("SELECT * FROM run_watches WHERE status='pending' ORDER BY created_at").fetchall()
     due = {}
     restarted = {}
+    due_keys = {}  # 1.0.20.5: (bot, path, pattern) -> the (bot, task) group firing it in this poll
     for row in rows:
         if row['deferred_at'] and row['result'] == RESTART_RESULT:
             restarted.setdefault(row['bot_id'], []).append(row)  # one restart wake-up per bot, when there is room
             continue
         updates = {}
-        try:
-            # a watch deferred by the daily wake-up limit (before 1.0.14) already fired: keep its first result
-            result = row['result'] if row['deferred_at'] and row['result'] else _result(assignments, row, updates)
-        except Exception:
-            continue
-        if updates and not result:
-            with closing(assignments.store._connect()) as db:
-                db.execute("UPDATE run_watches SET offset=? WHERE id=? AND status='pending'", (updates['offset'], row['id']))
-                db.commit()
+        held = _held_until(row)
+        if held is not None and row['result']:
+            if now() < held:
+                continue  # 1.0.20.5: held by the same-watch cooldown; its kept result fires once it ends
+            result = row['result']
+        else:
+            try:
+                # a watch deferred by the daily wake-up limit (before 1.0.14) already fired: keep its first result
+                result = row['result'] if row['deferred_at'] and row['result'] else _result(assignments, row, updates)
+            except Exception:
+                continue
+            if updates and not result:
+                with closing(assignments.store._connect()) as db:
+                    db.execute("UPDATE run_watches SET offset=? WHERE id=? AND status='pending'", (updates['offset'], row['id']))
+                    db.commit()
+        if result and _coalesced(row):
+            # 1.0.20.5: the same (bot, path, pattern) fired recently, or fires in this poll for another task
+            group = (row['bot_id'], row['assignment_id'])
+            key = _coalesce_key(row)
+            until = _cooldown_until(assignments, row)
+            if until is None and due_keys.get(key, group) != group:
+                until = now() + timedelta(minutes=WATCH_COALESCE_MINUTES)
+            if until is not None and now() < until:
+                _hold(assignments, row, result, until)
+                continue
+            due_keys.setdefault(key, group)
         if result:
             due.setdefault((row['bot_id'], row['assignment_id']), []).append((row, result, _log_tail(assignments, row)))
     fired = 0
@@ -397,6 +429,87 @@ def poll(assignments):
     for bot_id, items in restarted.items():
         fired += _restart_wake(assignments, bot_id, items)
     return fired
+
+
+def _coalesced(row):
+    """1.0.20.5: a watch the same-watch cooldown applies to: a manual file or regex watch (not a PID watch)."""
+    return bool(row['path']) and not row['auto'] and not row['pid'] and not row['pids']
+
+
+def _coalesce_key(row):
+    return (row['bot_id'], row['path'], row['pattern'] or '')
+
+
+def _held_until(row):
+    try:
+        value = row['held_until']
+    except (IndexError, KeyError):
+        return None
+    try:
+        return datetime.fromisoformat(value) if value else None
+    except ValueError:
+        return None
+
+
+def _cooldown_until(assignments, row):
+    """When the same-watch cooldown for *row* ends: WATCH_COALESCE_MINUTES after the last time another watch of
+    the same bot on the same path and pattern fired (woke the bot or was merged into its wake-up); None when
+    none fired that recently."""
+    since = (now() - timedelta(minutes=WATCH_COALESCE_MINUTES)).isoformat()
+    with closing(assignments.store._connect()) as db:
+        last = db.execute("SELECT max(ended_at) FROM run_watches WHERE bot_id=? AND path=? AND coalesce(pattern,'')=? "
+                          "AND id!=? AND end_reason='fired' AND ended_at>=?",
+                          (row['bot_id'], row['path'], row['pattern'] or '', row['id'], since)).fetchone()[0]
+    if not last:
+        return None
+    return datetime.fromisoformat(last) + timedelta(minutes=WATCH_COALESCE_MINUTES)
+
+
+def _hold(assignments, row, result, until):
+    """Keep *row* pending with its fire *result* until *until* (the match is not lost if the log moves on)."""
+    with closing(assignments.store._connect()) as db:
+        db.execute("UPDATE run_watches SET result=?, held_until=? WHERE id=? AND status='pending'",
+                   (result[:500], until.isoformat(), row['id']))
+        db.commit()
+
+
+def _queued_watch_wake(db, bot_id, assignment_id):
+    """1.0.20.5: *bot_id*'s queued watch wake-up turn on the same task (None: a chat one) that never started,
+    if any (the oldest); on a task only while that task is active."""
+    return db.execute(
+        "SELECT j.id, j.prompt FROM jobs j WHERE j.bot_id=? AND j.status='queued' AND j.source='wakeup' "
+        "AND j.auto_kind='wakeup' AND j.started_at IS NULL AND j.first_started_at IS NULL "
+        "AND substr(j.prompt, 1, ?)=? AND j.assignment_id IS ? AND (j.assignment_id IS NULL OR EXISTS "
+        "(SELECT 1 FROM assignments a WHERE a.id=j.assignment_id AND a.status='active')) "
+        "ORDER BY j.created_at, j.id LIMIT 1",
+        (bot_id, len(WATCH_WAKE_PREFIX), WATCH_WAKE_PREFIX, assignment_id)).fetchone()
+
+
+def _merge_watch_wake(db, bot_id, assignment_id, queued, parts, live, note):
+    """Append the fired watches (*parts*, one per watch in *live*) to the queued watch wake-up *queued*. Past
+    WATCH_WAKE_MAX_CHARS a watch's log lines are dropped, then it gets only a one-line mention. Records a fired
+    wakeups row on that job, like a merged reply wake-up. Returns the wakeups row id, or None (nothing changed)
+    when even a one-line mention no longer fits: the fire then gets a turn of its own."""
+    prompt = (queued['prompt'] or '').rstrip()
+    for (row, result, _log), part in zip(live, parts):
+        room = WATCH_WAKE_MAX_CHARS - len(prompt) - 2
+        if len(part) > room:
+            part = f"{WATCH_WAKE_PREFIX}{row['id']} fired: {result}.\nNext: {row['note'][:500]}"
+        if len(part) > room:
+            part = f"{WATCH_WAKE_PREFIX}{row['id']} fired as well: {result[:200]} (too long to add here)."
+        if len(part) > room:
+            return None  # full: a turn of its own, never a silently dropped fire
+        prompt = f"{prompt}\n\n{part}"
+    db.execute("UPDATE jobs SET prompt=? WHERE id=?", (prompt, queued['id']))
+    line = db.execute("SELECT id, text FROM messages WHERE job_id=? AND role='user' ORDER BY id LIMIT 1",
+                      (queued['id'],)).fetchone()
+    if line is not None and len(line['text'] or '') < 500:
+        db.execute("UPDATE messages SET text=? WHERE id=?", (f"{line['text']}; {note[:120]}", line['id']))
+    stamp = now().isoformat()
+    wake_id = str(uuid4())
+    db.execute("INSERT INTO wakeups (id,bot_id,assignment_id,note,status,created_at,fired_at,job_id) "
+               "VALUES (?,?,?,?,'fired',?,?,?)", (wake_id, bot_id, assignment_id, note[:2000], stamp, stamp, queued['id']))
+    return wake_id
 
 
 def _fire_group(assignments, bot_id, assignment_id, items):
@@ -429,13 +542,26 @@ def _fire_group(assignments, bot_id, assignment_id, items):
             note = live[0][0]['note'] if len(live) == 1 else f"{len(live)} background watches fired"
             parts = []
             for row, result, log in live:
-                part = f"Background watch {row['id']} fired: {result}.\nNext: {row['note']}"
+                part = f"{WATCH_WAKE_PREFIX}{row['id']} fired: {result}.\nNext: {row['note']}"
+                held = _held_until(row)
+                if held is not None:
+                    part += (f"\n(Held until {held.isoformat()[:19].replace('T', ' ')} UTC: this watch's file and "
+                             f"pattern had fired within the last {WATCH_COALESCE_MINUTES} minutes.)")
                 if row['deferred_at']:
                     part += (f"\n(It fired at {row['deferred_at'][:19].replace('T', ' ')} UTC; the wake-up waited for "
                              "the daily wake-up limit of an older Bot-Office version.)")
                 if log:
                     part += f"\nLast lines of {row['log_path']}:\n{log}"
                 parts.append(part)
+            for row, result, _ in live:
+                db.execute("UPDATE run_watches SET result=? WHERE id=?", (result[:500], row['id']))
+            queued = _queued_watch_wake(db, bot_id, assignment_id)
+            # 1.0.20.5: one queued watch turn reads every fire, instead of a turn per fire
+            merged = _merge_watch_wake(db, bot_id, assignment_id, queued, parts, live, note) if queued else None
+            if merged is not None:
+                _end(db, ids, 'fired', 'fired', 'merged into the queued watch wake-up', merged)
+                db.commit()
+                return 0
             prompt = '\n\n'.join(parts)
             wake_id = str(uuid4())
             db.execute("INSERT INTO wakeups (id,bot_id,assignment_id,note,status,created_at) VALUES (?,?,?,?,'pending',?)",
@@ -444,8 +570,6 @@ def _fire_group(assignments, bot_id, assignment_id, items):
             # the normal wake-up rules apply: an owner-stopped or paused task, chat-only, auto-continue off
             why = []
             fired = assignments._fire(db, wake, custom=(prompt, f"Background watch: {note}"), why=why)
-            for row, result, _ in live:
-                db.execute("UPDATE run_watches SET result=? WHERE id=?", (result[:500], row['id']))
             if fired:
                 _end(db, ids, 'fired', 'fired', None, wake_id)
             else:
@@ -575,7 +699,9 @@ def admin_listing(assignments, bot_id, since=None, limit=200):
     out = []
     for r in rows:
         reason, detail, ended = r['end_reason'], r['end_detail'], r['ended_at']
-        if r['status'] == 'pending':
+        if r['status'] == 'pending' and _held_until(r) is not None and r['result']:
+            how = f'pending, held by the {WATCH_COALESCE_MINUTES}-minute same-watch cooldown (fires after held_until)'
+        elif r['status'] == 'pending':
             how = ('pending, restart wake-up deferred (pre-1.0.14 daily wake-up limit; fires at the next poll)'
                    if r['deferred_at'] and r['result'] == RESTART_RESULT
                    else 'pending, deferred (pre-1.0.14 daily wake-up limit; fires at the next poll)'

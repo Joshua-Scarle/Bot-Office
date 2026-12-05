@@ -46,6 +46,7 @@ from .catalog import (
     ENGINE_LABELS,
     ENGINES,
     STATIC_MODELS,
+    banned_model,
     capability_tier,
     choice_label,
     default_effort,
@@ -1212,7 +1213,7 @@ def create_app(
                     models = []
             if not models:
                 models = list(STATIC_MODELS.get(info.name, ()))
-            models = shortlist_models(info.name, models)
+            models = shortlist_models(info.name, [m for m in models if not banned_model(m[0])])
             return EngineChoice(
                 engine=info.name,
                 label=ENGINE_LABELS[info.name],

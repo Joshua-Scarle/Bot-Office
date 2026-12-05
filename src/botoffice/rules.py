@@ -900,9 +900,15 @@ class Rules:
         if marker:
             return "never", "secrets", f"protected path ({marker})"
         from . import repo_delete
-        reason = repo_delete.detect(action.tool, action.command, action.data, self.scope(job, action))
+        early_scope = self.scope(job, action)
+        reason = repo_delete.detect(action.tool, action.command, action.data, early_scope)
         if reason:
             return "never", "repo-delete", reason
+        if _is_shell(action) and action.command:
+            # 1.0.20.5: an agent CLI started on a banned / outdated model (catalog.banned_model)
+            banned = policy.banned_model_launch(action.command, early_scope)
+            if banned:
+                return "never", "banned-model", banned
         stripped = memory_note_command(action)
         if stripped is not None:
             # 0.12.39: a note written to the bot's own memory is data; judge only the command that writes it

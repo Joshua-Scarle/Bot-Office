@@ -1913,6 +1913,10 @@ class Assignments:
                     # 1.0.20.3 (Bot-Office#11): nothing to read: no wake (the copy is in the chat already)
                     db.execute(f"UPDATE {table} SET wake_decision='no content' WHERE {key}=?", (value,))
                     fired = 0
+                elif self._reply_pure_ack(db, bot_id, reply, origin["assignment_id"]):
+                    # 1.0.20.5: "Thanks!", "Noted.", "Copy that.": the copy is in the chat; no wake
+                    db.execute(f"UPDATE {table} SET wake_decision='ack only' WHERE {key}=?", (value,))
+                    fired = 0
                 elif self._reply_as_context(db, bot_id, reply, origin["assignment_id"]):
                     # usage fixes: an acknowledgement / nothing-for-me reply goes to the next real turn, no wake
                     db.execute(f"UPDATE {table} SET wake_decision='queued as context' WHERE {key}=?", (value,))
@@ -1943,6 +1947,25 @@ class Assignments:
             return False
         who = reply["target"] or "another bot"
         add_queued_context(db, bot_id, f"{who} answered the message you sent with no reply text (done, nothing new).")
+        return True
+
+    def _reply_pure_ack(self, db: sqlite3.Connection, bot_id: str, reply: dict, assignment_id: str | None) -> bool:
+        """1.0.20.5 (Dec 5 usage audit): the other bot only acknowledged or thanked (``quiet.pure_ack``: short, no
+        question, nothing but acknowledgement words). Its copy is in this bot's chat; waking the bot only makes it
+        answer with a quiet line of its own, so a note goes to its next real turn instead. Still wakes: a failed
+        or unfinished reply, one with images or files, and one an open task of this bot waits on (waiting_on_bot:
+        that task is resumed only by the reply). A bare "Thanks!" to a question answers nothing, so it does not
+        wake a plain chat either: the note tells the bot's next turn."""
+        if reply["status"] != "succeeded" or not quiet.pure_ack(reply["reply_text"]):
+            return False
+        if self._reply_has_files(db, reply):
+            return False
+        task = db.execute("SELECT status FROM assignments WHERE id=?", (assignment_id,)).fetchone() if assignment_id else None
+        if task is not None and task["status"] == "waiting_on_bot":
+            return False
+        who = reply["target"] or "another bot"
+        text = " ".join((reply["reply_text"] or "").split())[:quiet.PURE_ACK_MAX_CHARS * 2]
+        add_queued_context(db, bot_id, f"{who} acknowledged the message you sent (no wake-up): {text}")
         return True
 
     @staticmethod

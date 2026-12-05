@@ -86,6 +86,25 @@ def no_content(text: str | None) -> bool:
     return not body or " ".join(body) == NO_REPLY
 
 
+PURE_ACK_MAX_CHARS = 80  # 1.0.20.5: a longer reply is never treated as a bare acknowledgement
+
+
+def pure_ack(text: str | None) -> bool:
+    """1.0.20.5 (Dec 5 usage audit): another bot's reply is only an acknowledgement or thanks ("Thanks!",
+    "Got it, thanks.", "Noted.", "Copy that.", "OK, thanks"): at most PURE_ACK_MAX_CHARS characters once its
+    BOT-OFFICE-STATUS lines are dropped, no "?", and nothing but acknowledgement words (``msg_guard.is_ack``:
+    no number, path, link, id, and no word such as "but", "failed", "blocked", "next", "check"). Conservative:
+    "Thanks, but the build is red" or "Noted — can you check #12?" are not. Like ``no_content``, its copy is
+    still posted; it wakes no one. Empty text is ``no_content``, not this."""
+    from .msg_guard import is_ack
+
+    lines = [line.strip().strip("*`").strip() for line in (text or "").splitlines()]
+    body = " ".join(line for line in lines if line and not STATUS_LINE.fullmatch(line))
+    if not body or "?" in body or len(body) > PURE_ACK_MAX_CHARS:
+        return False
+    return is_ack(re.sub(r"\s*[\u2014\u2013]\s*", ", ", body))  # "Got it — thanks": a dash is punctuation
+
+
 def repeated_wait(store, bot_id, job_id, reason: str) -> bool:
     """The bot's previous waiting_on_user ask still shown in the chat has the same reason and the owner
     has not written to this bot since it (a chat or API message, or a Reply on a task)."""
