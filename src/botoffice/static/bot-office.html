@@ -122,7 +122,6 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .tools-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .tools-bar select { width: auto; max-width: 100%; }
 /* bounded: many items scroll inside the panel and never push the bot list or the footer off-screen */
-#yolo-banner { background: #9b3100; color: white; font-weight: bold; padding: 10px; }
 .needs-you { margin: 0 8px 8px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; flex: none; max-height: 40vh; overflow-y: auto; overscroll-behavior: contain; }
 /* starts collapsed: one row with a count badge; the list opens on click and the choice is remembered */
 .needs-toggle { all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 6px; width: 100%; padding: 3px 0; font-weight: 700; cursor: pointer; }
@@ -559,7 +558,6 @@ dialog textarea { min-height: 90px; resize: vertical; }
 <div id="app" class="app" hidden>
   <aside class="sidebar" aria-label="Bots">
     <div class="brand"><span>Bot-Office</span></div>
-    <div id="yolo-banner" role="status" hidden>YOLO: no command approvals for any bot (bots still ask you for decisions)</div>
     <button id="new-bot" class="new-bot" title="New bot">+ <span>New bot</span></button>
     <button id="board-open" type="button">Board</button>
     <input id="bot-search" class="bot-search" type="search" placeholder="Search bots ( / )" aria-label="Search bots by name, description or model" autocomplete="off" spellcheck="false">
@@ -1886,7 +1884,6 @@ try {
 
 async function loadBots() {
   const [bots, , settings] = await Promise.all([api("/v1/bots"), loadSections(), api("/v1/settings")]);
-  $("yolo-banner").hidden = settings.approval_mode !== "yolo";
   showVersionBadge(settings.version);
   state.officeYolo = settings.approval_mode === "yolo";
   noteStatuses(state.bots, bots);
@@ -5807,7 +5804,6 @@ $("notify-digest-now").onclick = async () => {
 $("office-approval-mode").onchange = async () => {
   try {
     const data = await api("/v1/settings", {method: "PUT", body: JSON.stringify({approval_mode: $("office-approval-mode").value})});
-    $("yolo-banner").hidden = data.approval_mode !== "yolo";
     await loadBots();
     $("approvals-state").textContent = "Permissions saved.";
   } catch (e) { $("approvals-state").textContent = e.message; }

@@ -145,6 +145,11 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.0.20.5
+
+- **Antigravity action gate works with `agy`'s `PreToolUse` hook contract.** `git_guard.readable_event`, `rules.parse_event`, and `bin/bot-office-gate` now parse Antigravity's camelCase `toolCall` (`name`, `args`, `CommandLine`, `Path`) payloads and return exit 0 with `{"decision":"allow"|"deny"}` on stdout so `agy` enforces denials instead of treating exit 2 as a hook error. `scripts/probe_gate.sh antigravity` now verifies `antigravity: enforced`, unblocking unattended wake-ups and watchers for Antigravity bots.
+- **Removed the red YOLO banner** from `bot-office.html` per owner request.
+
 ## What changed in 1.0.20.4
 
 - **No more wake-ups for replies with nothing in them.** When one bot answers another, the answer is copied into the asking bot's chat and wakes it. It used to wake it even when the answer was empty, "(no reply)", or just a quiet "done — nothing new" status line, so the asking bot ran a turn only to say nothing new back (Bot-Office#11). Now such an answer is still copied into the chat as a record, and the asking bot gets a short note for its next real turn, but it is not woken. An answer that failed or ended unfinished still wakes it, and so does an empty answer that one of its open tasks is waiting on. The same goes for the replies of an inbox turn's automatic continuations.

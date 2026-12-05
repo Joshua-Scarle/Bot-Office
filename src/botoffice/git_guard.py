@@ -2174,6 +2174,9 @@ def readable_event(event) -> bool:
         return False
     if any(isinstance(event.get(key), str) and event.get(key) for key in ("tool_name", "tool", "toolName")):
         return True
+    tool_call = event.get("toolCall")
+    if isinstance(tool_call, dict) and isinstance(tool_call.get("name"), str) and tool_call.get("name"):
+        return True
     data = event.get("tool_input") or event.get("input") or event.get("toolInput")
     if isinstance(event.get("command"), (str, list)) or (isinstance(data, dict) and "command" in data):
         return True

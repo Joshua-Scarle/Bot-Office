@@ -84,7 +84,7 @@ CHAT_KINDS = ("chat", "api", "wakeup")   # 0.12.47: unassigned runs that are one
 # visibility), sudo/system, deploys, remote hosts, publishing, secrets, credentials, scope or MCP tools.
 REMOTE_APPROVE_KEYS = frozenset({"send", "post", "message", "http-write", "outbound"})
 REMOTE_PRESET_HITS = frozenset({"outbound"})
-REMOTE_SHELL_TOOLS = frozenset({"bash", "shell", "exec_command", "run_shell_command"})
+REMOTE_SHELL_TOOLS = frozenset({"bash", "shell", "exec_command", "run_shell_command", "run_command"})
 REMOTE_CHANNELS = ("sheets",)
 
 
@@ -434,22 +434,29 @@ def parse_event(event: dict) -> Action:
     """Normalise a PreToolUse / beforeShellExecution / beforeReadFile hook payload."""
     if not isinstance(event, dict):
         event = {}
-    tool = str(event.get("tool_name") or event.get("tool") or event.get("toolName") or "")
-    data = event.get("tool_input") or event.get("input") or event.get("toolInput") or {}
+    tool_call = event.get("toolCall") if isinstance(event.get("toolCall"), dict) else {}
+    tool = str(event.get("tool_name") or event.get("tool") or event.get("toolName") or tool_call.get("name") or "")
+    data = event.get("tool_input") or event.get("input") or event.get("toolInput") or tool_call.get("args") or {}
     if not isinstance(data, dict):
         data = {"input": data}
     hook = str(event.get("hook_event_name") or event.get("hookEventName") or "")
     if not tool:
         tool = {"beforeShellExecution": "Shell", "beforeReadFile": "Read", "beforeMCPExecution": "MCP"}.get(hook, "")
-    command = data.get("command") if "command" in data else event.get("command")
+    if "command" in data:
+        command = data.get("command")
+    elif "CommandLine" in data:
+        command = data.get("CommandLine")
+    else:
+        command = event.get("command")
     if isinstance(command, list):
         command = shlex.join(str(part) for part in command)
     command = str(command or "")
-    paths = [str(data[key]) for key in ("file_path", "path", "notebook_path", "filePath", "filename")
+    paths = [str(data[key]) for key in ("file_path", "path", "notebook_path", "filePath", "filename",
+                                        "Path", "TargetFile", "AbsolutePath", "DirectoryPath")
              if isinstance(data.get(key), str)]
     if isinstance(event.get("file_path"), str):
         paths.append(event["file_path"])
-    urls = [str(data[key]) for key in ("url", "uri") if isinstance(data.get(key), str)]
+    urls = [str(data[key]) for key in ("url", "uri", "Url", "URL") if isinstance(data.get(key), str)]
     strings: list[str] = []
     _strings(data, strings)
     _strings({k: v for k, v in event.items() if k in ("command", "file_path", "url")}, strings)
@@ -457,7 +464,7 @@ def parse_event(event: dict) -> Action:
         tool = "Bash" if command else "unknown"
     cwd = event.get("cwd")
     if not isinstance(cwd, str):
-        roots = event.get("workspace_roots")
+        roots = event.get("workspace_roots") or event.get("workspacePaths")
         cwd = roots[0] if isinstance(roots, list) and roots and isinstance(roots[0], str) else None
     return Action(tool=tool, command=command, paths=paths, urls=urls, text="\n".join(strings)[:200_000],
                   data=data, cwd=cwd)

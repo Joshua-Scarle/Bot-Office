@@ -57,14 +57,20 @@ def _answer(provider, allow, reason=""):
         print(json.dumps({"permission": "deny", "user_message": reason, "agent_message": reason,
                           "userMessage": reason, "agentMessage": reason}))
         return 2
+    if provider == "antigravity":
+        if allow:
+            print(json.dumps({"decision": "allow"}))
+            return 0
+        # agy hooks require exit 0 with {"decision": "deny", "reason": ...} on stdout; non-zero exits are
+        # treated as hook errors and do not enforce the denial.
+        print(json.dumps({"decision": "deny", "reason": reason}))
+        return 0
     if allow:
         return 0
-    if provider == "antigravity":
-        print(json.dumps({"decision": "deny", "reason": reason}))
-    elif provider in ("claude", "codex"):
+    if provider in ("claude", "codex"):
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                                  "permissionDecisionReason": reason}}))
-    # exit 2 blocks the tool call and feeds stderr back to the model (Claude, Codex, agy hooks)
+    # exit 2 blocks the tool call and feeds stderr back to the model (Claude, Codex)
     sys.stderr.write(reason + "\n")
     return 2
 
@@ -136,13 +142,19 @@ def _local_guard(event):
     """The git guard and the send class without the controller (src/botoffice/git_guard.py): a
     reason to refuse, or None. Never allowed just because the controller cannot be asked."""
     git_guard = _guard()
-    data = event.get("tool_input") or event.get("input") or event.get("toolInput") or {}
+    tool_call = event.get("toolCall") if isinstance(event.get("toolCall"), dict) else {}
+    data = event.get("tool_input") or event.get("input") or event.get("toolInput") or tool_call.get("args") or {}
     if not isinstance(data, dict):
         data = {}
-    command = data.get("command") if "command" in data else event.get("command")
+    if "command" in data:
+        command = data.get("command")
+    elif "CommandLine" in data:
+        command = data.get("CommandLine")
+    else:
+        command = event.get("command")
     if isinstance(command, list):
         command = " ".join(str(part) for part in command)
-    tool = str(event.get("tool_name") or event.get("tool") or event.get("toolName") or "")
+    tool = str(event.get("tool_name") or event.get("tool") or event.get("toolName") or tool_call.get("name") or "")
     cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else None
     command = str(command or "")
     guarded = git_guard.classify(tool, command, data, cwd)

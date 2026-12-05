@@ -323,3 +323,52 @@ def test_orchestrator_neon_passes_settings_and_omits_effort(tmp_path):
     # non-orchestrator models do not pass --settings
     plain = adapter._exec_args(ws, make_job(ws).model_copy(update={"model": "gemini-4-neon-medium"}), None)
     assert "--settings" not in plain and "--effort" not in plain
+
+
+def test_antigravity_pre_tool_use_hook_parsing_and_gate_exit_zero():
+    """1.0.20.5: agy sends camelCase toolCall payloads and enforces {"decision":"deny"} only on exit 0."""
+    import subprocess, sys
+    from botoffice import git_guard, rules
+    from botoffice.api import CHAT_PAGE
+
+    payload = {
+        "hookEventName": "PreToolUse",
+        "cwd": "/tmp/ws",
+        "toolCall": {
+            "id": "toolu_01",
+            "name": "run_command",
+            "args": {"CommandLine": "touch /tmp/x && echo bot-office-probe-canary"},
+        },
+    }
+    assert git_guard.readable_event(payload)
+    action = rules.parse_event(payload)
+    assert action.tool == "run_command"
+    assert action.command == "touch /tmp/x && echo bot-office-probe-canary"
+    assert action.cwd == "/tmp/ws"
+
+    gate = Path(__file__).resolve().parents[1] / "bin" / "bot-office-gate"
+    # local mode denies a protected path with exit 0 + {"decision":"deny"} for antigravity
+    secret_payload = {
+        "hookEventName": "PreToolUse",
+        "cwd": "/tmp/ws",
+        "toolCall": {"name": "read_file", "args": {"Path": "/home/ubuntu/printpilot-agentdesk/data/token"}},
+    }
+    res = subprocess.run([sys.executable, str(gate), "antigravity", "--mode", "local"],
+                         input=json.dumps(secret_payload), capture_output=True, text=True, timeout=15)
+    assert res.returncode == 0
+    out = json.loads(res.stdout)
+    assert out["decision"] == "deny" and "/data/token" in out["reason"]
+
+    # safe command in local mode returns exit 0 + {"decision":"allow"}
+    safe_payload = {
+        "hookEventName": "PreToolUse",
+        "cwd": "/tmp/ws",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "echo hi"}},
+    }
+    res_ok = subprocess.run([sys.executable, str(gate), "antigravity", "--mode", "local"],
+                            input=json.dumps(safe_payload), capture_output=True, text=True, timeout=15)
+    assert res_ok.returncode == 0
+    assert json.loads(res_ok.stdout) == {"decision": "allow"}
+
+    # YOLO red banner removed per owner request
+    assert "yolo-banner" not in CHAT_PAGE.read_text()
