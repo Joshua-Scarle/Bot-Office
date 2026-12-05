@@ -250,7 +250,7 @@ def test_a_25_bot_burst_restarts_on_an_early_release(settings, monkeypatch):
         _run(store, scheduler)
     assert all(store.get(job.id).status == JobStatus.QUEUED for job in jobs)
     started = datetime.now(UTC) + timedelta(seconds=1)
-    assert store.release_usage_parked("codex", None, started_at=started) == 25
+    assert store.release_usage_parked("codex", jobs[0].model, started_at=started) == 25
     _freeze(monkeypatch, datetime.now(UTC) + timedelta(seconds=USAGE_RELEASE_STAGGER_SECONDS * 25 + 1))
     claimed = {store.claim([Slot.DESKTOP_1], {"codex"}).id for _ in jobs}
     assert claimed == {job.id for job in jobs}
