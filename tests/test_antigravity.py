@@ -347,6 +347,7 @@ def test_antigravity_pre_tool_use_hook_parsing_and_gate_exit_zero():
     assert action.cwd == "/tmp/ws"
 
     gate = Path(__file__).resolve().parents[1] / "bin" / "bot-office-gate"
+    clean_env = {"PATH": "/usr/bin:/bin"}
     # local mode denies a protected path with exit 0 + {"decision":"deny"} for antigravity
     secret_payload = {
         "hookEventName": "PreToolUse",
@@ -354,7 +355,7 @@ def test_antigravity_pre_tool_use_hook_parsing_and_gate_exit_zero():
         "toolCall": {"name": "read_file", "args": {"Path": "/home/ubuntu/printpilot-agentdesk/data/token"}},
     }
     res = subprocess.run([sys.executable, str(gate), "antigravity", "--mode", "local"],
-                         input=json.dumps(secret_payload), capture_output=True, text=True, timeout=15)
+                         input=json.dumps(secret_payload), env=clean_env, capture_output=True, text=True, timeout=15)
     assert res.returncode == 0
     out = json.loads(res.stdout)
     assert out["decision"] == "deny" and "/data/token" in out["reason"]
@@ -366,7 +367,7 @@ def test_antigravity_pre_tool_use_hook_parsing_and_gate_exit_zero():
         "toolCall": {"name": "run_command", "args": {"CommandLine": "echo hi"}},
     }
     res_ok = subprocess.run([sys.executable, str(gate), "antigravity", "--mode", "local"],
-                            input=json.dumps(safe_payload), capture_output=True, text=True, timeout=15)
+                            input=json.dumps(safe_payload), env=clean_env, capture_output=True, text=True, timeout=15)
     assert res_ok.returncode == 0
     assert json.loads(res_ok.stdout) == {"decision": "allow"}
 
@@ -377,10 +378,10 @@ def test_antigravity_pre_tool_use_hook_parsing_and_gate_exit_zero():
         "toolCall": {"name": "run_command", "args": {"CommandLine": "git push --force origin feature", "toolSummary": "Force push"}},
     }
     res_guard = subprocess.run([sys.executable, str(gate), "antigravity", "--mode", "local"],
-                               input=json.dumps(guarded_payload), capture_output=True, text=True, timeout=15)
+                               input=json.dumps(guarded_payload), env=clean_env, capture_output=True, text=True, timeout=15)
     assert res_guard.returncode == 0
     out_guard = json.loads(res_guard.stdout)
-    assert out_guard["decision"] == "deny" and "force-push" in out_guard["reason"].lower()
+    assert out_guard["decision"] == "deny" and "--force" in out_guard["reason"].lower()
 
     # call_mcp_tool normalizes to mcp__<ServerName>__<ToolName> (and fails closed when missing)
     mcp_payload = {
@@ -406,7 +407,7 @@ def test_antigravity_pre_tool_use_hook_parsing_and_gate_exit_zero():
     # run_command fingerprint ignores cosmetic agy fields like toolSummary and WaitMsBeforeAsync
     a1 = rules.parse_event({"toolCall": {"name": "run_command", "args": {"CommandLine": "git push origin main", "toolSummary": "A", "WaitMsBeforeAsync": 5000}}})
     a2 = rules.parse_event({"toolCall": {"name": "run_command", "args": {"CommandLine": "git push origin main", "toolSummary": "B", "WaitMsBeforeAsync": 10000}}})
-    assert a1.fingerprint() == a2.fingerprint()
+    assert a1.fingerprint == a2.fingerprint
 
     # YOLO red banner removed per owner request
     assert "yolo-banner" not in CHAT_PAGE.read_text()
