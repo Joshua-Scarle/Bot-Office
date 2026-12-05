@@ -1545,7 +1545,10 @@ class Scheduler:
     def _reply_to_sender(self, agent_message: dict, job: Job, chat_job_id: UUID | str, workspace: Path,
                          status: JobStatus, full: str, error: str | None, kind: str | None) -> bool:
         """Copy the reply of *job*, which answered another bot's *agent_message*, into the sender's chat (under
-        *chat_job_id*: the message's turn) and wake the sender. Returns whether both bots still exist."""
+        *chat_job_id*: the message's turn) and wake the sender. Returns whether both bots still exist.
+        1.0.20.3 (Bot-Office#11): the copy is always posted, but a reply with no content (empty, "(no reply)", a
+        quiet status-only line) wakes no one, and a further reply joins the sender's queued reply wake-up instead
+        of adding one (both decided in ``assignments.wake_for_replies``)."""
         sender = self.store.get_bot(agent_message["from_bot"])
         target = self.store.get_bot(agent_message["to_bot"])
         if not (sender and target):
@@ -1575,7 +1578,8 @@ class Scheduler:
                                           attachments=ids) is not None and ids:
                 with contextlib.suppress(Exception):
                     _image_index(self.store, sender)
-        # the reply wakes the bot that asked (once; not while it is running: its turn end asks again)
+        # the reply wakes the bot that asked (once; not while it is running: its turn end asks again; 1.0.20.3:
+        # not for a reply with no content, and merged into a reply wake-up already queued)
         self._wake_for_replies(sender.id)
         return True
 

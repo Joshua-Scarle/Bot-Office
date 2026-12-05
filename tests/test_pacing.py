@@ -25,14 +25,15 @@ def store(settings):
 
 
 def finished(store, bot, reply=SAME, *, ago=timedelta(minutes=1), tools=(), kind="wakeup", prompt="p",
-             outcome="continue: waiting", seconds=120):
+             outcome="continue: waiting", seconds=120, source="wakeup", evidence=None):
     """A finished automatic turn of *bot* that ended *ago*; *tools* are (name, summary) tool events."""
     job_id, end = str(uuid4()), now() - ago
     with closing(store._connect()) as db:
         db.execute("INSERT INTO jobs (id,prompt,status,provider,created_at,started_at,finished_at,bot_id,source,"
-                   "auto_kind,reply_text,outcome) VALUES (?,?,'succeeded','codex',?,?,?,?,'wakeup',?,?,?)",
+                   "auto_kind,reply_text,outcome,evidence) VALUES (?,?,'succeeded','codex',?,?,?,?,?,?,?,?,?)",
                    (job_id, prompt, (end - timedelta(seconds=seconds)).isoformat(),
-                    (end - timedelta(seconds=seconds)).isoformat(), end.isoformat(), str(bot.id), kind, reply, outcome))
+                    (end - timedelta(seconds=seconds)).isoformat(), end.isoformat(), str(bot.id), source, kind, reply,
+                    outcome, evidence))
         for seq, (name, summary) in enumerate(tools, 1):
             db.execute("INSERT INTO job_events (job_id,seq,kind,data,created_at) VALUES (?,?,'tool',?,?)",
                        (job_id, seq, json.dumps({"name": name, "summary": summary}), end.isoformat()))
@@ -112,7 +113,7 @@ def test_each_kind_of_progress_counts(store, tools, event):
 
 # --- a looping bot is paced, then recovers ---
 
-def test_a_looping_bot_is_paced_with_a_growing_wait_and_recovers(store):
+def test_a_looping_bot_is_paced_with_a_flat_wait_and_recovers(store):
     bot = store.create_bot("Ada", "", "codex", None)
     for n in range(4):  # a wake-up, then three more in a row with the same reply and nothing done
         finished(store, bot, ago=timedelta(minutes=4 - n))
@@ -128,15 +129,15 @@ def test_a_looping_bot_is_paced_with_a_growing_wait_and_recovers(store):
     claimed = store.claim(["desktop-1"], {"codex"})
     assert str(claimed.id) == wake
     store.finish(wake, JobStatus.SUCCEEDED, reply_text=SAME)
-    # ... and with a fourth turn without progress the next wait doubles (10 minutes)
+    # ... and with a fourth turn without progress the next wait is the same 5 minutes (1.0.20.3: never doubles)
     second = queue_wake(store, bot)
     assert store.claim(["desktop-1"], {"codex"}) is None
     with closing(store._connect()) as db:
         state, settings = pacing.state(db, str(bot.id), now()), pacing.read(db)
-    assert state.streak == 4 and pacing.delay(settings, 4) == timedelta(minutes=10)
-    age(store, bot, timedelta(minutes=6))
-    assert store.claim(["desktop-1"], {"codex"}) is None  # 6 < 10 minutes: still waiting
-    age(store, bot, timedelta(minutes=5))
+    assert state.streak == 4 and pacing.delay(settings, 4) == timedelta(minutes=5)
+    age(store, bot, timedelta(minutes=3))
+    assert store.claim(["desktop-1"], {"codex"}) is None  # 3 < 5 minutes: still waiting
+    age(store, bot, timedelta(minutes=3))
     assert str(store.claim(["desktop-1"], {"codex"}).id) == second
     # a turn with progress: full speed at once
     store.finish(second, JobStatus.SUCCEEDED, reply_text=SAME)
@@ -146,10 +147,65 @@ def test_a_looping_bot_is_paced_with_a_growing_wait_and_recovers(store):
     assert str(store.claim(["desktop-1"], {"codex"}).id) == third
 
 
-def test_the_wait_is_capped_at_max_minutes(store):
+def test_the_wait_is_flat_and_never_doubles(store):
+    """1.0.20.3 (the owner, Dec 5: no exponential backoff): base_minutes after the last turn, whatever the
+    streak; max_minutes is still accepted but no longer used."""
     settings = pacing.load(None)
-    assert [pacing.delay(settings, n).total_seconds() // 60 for n in (2, 3, 4, 5, 6, 7, 8, 20)] == \
-        [0, 5, 10, 20, 40, 80, 120, 120]
+    assert [pacing.delay(settings, n).total_seconds() // 60 for n in (2, 3, 4, 5, 6, 7, 8, 20, 100)] == \
+        [0, 5, 5, 5, 5, 5, 5, 5, 5]
+    settings = pacing.load('{"base_minutes": 7, "max_minutes": 30}')
+    assert settings["max_minutes"] == 30
+    assert {pacing.delay(settings, n) for n in range(3, 40)} == {timedelta(minutes=7)}
+
+
+@pytest.mark.parametrize("reply,outcome,evidence,source,kind", [
+    ("", "done", "nothing new", "wakeup", "wakeup"),            # BOT-OFFICE-STATUS: done — nothing new
+    ("", "done", None, "wakeup", "wakeup"),                      # done with no reply text
+    ("(no reply)", "done", None, "wakeup", "wakeup"),
+    ("Nothing new.", "done", "nothing new", "wakeup", "wakeup"),  # next to no text with "nothing new"
+    ("", "done", "nothing new", "inbox", "chat"),               # an inbox continuation answering another bot
+])
+def test_a_quiet_answer_to_a_wake_up_is_left_out_of_the_streak(store, reply, outcome, evidence, source, kind):
+    """1.0.20.3 (Bot-Office#11): a quiet status-only answer to a wake-up or a bot's reply neither counts nor
+    ends the streak."""
+    bot = store.create_bot("Ada", "", "codex", None)
+    for n in range(3):  # two turns without progress (the oldest has nothing to compare: progress) ...
+        finished(store, bot, ago=timedelta(minutes=10 - n))
+    for n in range(5):  # ... then five quiet answers to different wake-ups
+        finished(store, bot, reply, ago=timedelta(minutes=6 - n), outcome=outcome, evidence=evidence,
+                 source=source, kind=kind, prompt=f"reply {n}")
+    with closing(store._connect()) as db:
+        assert pacing.state(db, str(bot.id), now()).streak == 2  # not counted, and the streak is not reset
+    wake = queue_wake(store, bot)
+    assert str(store.claim(["desktop-1"], {"codex"}).id) == wake  # below stuck_after: not paced
+
+
+def test_a_quiet_answer_does_not_end_a_streak_and_a_real_reply_still_counts(store):
+    bot = store.create_bot("Ada", "", "codex", None)
+    for n in range(4):  # three turns without progress
+        finished(store, bot, ago=timedelta(minutes=7 - n))
+    finished(store, bot, "", ago=timedelta(minutes=2), outcome="done", evidence="nothing new", prompt="new wake")
+    with closing(store._connect()) as db:
+        state = pacing.state(db, str(bot.id), now())
+    assert state.streak == 3 and state.why.startswith("near-identical")  # still paced: the quiet turn is skipped
+    # not quiet: a done with a longer body, a not_done, an owner-sourced chat turn
+    for reply, outcome, source, kind in [("ok", "continue: x", "wakeup", "wakeup"), ("", "done", "chat", "chat"),
+                                         ("", "done", "assignment", "loop")]:
+        other = store.create_bot(f"B{kind}{source}", "", "codex", None)
+        finished(store, other, reply, outcome=outcome, source=source, kind=kind)
+        with closing(store._connect()) as db:
+            assert pacing.state(db, str(other.id), now()).streak == 1, (reply, outcome, source)
+
+
+def test_the_same_wake_up_answered_quietly_again_still_counts(store):
+    bot = store.create_bot("Ada", "", "codex", None)
+    for n in range(3):
+        finished(store, bot, "", ago=timedelta(minutes=3 - n), outcome="done", evidence="nothing new",
+                 prompt="You scheduled this wake-up: check the deploy")
+    with closing(store._connect()) as db:
+        state = pacing.state(db, str(bot.id), now())
+    # judged as usual (empty turns), not left out; the oldest has nothing to compare, so it is a quiet answer
+    assert state.streak == 2 and state.why.startswith("empty turns")
 
 
 def test_the_owner_writing_ends_the_pacing(store):
@@ -289,18 +345,22 @@ def test_wake_ups_and_replies_past_24_a_day_are_deferred_not_dropped(store):
     with closing(store._connect()) as db:
         for n in range(6):  # bot-to-bot replies too (the old chain limit was 10 in a row)
             db.execute("BEGIN IMMEDIATE")
+            # 1.0.20.3: the first queues a turn; the rest are merged into it (one queued reply wake-up per bot)
             assert book._queue_reply_wake(db, str(bot.id), {"target": "Bea", "status": "succeeded",
                                                              "reply_text": f"answer {n}", "error": None,
-                                                             "failure_kind": None}, None) == 1
+                                                             "failure_kind": None}, None) == (1 if n == 0 else 0)
             db.commit()
         assert db.execute("SELECT COUNT(*) FROM wakeups WHERE status='cancelled'").fetchone()[0] == 0
         queued = db.execute("SELECT COUNT(*) FROM jobs WHERE bot_id=? AND status='queued' AND auto_kind='wakeup'",
                             (str(bot.id),)).fetchone()[0]
-    assert queued == OLD_WAKE_LIMIT + 12
+        [merged] = db.execute("SELECT prompt FROM jobs j JOIN wakeups w ON w.job_id=j.id WHERE w.note='reply from Bea' "
+                              "GROUP BY j.id").fetchall()
+    assert queued == OLD_WAKE_LIMIT + 7
+    assert all(f"answer {n}" in merged["prompt"] for n in range(6))
     assert store.claim(["desktop-1"], {"codex"}) is None  # paced: they wait
     with closing(store._connect()) as db:
         assert db.execute("SELECT COUNT(*) FROM jobs WHERE bot_id=? AND status='queued'",
-                          (str(bot.id),)).fetchone()[0] == OLD_WAKE_LIMIT + 12  # none cancelled
+                          (str(bot.id),)).fetchone()[0] == OLD_WAKE_LIMIT + 7  # none cancelled
     assert not any("skipped" in line for line in system_lines(store, bot))
     age(store, bot, timedelta(minutes=30))  # its wait is over: they run, one at a time
     assert store.claim(["desktop-1"], {"codex"}) is not None

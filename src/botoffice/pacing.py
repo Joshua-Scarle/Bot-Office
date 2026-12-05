@@ -17,9 +17,13 @@ How it works (model-free and deterministic; checked in the claim transaction, ``
   reply with something new. No progress is: an empty turn (no tool use and next to no reply, however fast or
   slow), a reply near-identical to one of the last few, the same specific status reason again, or the same
   wake-up prompt again. Turns that fail, are cancelled or are still running are not judged.
+* 1.0.20.3 (Bot-Office#11): a turn that answered a wake-up or another bot's message with a quiet status-only
+  line (``done`` with no reply text, or ``done — nothing new`` with next to none) did what it was asked: it is
+  left out of the streak (it neither counts nor ends it). The same wake-up firing again is still judged.
 * ``streak`` = the newest turns in a row without progress. Below ``stuck_after`` nothing is slowed. From
-  ``stuck_after`` on, the next automatic turn waits ``base_minutes`` after the last one finished, doubling
-  per further turn without progress up to ``max_minutes``. The turn waits (``not_before``); it is never
+  ``stuck_after`` on, the next automatic turn waits ``base_minutes`` after the last one finished: a flat wait
+  that never grows (1.0.20.3, the owner on Dec 5: no exponential backoff; it used to double up to
+  ``max_minutes``, a setting still accepted but no longer used). The turn waits (``not_before``); it is never
   cancelled, so wake-ups and replies are deferred, not dropped.
 * It recovers by itself: one turn with progress (or a message from the owner, or the owner's Start or Reply
   on a task) ends the streak, and the next automatic turn runs at once.
@@ -39,6 +43,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from . import autocontinue, usage
+from .quiet import nothing_new
 from .cron import to_cron_time
 
 KEY = "pacing"
@@ -46,13 +51,13 @@ NOTICE_KEY = "pacing.notice."  # + bot id -> the New York day its pacing notice 
 DEFAULTS: dict[str, object] = {
     "enabled": True,
     "stuck_after": 3,  # turns in a row without progress before pacing starts
-    "base_minutes": 5,  # the first wait; it doubles per further turn without progress
-    "max_minutes": 120,  # the longest wait between two automatic turns of a stuck bot
+    "base_minutes": 5,  # the wait after the last turn of a stuck bot (flat, 1.0.20.3: never doubles)
+    "max_minutes": 120,  # 1.0.20.3: unused (the wait no longer grows); kept so saved settings still load
     "lookback_hours": 12,  # older turns are not judged
 }
 ENV = {key: f"BOT_OFFICE_PACING_{key.upper()}" for key in DEFAULTS}
 BOUNDS = {"stuck_after": (1, 100), "base_minutes": (1, 240), "max_minutes": (1, 1440), "lookback_hours": (1, 168)}
-LOOK_BACK_TURNS = 16  # the most turns judged (the wait stops growing long before)
+LOOK_BACK_TURNS = 16  # the most turns judged
 RECENT = 3  # a reply is compared with this many earlier ones
 SHORT_REPLY = 20  # characters of prose: shorter is an empty reply ("ok", "Nothing new.") when it used no tool
 PREFIX = "paced: "  # jobs.error of a pacing hold is "held: paced: <why>"
@@ -143,6 +148,7 @@ def update(store, changes: dict[str, object]) -> dict[str, object]:
 class Verdict:
     progress: bool
     why: str = ""  # for a turn without progress: what it looked like
+    excluded: bool = False  # 1.0.20.3: a quiet answer to a wake-up or a bot's reply: not part of the streak
 
 
 def _tools(db: sqlite3.Connection, job_id: str) -> list[tuple[str, str]]:
@@ -167,9 +173,30 @@ def _reason(outcome: str | None) -> str:
     return (outcome or "").partition(": ")[2].strip().lower()
 
 
+ANSWER_SOURCES = ("wakeup", "inbox")  # turns that answer a wake-up or another bot's message
+
+
+def _quiet_answer(row: sqlite3.Row, prose: str) -> bool:
+    """1.0.20.3 (Bot-Office#11): the turn answered a wake-up or another bot's message with a quiet status-only
+    line: it ended ``done`` with no reply text, or ``done — nothing new`` with next to no text. That is the
+    right answer when nothing is left to do, not a sign of a stuck bot."""
+    keys = row.keys()
+    source = row["source"] if "source" in keys else None
+    if source not in ANSWER_SOURCES and row["auto_kind"] != "wakeup":
+        return False
+    if (row["outcome"] or "") != "done":  # a done keeps no reason in outcome; any other state is not quiet
+        return False
+    if not prose or prose == "(no reply)":
+        return True
+    evidence = (row["evidence"] if "evidence" in keys else None) or ""
+    return len(prose) < SHORT_REPLY and nothing_new(evidence)
+
+
 def judge(db: sqlite3.Connection, row: sqlite3.Row, earlier: list[sqlite3.Row]) -> Verdict:
     """Did the finished automatic turn *row* make progress? *earlier*: the bot's automatic turns before it,
-    newest first (only the first RECENT are compared)."""
+    newest first (only the first RECENT are compared). A quiet answer to a wake-up or another bot's message
+    (``_quiet_answer``) is ``excluded``: neither progress nor a turn without it, unless it is the same wake-up
+    firing again."""
     tools = _tools(db, row["id"])
     if any(_WRITE_TOOLS.match(name.strip()) for name, _ in tools):
         return Verdict(True)
@@ -179,9 +206,13 @@ def judge(db: sqlite3.Connection, row: sqlite3.Row, earlier: list[sqlite3.Row]) 
         return Verdict(True)
     reply = row["reply_text"] or ""
     prose = " ".join(autocontinue.prose(reply).split())
+    recent = earlier[:RECENT]
+    same_wake = row["auto_kind"] == "wakeup" and bool(recent) and recent[0]["auto_kind"] == "wakeup" \
+        and (row["prompt"] or "") == (recent[0]["prompt"] or "")
+    if not same_wake and _quiet_answer(row, prose):
+        return Verdict(False, excluded=True)
     if not tools and len(prose) < SHORT_REPLY:
         return Verdict(False, "empty turns (no tool use, next to no reply)")
-    recent = earlier[:RECENT]
     if any(autocontinue.similarity(reply, old["reply_text"] or "") >= autocontinue.REPEAT_SIMILARITY for old in recent):
         return Verdict(False, "near-identical replies")
     # the same specific status reason again ("waiting for CI to finish"); a generic one ("next") says nothing.
@@ -191,8 +222,7 @@ def judge(db: sqlite3.Connection, row: sqlite3.Row, earlier: list[sqlite3.Row]) 
     if recent and len(autocontinue._tokens(reason)) >= 3 and reason == _reason(recent[0]["outcome"]) \
             and (not tools or tools == _tools(db, recent[0]["id"])):
         return Verdict(False, f'the same status reason again ("{reason[:80]}")')
-    if row["auto_kind"] == "wakeup" and recent and recent[0]["auto_kind"] == "wakeup" \
-            and (row["prompt"] or "") == (recent[0]["prompt"] or ""):
+    if same_wake:
         return Verdict(False, "the same wake-up firing again")
     return Verdict(True)
 
@@ -219,13 +249,15 @@ def state(db: sqlite3.Connection, bot_id: str, stamp: datetime, settings: dict[s
     """How stuck *bot_id* is now: its automatic turns since the owner last wrote, at most lookback_hours back."""
     settings = settings or read(db)
     since = max((stamp - timedelta(hours=int(settings["lookback_hours"]))).isoformat(), _owner_last(db, bot_id))
-    rows = db.execute("SELECT id, prompt, reply_text, outcome, auto_kind, finished_at FROM jobs "
+    rows = db.execute("SELECT id, prompt, reply_text, outcome, auto_kind, source, evidence, finished_at FROM jobs "
                       "WHERE bot_id=? AND auto_kind IS NOT NULL AND status IN ('succeeded','incomplete') "
                       "AND finished_at IS NOT NULL AND finished_at>? ORDER BY finished_at DESC LIMIT ?",
                       (str(bot_id), since, LOOK_BACK_TURNS + RECENT)).fetchall()
     streak, why = 0, ""
     for i, row in enumerate(rows[:LOOK_BACK_TURNS]):
         verdict = judge(db, row, rows[i + 1:])
+        if verdict.excluded:
+            continue  # 1.0.20.3: a quiet answer neither counts nor ends the streak
         if verdict.progress:
             break
         streak += 1
@@ -235,12 +267,11 @@ def state(db: sqlite3.Connection, bot_id: str, stamp: datetime, settings: dict[s
 
 
 def delay(settings: dict[str, object], streak: int) -> timedelta:
-    """The wait before the next automatic turn after *streak* turns without progress (0 below stuck_after)."""
-    over = streak - int(settings["stuck_after"])
-    if over < 0:
+    """The wait before the next automatic turn after *streak* turns without progress: 0 below stuck_after,
+    then a flat base_minutes after the last turn (1.0.20.3: it never doubles; max_minutes is not used)."""
+    if streak < int(settings["stuck_after"]):
         return timedelta(0)
-    minutes = min(int(settings["max_minutes"]), int(settings["base_minutes"]) * 2 ** min(over, 20))
-    return timedelta(minutes=minutes)
+    return timedelta(minutes=int(settings["base_minutes"]))
 
 
 def gate(db: sqlite3.Connection, job_id: str, stamp: datetime) -> tuple[str, datetime, int] | None:
@@ -265,8 +296,8 @@ def gate(db: sqlite3.Connection, job_id: str, stamp: datetime) -> tuple[str, dat
 
 def notice_line(name: str, why: str, until: datetime) -> str:
     return (f"Pacing {name}: {why}. Nothing is dropped: its next automatic turn (a continuation, wake-up or "
-            f"reply) waits until {to_cron_time(until).strftime('%-I:%M %p')} ET, and the wait grows (up to the "
-            "pacing maximum) while its turns keep making no progress. It is back to full speed as soon as a turn "
+            f"reply) waits until {to_cron_time(until).strftime('%-I:%M %p')} ET, and each further one waits the same "
+            "few minutes after the turn before (a flat wait, it never grows) while its turns make no progress. It is back to full speed as soon as a turn "
             "makes progress (edits, commits, task updates, a new reply) or you write to it. Stop and the "
             "auto-continue switch work as usual. (Shown once a day per bot.)")
 

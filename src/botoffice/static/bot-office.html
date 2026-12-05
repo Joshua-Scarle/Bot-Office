@@ -696,7 +696,7 @@ dialog textarea { min-height: 90px; resize: vertical; }
       <label class="check"><input id="auto-continue" type="checkbox"> Keep going automatically when a bot stops before its work is done (chats and assignments)</label>
       <label class="inline">Stop after <input id="auto-no-progress" type="number" min="1" max="100" aria-label="Turns in a row with no progress"> turns in a row with no progress</label>
       <label class="check"><input id="pace-enabled" type="checkbox"> Pace a bot that makes no progress (slow it down, never drop its work)</label>
-      <label class="inline">After <input id="pace-stuck-after" type="number" min="1" max="100" aria-label="Turns without progress before pacing"> automatic turns in a row with no progress, wait <input id="pace-base" type="number" min="1" max="240" aria-label="First wait in minutes"> minutes before the next one, doubling up to <input id="pace-max" type="number" min="1" max="1440" aria-label="Longest wait in minutes"> minutes</label>
+      <label class="inline">After <input id="pace-stuck-after" type="number" min="1" max="100" aria-label="Turns without progress before pacing"> automatic turns in a row with no progress, wait <input id="pace-base" type="number" min="1" max="240" aria-label="Wait in minutes"> minutes after its last turn before the next one (a flat wait, never growing; a quiet answer to a wake-up or another bot's reply does not count)</label>
       <label class="inline">Office pacing: when all bots together start <input id="auto-per-hour" type="number" min="1" max="100000" aria-label="Automatic turns per hour, all bots"> automatic turns in an hour, the next ones wait for the hour to slide</label>
       <label class="check"><input id="auto-per-hour-unlimited" type="checkbox"> No office pacing</label>
       <label class="check"><input id="auto-evidence" type="checkbox"> An assignment counts as done only with evidence of how it was checked (tests, a check, a command's result, a file)</label>
@@ -5413,7 +5413,6 @@ function showBehavior(data) {
   $("pace-enabled").checked = pace.enabled !== false;
   $("pace-stuck-after").value = pace.stuck_after ?? 3;
   $("pace-base").value = pace.base_minutes ?? 5;
-  $("pace-max").value = pace.max_minutes ?? 120;
   for (const key of ["per-hour"]) {
     const value = auto[key.replaceAll("-", "_")];
     $("auto-" + key + "-unlimited").checked = value === null;
@@ -5780,7 +5779,7 @@ $("behavior-save").onclick = async () => {
     per_hour: cap("per-hour"), evidence: $("auto-evidence").checked,
     evidence_min: Number($("auto-evidence-min").value)};
   const pacing = {enabled: $("pace-enabled").checked, stuck_after: Number($("pace-stuck-after").value),
-    base_minutes: Number($("pace-base").value), max_minutes: Number($("pace-max").value)};
+    base_minutes: Number($("pace-base").value)};
   try {
     const compaction = {smart: $("compact-smart").checked, soft_pct: Number($("compact-soft-pct").value),
       cooldown_min: Number($("compact-cooldown").value), bot_requests: $("compact-bot-requests").checked,

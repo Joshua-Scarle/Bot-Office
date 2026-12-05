@@ -27,6 +27,8 @@ import re
 from contextlib import closing
 from pathlib import Path
 
+from .failures import STATUS_LINE
+
 OFF_FILE = "QUIET_UPDATES_OFF"
 # a turn of these sources is never started by the owner
 NON_OWNER_SOURCES = ("routine", "wakeup", "inbox", "trigger")
@@ -67,6 +69,18 @@ def nothing_new(reason: str) -> bool:
     ignored): "nothing new; build red" is not, so a problem riding along is never silenced."""
     text = re.sub(r"^[\W_]+|[\W_]+$", "", _norm(reason).lower())
     return text == "nothing new"
+
+
+NO_REPLY = "(no reply)"  # how an empty reply is posted (a copy in the sender's chat, a wake-up prompt)
+
+
+def no_content(text: str | None) -> bool:
+    """1.0.20.3 (Bot-Office#11): another bot's reply carries nothing to act on: empty, "(no reply)", or only
+    BOT-OFFICE-STATUS lines (a quiet status-only reply; the stored reply has its last status line stripped
+    already, so a status-only reply is usually empty here). Its copy is still posted; it wakes no one."""
+    lines = [line.strip().strip("*`").strip() for line in (text or "").splitlines()]
+    body = [line for line in lines if line and not STATUS_LINE.fullmatch(line)]
+    return not body or " ".join(body) == NO_REPLY
 
 
 def repeated_wait(store, bot_id, job_id, reason: str) -> bool:
