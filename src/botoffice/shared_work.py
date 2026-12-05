@@ -516,36 +516,74 @@ def _remote_head(clone: Path) -> str | None:
     return found.stdout.strip() or None
 
 
+def _rebasing(clone: Path) -> bool:
+    git_dir = clone / ".git"
+    return (git_dir / "rebase-merge").exists() or (git_dir / "rebase-apply").exists()
+
+
+def _abort_rebase(clone: Path, result: Result) -> None:
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        _git(clone, "rebase", "--abort", check=False)
+    if _rebasing(clone):
+        result.notes.append("could not abort a rebase: the clone needs a look (git rebase --abort)")
+
+
 def _rebase_onto(clone: Path, remote: str, result: Result) -> bool:
     """1.0.19: another writer (the Grok bots' sync) pushes to the same repo, so a pass can find the clone both
-    ahead and behind. Replay our unpushed sync commits onto GitHub's head (never forced); a conflict aborts the
-    rebase and leaves the clone as it was. True when the clone now contains *remote*. When README.md is the only
-    file both sides changed (the generated index; the other writer keeps a marked block in it), GitHub's copy wins
-    the replay and the index phase of this pass rebuilds it with that block kept."""
-    done = _git(clone, "rebase", "-q", remote, check=False, timeout=600)
-    if done.returncode != 0:
-        _git(clone, "rebase", "--abort", check=False)
-        ours = set(_git(clone, "diff", "--name-only", f"{remote}...HEAD", check=False).stdout.splitlines())
-        theirs = set(_git(clone, "diff", "--name-only", f"HEAD...{remote}", check=False).stdout.splitlines())
-        if not (ours & theirs) or not (ours & theirs) <= {"README.md"}:
+    ahead and behind. Replay our unpushed sync commits onto GitHub's head (never forced). When README.md is the
+    only file in conflict (the generated index; the other writer keeps a marked block in it), GitHub's copy wins
+    (during a rebase "ours" is the upstream side) and the index phase of this pass rebuilds it with that block
+    kept. Any other conflict, a failure or a timeout aborts the rebase and leaves the clone as it was. True when
+    the clone now contains *remote*."""
+    if _rebasing(clone):  # left over from a crashed pass
+        _abort_rebase(clone, result)
+    if _git(clone, "status", "--porcelain", "--untracked-files=no", check=False).stdout.strip():
+        result.notes.append("the clone has uncommitted changes to tracked files: not rebased")
+        return False
+    try:
+        done = _git(clone, "rebase", "-q", remote, check=False, timeout=600)
+        for _ in range(1000):  # one round per replayed commit that stops
+            if done.returncode == 0 and not _rebasing(clone):
+                break
+            if not _rebasing(clone):  # failed without stopping on a conflict (e.g. untracked files in the way)
+                result.notes.append("rebase failed: " + (done.stderr or done.stdout).strip()[:160])
+                return False
+            unmerged = set(_git(clone, "diff", "--name-only", "--diff-filter=U", check=False).stdout.splitlines())
+            if unmerged - {"README.md"}:
+                result.notes.append("rebase conflict outside README.md: " + ", ".join(sorted(unmerged)[:5]))
+                _abort_rebase(clone, result)
+                return False
+            if unmerged:
+                _git(clone, "checkout", "-q", "--ours", "--", "README.md")
+                _git(clone, "add", "--", "README.md")
+            if _git(clone, "diff", "--cached", "--quiet", check=False).returncode == 0:
+                done = _git(clone, "rebase", "--skip", check=False, timeout=600)  # the commit became empty
+            else:
+                done = _git(clone, "-c", "core.editor=true", "rebase", "--continue", check=False, timeout=600)
+        else:
+            _abort_rebase(clone, result)
             return False
-        done = _git(clone, "rebase", "-q", "-X", "ours", remote, check=False, timeout=600)
-        if done.returncode != 0:
-            _git(clone, "rebase", "--abort", check=False)
-            return False
+    except (subprocess.TimeoutExpired, OSError, subprocess.CalledProcessError):
+        _abort_rebase(clone, result)
+        return False
+    if _git(clone, "merge-base", "--is-ancestor", remote, "HEAD", check=False).returncode != 0:
+        return False
     result.notes.append("rebased unpushed sync commits onto GitHub (another writer pushed)")
     return True
 
 
 # ---------------------------------------------------------------- index
 
-FOREIGN_BLOCK = re.compile(r"<!-- ([a-z0-9][a-z0-9-]*):start -->.*?<!-- \1:end -->", re.DOTALL)
+# <!-- name:start --> ... <!-- name:end -->, tolerant of spacing and case
+FOREIGN_BLOCK = re.compile(r"<!--\s*([\w.-]+):start\s*-->.*?<!--\s*\1:end\s*-->", re.DOTALL)
+_BLOCK_START = re.compile(r"<!--\s*[\w.-]+:start\s*-->")
 
 
 def foreign_blocks(text: str) -> list[str]:
     """Marked sections another writer keeps in README.md (``<!-- name:start -->`` ... ``<!-- name:end -->``,
     e.g. the Grok bots' ``grok-bots`` block): kept, in order, when the index is rebuilt."""
     return [m.group(0) for m in FOREIGN_BLOCK.finditer(text or "")]
+
 
 def _md(text: str) -> str:
     """A file name safe inside a Markdown table cell and link text."""
@@ -774,6 +812,8 @@ def _sync(clone: Path, data_dir: Path, sources, push: bool, check_private, drive
             merged = _git(clone, "merge", "-q", "--ff-only", remote, check=False)
             if merged.returncode != 0 and not _rebase_onto(clone, remote, result):
                 result.state, result.detail = "failed", "the clone has diverged from GitHub (not forced; needs a look)"
+                if result.notes:
+                    result.detail += f" ({result.notes[-1]})"
                 return
     quarantine = _read_json(data_dir / QUARANTINE_FILE, {})
     copier = _Copier(clone, quarantine)
@@ -786,10 +826,13 @@ def _sync(clone: Path, data_dir: Path, sources, push: bool, check_private, drive
         if phase == "index":
             index = clone / "README.md"
             text = build_index(clone)
-            kept = foreign_blocks(index.read_text()) if index.exists() else []
+            current = index.read_text() if index.exists() else None
+            kept = foreign_blocks(current or "")
+            if len(_BLOCK_START.findall(current or "")) > len(kept):
+                result.notes.append("README.md has an unterminated marked block: not kept")
             if kept:
                 text = text.rstrip("\n") + "\n\n" + "\n\n".join(kept) + "\n"
-            if index.exists() and index.read_text() == text:
+            if current == text:
                 break
             index.write_text(text)
         for batch in _batches(_changed(clone)):

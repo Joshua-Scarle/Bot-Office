@@ -262,12 +262,42 @@ def test_sync_rebases_through_a_readme_only_conflict(tmp_path: Path, remote) -> 
     assert block in text and "local tail" not in text
     assert git(bare, "show", "main:bots/bot/local.md") == "x\n"
     assert git(bare, "show", "main:grok-bots/g.md")
+    # a second pass changes nothing: the rebuilt index is stable with the block kept
+    again = sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare))
+    assert again.state == "ok" and again.commits == 0 and not again.pushed, again.detail
+    assert git(bare, "show", "main:README.md") == text
+
+
+@needs_gitleaks
+def test_sync_aborts_when_readme_and_another_file_conflict(tmp_path: Path, remote) -> None:
+    bare, clone = remote
+    src = tmp_path / "work"
+    write(src / "bot" / "a.md")
+    assert sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare)).state == "ok"
+    other = tmp_path / "other"
+    subprocess.run([GIT, "clone", "-q", str(bare), str(other)], check=True, capture_output=True)
+    (other / "README.md").write_text((other / "README.md").read_text() + "\ntheirs\n")
+    write(other / "same.md", "theirs\n")
+    git(other, "add", "-A")
+    git(other, "commit", "-qm", "grok")
+    git(other, "push", "-q", "origin", "main")
+    (clone / "README.md").write_text((clone / "README.md").read_text() + "\nours\n")
+    write(clone / "same.md", "ours\n")
+    git(clone, "add", "-A")
+    git(clone, "commit", "-qm", "local")
+    before, local = git(bare, "rev-parse", "main"), git(clone, "rev-parse", "HEAD")
+    result = sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare))
+    assert result.state == "failed" and "same.md" in result.detail
+    assert git(bare, "rev-parse", "main") == before and git(clone, "rev-parse", "HEAD") == local
+    assert not sw._rebasing(clone)
+    assert git(clone, "rev-parse", "--abbrev-ref", "HEAD").strip() == "main"
 
 
 def test_foreign_blocks() -> None:
-    text = "x\n<!-- a:start -->1<!-- a:end -->\n<!-- b-2:start -->\n2\n<!-- b-2:end -->\n<!-- c:start -->open"
-    assert sw.foreign_blocks(text) == ["<!-- a:start -->1<!-- a:end -->", "<!-- b-2:start -->\n2\n<!-- b-2:end -->"]
+    text = "x\n<!-- a:start -->1<!-- a:end -->\n<!--Grok_2.x:start-->\n2\n<!--Grok_2.x:end-->\n<!-- c:start -->open"
+    assert sw.foreign_blocks(text) == ["<!-- a:start -->1<!-- a:end -->", "<!--Grok_2.x:start-->\n2\n<!--Grok_2.x:end-->"]
     assert sw.foreign_blocks("") == []
+    assert sw.foreign_blocks("# index\n| a | b |\n") == []
 
 
 @needs_gitleaks
