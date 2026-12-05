@@ -1104,8 +1104,8 @@ def test_every_drive_subprocess_has_a_timeout(monkeypatch, tmp_path: Path, remot
             return subprocess.CompletedProcess(cmd, 0, "", "")
         return real_run(cmd, **kwargs)
 
+    head = git(clone, "rev-parse", "HEAD").strip()  # the test's own git call, before the spy
     monkeypatch.setattr(sw.subprocess, "run", fake_run)
-    head = git(clone, "rev-parse", "HEAD").strip()
     assert sw._drive_mirror(clone, [(big, "bots/b/big.bin")], [], data, head=head) == "ok"
     names = {name for name, _ in seen}
     assert {"rclone", "gitleaks", "tar"} <= names and any(n.startswith("git") for n in names)
