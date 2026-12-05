@@ -184,7 +184,7 @@ def judge(db: sqlite3.Connection, row: sqlite3.Row, earlier: list[sqlite3.Row]) 
     reply = row["reply_text"] or ""
     prose = " ".join(autocontinue.prose(reply).split())
     if not tools and len(prose) < SHORT_REPLY:
-        if not prose and row["auto_kind"] == "wakeup" and _REACTIVE.match((row["prompt"] or "").lstrip()):
+        if not prose and row["status"] == "succeeded" and row["auto_kind"] == "wakeup" and _REACTIVE.match((row["prompt"] or "").lstrip()):
             return Verdict(False, "", neutral=True)
         return Verdict(False, "empty turns (no tool use, next to no reply)")
     recent = earlier[:RECENT]
@@ -225,7 +225,7 @@ def state(db: sqlite3.Connection, bot_id: str, stamp: datetime, settings: dict[s
     """How stuck *bot_id* is now: its automatic turns since the owner last wrote, at most lookback_hours back."""
     settings = settings or read(db)
     since = max((stamp - timedelta(hours=int(settings["lookback_hours"]))).isoformat(), _owner_last(db, bot_id))
-    rows = db.execute("SELECT id, prompt, reply_text, outcome, auto_kind, finished_at FROM jobs "
+    rows = db.execute("SELECT id, status, prompt, reply_text, outcome, auto_kind, finished_at FROM jobs "
                       "WHERE bot_id=? AND auto_kind IS NOT NULL AND status IN ('succeeded','incomplete') "
                       "AND finished_at IS NOT NULL AND finished_at>? ORDER BY finished_at DESC LIMIT ?",
                       (str(bot_id), since, 120)).fetchall()

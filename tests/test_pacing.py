@@ -384,3 +384,14 @@ def test_a_short_real_reply_to_a_reactive_wake_is_still_judged(store):
     finished(store, bot, "fixed it", ago=timedelta(minutes=5), prompt=REPLY_WAKE)
     with closing(store._connect()) as db:
         assert pacing.state(db, str(bot.id), now()).streak == 5
+
+
+def test_an_empty_reactive_turn_that_did_not_succeed_is_still_judged(store):
+    bot = store.create_bot("Ada", "", "codex", None)
+    for n in range(4):
+        job = finished(store, bot, "", ago=timedelta(minutes=20 - n), prompt=REPLY_WAKE)
+        with closing(store._connect()) as db:
+            db.execute("UPDATE jobs SET status='incomplete' WHERE id=?", (job,))
+            db.commit()
+    with closing(store._connect()) as db:
+        assert pacing.state(db, str(bot.id), now()).streak == 4
