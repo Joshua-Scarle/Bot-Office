@@ -1396,6 +1396,7 @@ class Scheduler:
             audit = compact_line  # a compaction turn reports one line, never the checkpoint's "OK"
         with contextlib.suppress(OSError):
             log_path.chmod(0o600)
+        ran = status == JobStatus.SUCCEEDED  # the provider answered (also when the bot then says not done)
         outcome = None
         verified, evidence = None, ""  # 0.12.16: did a done say how it was checked (failures.judge_evidence)
         stated = ("", "")  # the status line the bot ended with, if any (state, reason)
@@ -1455,6 +1456,8 @@ class Scheduler:
             usage=result.usage if result else None,
             outcome=outcome, verified=verified, evidence=evidence,
         )
+        if ran:
+            self._release_usage_parked(job.provider)
         if job.bot_id and status != JobStatus.CANCELLED:  # a turn the owner stopped leaves nothing to resume
             from . import run_watch
             with contextlib.suppress(Exception):
@@ -1503,6 +1506,19 @@ class Scheduler:
             with contextlib.suppress(Exception):
                 sink.emit("final", text=audit)
                 sink.emit("done", status=status.value, exit_code=exit_code, error=error)
+
+    def _release_usage_parked(self, provider: str) -> None:
+        """1.0.20.2 (Bot-Office#13): a turn on *provider* succeeded, so its usage limit is back before the reset
+        time the provider gave. Jobs still parked on that limit are released now (staggered; store.release_usage_parked).
+        Never raises into _finish."""
+        try:
+            released = self.store.release_usage_parked(provider)
+        except Exception:
+            log.exception("could not release jobs parked on the %s usage limit", provider)
+            return
+        if released:
+            log.info("%s usage is back (a turn succeeded): released %d job(s) parked on its usage limit",
+                     provider, released)
 
     def _reply_to_sender(self, agent_message: dict, job: Job, chat_job_id: UUID | str, workspace: Path,
                          status: JobStatus, full: str, error: str | None, kind: str | None) -> bool:

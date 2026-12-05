@@ -30,7 +30,9 @@ outgoing commits are scanned again. Commits use the noreply identity. Runs from 
 
 Drive (``drive_status``/``_drive_mirror``): ``rclone copy`` of the clone (no .git) into the folder
 ``DRIVE_FOLDER`` of the rclone remote ``DRIVE_REMOTE``. Off until that remote exists (the owner's one-time
-``rclone config`` sign-in; docs/SHARED-WORK.md). Never deletes anything on Drive.
+``rclone config`` sign-in; docs/SHARED-WORK.md). Never deletes anything on Drive. 1.0.20.2: the Drive step runs
+in its own background thread (``_start_drive``, flag ``_drive_busy``) after the GitHub part, so a copy that takes
+hours never holds up the next sync pass; it records its outcome in ``DRIVE_STATUS_FILE``.
 
 Status (``status``) is a small JSON file in the data dir; /healthz shows only enums and numbers from it.
 """
@@ -70,9 +72,12 @@ DRIVE_STAGE_BYTES = 512 * 1024 * 1024
 # ... and stops (state not advanced, retried next pass) before staging a piece while the temp dir's disk has
 # less than this free (staging itself needs at most about DRIVE_STAGE_BYTES plus one archive).
 DRIVE_MIN_FREE_BYTES = 3 * 1024 * 1024 * 1024
+# 1.0.20.2: one flush's rclone copy may take this long (a 512 MB piece of many small files took over an hour)
+DRIVE_FLUSH_TIMEOUT = 3 * 3600
 DRIVE_STALE_TMP_SECONDS = 6 * 3600  # bo-drive-* temp dirs left by a killed pass are removed after this
 IDENTITY = ("Bot Office", "bot-office@users.noreply.github.com")
 STATUS_FILE = "shared-work-status.json"
+DRIVE_STATUS_FILE = "shared-work-drive-status.json"  # 1.0.20.2: the background Drive copy's own outcome
 QUARANTINE_FILE = "shared-work-quarantine.json"
 PENDING_FILE = "shared-work.pending"
 SOON_SECONDS = 120  # a save or a finished task syncs within about this long
@@ -103,6 +108,10 @@ LOG_NAME = re.compile(r"(\.log\.|transcript|stream-json|run\.log|session.*\.json
 
 _lock = threading.Lock()
 _busy = threading.Event()
+# 1.0.20.2: the Drive step runs in its own thread, outside _lock/_busy (it can take hours)
+_drive_lock = threading.Lock()
+_drive_busy = threading.Event()
+_drive_thread: threading.Thread | None = None
 
 
 @dataclass
@@ -152,7 +161,44 @@ def _write_json(path: Path, data) -> None:
 
 
 def status(data_dir: Path) -> dict:
-    return _read_json(Path(data_dir) / STATUS_FILE, {})
+    """The last sync pass's record; its ``drive`` is the last finished Drive copy's outcome (1.0.20.2: the copy
+    runs in the background, so it may finish after the pass was recorded), or "running" while the first one runs."""
+    data = _read_json(Path(data_dir) / STATUS_FILE, {})
+    if not isinstance(data, dict):
+        data = {}
+    copy = drive_run(data_dir)
+    if copy:
+        data = {**data, "drive_run": copy}
+        if copy.get("last"):
+            data["drive"] = copy["last"]
+        elif copy.get("state") == "running":
+            data["drive"] = "running"
+    return data
+
+
+def drive_run(data_dir: Path) -> dict:
+    """The background Drive copy's status file ({} when none ran yet). A "running" record whose process is gone
+    (a restart killed it) reads as not running."""
+    data = _read_json(Path(data_dir) / DRIVE_STATUS_FILE, {})
+    if not isinstance(data, dict):
+        return {}
+    if data.get("state") == "running" and not _drive_busy.is_set() and not _pid_alive(data.get("pid")):
+        data["state"] = data.get("last") or "interrupted"
+    return data
+
+
+def _pid_alive(pid) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if pid == os.getpid():
+        return _drive_busy.is_set()
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
 def request(data_dir: Path | None, reason: str = "") -> None:
@@ -190,6 +236,8 @@ def health(data_dir: Path | None, clone: Path | None, interval_minutes: int) -> 
     finished = data.get("finished_epoch")
     age = round((time.time() - finished) / 60, 1) if isinstance(finished, (int, float)) else None
     drive = data.get("drive") if data.get("drive") in {"ok", "failed", "not_configured"} else "not_configured"
+    if data.get("drive") == "running":  # 1.0.20.2: the first background copy is still running: Drive is on
+        drive = "ok"
     return {"state": state, "age_minutes": age, "drive": drive,
             "stale": state != "ok" or age is None or age > max(3 * interval_minutes, 90)}
 
@@ -730,9 +778,11 @@ def _export_committed(clone: Path, since: str | None, dest: Path, flush=None, re
     return len(paths)
 
 
-def _drive_mirror(clone: Path, large: list[tuple[Path, str]], notes: list[str], data_dir: Path | None = None) -> str:
-    """Copy what git committed (so gitleaks scanned it) to Drive, from HEAD, only what changed since the last good
-    copy; plus the big originals behind pointer files, each scanned with gitleaks first. Never deletes on Drive."""
+def _drive_mirror(clone: Path, large: list[tuple[Path, str]], notes: list[str], data_dir: Path | None = None,
+                  head: str | None = None) -> str:
+    """Copy what git committed (so gitleaks scanned it) to Drive, from HEAD (or the pinned commit *head*), only
+    what changed since the last good copy; plus the big originals behind pointer files, each scanned with gitleaks
+    first. Never deletes on Drive."""
     if not drive_configured():
         return "not_configured"
     rclone = shutil.which("rclone") or "/usr/bin/rclone"
@@ -740,7 +790,8 @@ def _drive_mirror(clone: Path, large: list[tuple[Path, str]], notes: list[str], 
     target = f"{DRIVE_REMOTE}:{DRIVE_FOLDER}"
     state_file = Path(data_dir) / DRIVE_STATE if data_dir else None
     since = _read_json(state_file, {}).get("sha") if state_file else None
-    head = _git(clone, "rev-parse", "-q", "--verify", "HEAD", check=False).stdout.strip()
+    if head is None:
+        head = _git(clone, "rev-parse", "-q", "--verify", "HEAD", check=False).stdout.strip()
     _clean_stale_drive_tmp(notes)
     state = "ok"
     if head and head != since:
@@ -748,7 +799,7 @@ def _drive_mirror(clone: Path, large: list[tuple[Path, str]], notes: list[str], 
             def flush() -> None:  # copy what is staged up to Drive, then empty the temp dir
                 try:
                     run = subprocess.run([rclone, "copy", tmp, target], capture_output=True, text=True,
-                                         timeout=3600, check=False)
+                                         timeout=DRIVE_FLUSH_TIMEOUT, check=False)
                 except (subprocess.TimeoutExpired, OSError) as exc:
                     raise RuntimeError(f"rclone did not finish: {type(exc).__name__}") from exc
                 if run.returncode != 0:
@@ -834,6 +885,88 @@ def _drive_mirror(clone: Path, large: list[tuple[Path, str]], notes: list[str], 
     return state
 
 
+def _start_drive(clone: Path, large: list[tuple[Path, str]], data_dir: Path, head: str, result: Result,
+                 *, inline: bool = False) -> None:
+    """1.0.20.2: start the Drive copy of commit *head* in its own thread (or run it here when *inline*), unless one
+    is still running (then a note, nothing started). *result.drive* gets the last finished Drive outcome, or
+    "running" when none finished yet; the copy itself records its outcome in DRIVE_STATUS_FILE."""
+    global _drive_thread
+    with _drive_lock:
+        if _drive_busy.is_set():
+            result.notes.append("drive: previous copy still running")
+            result.drive = drive_run(data_dir).get("last") or "running"
+            return
+        _drive_busy.set()
+    try:
+        previous = drive_run(data_dir)
+        result.drive = previous.get("last") or "running"
+        args = (Path(clone), list(large), Path(data_dir), head)
+        if inline:
+            _run_drive(*args)
+            result.drive = drive_run(data_dir).get("last") or result.drive
+            return
+        thread = threading.Thread(target=_run_drive, args=args, name="botoffice-shared-work-drive", daemon=True)
+        _drive_thread = thread
+        thread.start()
+    except BaseException:
+        _drive_busy.clear()
+        raise
+
+
+def _run_drive(clone: Path, large: list[tuple[Path, str]], data_dir: Path, head: str) -> None:
+    """The Drive step's thread body (``_drive_busy`` is set by the starter and cleared here). Never raises."""
+    path = data_dir / DRIVE_STATUS_FILE
+    lock_file = None
+    try:
+        lock_file = open(data_dir / ".shared-work-drive.lock", "w")  # noqa: SIM115 - held for the whole copy
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            log.info("shared work: a Drive copy of another process is running; this one skipped")
+            return
+        before = _read_json(path, {})
+        before = before if isinstance(before, dict) else {}
+        started = time.time()
+        base = {k: before[k] for k in ("last", "finished", "finished_epoch") if k in before}
+        with contextlib.suppress(OSError):
+            _write_json(path, {**base, "state": "running", "started": _now(), "sha": head, "pid": os.getpid()})
+        notes: list[str] = []
+        try:
+            outcome = _drive_mirror(clone, large, notes, data_dir, head=head or "")
+        except Exception as exc:
+            log.exception("shared work Drive copy failed")
+            outcome = "failed"
+            notes.append(f"drive copy failed ({type(exc).__name__})")
+        record = {"state": outcome, "last": outcome,
+                  "started": datetime.fromtimestamp(started, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "finished": _now(), "finished_epoch": time.time(), "seconds": round(time.time() - started, 1),
+                  "sha": head, "notes": notes[-20:]}
+        with contextlib.suppress(OSError):
+            _write_json(path, record)
+        with contextlib.suppress(OSError):
+            (data_dir / "logs").mkdir(exist_ok=True)
+            with (data_dir / "logs" / "shared-work.log").open("a") as handle:
+                handle.write(json.dumps({"drive_copy": record}, sort_keys=True) + "\n")
+    except Exception:
+        log.exception("shared work Drive copy failed")
+    finally:
+        if lock_file:
+            lock_file.close()
+        _drive_busy.clear()
+
+
+def drive_busy() -> bool:
+    return _drive_busy.is_set()
+
+
+def wait_for_drive(timeout: float | None = None) -> bool:
+    """Wait for the background Drive copy (tests, the operator CLI). True when none is running afterwards."""
+    thread = _drive_thread
+    if thread is not None:
+        thread.join(timeout)
+    return not _drive_busy.is_set()
+
+
 def _sig(src: Path) -> tuple[str, int]:
     """(signature, size) of a big file: its path, size, mtime and ctime (ctime cannot be set back by touch);
     ("", 0) if it is gone."""
@@ -861,8 +994,9 @@ def ensure_clone(clone: Path, repo: str = REPO) -> None:
 
 
 def sync(clone: Path, data_dir: Path, sources: list[tuple[Path, str]] | None = None, *, push: bool = True,
-         check_private=None, drive: bool = True, repo: str | None = None) -> Result:
-    """One sync pass (see the module docstring). Never raises; the outcome is in the status file."""
+         check_private=None, drive: bool = True, repo: str | None = None, drive_inline: bool = False) -> Result:
+    """One sync pass (see the module docstring). Never raises; the outcome is in the status file. 1.0.20.2: the
+    Drive step is started in its own thread and not waited for (*drive_inline*: run it in this call)."""
     clone, data_dir = Path(clone), Path(data_dir)
     result = Result()
     if not _lock.acquire(blocking=False):
@@ -883,7 +1017,7 @@ def sync(clone: Path, data_dir: Path, sources: list[tuple[Path, str]] | None = N
         with contextlib.suppress(OSError):
             (data_dir / PENDING_FILE).unlink()
         _sync(clone, data_dir, sources if sources is not None else default_sources(), push,
-              check_private or (lambda: repo_is_private(repo)), drive, result, repo)
+              check_private or (lambda: repo_is_private(repo)), drive, result, repo, drive_inline)
     except Exception as exc:  # recorded, never raised into the scheduler
         log.exception("shared work sync failed")
         result.state, result.detail = "failed", type(exc).__name__
@@ -907,7 +1041,7 @@ def sync(clone: Path, data_dir: Path, sources: list[tuple[Path, str]] | None = N
 
 
 def _sync(clone: Path, data_dir: Path, sources, push: bool, check_private, drive: bool, result: Result,
-          repo: str) -> None:
+          repo: str, drive_inline: bool = False) -> None:
     if not (clone / ".git").exists():
         result.state, result.detail = "failed", "clone missing"
         return
@@ -996,8 +1130,9 @@ def _sync(clone: Path, data_dir: Path, sources, push: bool, check_private, drive
     _write_json(data_dir / QUARANTINE_FILE, quarantine)
     if push and not _push(clone, gitleaks, result):  # commits left from an earlier pass that could not push
         return
-    if drive:
-        result.drive = _drive_mirror(clone, copier.large, result.notes, data_dir)
+    if drive:  # 1.0.20.2: in the background, pinned to the commit the GitHub part ended on
+        head = _git(clone, "rev-parse", "-q", "--verify", "HEAD", check=False).stdout.strip()
+        _start_drive(clone, copier.large, data_dir, head, result, inline=drive_inline)
 
 
 def _push(clone: Path, gitleaks: str, result: Result) -> bool:
@@ -1067,7 +1202,8 @@ def main(argv: list[str] | None = None) -> int:
         print("set BOT_OFFICE_WORK_REPO=owner/name first")
         return 2
     ensure_clone(Path(args.clone))
-    out = sync(Path(args.clone), Path(args.data_dir), push=not args.no_push, drive=not args.no_drive)
+    out = sync(Path(args.clone), Path(args.data_dir), push=not args.no_push, drive=not args.no_drive,
+               drive_inline=True)  # a CLI process would exit before a background copy finished
     print(json.dumps({k: v for k, v in out.__dict__.items()}, indent=1))
     return 0 if out.state == "ok" else 1
 

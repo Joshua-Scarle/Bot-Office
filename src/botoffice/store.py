@@ -486,6 +486,8 @@ def _priority(source: str | None) -> int:
 
 # a job parked on a usage limit (#10): queued, waiting for its retry time; *j* is the jobs row
 PARKED_SQL = "j.status='queued' AND j.failure_kind='usage_limit' AND j.not_before IS NOT NULL"
+# 1.0.20.2 (#13): seconds between the new start times of jobs released early from a usage-limit wait
+USAGE_RELEASE_STAGGER_SECONDS = 5
 
 
 def clip_error(error: str | None) -> str | None:
@@ -2438,6 +2440,33 @@ class JobStore:
         with closing(self._connect()) as db:
             return db.execute("UPDATE usage_notices SET dismissed_at=? WHERE job_id=? AND dismissed_at IS NULL",
                               (now().isoformat(), str(job_id))).rowcount > 0
+
+    def release_usage_parked(self, provider: str, stagger_seconds: float = USAGE_RELEASE_STAGGER_SECONDS) -> int:
+        """1.0.20.2 (Bot-Office#13): a turn on *provider* just succeeded, so its usage limit is back. Every job
+        still parked on that provider's usage limit with a retry time in the future may run now: not_before is
+        set to now, staggered *stagger_seconds* apart (oldest job first) so they do not all launch at once, and
+        their open usage notices are closed. Attempt counts are unchanged. Jobs parked on other providers and
+        jobs whose retry time is already past are untouched. One transaction; returns the number released."""
+        stamp = now()
+        with closing(self._connect()) as db:
+            # cheap check first: no write lock when nothing is parked (the common case)
+            if not db.execute(f"SELECT 1 FROM jobs j WHERE {PARKED_SQL} AND j.provider=? AND j.not_before>? LIMIT 1",
+                              (provider, stamp.isoformat())).fetchone():
+                return 0
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                rows = db.execute(f"SELECT j.id FROM jobs j WHERE {PARKED_SQL} AND j.provider=? AND j.not_before>? "
+                                  "ORDER BY j.created_at, j.id", (provider, stamp.isoformat())).fetchall()
+                for index, row in enumerate(rows):
+                    db.execute("UPDATE jobs SET not_before=? WHERE id=?",
+                               ((stamp + timedelta(seconds=stagger_seconds * index)).isoformat(), row["id"]))
+                    db.execute("UPDATE usage_notices SET dismissed_at=? WHERE job_id=? AND dismissed_at IS NULL",
+                               (stamp.isoformat(), row["id"]))
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+        return len(rows)
 
     def list_attempts(self, job_id: UUID | str) -> list[dict]:
         with closing(self._connect()) as db:

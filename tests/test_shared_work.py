@@ -912,3 +912,100 @@ def test_budget_running_out_mid_loop_keeps_what_was_copied(monkeypatch, tmp_path
     monkeypatch.setattr(sw.subprocess, "run", real)
     sw._drive_mirror(tmp_path, files, [], data)
     assert [c[-1].rsplit("/", 1)[-1] for c in calls if c[1] == "copyto"] == ["f1.csv", "f2.csv"]
+
+
+# ---------------------------------------------------------------- 1.0.20.2: the Drive step in the background
+
+def _blocking_mirror(monkeypatch):
+    """Replace _drive_mirror with one that waits until released; returns (calls, release event, started event)."""
+    import threading
+
+    calls: list[dict] = []
+    release, started = threading.Event(), threading.Event()
+
+    def fake(clone, large, notes, data_dir=None, head=None):
+        calls.append({"clone": clone, "head": head})
+        started.set()
+        assert release.wait(30)
+        notes.append("fake copy done")
+        return "ok"
+
+    monkeypatch.setattr(sw, "_drive_mirror", fake)
+    return calls, release, started
+
+
+def test_drive_copy_runs_in_the_background_and_is_not_started_twice(monkeypatch, tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    calls, release, started = _blocking_mirror(monkeypatch)
+    try:
+        first = sw.Result()
+        sw._start_drive(tmp_path, [], data, "abc123", first)
+        assert started.wait(10) and sw.drive_busy()
+        assert first.drive == "running" and sw.status(data)["drive"] == "running"
+        second = sw.Result()
+        sw._start_drive(tmp_path, [], data, "def456", second)
+        assert "drive: previous copy still running" in second.notes and len(calls) == 1
+    finally:
+        release.set()
+    assert sw.wait_for_drive(10)
+    assert calls == [{"clone": tmp_path, "head": "abc123"}]
+    record = json.loads((data / sw.DRIVE_STATUS_FILE).read_text())
+    assert record["state"] == record["last"] == "ok" and record["sha"] == "abc123"
+    assert record["notes"] == ["fake copy done"] and record["finished"]
+    assert sw.status(data)["drive"] == "ok"
+    third = sw.Result()
+    sw._start_drive(tmp_path, [], data, "def456", third, inline=True)  # done: a new copy starts again
+    assert third.drive == "ok" and len(calls) == 2 and not sw.drive_busy()
+
+
+def test_drive_copy_failure_is_recorded(monkeypatch, tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+
+    def broken(clone, large, notes, data_dir=None, head=None):
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(sw, "_drive_mirror", broken)
+    result = sw.Result()
+    sw._start_drive(tmp_path, [], data, "abc", result, inline=True)
+    record = json.loads((data / sw.DRIVE_STATUS_FILE).read_text())
+    assert record["last"] == "failed" and record["notes"] == ["drive copy failed (OSError)"]
+    assert result.drive == "failed" and not sw.drive_busy()
+    sw._write_json(data / sw.STATUS_FILE, {"state": "ok", "finished_epoch": time.time(), "drive": "ok"})
+    assert sw.status(data)["drive"] == "failed"
+
+
+def test_stale_running_record_is_not_reported_as_running(tmp_path: Path) -> None:
+    sw._write_json(tmp_path / sw.DRIVE_STATUS_FILE, {"state": "running", "pid": 2 ** 22 + 12345, "last": "ok"})
+    assert sw.drive_run(tmp_path)["state"] == "ok" and sw.status(tmp_path)["drive"] == "ok"
+
+
+@needs_gitleaks
+def test_sync_returns_while_the_drive_copy_runs(monkeypatch, tmp_path: Path, remote) -> None:
+    bare, clone = remote
+    data = tmp_path / "data"
+    data.mkdir()
+    src = tmp_path / "reports"
+    write(src / "ms-lead" / "notes.md", "# Notes\n")
+    monkeypatch.setattr(sw, "REPO", "owner/work")  # health() needs a repo configured
+    calls, release, started = _blocking_mirror(monkeypatch)
+    try:
+        result = sw.sync(clone, data, [(src, "reports")], check_private=lambda: True, repo=repo_of(bare))
+        assert result.state == "ok", result.detail
+        assert not sw.busy() and sw.drive_busy() and started.wait(10)  # the pass is over, the copy runs on
+        assert calls[0]["head"] == git(clone, "rev-parse", "HEAD").strip()  # pinned to what the pass pushed
+        assert json.loads((data / sw.STATUS_FILE).read_text())["drive"] == "running"
+        again = sw.sync(clone, data, [(src, "reports")], check_private=lambda: True, repo=repo_of(bare))
+        assert again.state == "ok" and "drive: previous copy still running" in again.notes and len(calls) == 1
+    finally:
+        release.set()
+    assert sw.wait_for_drive(10)
+    assert sw.status(data)["drive"] == "ok" and sw.health(data, clone, 30)["drive"] == "ok"
+    inline = sw.sync(clone, data, [(src, "reports")], check_private=lambda: True, repo=repo_of(bare),
+                     drive_inline=True)
+    assert inline.drive == "ok" and len(calls) == 2 and not sw.drive_busy()
+
+
+def test_drive_flush_timeout_is_three_hours() -> None:
+    assert sw.DRIVE_FLUSH_TIMEOUT == 3 * 3600
