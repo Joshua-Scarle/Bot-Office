@@ -11,7 +11,7 @@ from . import msg_guard
 from .config import Settings
 from .domain import Bot, Job, Message, Routine
 from .providers.base import ProviderAdapter
-from .store import URGENT_PRIORITY, InboxLimit, JobStore, now, with_reply
+from .store import SOURCE_PRIORITY, URGENT_PRIORITY, InboxLimit, JobStore, now, with_reply
 
 
 class TurnError(Exception):
@@ -31,6 +31,16 @@ class Turns:
         self.store = store
         self.settings = settings
         self.providers = providers
+        # 1.0.20.6: called after an owner turn (chat, edit, API job: priority <= 0) is queued; the scheduler
+        # wakes its run loop
+        self.on_owner_turn: Callable[[], None] | None = None
+
+    def _queued(self, priority: int) -> None:
+        if priority <= 0 and (hook := self.on_owner_turn) is not None:
+            try:
+                hook()
+            except Exception:  # a wake-up is only a speed-up; the run loop's next pass claims the job anyway
+                pass
 
     def _inbox_caps(self) -> tuple[int, int]:
         return self.settings.inbox_per_sender_hourly, self.settings.inbox_global_hourly
@@ -90,6 +100,7 @@ class Turns:
         )
         if provider == "claude":
             self._log_claude_use(job)
+        self._queued(SOURCE_PRIORITY.get(source or "", 0))
         return job
 
     def post_agent_message(self, sender: Bot, target: Bot, text: str, origin_id: str | None = None, *,
@@ -155,6 +166,7 @@ class Turns:
             raise InboxLimitError(str(exc)) from exc
         if provider == "claude":
             self._log_claude_use(job)
+        self._queued(URGENT_PRIORITY if urgent else SOURCE_PRIORITY.get(source or "", 0))
         return message, job
 
     def edit_message(
@@ -167,4 +179,5 @@ class Turns:
         message, job = self.store.edit_message(bot, message_id, text, reason, attachments or [], reply=reply)
         if provider == "claude":
             self._log_claude_use(job)
+        self._queued(0)
         return message, job

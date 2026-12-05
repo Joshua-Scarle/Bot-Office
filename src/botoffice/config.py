@@ -54,7 +54,10 @@ class Settings:
     # how far back missed routine runs are looked for (startup and stalled ticks)
     catchup_hours: int = 24
     # jobs that may run at once (one per bot); desktops are leased to them while free
-    run_lanes: int = 3
+    run_lanes: int = 4
+    # 1.0.20.6: extra lanes that only start the owner's own turns (priority <= 0: chat, edits, API jobs,
+    # priority messages), so background wake-ups, inbox, routine and task turns can never make the owner wait
+    owner_lanes: int = 2
     desktops: tuple[str, ...] = ("desktop-1", "desktop-2")
     # remote-desktop: each bot's own desktop (docs/REMOTE-DESKTOPS.md); "pool" = the old lease only
     desktop_mode: str = "per-bot"
@@ -112,6 +115,8 @@ class Settings:
             raise ValueError("BOT_OFFICE_CATCHUP_HOURS must be between 1 and 744")
         if not 1 <= self.run_lanes <= 16:
             raise ValueError("BOT_OFFICE_RUN_LANES must be between 1 and 16")
+        if not 0 <= self.owner_lanes <= 8:
+            raise ValueError("BOT_OFFICE_OWNER_LANES must be between 0 and 8")
         if not self.desktops or len(set(self.desktops)) != len(self.desktops) or not all(
             DESKTOP_NAME.fullmatch(name) for name in self.desktops
         ):
@@ -210,7 +215,8 @@ class Settings:
             inbox_global_hourly=int(os.environ.get("BOT_OFFICE_INBOX_HOURLY") or "60"),
             msg_limits=_msg_limits(),
             catchup_hours=int(os.environ.get("BOT_OFFICE_CATCHUP_HOURS") or "24"),
-            run_lanes=int(os.environ.get("BOT_OFFICE_RUN_LANES") or "3"),
+            run_lanes=int(os.environ.get("BOT_OFFICE_RUN_LANES") or "4"),
+            owner_lanes=int(os.environ.get("BOT_OFFICE_OWNER_LANES") or "2"),
             stall_hours=float(os.environ.get("BOT_OFFICE_STALL_HOURS") or "6"),
             stall_sweep_hours=float(os.environ.get("BOT_OFFICE_STALL_SWEEP_HOURS") or "3"),
             stall_sweep_per_hour=int(os.environ.get("BOT_OFFICE_STALL_SWEEP_PER_HOUR") or "6"),

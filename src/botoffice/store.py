@@ -2099,14 +2099,20 @@ class JobStore:
             db.commit()
         return self.get(job_id)
 
-    def claim(self, desktops: str | Sequence[str], enabled_providers: set[str] | frozenset[str]) -> Job | None:
+    def claim(self, desktops: str | Sequence[str], enabled_providers: set[str] | frozenset[str],
+              max_priority: int | None = None) -> Job | None:
         """Start the next due queued job (lowest priority value, then oldest) and lease it the
         first free desktop of *desktops*; with none free it runs without a desktop (slot NULL).
-        How many jobs run at once is the scheduler's lane count, not the desktop count."""
+        How many jobs run at once is the scheduler's lane count, not the desktop count.
+        1.0.20.6: *max_priority* only considers queued jobs with priority <= it; the owner lanes pass
+        scheduler.OWNER_LANE_MAX_PRIORITY (1), so they never start a wake-up, inbox, routine or task-loop turn.
+        One job per bot still holds."""
         if not enabled_providers:
             return None
         desktops = [desktops] if isinstance(desktops, str) else list(desktops)
         placeholders = ",".join("?" for _ in enabled_providers)
+        ceiling = "" if max_priority is None else "AND priority <= ? "
+        ceiling_args = () if max_priority is None else (int(max_priority),)
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
             busy = {row["slot"] for row in db.execute(
@@ -2117,13 +2123,13 @@ class JobStore:
                     f"SELECT id FROM jobs AS queued WHERE status=? AND provider IN ({placeholders}) "
                     "AND (bot_id IS NULL OR NOT EXISTS (SELECT 1 FROM jobs AS active "
                     "WHERE active.bot_id=queued.bot_id AND active.status='running')) "
-                    "AND (not_before IS NULL OR not_before <= ?) "
+                    "AND (not_before IS NULL OR not_before <= ?) " + ceiling +
                     # among equal job priorities, the turn of the more urgent task goes first
                     # 0.12.39: a priority message (-1) ties with the owner's own chat (0), oldest first: it jumps
                     # all other work, but a stream of them can never starve the owner
                     "ORDER BY MAX(priority, 0), COALESCE((SELECT " + PRIORITY_RANK.format("a.") + " FROM assignments AS a "
                     "WHERE a.id=queued.assignment_id), 2), created_at, id LIMIT 1",
-                    (JobStatus.QUEUED.value, *sorted(enabled_providers), now().isoformat()),
+                    (JobStatus.QUEUED.value, *sorted(enabled_providers), now().isoformat(), *ceiling_args),
                 ).fetchone()
                 if not row:
                     db.commit()  # keeps the cancellations of turns the gate refused

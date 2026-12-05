@@ -57,6 +57,10 @@ HUNG_GRACE_SECONDS = 60
 # draft: a RUNNING row no lane task runs (an orphan) is finished or requeued by the watchdog after this long
 ORPHAN_GRACE_SECONDS = 120
 ORPHAN_FINISH_DELAYS = (0.5, 1.0, 2.0, 4.0)  # _reap_tasks retries failing an orphan while the database is locked
+# 1.0.20.6: owner lanes only claim jobs at or below this priority: the owner's chat, edits and API jobs and priority
+# messages (<= 0), and the owner's task start/reply and approval resume turns (assignments.USER_PRIORITY, 1).
+# Inbox, wake-up, task-loop (2), routine and trigger (3) turns never run on them.
+OWNER_LANE_MAX_PRIORITY = 1
 CLAIM_ERROR_SLEEP = 1.0  # a claim that raised: the run loop logs it, waits this long and goes on
 MAX_INBOX_BYTES = 200_000
 MAX_INBOX_PER_TICK = 20
@@ -151,6 +155,7 @@ class Scheduler:
         self.on_needs_login: Callable[[], None] | None = None  # 0.12.8: the engine sign-in cache hooks in here
         self.memory = Memory(settings.data_dir)
         self.turns = Turns(store, settings, providers)
+        self.turns.on_owner_turn = self.kick  # 1.0.20.6: an owner turn wakes the run loop at once
         self.assignments = Assignments(store)
         self.assignments.watch_private_dir = settings.private_dir
         self.assignments.cancel_running = self._cancel_dropped
@@ -174,7 +179,8 @@ class Scheduler:
         self._pause_seen = False
         self._pause_seen_at = 0.0
         self._cancel_reasons: dict[str, str] = {}
-        # run lanes (Settings.run_lanes) -> running job task / job id; desktops are leased by claim
+        # run lanes (Settings.run_lanes general lanes 0 .. run_lanes-1, then Settings.owner_lanes owner lanes that
+        # only claim the owner's turns, OWNER_LANE_MAX_PRIORITY) -> running job task / job id; desktops are leased by claim
         self._tasks: dict[int, asyncio.Task[None]] = {}
         self._job_ids: dict[int, str] = {}
         self._loop_task: asyncio.Task[None] | None = None
@@ -184,6 +190,7 @@ class Scheduler:
         self._finishing: set[str] = set()
         self._orphans: set[str] = set()  # changed on the loop thread only (see _discard_orphan)
         self._loop: asyncio.AbstractEventLoop | None = None  # the loop start() runs on
+        self._wake: asyncio.Event | None = None  # 1.0.20.6: set by kick(), ends the run loop's pause between passes
         self._orphan_tasks: set[asyncio.Task[None]] = set()
         self._orphan_thread: threading.Thread | None = None
         self.orphan_runner: Callable[[Callable[[], None]], None] = self._orphan_thread_runner
@@ -216,6 +223,7 @@ class Scheduler:
             run_watch.after_restart(self.assignments)  # the restart stopped the watched processes
         self._stopping = False
         self._loop = asyncio.get_running_loop()
+        self._wake = asyncio.Event()
         self._loop_task = asyncio.create_task(self._run_loop(), name="botoffice-scheduler")
 
     def _cleanup_stale_attachments(self) -> None:
@@ -250,6 +258,54 @@ class Scheduler:
         age = round(time.monotonic() - self._last_tick, 1) if self._last_tick else None
         return {"alive": bool(task and not task.done()), "last_tick_age_seconds": age}
 
+    def kick(self) -> None:
+        """1.0.20.6: wake the run loop now (an owner turn was queued) instead of after its pause between passes.
+        Safe from any thread, and a no-op while the scheduler is not running (unit tests, before start)."""
+        loop, wake = self._loop, self._wake
+        if loop is None or wake is None or loop.is_closed():
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        try:
+            if running is loop:
+                wake.set()
+            else:
+                loop.call_soon_threadsafe(wake.set)
+        except RuntimeError:
+            pass  # the loop closed meanwhile
+
+    async def _nap(self, seconds: float) -> None:
+        """The run loop's pause between passes; kick() ends it early."""
+        wake = self._wake
+        if wake is None:
+            await asyncio.sleep(seconds)
+            return
+        if not wake.is_set():
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(wake.wait(), seconds)
+        wake.clear()
+
+    def lane_count(self) -> int:
+        """General run lanes plus the owner lanes (1.0.20.6)."""
+        return self.settings.run_lanes + self.settings.owner_lanes
+
+    def is_owner_lane(self, lane: int) -> bool:
+        return lane >= self.settings.run_lanes
+
+    def lane_occupancy(self, live: dict[str, int] | None = None) -> dict[str, int]:
+        """1.0.20.6, for /healthz and bot-task admin jobs: general lanes (``total``/``busy``) and owner lanes
+        (``owner_total``/``owner_busy``) with a lane task still running. *live*: job id -> lane, if already read.
+        Safe off the loop thread (a copy of the lane map is read)."""
+        if live is None:
+            tasks = dict(self._tasks)
+            live = {job_id: lane for lane, job_id in list(self._job_ids.items())
+                    if (task := tasks.get(lane)) is not None and not task.done()}
+        owner = sum(self.is_owner_lane(lane) for lane in live.values())
+        return {"total": self.settings.run_lanes, "busy": len(live) - owner,
+                "owner_total": self.settings.owner_lanes, "owner_busy": owner}
+
     async def _run_loop(self) -> None:
         while not self._stopping:
             claim_failed = False
@@ -263,7 +319,9 @@ class Scheduler:
                 # review P3: reaping reads the database and starts finishers; an error there must not end the loop
                 log.exception("reaping finished run tasks failed; the next pass retries")
             lane_free_seen = False
-            for lane in range(self.settings.run_lanes):
+            # 1.0.20.6: general lanes first (they take any turn, the owner's first), then the owner lanes, which only
+            # take the owner's turns (OWNER_LANE_MAX_PRIORITY): the owner never waits behind background work that fills the general lanes
+            for lane in range(self.lane_count()):
                 task = self._tasks.get(lane)
                 if task and not task.done():
                     continue
@@ -276,7 +334,8 @@ class Scheduler:
                     except Exception:
                         log.exception("idle-wake compaction check failed")
                 try:
-                    job = self.store.claim(self.settings.desktops, self._enabled_providers())
+                    job = self.store.claim(self.settings.desktops, self._enabled_providers(),
+                                           max_priority=OWNER_LANE_MAX_PRIORITY if self.is_owner_lane(lane) else None)
                 except Exception:
                     # draft: a claim error (e.g. "database is locked") must never end the run loop
                     log.exception("claim failed; the run loop retries in %s s", CLAIM_ERROR_SLEEP)
@@ -293,7 +352,7 @@ class Scheduler:
                     self.tick()
                 except Exception:
                     log.exception("scheduler tick failed")
-            await asyncio.sleep(CLAIM_ERROR_SLEEP if claim_failed else 0.05)
+            await self._nap(CLAIM_ERROR_SLEEP if claim_failed else 0.05)
 
     def paused(self) -> bool:
         """Maintenance pause: while the file <data_dir>/PAUSE exists nothing new starts and nothing fires
@@ -2068,7 +2127,9 @@ class Scheduler:
     async def claim_view(self, bot_id: UUID | str) -> dict:
         """bot-task admin jobs, read-only: the bot's queued and running jobs with why claim skips
         each now (store.claim_blockers), plus the run lanes as this process sees them. ``busy`` counts lane
-        tasks still running; ``running_rows`` counts RUNNING rows in the database (what /healthz shows).
+        tasks still running on the general lanes, ``owner_busy`` on the owner lanes (1.0.20.6: ``owner_total`` of
+        them, which only take the owner's turns); ``running_rows`` counts RUNNING rows in the database (what
+        /healthz shows, all lanes).
         A running job with ``lane`` None has no lane task here: nothing will finish it before a restart.
         ``queued``: only the VIEW_QUEUED_LIMIT newest queued jobs are listed; total says how many there are."""
         def live() -> dict[str, int]:
@@ -2088,7 +2149,7 @@ class Scheduler:
                                     f"until the watchdog finishes or requeues it (~{ORPHAN_GRACE_SECONDS} s after "
                                     "it started)")]
         return {"bot_id": str(bot_id), "paused": self.paused(), "loop_alive": self.liveness()["alive"],
-                "lanes": {"total": self.settings.run_lanes, "busy": len(lanes),
+                "lanes": {**self.lane_occupancy(lanes),
                           "running_rows": len(await asyncio.to_thread(self.store.running_job_ids))},
                 "enabled_providers": sorted(self._enabled_providers()), "jobs": jobs,
                 "queued": {"total": queued_total, "shown": sum(item["status"] == JobStatus.QUEUED.value for item in jobs),

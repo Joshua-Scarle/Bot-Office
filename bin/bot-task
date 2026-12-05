@@ -553,7 +553,8 @@ def admin_jobs(parser, rest):
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return 0
     lanes = data["lanes"]
-    print(f"{data['bot_name']} ({data['bot_id']}): lanes {lanes['busy']}/{lanes['total']} busy "
+    owner = f", owner lanes {lanes['owner_busy']}/{lanes['owner_total']} busy" if "owner_total" in lanes else ""
+    print(f"{data['bot_name']} ({data['bot_id']}): lanes {lanes['busy']}/{lanes['total']} busy{owner} "
           f"(running rows in the database: {lanes['running_rows']}); "
           f"paused: {'yes' if data['paused'] else 'no'}; run loop: {'alive' if data['loop_alive'] else 'NOT RUNNING'}; "
           f"enabled providers: {', '.join(data['enabled_providers']) or 'none'}")

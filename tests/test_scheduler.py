@@ -1,6 +1,7 @@
 import asyncio
 import os
 import time
+from dataclasses import replace
 
 from botoffice.domain import JobStatus, Slot
 from botoffice.scheduler import Scheduler
@@ -49,10 +50,13 @@ class TrackingFake(FakeAdapter):
 
 def test_three_lanes_run_parallel_and_each_desktop_has_one_job(settings):
     # 0.9.0: concurrency is the lane count (3); the two desktops are leased while free
+    # (1.0.20.6: the default is 4 general + 2 owner lanes; this test pins 3 general lanes and no owner lanes)
+    lanes = replace(settings, run_lanes=3, owner_lanes=0)
+
     async def scenario():
         store = JobStore(settings.data_dir / "jobs.sqlite3")
         adapter = TrackingFake()
-        scheduler = Scheduler(store, settings, {"codex": adapter})
+        scheduler = Scheduler(store, lanes, {"codex": adapter})
         jobs = [store.create(f"job {number}") for number in range(4)]
         await scheduler.start()
         deadline = time.monotonic() + 4
