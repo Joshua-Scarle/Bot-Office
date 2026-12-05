@@ -67,8 +67,9 @@ DRIVE_MAX_LARGE_BYTES = 500 * 1024 * 1024
 # 1.0.20: the Drive export stages at most this much in the temp dir before copying it up and emptying it
 # (the first export is the whole repo, ~11 GB on Dec 4, which nearly filled the VPS disk) ...
 DRIVE_STAGE_BYTES = 512 * 1024 * 1024
-# ... and stops (state not advanced, retried next pass) while the temp dir's disk has less than this free.
-DRIVE_MIN_FREE_BYTES = 10 * 1024 * 1024 * 1024
+# ... and stops (state not advanced, retried next pass) before staging a piece while the temp dir's disk has
+# less than this free (staging itself needs at most about DRIVE_STAGE_BYTES plus one archive).
+DRIVE_MIN_FREE_BYTES = 3 * 1024 * 1024 * 1024
 DRIVE_STALE_TMP_SECONDS = 6 * 3600  # bo-drive-* temp dirs left by a killed pass are removed after this
 IDENTITY = ("Bot Office", "bot-office@users.noreply.github.com")
 STATUS_FILE = "shared-work-status.json"
@@ -681,26 +682,29 @@ def _clean_stale_drive_tmp(notes: list[str]) -> None:
             st = old.stat()
             if old.is_dir() and not old.is_symlink() and st.st_uid == os.getuid() \
                     and time.time() - st.st_mtime > DRIVE_STALE_TMP_SECONDS:
-                shutil.rmtree(old)
-                notes.append(f"removed a stale Drive temp dir {old.name}")
+                shutil.rmtree(old, ignore_errors=True)
+                notes.append(f"removed a stale Drive temp dir {old.name}" if not old.exists()
+                             else f"could not remove a stale Drive temp dir {old.name}")
 
 
-def _export_committed(clone: Path, since: str | None, dest: Path, flush=None) -> int:
+def _export_committed(clone: Path, since: str | None, dest: Path, flush=None, rev: str = "HEAD") -> int:
     """Write the HEAD version (committed, so scanned) of every file changed since *since* (all when None) into
     *dest*; never the working tree, which a later `bot-work save` may already have changed. 1.0.20: when *flush*
     is given, it is called (and must empty *dest*) each time about DRIVE_STAGE_BYTES are staged and at the end,
-    so the temp dir never holds the whole repo; LowDisk is raised while the disk has under DRIVE_MIN_FREE_BYTES."""
+    so the temp dir never holds the whole repo; LowDisk is raised while the disk has under DRIVE_MIN_FREE_BYTES.
+    *rev* pins the commit: the file list and every archive come from the same tree (a long export can outlive
+    HEAD)."""
     if since and _git(clone, "cat-file", "-e", f"{since}^{{commit}}", check=False).returncode == 0:
-        out = _git(clone, "diff", "-z", "--name-only", "--diff-filter=AMR", since, "HEAD", check=False).stdout
+        out = _git(clone, "diff", "-z", "--name-only", "--diff-filter=AMR", since, rev, check=False).stdout
     else:
-        out = _git(clone, "ls-tree", "-r", "-z", "--name-only", "HEAD", check=False).stdout
+        out = _git(clone, "ls-tree", "-r", "-z", "--name-only", rev, check=False).stdout
     paths = [p for p in out.split("\0") if p and p != ".gitignore"]
     staged = 0
     for i in range(0, len(paths), 100):  # bounded memory: at most 100 files of <= MAX_FILE_BYTES per archive
         if flush is not None and _free_bytes(dest) < DRIVE_MIN_FREE_BYTES:
             raise LowDisk
         chunk = paths[i:i + 100]
-        archive = subprocess.run([GIT, "-C", str(clone), "archive", "--format=tar", "HEAD", "--", *chunk],
+        archive = subprocess.run([GIT, "-C", str(clone), "archive", "--format=tar", rev, "--", *chunk],
                                  capture_output=True, timeout=CMD_TIMEOUT, check=True,
                                  env={**os.environ, "GIT_LITERAL_PATHSPECS": "1"})
         subprocess.run(["tar", "-x", "-C", str(dest)], input=archive.stdout, capture_output=True,
@@ -726,32 +730,39 @@ def _drive_mirror(clone: Path, large: list[tuple[Path, str]], notes: list[str], 
     since = _read_json(state_file, {}).get("sha") if state_file else None
     head = _git(clone, "rev-parse", "-q", "--verify", "HEAD", check=False).stdout.strip()
     _clean_stale_drive_tmp(notes)
+    state = "ok"
     if head and head != since:
         with tempfile.TemporaryDirectory(prefix="bo-drive-") as tmp:
             def flush() -> None:  # copy what is staged up to Drive, then empty the temp dir
-                run = subprocess.run([rclone, "copy", tmp, target], capture_output=True, text=True, timeout=3600,
-                                     check=False)
+                try:
+                    run = subprocess.run([rclone, "copy", tmp, target], capture_output=True, text=True,
+                                         timeout=3600, check=False)
+                except (subprocess.TimeoutExpired, OSError) as exc:
+                    raise RuntimeError(f"rclone did not finish: {type(exc).__name__}") from exc
                 if run.returncode != 0:
-                    raise RuntimeError(f"rclone exit {run.returncode}")
+                    last = (run.stderr or "").strip().splitlines()[-1:] or [""]
+                    raise RuntimeError(f"rclone exit {run.returncode}: {last[0][:160]}".rstrip(": "))
                 for child in Path(tmp).iterdir():
                     if child.is_dir() and not child.is_symlink():
                         shutil.rmtree(child)
                     else:
                         child.unlink()
             try:
-                _export_committed(clone, since, Path(tmp), flush)
+                _export_committed(clone, since, Path(tmp), flush, rev=head)
+                exported = True
             except LowDisk:
-                notes.append("drive export paused: under 10 GiB free on the temp disk (retried next pass)")
-                return "failed"
+                notes.append("drive export paused: under 3 GiB free on the temp disk (retried next pass)")
+                exported = False
             except RuntimeError as exc:
                 notes.append(f"drive copy failed ({exc})")
-                return "failed"
+                exported = False
             except (subprocess.SubprocessError, OSError):
                 notes.append("drive export of committed files failed")
-                return "failed"
-        if state_file:
+                exported = False
+        if not exported:
+            state = "failed"  # the recorded sha stays: the next pass exports the same range again
+        elif state_file:
             _write_json(state_file, {"sha": head, "at": _now()})
-    state = "ok"
     for src, rel in large:
         with contextlib.suppress(OSError):
             if src.stat().st_size > DRIVE_MAX_LARGE_BYTES:

@@ -509,7 +509,7 @@ def test_drive_export_pauses_on_low_disk(monkeypatch, tmp_path: Path, remote) ->
     monkeypatch.setattr(sw.subprocess, "run", fake_run)
     notes: list[str] = []
     assert sw._drive_mirror(clone, [], notes, data) == "failed"
-    assert calls == [] and any("under 10 GiB free" in n for n in notes)
+    assert calls == [] and any("under 3 GiB free" in n for n in notes)
     assert not (data / sw.DRIVE_STATE).exists()  # retried in full next pass
 
 
@@ -526,6 +526,67 @@ def test_drive_copy_failure_is_reported_and_not_recorded(monkeypatch, tmp_path: 
     notes: list[str] = []
     assert sw._drive_mirror(clone, [], notes, data) == "failed"
     assert any("rclone exit 5" in n for n in notes) and not (data / sw.DRIVE_STATE).exists()
+
+
+def test_drive_partial_upload_then_low_disk_keeps_old_sha(monkeypatch, tmp_path: Path, remote) -> None:
+    _, clone = remote
+    data = tmp_path / "data"
+    data.mkdir()
+    _drive_repo(clone, 250)
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+    monkeypatch.setattr(sw, "DRIVE_STAGE_BYTES", 1)
+    free = iter([100 * 1024 ** 3, 1024 ** 3])  # room for the first piece, then the disk fills
+    monkeypatch.setattr(sw, "_free_bytes", lambda path: next(free, 1024 ** 3))
+    uploads: list[int] = []
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        if str(cmd[0]).endswith("rclone"):
+            uploads.append(sum(1 for p in Path(cmd[2]).rglob("*") if p.is_file()))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(sw.subprocess, "run", fake_run)
+    notes: list[str] = []
+    big = write(tmp_path / "big.csv", size=10)
+    monkeypatch.setattr(sw, "_gitleaks", lambda: None)
+    assert sw._drive_mirror(clone, [(big, "bots/b/work/big.csv")], notes, data) == "failed"
+    assert uploads == [100] and not (data / sw.DRIVE_STATE).exists()
+    assert any("large file not copied" in n for n in notes)  # large files are still tried while paused
+
+
+def test_drive_export_is_pinned_to_one_commit(tmp_path: Path, remote) -> None:
+    _, clone = remote
+    _drive_repo(clone, 3)
+    pinned = git(clone, "rev-parse", "HEAD").strip()
+    git(clone, "rm", "-q", "bots/b/saved/p/f000.md")
+    write(clone / "bots/b/saved/p/later.md")
+    git(clone, "add", "-A")
+    git(clone, "commit", "-qm", "later")  # HEAD moved on while the export was running
+    dest = tmp_path / "out"
+    dest.mkdir()
+    assert sw._export_committed(clone, None, dest, rev=pinned) == 3
+    assert sorted(p.name for p in dest.rglob("*.md")) == ["f000.md", "f001.md", "f002.md"]
+
+
+def test_rclone_timeout_in_flush_is_reported(monkeypatch, tmp_path: Path, remote) -> None:
+    _, clone = remote
+    data = tmp_path / "data"
+    data.mkdir()
+    _drive_repo(clone, 2)
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+    monkeypatch.setattr(sw, "_free_bytes", lambda path: 100 * 1024 ** 3)
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        if str(cmd[0]).endswith("rclone"):
+            raise subprocess.TimeoutExpired(cmd, 3600)
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(sw.subprocess, "run", fake_run)
+    notes: list[str] = []
+    assert sw._drive_mirror(clone, [], notes, data) == "failed"
+    assert any("rclone did not finish: TimeoutExpired" in n for n in notes)
 
 
 def test_stale_drive_temp_dirs_are_removed(monkeypatch, tmp_path: Path) -> None:
