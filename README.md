@@ -147,7 +147,7 @@ In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS u
 
 ## What changed in 1.0.20
 
-- **The Drive copy of bot work no longer fills the server disk.** Once the Drive remote existed, each sync pass exported the whole work repo (about 11 GB) into a temp folder before uploading it. On Dec 4 that pushed the disk to 97% while the nightly backup was also staging its archive. A failed or killed pass also left its temp folder behind. Now the export stages about 512 MB at a time: it uploads that piece, empties the folder and goes on. It pauses, and retries next pass, whenever the disk has less than 10 GiB free. Temp folders an interrupted pass left behind are removed after 6 hours. rclone skips files that are already on Drive, so a retried export doesn't upload them again.
+- **The Drive copy of bot work no longer fills the server disk.** Once the Drive remote existed, each sync pass exported the whole work repo (about 11 GB) into a temp folder before uploading it. On Dec 4 that pushed the disk to 97% while the nightly backup was also staging its archive. A failed or killed pass also left its temp folder behind. Now the export stages about 512 MB at a time: it uploads that piece, empties the folder and goes on. It pauses, and retries next pass, whenever the disk has less than 3 GiB free. Each piece is taken from one pinned commit, so a long export never mixes versions. Temp folders an interrupted pass left behind are removed after 6 hours. rclone skips files that are already on Drive, so a retried export doesn't upload them again.
 
 ## What changed in 1.0.19
 
