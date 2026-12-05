@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import contextlib
+import json
 from pathlib import Path
 
 from .. import isolation, safefs
-from ..catalog import effective_effort
+from ..catalog import effective_effort, valid_model_id
 from ..domain import Job
 from ..slash import decode_slash
 from .cli import NEEDS_LOGIN_TERMS, CliAdapter, archive_session
@@ -28,6 +29,29 @@ class AntigravityAdapter(CliAdapter):
     supports_resume = True
     tracks_tools = True
     STABLE_MARKER = ".stable"
+    ORCHESTRATOR_NEON_MODEL = "gemini-pro-orchestrator-neon"
+    DEFAULT_ORCHESTRATOR_PLANNER = "gemini-4-neon-medium"
+    DEFAULT_ORCHESTRATOR_EXECUTOR = "gemini-4-hydrogen-medium"
+    ORCHESTRATOR_CONFIG_FILE = "antigravity-orchestrator.json"
+
+    def _orchestrator_settings(self, workspace: Path, job: Job | None, model: str | None) -> str | None:
+        if model != self.ORCHESTRATOR_NEON_MODEL:
+            return None
+        planner = self.DEFAULT_ORCHESTRATOR_PLANNER
+        executor = self.DEFAULT_ORCHESTRATOR_EXECUTOR
+        if job is not None and job.bot_id is not None:
+            raw = safefs.read_text(self._bot_dir(workspace, job) / self.ORCHESTRATOR_CONFIG_FILE, default="", limit=4096)
+            if raw:
+                with contextlib.suppress(ValueError):
+                    data = json.loads(raw)
+                    if isinstance(data, dict):
+                        p = data.get("planner")
+                        e = data.get("executor")
+                        if isinstance(p, str) and valid_model_id(p):
+                            planner = p
+                        if isinstance(e, str) and valid_model_id(e):
+                            executor = e
+        return json.dumps({"orchestrator": {"planner": planner, "executor": executor}}, separators=(",", ":"))
 
     def _tool_signal(self, obj):
         step = obj.get("step_update")
@@ -93,6 +117,9 @@ class AntigravityAdapter(CliAdapter):
         model = self._job_model(job)
         if model:
             args += ["--model", model]
+        settings_json = self._orchestrator_settings(workspace, job, model)
+        if settings_json:
+            args += ["--settings", settings_json]
         effort = effective_effort(self.name, model, self._job_effort(job))
         if effort:
             args += ["--effort", effort]

@@ -960,8 +960,8 @@ const FALLBACK_EFFORTS = {
   claude: ["low", "medium", "high", "xhigh", "max"],
   antigravity: ["low", "medium", "high", "xhigh", "max"],
 };
-// mirrors catalog.model_carries_effort: an Antigravity id such as gemini-3.8-flash-high names its own effort
-function modelCarriesEffort(engine, model) { return engine === "antigravity" && /-(?:low|medium|high|xhigh|max)$/i.test(model || ""); }
+// mirrors catalog.model_carries_effort: an Antigravity id such as gemini-3.8-flash-high names its own effort; orchestrators reject --effort too
+function modelCarriesEffort(engine, model) { return engine === "antigravity" && /(?:-(?:low|medium|high|xhigh|max)$|^gemini-pro-orchestrator(?:-|$))/i.test(model || ""); }
 const FALLBACK_DEFAULT_EFFORT = { codex: "high", claude: "medium", antigravity: "medium" };
 
 // 0.12.23: set once at startup when /v1/remote/whoami says this page came through Cloudflare Access as the

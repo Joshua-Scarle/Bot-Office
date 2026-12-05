@@ -58,9 +58,10 @@ EFFORT_LEVELS: dict[str, tuple[str, ...]] = {
 DEFAULT_EFFORT: dict[str, str] = {"codex": "high", "claude": "medium", "antigravity": "medium"}
 
 
-# Antigravity model ids such as ``gemini-3.8-flash-high`` already name their effort, and the CLI refuses
-# ``--effort`` next to one ("model conflicts with --effort"). Such a model runs with no effort flag.
-_EFFORT_IN_NAME_RE = re.compile(r"-(?:low|medium|high|xhigh|max)$", re.I)
+# Antigravity model ids such as ``gemini-3.8-flash-high`` already name their effort, and orchestrator
+# models (``gemini-pro-orchestrator*``) delegate to planner/executor models that name their own effort;
+# the CLI refuses ``--effort`` next to either. Such a model runs with no effort flag.
+_EFFORT_IN_NAME_RE = re.compile(r"(?:-(?:low|medium|high|xhigh|max)$|^gemini-pro-orchestrator(?:-|$))", re.I)
 EFFORT_IN_NAME_ENGINES: frozenset[str] = frozenset({"antigravity"})
 
 

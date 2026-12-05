@@ -272,9 +272,54 @@ def test_the_page_hides_effort_for_the_same_models_the_server_does():
     page = CHAT_PAGE.read_text()
     start = page.index("function modelCarriesEffort")
     func = page[start:page.index("\n", start)]
-    cases = [("antigravity", m) for m in ("gemini-3.8-flash-high", "gemini-3.8-flash-LOW", "x-xhigh", "gemini-3.8-pro", "gemini-high-x", "")]
-    cases += [("claude", "claude-opus-5-5"), ("codex", "gpt-6.1-high"), ("opencode", "a/b-max")]
+    cases = [("antigravity", m) for m in ("gemini-3.8-flash-high", "gemini-3.8-flash-LOW", "x-xhigh", "gemini-3.8-pro", "gemini-high-x", "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator", "gemini-pro-orchestrator-argon", "")]
+    cases += [("claude", "claude-opus-5-5"), ("claude", "gemini-pro-orchestrator-neon"), ("codex", "gpt-6.1-high"), ("opencode", "a/b-max")]
     script = func + f"\nconst out = {json.dumps(cases)}.map(([e, m]) => modelCarriesEffort(e, m));\nconsole.log(JSON.stringify(out));"
     got = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True, timeout=30).stdout)
     assert got == [model_carries_effort(e, m) for e, m in cases]
     assert "const levels = fixed ? [] : effortsFor(engine);" in page and "modelCarriesEffort(bot.engine, bot.model)" in page
+
+
+def test_orchestrator_neon_passes_settings_and_omits_effort(tmp_path):
+    """1.0.20.3: gemini-pro-orchestrator-neon passes --settings with planner/executor and never --effort."""
+    from botoffice.catalog import effective_effort, model_carries_effort
+    ws = workspace_of(tmp_path)
+    adapter = AntigravityAdapter(executable="agy")
+    model = "gemini-pro-orchestrator-neon"
+    assert model_carries_effort("antigravity", model)
+    assert effective_effort("antigravity", model, "medium") is None
+
+    job = make_job(ws).model_copy(update={"model": model, "effort": "high"})
+    args = adapter._exec_args(ws, job, None)
+    assert args[args.index("--model") + 1] == model
+    assert "--effort" not in args
+    assert "--settings" in args
+    assert json.loads(args[args.index("--settings") + 1]) == {
+        "orchestrator": {"planner": "gemini-4-neon-medium", "executor": "gemini-4-hydrogen-medium"}
+    }
+
+    # per-bot override in antigravity-orchestrator.json
+    bot_dir = tmp_path / "data" / "bots" / str(job.bot_id)
+    bot_dir.mkdir(parents=True, exist_ok=True)
+    (bot_dir / "antigravity-orchestrator.json").write_text(json.dumps({
+        "planner": "gemini-4-neon-high",
+        "executor": "gemini-4-hydrogen-low",
+    }))
+    args_override = adapter._exec_args(ws, job, None)
+    assert json.loads(args_override[args_override.index("--settings") + 1]) == {
+        "orchestrator": {"planner": "gemini-4-neon-high", "executor": "gemini-4-hydrogen-low"}
+    }
+
+    # malformed / invalid values fall back to defaults
+    (bot_dir / "antigravity-orchestrator.json").write_text(json.dumps({
+        "planner": {"nested": "bad"},
+        "executor": "--bad-flag",
+    }))
+    args_fallback = adapter._exec_args(ws, job, None)
+    assert json.loads(args_fallback[args_fallback.index("--settings") + 1]) == {
+        "orchestrator": {"planner": "gemini-4-neon-medium", "executor": "gemini-4-hydrogen-medium"}
+    }
+
+    # non-orchestrator models do not pass --settings
+    plain = adapter._exec_args(ws, make_job(ws).model_copy(update={"model": "gemini-4-neon-medium"}), None)
+    assert "--settings" not in plain and "--effort" not in plain

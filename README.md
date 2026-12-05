@@ -145,6 +145,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.0.20.3
+
+- **Antigravity Neon-Hydrogen orchestrator support.** When an Antigravity bot uses `gemini-pro-orchestrator-neon`, Bot-Office now passes `--settings '{"orchestrator":{"planner":"gemini-4-neon-medium","executor":"gemini-4-hydrogen-medium"}}'` (with optional per-bot override via `antigravity-orchestrator.json` in the bot's directory) and omits `--effort` for `gemini-pro-orchestrator*` models so `agy` never rejects a conflicting effort flag.
+
 ## What changed in 1.0.20.2
 
 - **Jobs parked on a usage limit start again as soon as the provider works.** A job that hit a usage limit waited for the reset time the provider gave, plus 2 minutes. On Dec 5 Claude usage came back hours early, yet 24 jobs stayed parked until Dec 9 (Bot-Office#13). Now, when a turn on a provider and model succeeds with a real model call (tokens used; compaction turns don't count), every job that was parked on that provider's and model's usage limit before the turn started is released at once. The released jobs start 5 seconds apart, oldest first, their "waiting for the usage limit" notices close, and each gets a retry event so its new start time shows. Jobs waiting on another provider's or model's limit are left alone, and so are jobs due within 15 minutes anyway. A released job that hits the limit again doesn't lose a retry for it: each release gives one usage-limit retry back.
