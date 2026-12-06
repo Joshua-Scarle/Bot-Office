@@ -1,10 +1,12 @@
 """1.1.4: an owner message to a bot whose turn is parked on a usage limit starts a fresh turn on the bot's
 current model; it is never steered into the parked turn, and a released steer uses the bot's current model."""
-from test_retries import Scripted, make, run_next
-from test_usage_notice import park, rig, steer_into
+from fastapi.testclient import TestClient
+from test_retries import OK, H, Scripted, make, run_next
+from test_usage_notice import Engine, limit, park, rig, steer_into
 
 from botoffice import failures
-from botoffice.domain import JobStatus
+from botoffice.api import create_app
+from botoffice.domain import JobStatus, Slot
 from botoffice.providers.base import RunResult
 
 
@@ -43,3 +45,34 @@ def test_a_transient_retry_park_still_takes_the_steer(settings):
     run_next(store, scheduler)
     result, _ = store.post_steer_explained(bot.id, "more", [])
     assert result and result[1].id == job.id
+
+
+def test_api_owner_message_to_usage_parked_bot_returns_delivery_note_and_uses_current_model(settings):
+    import asyncio
+
+    settings.ensure_dirs()
+    codex = Engine("codex", limit(7 * 24 * 60 - 60), OK)
+    claude = Engine("claude", OK)
+    app = create_app(settings, {"codex": codex, "claude": claude})
+    with TestClient(app) as client:
+        store = app.state.store
+        scheduler = app.state.scheduler
+        created = client.post("/v1/bots", json={"name": "Ada", "default_provider": "codex"}, headers=H).json()
+        bot = store.get_bot(created["id"])
+        _, parked_job = scheduler.turns.post_message(bot, "first")
+        claimed = store.claim(Slot.DESKTOP_1, {"codex", "claude"})
+        asyncio.run(scheduler._execute(Slot.DESKTOP_1, claimed))
+        assert store.get(parked_job.id).failure_kind == failures.USAGE_LIMIT
+
+        # Switch bot to claude and send a new owner message via the HTTP API (the UI reads delivery + delivery_note)
+        store.update_bot(bot.id, default_provider="claude", model="claude-sonnet-5-5")
+        resp = client.post(f"/v1/bots/{bot.id}/messages", json={"text": "ping"}, headers=H)
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["delivery"] == "queue"
+        assert "earlier turn is parked" in data["delivery_note"]
+        assert "Retry on another engine" in data["delivery_note"]
+        new_job = store.get(data["job"]["id"])
+        assert new_job.id != parked_job.id
+        assert new_job.provider == "claude" and new_job.model == "claude-sonnet-5-5"
+
