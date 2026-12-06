@@ -300,7 +300,7 @@ def limits(store, bot, data: dict[str, Any] | None = None) -> tuple[int, int]:
     if engine == "antigravity":
         hard = min(HARD_CAP_TOKENS, hard_limit(window))
         soft = role_soft_limit(engine, bot.model, bot=bot, observed_window=observed)
-        defer_until = data.get("defer_until_tokens")
+        defer_until = data.get("defer_until_tokens") if same else None
         if isinstance(defer_until, int) and not isinstance(defer_until, bool):
             soft = max(soft, min(hard, defer_until))
         return hard, min(hard, soft)

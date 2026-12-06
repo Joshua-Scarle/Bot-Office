@@ -108,11 +108,11 @@ def test_orchestrator_neon_override_config_and_carbon_rejected(tmp_path):
         },
     }
 
-    # nested orchestrator dict + Carbon rejection
+    # nested orchestrator dict + Carbon & dotted Fable 5.1 rejection
     (bot_dir / "antigravity-orchestrator.json").write_text(json.dumps({
         "orchestrator": {
             "planner": "gemini-4-carbon-high",
-            "executor": "Gemini 4 Carbon (Low)",
+            "executor": "Claude Fable 5.1 (High)",
         }
     }))
     args_rejected = adapter._exec_args(ws, job, None)
@@ -185,6 +185,8 @@ def test_role_based_compaction_limits_and_overrides(monkeypatch, tmp_path):
     assert compaction.window_for_model("antigravity", "gemini-4-neon-medium") == 512_000
     assert compaction.window_for_model("antigravity", None) == 512_000
     assert compaction.window_for_model("antigravity", "claude-opus-5-5") == 1_000_000
+    assert compaction.window_for("codex", None, "gpt-6.1-terra") == 475_000
+    assert compaction.window_for("codex", None, "gpt-6.2-sol") is None
 
     # Long-context bots -> 75% of 512k = 384_000
     for name in ("Chief of Staff", "Head of Engineering", "Engineering Lead", "Project Lead"):
@@ -277,6 +279,7 @@ def test_worker_resets_session_on_new_assignment_while_lead_keeps_session(settin
 
     # Worker runs assignment 1, saves session CONV
     j1 = _job(ws, bot_id=worker_id, bot_name="Scout", assignment_id=a1, assignment_turn=1, prompt='Start assignment "One"')
+    adapter._stable_dir(ws, j1)
     adapter._prepare_session(ws, j1)
     adapter._save_session(ws, j1, CONV)
     smart_compact.record_usage(bot_dir, engine="antigravity", model="gemini-4-neon-medium", session=CONV, tokens=90_000, window=512_000)
@@ -300,11 +303,44 @@ def test_worker_resets_session_on_new_assignment_while_lead_keeps_session(settin
     lead_id = uuid4()
     lead_dir = settings.data_dir / "bots" / str(lead_id)
     l1 = _job(ws, bot_id=lead_id, bot_name="Engineering Lead", assignment_id=a1, assignment_turn=1, prompt='Start assignment "L1"')
+    adapter._stable_dir(ws, l1)
     adapter._prepare_session(ws, l1)
     adapter._save_session(ws, l1, CONV_2)
     l2 = _job(ws, bot_id=lead_id, bot_name="Engineering Lead", assignment_id=a2, assignment_turn=1, prompt='Start assignment "L2"')
     adapter._prepare_session(ws, l2)
     assert adapter._saved_session(ws, l2) == CONV_2
+    assert not list(lead_dir.glob("antigravity-session.new-task*"))
+
+
+def test_worker_resets_prior_non_assignment_session_on_first_assignment_turn_one(settings):
+    settings.ensure_dirs()
+    adapter = AntigravityAdapter(executable="agy")
+    ws = settings.data_dir / "workspaces" / "j_non_assign"
+    ws.mkdir(parents=True, exist_ok=True)
+
+    worker_id = uuid4()
+    bot_dir = settings.data_dir / "bots" / str(worker_id)
+    prior_job = _job(ws, bot_id=worker_id, bot_name="Scout", assignment_id=None, prompt="Chat turn")
+    adapter._stable_dir(ws, prior_job)
+    adapter._save_session(ws, prior_job, CONV)
+    smart_compact.record_usage(bot_dir, engine="antigravity", model="gemini-4-neon-medium", session=CONV, tokens=60_000, window=512_000)
+
+    a1 = uuid4()
+    turn1 = _job(ws, bot_id=worker_id, bot_name="Scout", assignment_id=a1, assignment_turn=1, prompt='Work on assignment "Alpha".')
+    adapter._prepare_session(ws, turn1)
+    assert adapter._saved_session(ws, turn1) is None
+    assert (bot_dir / "antigravity-session.new-task").read_text() == CONV
+    assert smart_compact.read_state(bot_dir)["last_assignment_id"] == str(a1)
+
+    # Lead with prior non-assignment session keeps it on assignment turn 1
+    lead_id = uuid4()
+    lead_dir = settings.data_dir / "bots" / str(lead_id)
+    lead_prior = _job(ws, bot_id=lead_id, bot_name="Engineering Lead", assignment_id=None, prompt="Lead chat")
+    adapter._stable_dir(ws, lead_prior)
+    adapter._save_session(ws, lead_prior, CONV_2)
+    lead_turn1 = _job(ws, bot_id=lead_id, bot_name="Engineering Lead", assignment_id=a1, assignment_turn=1, prompt='Work on assignment "Alpha".')
+    adapter._prepare_session(ws, lead_turn1)
+    assert adapter._saved_session(ws, lead_turn1) == CONV_2
     assert not list(lead_dir.glob("antigravity-session.new-task*"))
 
 
@@ -449,6 +485,12 @@ def test_bot_review_cli_status_and_self_md(tmp_path):
 
     with pytest.raises(review_sessions.ReviewSessionError):
         review_sessions.model_for_effort("turbo")
+
+    def fail_stderr_runner(argv, cwd=None, env=None, capture_output=True, text=True, timeout=900, check=False):
+        return SimpleNamespace(returncode=2, stdout="", stderr="real stderr failure")
+
+    with pytest.raises(review_sessions.ReviewSessionError, match="real stderr failure"):
+        review_sessions.run_review("specs/fail.md", "Review", state_dir=state_dir, executable="agy", runner=fail_stderr_runner)
 
     bot = SimpleNamespace(
         id=uuid4(),

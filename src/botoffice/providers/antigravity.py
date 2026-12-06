@@ -39,7 +39,7 @@ def _slug_to_human_base(slug: str) -> str:
 def _is_banned_value(value: str) -> bool:
     if banned_model(value):
         return True
-    slug = re.sub(r"\s+", "-", re.sub(r"[()]", "", value.strip().lower())).strip("-")
+    slug = re.sub(r"[\s.]+", "-", re.sub(r"[()]", "", value.strip().lower())).strip("-")
     return bool(slug and banned_model(slug))
 
 
@@ -214,7 +214,7 @@ class AntigravityAdapter(CliAdapter):
             state = smart_compact.read_state(bot_dir)
             last_assignment_id = state.get("last_assignment_id")
             prompt_head = (job.prompt or "").lstrip()
-            new_task_prompt = prompt_head.startswith(("Start assignment", "New assignment"))
+            new_task_prompt = prompt_head.startswith(("Start assignment", "New assignment", "Work on assignment"))
             same_assignment = (
                 job.assignment_id is not None
                 and bool(last_assignment_id)
@@ -226,7 +226,9 @@ class AntigravityAdapter(CliAdapter):
                 and str(job.assignment_id) != str(last_assignment_id)
             )
             if saved and not same_assignment and (
-                different_assignment or (new_task_prompt and job.assignment_turn in (None, 1))
+                different_assignment
+                or (job.assignment_id is not None and job.assignment_turn == 1)
+                or (new_task_prompt and job.assignment_turn in (None, 1))
             ):
                 with contextlib.suppress(OSError):
                     self.reset_session(bot_dir, tag="new-task")

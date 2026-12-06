@@ -1026,7 +1026,9 @@ class Scheduler:
                 # next turn to rebuild context, even after an in-session model switch.
                 if handoff or not can_resume or seed_generation is not None or (current and current.edit_of is not None):
                     _mark_handoff_pending(bot_dir)
-                if (handoff and not resume_switch) or not can_resume:
+                if ((handoff and not resume_switch) or not can_resume) and not (
+                    compact_trigger and job.provider == "antigravity"
+                ):
                     archive_error = None
                     try:
                         archive_session(bot_dir, job.provider, f"handoff-{int(time.time())}")
@@ -1215,12 +1217,35 @@ class Scheduler:
             else None
         )
         window = before_state.get("window") if before_state.get("engine") == job.provider else None
-        if hasattr(adapter, "reset_session"):
-            with contextlib.suppress(OSError):
+        archive_error: OSError | None = None
+        try:
+            if hasattr(adapter, "reset_session"):
                 adapter.reset_session(bot_dir, tag=f"compact-{trigger}")
-        else:
-            with contextlib.suppress(OSError):
+            else:
                 archive_session(bot_dir, job.provider, f"compact-{trigger}")
+        except OSError as exc:
+            archive_error = exc
+        pointer = isolation.state_dir(bot_dir) / f"{job.provider}-session"
+        if safefs.exists(pointer):
+            smart_compact.log_compaction(
+                self.settings.data_dir,
+                bot_dir,
+                bot_id=str(bot.id),
+                engine=job.provider,
+                model=job.model,
+                trigger=trigger,
+                before=before_tokens,
+                after=before_tokens,
+                job_id=str(job.id),
+                ran=False,
+                duration_ms=0,
+            )
+            detail = f"Could not archive {job.provider} session pointer: {pointer} still exists{f' ({archive_error})' if archive_error else ''}"
+            log_path.write_text(f"Bot-Office: {detail}\n", encoding="utf-8")
+            with contextlib.suppress(OSError):
+                log_path.chmod(0o600)
+            line = smart_compact.status_line(trigger, before_tokens, None, ran=False)
+            return RunResult("failed", exit_code=1, error=detail), line
         smart_compact.forget_session(bot_dir)
         smart_compact.record_usage(
             bot_dir,

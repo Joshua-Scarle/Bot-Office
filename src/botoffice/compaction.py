@@ -67,7 +67,7 @@ def window_for_model(engine: str, model: str | None) -> int | None:
             return 1_000_000
         return KNOWN_WINDOWS["antigravity"]
     if engine == "codex" and model:
-        return KNOWN_MODEL_WINDOWS.get((engine, model)) or KNOWN_WINDOWS.get(engine)
+        return KNOWN_MODEL_WINDOWS.get((engine, model))
     return KNOWN_WINDOWS.get(engine)
 
 

@@ -179,8 +179,8 @@ def run_review(
     """Run one round of a persistent Gemini 4 Neon review/plan-hardening session."""
     if not prompt or not prompt.strip():
         raise ReviewSessionError("prompt must not be empty")
-    model = model_for_effort(effort)
-    norm_effort = effort.strip().lower()
+    norm_effort = (effort or "medium").strip().lower() or "medium"
+    model = model_for_effort(norm_effort)
     path = state_file_for(artifact, kind=kind, state_dir=state_dir)
     existing = {} if reset else load_state(path)
     existing_conv = _valid_conv(existing.get("conversation_id"))
@@ -214,11 +214,15 @@ def run_review(
     except (OSError, subprocess.SubprocessError) as exc:
         raise ReviewSessionError(f"failed to run agy: {exc}") from exc
 
-    conv_id, response, parse_error = _parse_agy_output(proc.stdout or "")
+    stdout_text = proc.stdout or ""
+    conv_id, response, parse_error = _parse_agy_output(stdout_text)
     conv_id = conv_id or existing_conv
     if proc.returncode != 0 or parse_error or not conv_id:
         stderr = (proc.stderr or "").strip()
-        detail = parse_error or stderr or (proc.stdout or "").strip() or f"agy exited with status {proc.returncode}"
+        if proc.returncode != 0 and not stdout_text.strip() and stderr:
+            detail = stderr
+        else:
+            detail = parse_error or stderr or stdout_text.strip() or f"agy exited with status {proc.returncode}"
         raise ReviewSessionError(detail)
 
     round_num = existing_round + 1 if existing_conv else 1
