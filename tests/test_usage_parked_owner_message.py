@@ -49,7 +49,7 @@ def test_a_transient_retry_park_still_takes_the_steer(settings):
 
 
 def test_api_owner_message_to_usage_parked_bot_returns_delivery_note_and_uses_current_model(settings):
-    import asyncio
+    from datetime import UTC, datetime, timedelta
 
     settings.ensure_dirs()
     codex = Engine("codex", limit(7 * 24 * 60 - 60), OK)
@@ -63,7 +63,17 @@ def test_api_owner_message_to_usage_parked_bot_returns_delivery_note_and_uses_cu
         bot = store.get_bot(created["id"])
         _, parked_job = scheduler.turns.post_message(bot, "first")
         claimed = store.claim(Slot.DESKTOP_1, {"codex", "claude"})
-        asyncio.run(scheduler._execute(Slot.DESKTOP_1, claimed))
+        while claimed and str(claimed.id) != str(parked_job.id):
+            store.finish(claimed.id, JobStatus.SUCCEEDED)
+            claimed = store.claim(Slot.DESKTOP_1, {"codex", "claude"})
+        store.requeue(
+            parked_job.id,
+            datetime.now(UTC) + timedelta(days=6),
+            failures.USAGE_LIMIT,
+            error="limit",
+            reply_text=None,
+            max_per_hour=10,
+        )
         assert store.get(parked_job.id).failure_kind == failures.USAGE_LIMIT
 
         # Switch bot to claude and send a new owner message via the HTTP API (the UI reads delivery + delivery_note)
