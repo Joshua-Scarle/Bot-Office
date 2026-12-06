@@ -281,7 +281,7 @@ def test_the_page_hides_effort_for_the_same_models_the_server_does():
 
 
 def test_orchestrator_neon_passes_settings_and_omits_effort(tmp_path):
-    """1.0.20.3: gemini-pro-orchestrator-neon passes --settings with planner/executor and never --effort."""
+    """1.1.3: gemini-pro-orchestrator-neon omits --model/--effort and passes --settings with real effort."""
     from botoffice.catalog import effective_effort, model_carries_effort
     ws = workspace_of(tmp_path)
     adapter = AntigravityAdapter(executable="agy")
@@ -289,16 +289,26 @@ def test_orchestrator_neon_passes_settings_and_omits_effort(tmp_path):
     assert model_carries_effort("antigravity", model)
     assert effective_effort("antigravity", model, "medium") is None
 
-    job = make_job(ws).model_copy(update={"model": model, "effort": "high"})
-    args = adapter._exec_args(ws, job, None)
-    assert args[args.index("--model") + 1] == model
-    assert "--effort" not in args
-    assert "--settings" in args
-    assert json.loads(args[args.index("--settings") + 1]) == {
-        "orchestrator": {"planner": "gemini-4-neon-medium", "executor": "gemini-4-hydrogen-medium"}
-    }
+    for raw_effort, label in ((None, "Medium"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "High")):
+        job = make_job(ws).model_copy(update={"model": model, "effort": raw_effort})
+        args = adapter._exec_args(ws, job, None)
+        assert "--model" not in args
+        assert "--effort" not in args
+        assert "--settings" in args
+        assert json.loads(args[args.index("--settings") + 1]) == {
+            "model": "Orchestrator (Neon)",
+            "orchestrator": {
+                "planner": f"Gemini 4 Neon ({label})",
+                "executor": f"Gemini 4 Hydrogen ({label})",
+                "effortByBase": {
+                    "Gemini 4 Neon": label,
+                    "Gemini 4 Hydrogen": label,
+                },
+            },
+        }
 
     # per-bot override in antigravity-orchestrator.json
+    job = make_job(ws).model_copy(update={"model": model, "effort": "medium"})
     bot_dir = tmp_path / "data" / "bots" / str(job.bot_id)
     bot_dir.mkdir(parents=True, exist_ok=True)
     (bot_dir / "antigravity-orchestrator.json").write_text(json.dumps({
@@ -306,22 +316,40 @@ def test_orchestrator_neon_passes_settings_and_omits_effort(tmp_path):
         "executor": "gemini-4-hydrogen-low",
     }))
     args_override = adapter._exec_args(ws, job, None)
+    assert "--model" not in args_override and "--effort" not in args_override
     assert json.loads(args_override[args_override.index("--settings") + 1]) == {
-        "orchestrator": {"planner": "gemini-4-neon-high", "executor": "gemini-4-hydrogen-low"}
+        "model": "Orchestrator (Neon)",
+        "orchestrator": {
+            "planner": "Gemini 4 Neon (High)",
+            "executor": "Gemini 4 Hydrogen (Low)",
+            "effortByBase": {
+                "Gemini 4 Neon": "High",
+                "Gemini 4 Hydrogen": "Low",
+            },
+        },
     }
 
-    # malformed / invalid values fall back to defaults
+    # malformed / invalid / banned values fall back to defaults
     (bot_dir / "antigravity-orchestrator.json").write_text(json.dumps({
-        "planner": {"nested": "bad"},
+        "planner": "gemini-4-carbon-high",
         "executor": "--bad-flag",
     }))
     args_fallback = adapter._exec_args(ws, job, None)
     assert json.loads(args_fallback[args_fallback.index("--settings") + 1]) == {
-        "orchestrator": {"planner": "gemini-4-neon-medium", "executor": "gemini-4-hydrogen-medium"}
+        "model": "Orchestrator (Neon)",
+        "orchestrator": {
+            "planner": "Gemini 4 Neon (Medium)",
+            "executor": "Gemini 4 Hydrogen (Medium)",
+            "effortByBase": {
+                "Gemini 4 Neon": "Medium",
+                "Gemini 4 Hydrogen": "Medium",
+            },
+        },
     }
 
-    # non-orchestrator models do not pass --settings
+    # non-orchestrator models pass --model and do not pass --settings
     plain = adapter._exec_args(ws, make_job(ws).model_copy(update={"model": "gemini-4-neon-medium"}), None)
+    assert plain[plain.index("--model") + 1] == "gemini-4-neon-medium"
     assert "--settings" not in plain and "--effort" not in plain
 
 

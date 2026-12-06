@@ -47,9 +47,16 @@ from pathlib import Path
 from typing import Any
 
 from . import isolation, safefs
-from .compaction import compact_token_limit, hard_limit, window_for
+from .compaction import (
+    DEFER_STEP_TOKENS,
+    HARD_CAP_TOKENS,
+    compact_token_limit,
+    hard_limit,
+    role_soft_limit,
+    window_for,
+)
 
-ENGINES = ("claude", "codex")  # the CLIs Bot Office can compact headless
+ENGINES = ("claude", "codex", "antigravity")  # the CLIs Bot Office can compact headless
 TRIGGERS = ("hard", "smart", "bot", "manual", "idle")
 TRIGGER_LABELS = {"hard": "auto at the hard limit", "smart": "smart", "bot": "asked by the bot", "manual": "manual",
                   "idle": "on a wake after an idle hour"}
@@ -175,7 +182,7 @@ def record_usage(bot_dir: Path, *, engine: str, model: str | None, session: str 
     """What the last turn reported. A new session or engine forgets the old numbers."""
     def change(data: dict) -> None:
         if data.get("engine") != engine or (session and data.get("session") and data.get("session") != session):
-            for key in ("tokens", "window", "at"):
+            for key in ("tokens", "window", "at", "defer_until_tokens"):
                 data.pop(key, None)
         elif data.get("model") != model:
             data.pop("window", None)  # another model's window
@@ -189,17 +196,42 @@ def record_usage(bot_dir: Path, *, engine: str, model: str | None, session: str 
     return _change_state(bot_dir, change)
 
 
+def record_assignment(bot_dir: Path, assignment_id: str | None) -> dict[str, Any]:
+    """Remember the current assignment id in context.json without disturbing other state."""
+    if not assignment_id:
+        return read_state(bot_dir)
+    return _change_state(bot_dir, lambda data: data.update(last_assignment_id=str(assignment_id)))
+
+
 def forget_session(bot_dir: Path) -> None:
     """Reset session: the meter starts again (the last compaction and a request are dropped too)."""
     _change_state(bot_dir, lambda data: data.clear())
 
 
-def request(bot_dir: Path, job_id: str, reason: str, *, defer: bool = False) -> dict[str, Any]:
+def request(bot_dir: Path, job_id: str, reason: str, *, defer: bool = False,
+            engine: str | None = None, soft: int | None = None) -> dict[str, Any]:
     """``desk compact`` (or, 0.12.56, ``desk compact --defer``): the bot's answer for turn *job_id*."""
     def change(data: dict) -> None:
         data["request"] = {"job_id": job_id, "reason": " ".join(reason.split())[:300], "at": _now()}
         if defer:
             data["request"]["defer"] = True
+            eng = engine or data.get("engine")
+            if eng == "antigravity":
+                tokens = data.get("tokens") if isinstance(data.get("tokens"), int) else None
+                asked = data.get("nudge") if isinstance(data.get("nudge"), dict) else {}
+                if isinstance(soft, int) and not isinstance(soft, bool) and soft > 0:
+                    base_soft = soft
+                elif isinstance(asked.get("soft"), int) and not isinstance(asked.get("soft"), bool):
+                    base_soft = asked["soft"]
+                else:
+                    base_soft = role_soft_limit("antigravity", data.get("model"), observed_window=data.get("window"))
+                existing = data.get("defer_until_tokens")
+                existing_int = existing if isinstance(existing, int) and not isinstance(existing, bool) else 0
+                effective_soft = max(base_soft, existing_int)
+                data["defer_until_tokens"] = min(
+                    HARD_CAP_TOKENS,
+                    max(tokens or 0, effective_soft) + DEFER_STEP_TOKENS,
+                )
     return _change_state(bot_dir, change)
 
 
@@ -263,8 +295,16 @@ def limits(store, bot, data: dict[str, Any] | None = None) -> tuple[int, int]:
     data = data or {}
     engine = bot.default_provider
     same = data.get("engine") == engine
-    hard = hard_limit(window_for(engine, data.get("window") if same and data.get("model") == bot.model else None,
-                                 bot.model))
+    observed = data.get("window") if same and data.get("model") == bot.model else None
+    window = window_for(engine, observed, bot.model)
+    if engine == "antigravity":
+        hard = min(HARD_CAP_TOKENS, hard_limit(window))
+        soft = role_soft_limit(engine, bot.model, bot=bot, observed_window=observed)
+        defer_until = data.get("defer_until_tokens")
+        if isinstance(defer_until, int) and not isinstance(defer_until, bool):
+            soft = max(soft, min(hard, defer_until))
+        return hard, min(hard, soft)
+    hard = hard_limit(window)
     return hard, int(hard * get(store)["soft_pct"] / 100)
 
 
@@ -362,6 +402,7 @@ def log_compaction(data_dir: Path, bot_dir: Path, *, bot_id: str, engine: str, m
         if ran:
             data["last"] = {k: entry[k] for k in ("at", "trigger", "before", "after", "job_id")}
             data.pop("pending", None)  # a requested compaction still owed is done too
+            data.pop("defer_until_tokens", None)
             if isinstance(after, int):
                 data["tokens"], data["at"] = after, entry["at"]
     _change_state(bot_dir, change)
@@ -395,7 +436,7 @@ def meter(store, bot, bot_dir: Path) -> dict[str, Any]:
     engine = bot.default_provider
     same = data.get("engine") == engine
     window = window_for(engine, data.get("window") if same and data.get("model") == bot.model else None, bot.model)
-    hard = hard_limit(window)
+    hard, soft = limits(store, bot, data)
     settings = get(store)
     decision = data.get("decision") if isinstance(data.get("decision"), dict) else None
     tokens = data.get("tokens") if same else None
@@ -403,7 +444,7 @@ def meter(store, bot, bot_dir: Path) -> dict[str, Any]:
     return {
         "engine": engine, "supported": supported, "tokens": tokens if isinstance(tokens, int) else None,
         "window": window, "hard_limit": hard if supported else None,
-        "soft_limit": int(hard * settings["soft_pct"] / 100) if supported and settings["smart"] else None,
+        "soft_limit": soft if supported and settings["smart"] else None,
         "percent": round(100 * tokens / hard, 1) if supported and isinstance(tokens, int) and hard else None,
         "updated_at": data.get("at") if same else None, "last_compaction": data.get("last"),
         "requested": bool(data.get("request")) and not (data.get("request") or {}).get("defer"),
@@ -414,7 +455,7 @@ def meter(store, bot, bot_dir: Path) -> dict[str, Any]:
 
 
 def decide(trigger: str, *, tokens: int | None, hard: int, settings: dict[str, Any], blockers: list[str],
-           last: dict[str, Any] | None, now: datetime) -> tuple[bool, str]:
+           last: dict[str, Any] | None, now: datetime, soft: int | None = None) -> tuple[bool, str]:
     """Whether to compact now, and why (or why not). Pure; the scheduler gathers the inputs."""
     if blockers:
         return False, "not at a natural break: " + ", ".join(blockers)
@@ -442,14 +483,17 @@ def decide(trigger: str, *, tokens: int | None, hard: int, settings: dict[str, A
         return False, "smart compaction is off"
     if not isinstance(tokens, int):
         return False, "context use unknown"
-    soft = int(hard * settings["soft_pct"] / 100)
-    if tokens < soft:
-        return False, f"{tokens_label(tokens)} is below the soft threshold {tokens_label(soft)}"
+    soft_limit = (
+        soft if isinstance(soft, int) and not isinstance(soft, bool) and soft > 0
+        else int(hard * settings["soft_pct"] / 100)
+    )
+    if tokens < soft_limit:
+        return False, f"{tokens_label(tokens)} is below the soft threshold {tokens_label(soft_limit)}"
     if since is not None and since < settings["cooldown_min"] * 60:
         return False, "compacted recently"
-    if _thrashing(tokens, soft, hard, last):
+    if _thrashing(tokens, soft_limit, hard, last):
         return False, "the last compaction left the context near the threshold"
-    return True, f"{tokens_label(tokens)} ≥ soft threshold {tokens_label(soft)}"
+    return True, f"{tokens_label(tokens)} ≥ soft threshold {tokens_label(soft_limit)}"
 
 
 def codex_limit(tokens: int | None) -> int:

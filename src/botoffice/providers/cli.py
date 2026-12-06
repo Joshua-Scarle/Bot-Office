@@ -430,6 +430,9 @@ class CliAdapter:
         value = read_pointer(self._session_file(workspace, job))
         return value if value and SESSION_ID_RE.fullmatch(value) else None
 
+    def _prepare_session(self, workspace: Path, job: Job) -> None:
+        """Optional pre-turn hook before reading the saved session pointer."""
+
     def _save_session(self, workspace: Path, job: Job, session: str | None) -> None:
         if not session or not self._can_resume(job) or not SESSION_ID_RE.fullmatch(session):
             return
@@ -1034,6 +1037,7 @@ class CliAdapter:
             return RunResult("failed", error=f"{self.label} login status: {status}")
         if not self.executable:
             return RunResult("failed", error=f"{self.name} executable not found")
+        self._prepare_session(workspace, job)
         session = self._saved_session(workspace, job)
         logs: list[bytes] = []
         resume_retried = False

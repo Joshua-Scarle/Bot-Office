@@ -104,6 +104,7 @@ class Job(BaseModel):
     # 0.11.14: a slash command turn, JSON {"name","args","mode"} (slash.encode_slash); None for every other turn
     slash: str | None = None
     bot_name: str | None = Field(default=None, exclude=True)
+    app_admin: bool = Field(default=False, exclude=True)
     api_url: str | None = Field(default=None, exclude=True)
     agent_token: str | None = Field(default=None, exclude=True)
     cli_access: CliAccess = Field(default="full", exclude=True)

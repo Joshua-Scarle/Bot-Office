@@ -1,8 +1,10 @@
 """Keep/drop policy for provider-native context compaction and the bot's WORKING.md."""
 from __future__ import annotations
 
+import math
 import os
 import re
+from pathlib import Path
 
 WORKING_FILE = "WORKING.md"
 WORKING_LIMIT = 6000  # characters; hard cap enforced by Bot-Office after every turn
@@ -17,6 +19,14 @@ RECENT_MESSAGES = 6  # injected into the prompt only when a fresh session starts
 HARD_DEFAULT = 400_000
 HARD_FLOOR = 100_000
 HARD_CEILING = 1_000_000
+# 1.1.3: Antigravity role-based compaction constants (Neon = 512k, 400k hard cap, +50k defer steps).
+HARD_CAP_TOKENS = 400_000
+MIN_COMPACT_TOKENS = 40_000
+DEFER_STEP_TOKENS = 50_000
+LEAD_COMPACT_RATIO = 0.75
+WORKER_COMPACT_RATIO = 0.35
+WORKER_COMPACT_RATIO_MIN = 0.20
+WORKER_COMPACT_RATIO_MAX = 0.75
 # a model whose window is smaller than the limit compacts at this share of its window
 SAFE_FRACTION = 0.9
 # windows used until a turn reports the real one (Claude: result.modelUsage.contextWindow; Codex: the
@@ -24,7 +34,7 @@ SAFE_FRACTION = 0.9
 # catalog reports 1M; for Codex only gpt-6.1-terra is known (475k). An unknown model gets the plain limit on
 # its first turn: a smaller window is then still safe, because Codex clamps the limit to its own share of the
 # window (verified, see hard_limit), and later turns use the window that turn reported.
-KNOWN_WINDOWS = {"claude": 1_000_000, "codex": 475_000}
+KNOWN_WINDOWS = {"claude": 1_000_000, "codex": 475_000, "antigravity": 512_000}
 KNOWN_MODEL_WINDOWS = {("codex", "gpt-6.1-terra"): 475_000}
 
 
@@ -48,12 +58,107 @@ def hard_limit(window: int | None = None) -> int:
     return limit
 
 
-def window_for(engine: str, observed: int | None = None, model: str | None = None) -> int | None:
-    if isinstance(observed, int) and observed > 0:
-        return observed
+def window_for_model(engine: str, model: str | None) -> int | None:
+    """Default context window for *engine* and *model* when no live window was observed yet."""
+    if engine == "antigravity":
+        text = (model or "").strip().lower()
+        base = text.rsplit("/", 1)[-1]
+        if text.startswith("claude") or "/claude-" in text or base.startswith("claude"):
+            return 1_000_000
+        return KNOWN_WINDOWS["antigravity"]
     if engine == "codex" and model:
-        return KNOWN_MODEL_WINDOWS.get((engine, model))
+        return KNOWN_MODEL_WINDOWS.get((engine, model)) or KNOWN_WINDOWS.get(engine)
     return KNOWN_WINDOWS.get(engine)
+
+
+def window_for(engine: str, observed: int | None = None, model: str | None = None) -> int | None:
+    if isinstance(observed, int) and not isinstance(observed, bool) and observed > 0:
+        return observed
+    return window_for_model(engine, model)
+
+
+def worker_compact_ratio() -> float:
+    """Worker compaction share of the window (BOT_OFFICE_WORKER_COMPACT_PCT, clamped to 0.20..0.75)."""
+    raw = os.environ.get("BOT_OFFICE_WORKER_COMPACT_PCT", "").strip()
+    if not raw:
+        return WORKER_COMPACT_RATIO
+    try:
+        value = float(raw)
+    except ValueError:
+        return WORKER_COMPACT_RATIO
+    if not math.isfinite(value):
+        return WORKER_COMPACT_RATIO
+    if value > 1.0:
+        value /= 100.0
+    return min(WORKER_COMPACT_RATIO_MAX, max(WORKER_COMPACT_RATIO_MIN, value))
+
+
+def is_long_context_bot(bot_or_name=None, *, app_admin: bool = False) -> bool:
+    """True for leads, heads, Chief of Staff, and app_admin bots; False for workers (and Lead Generator)."""
+    if bot_or_name is not None and not isinstance(bot_or_name, str):
+        name = getattr(bot_or_name, "name", "") or ""
+        admin = bool(app_admin or getattr(bot_or_name, "app_admin", False))
+    else:
+        name = bot_or_name or ""
+        admin = bool(app_admin)
+    if admin:
+        return True
+    norm = " ".join(str(name).strip().lower().split())
+    if not norm:
+        return False
+    if norm == "chief of staff" or norm.startswith("head of "):
+        return True
+    if "lead" in norm and "lead generator" not in norm and "lead-generator" not in norm:
+        return True
+    return False
+
+
+def role_soft_limit(
+    engine: str,
+    model: str | None,
+    *,
+    bot=None,
+    bot_name: str | None = None,
+    app_admin: bool = False,
+    observed_window: int | None = None,
+) -> int:
+    """Role-based soft compaction limit in tokens, clamped cleanly to [MIN_COMPACT_TOKENS, HARD_CAP_TOKENS]."""
+    window = (
+        observed_window
+        if isinstance(observed_window, int) and not isinstance(observed_window, bool) and observed_window > 0
+        else (window_for_model(engine, model) or KNOWN_WINDOWS["antigravity"])
+    )
+    subject = bot if bot is not None else bot_name
+    ratio = LEAD_COMPACT_RATIO if is_long_context_bot(subject, app_admin=app_admin) else worker_compact_ratio()
+    raw = int(window * ratio)
+    cap = min(HARD_CAP_TOKENS, int(window * SAFE_FRACTION))
+    if cap <= MIN_COMPACT_TOKENS:
+        return max(1, cap)
+    return min(cap, max(MIN_COMPACT_TOKENS, raw))
+
+
+def effective_agy_compact_limit(
+    bot_dir: Path | None,
+    model: str | None,
+    *,
+    bot=None,
+    bot_name: str | None = None,
+    app_admin: bool = False,
+    observed_window: int | None = None,
+    defer_until: int | None = None,
+) -> int:
+    """Effective Antigravity auto-compact limit (role soft limit raised by any active +50k deferral)."""
+    limit = role_soft_limit(
+        "antigravity",
+        model,
+        bot=bot,
+        bot_name=bot_name,
+        app_admin=app_admin,
+        observed_window=observed_window,
+    )
+    if isinstance(defer_until, int) and not isinstance(defer_until, bool) and defer_until > limit:
+        limit = min(HARD_CAP_TOKENS, defer_until)
+    return min(HARD_CAP_TOKENS, max(MIN_COMPACT_TOKENS, limit))
 
 
 def cli_limit(engine: str, window: int | None = None, model: str | None = None) -> int:

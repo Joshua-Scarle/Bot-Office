@@ -2245,14 +2245,17 @@ def create_app(
         bot_dir = memory.bot_dir(bot.id)
         reason = (body.reason if body else AgentCompactRequest().reason)
         defer = bool(body and body.defer)
+        state = await asyncio.to_thread(smart_compact.read_state, bot_dir)
         if defer:
-            asked = (await asyncio.to_thread(smart_compact.read_state, bot_dir)).get("nudge")
+            asked = state.get("nudge")
             if not (isinstance(asked, dict) and asked.get("job_id") == str(job.id)):
                 raise HTTPException(status_code=409, detail="Bot Office did not ask you about compacting this turn; "
                                                             "there is nothing to defer")
             if not (body and "reason" in body.model_fields_set and body.reason.strip()):
                 raise HTTPException(status_code=422, detail="a deferral needs a one-line reason")
-        await asyncio.to_thread(smart_compact.request, bot_dir, str(job.id), reason, defer=defer)
+        _, current_soft = smart_compact.limits(store, bot, state)
+        await asyncio.to_thread(smart_compact.request, bot_dir, str(job.id), reason, defer=defer,
+                                engine=bot.default_provider, soft=current_soft)
         data = await asyncio.to_thread(smart_compact.meter, store, bot, bot_dir)
         if defer:
             return {"requested": False, "deferred": True, "tokens": data["tokens"], "hard_limit": data["hard_limit"],

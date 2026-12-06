@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+import os
+import sys
+from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parent.parent
+_VENV_PYTHON = _ROOT / ".venv" / "bin" / "python"
+if _VENV_PYTHON.exists() and Path(sys.prefix).resolve() == (_ROOT / ".venv").resolve():
+    os.environ.pop("BOT_OFFICE_VENV_REEXEC", None)
+elif _VENV_PYTHON.exists() and os.environ.get("BOT_OFFICE_VENV_REEXEC") != str(os.getpid()):
+    os.environ["BOT_OFFICE_VENV_REEXEC"] = str(os.getpid())
+    try:
+        os.execv(str(_VENV_PYTHON), [str(_VENV_PYTHON), str(Path(__file__).resolve()), *sys.argv[1:]])
+    except OSError:
+        os.environ.pop("BOT_OFFICE_VENV_REEXEC", None)
+
+sys.path.insert(0, str(_ROOT / "src"))
+
+from botoffice.review_sessions import main  # noqa: E402
+
+raise SystemExit(main())

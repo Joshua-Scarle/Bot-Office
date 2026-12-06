@@ -145,6 +145,12 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.1.3
+
+- **Real Low / Medium / High effort for `gemini-pro-orchestrator-neon`.** When running `gemini-pro-orchestrator-neon`, Bot-Office omits `--model` and `--effort` and passes `--settings` with `"model": "Orchestrator (Neon)"`, human-labeled planner/executor (`Gemini 4 Neon (<Effort>)` / `Gemini 4 Hydrogen (<Effort>)`), and `effortByBase` so the requested effort actually takes effect on new and resumed sessions (instead of `agy` forcing High).
+- **Role-based Antigravity auto-compaction and worker fresh sessions per task.** Antigravity uses role-based soft thresholds (`75%` = `384k` for leads/admins, `35%` = `179.2k` for workers by default, capped at `400k` with `+50k` defer steps via `desk compact --defer`) passed via `AGY_CLI_AUTO_COMPACT_OVERRIDE`, accurate `AntigravityParser` context token tracking, headless compaction via session archiving, and automatic fresh sessions per new assignment for workers.
+- **Persistent reviewer and plan-hardening sessions (`bot-review`).** `bin/bot-review` (`botoffice.review_sessions`) keeps one persistent Gemini 4 Neon session per artifact and kind (`review` or `plan`) across unlimited rounds.
+
 ## What changed in 1.1.2
 
 - **Bots start again on their own when a usage limit resets.** During the Dec 5 Antigravity quota outage, 47 jobs across 15 bots failed for good instead of waiting for the reset. Four fixes:

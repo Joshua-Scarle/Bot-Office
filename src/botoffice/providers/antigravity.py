@@ -2,13 +2,82 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 from pathlib import Path
 
-from .. import isolation, safefs
-from ..catalog import effective_effort, valid_model_id
+from .. import compaction, isolation, safefs, smart_compact
+from ..catalog import banned_model, effective_effort, valid_model_id
 from ..domain import Job
 from ..slash import decode_slash
 from .cli import NEEDS_LOGIN_TERMS, CliAdapter, archive_session
+
+
+_HUMAN_MODEL_RE = re.compile(r"^(.+?)\s*\((Low|Medium|High|XHigh|Max)\)$", re.I)
+_SLUG_EFFORT_RE = re.compile(r"^(.+?)-(low|medium|high|xhigh|max)$", re.I)
+_HUMAN_BASE_MAP = {
+    "gemini-4-neon": "Gemini 4 Neon",
+    "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+}
+
+
+def _effort_label(effort: str | None) -> str:
+    low = (effort or "").strip().lower()
+    if low == "low":
+        return "Low"
+    if low in ("high", "xhigh", "max"):
+        return "High"
+    return "Medium"
+
+
+def _slug_to_human_base(slug: str) -> str:
+    key = slug.strip().lower()
+    if key in _HUMAN_BASE_MAP:
+        return _HUMAN_BASE_MAP[key]
+    return " ".join(part if any(ch.isdigit() for ch in part) else part.capitalize() for part in slug.split("-"))
+
+
+def _is_banned_value(value: str) -> bool:
+    if banned_model(value):
+        return True
+    slug = re.sub(r"\s+", "-", re.sub(r"[()]", "", value.strip().lower())).strip("-")
+    return bool(slug and banned_model(slug))
+
+
+def _normalize_orchestrator_member(
+    raw: object,
+    default_base: str,
+    default_effort_label: str,
+    effort_override: object = None,
+) -> tuple[str, str, str]:
+    """Return ``(human_label, base_name, effort_label)`` for an orchestrator planner/executor."""
+    eff_override = _effort_label(effort_override) if isinstance(effort_override, str) and effort_override.strip() else None
+    fallback_effort = eff_override or default_effort_label
+    fallback = (f"{default_base} ({fallback_effort})", default_base, fallback_effort)
+    if raw is None:
+        return fallback
+    if not isinstance(raw, str):
+        return fallback
+    text = raw.strip()
+    if not text or text.startswith("-") or _is_banned_value(text):
+        return fallback
+    if match := _HUMAN_MODEL_RE.fullmatch(text):
+        base_raw, eff_raw = match.group(1).strip(), match.group(2)
+        if _is_banned_value(base_raw):
+            return fallback
+        base = _slug_to_human_base(base_raw) if "-" in base_raw and " " not in base_raw else base_raw
+        effort = eff_override or _effort_label(eff_raw)
+        return f"{base} ({effort})", base, effort
+    if not valid_model_id(text):
+        return fallback
+    if match := _SLUG_EFFORT_RE.fullmatch(text):
+        base_slug, eff_raw = match.group(1), match.group(2)
+        if _is_banned_value(base_slug):
+            return fallback
+        base = _slug_to_human_base(base_slug)
+        effort = eff_override or _effort_label(eff_raw)
+        return f"{base} ({effort})", base, effort
+    base = _slug_to_human_base(text)
+    return f"{base} ({fallback_effort})", base, fallback_effort
 
 
 class AntigravityAdapter(CliAdapter):
@@ -30,28 +99,62 @@ class AntigravityAdapter(CliAdapter):
     tracks_tools = True
     STABLE_MARKER = ".stable"
     ORCHESTRATOR_NEON_MODEL = "gemini-pro-orchestrator-neon"
+    ORCHESTRATOR_NEON_LABEL = "Orchestrator (Neon)"
     DEFAULT_ORCHESTRATOR_PLANNER = "gemini-4-neon-medium"
     DEFAULT_ORCHESTRATOR_EXECUTOR = "gemini-4-hydrogen-medium"
+    DEFAULT_ORCHESTRATOR_PLANNER_BASE = "Gemini 4 Neon"
+    DEFAULT_ORCHESTRATOR_EXECUTOR_BASE = "Gemini 4 Hydrogen"
     ORCHESTRATOR_CONFIG_FILE = "antigravity-orchestrator.json"
 
     def _orchestrator_settings(self, workspace: Path, job: Job | None, model: str | None) -> str | None:
         if model != self.ORCHESTRATOR_NEON_MODEL:
             return None
-        planner = self.DEFAULT_ORCHESTRATOR_PLANNER
-        executor = self.DEFAULT_ORCHESTRATOR_EXECUTOR
+        effort_label = _effort_label(self._job_effort(job))
+        p_raw: object = None
+        e_raw: object = None
+        p_eff: object = None
+        e_eff: object = None
+        effort_by_base: dict[str, object] = {}
         if job is not None and job.bot_id is not None:
             raw = safefs.read_text(self._bot_dir(workspace, job) / self.ORCHESTRATOR_CONFIG_FILE, default="", limit=4096)
             if raw:
                 with contextlib.suppress(ValueError):
                     data = json.loads(raw)
                     if isinstance(data, dict):
-                        p = data.get("planner")
-                        e = data.get("executor")
-                        if isinstance(p, str) and valid_model_id(p):
-                            planner = p
-                        if isinstance(e, str) and valid_model_id(e):
-                            executor = e
-        return json.dumps({"orchestrator": {"planner": planner, "executor": executor}}, separators=(",", ":"))
+                        orch = data.get("orchestrator") if isinstance(data.get("orchestrator"), dict) else data
+                        p_raw = orch.get("planner", data.get("planner"))
+                        e_raw = orch.get("executor", data.get("executor"))
+                        p_eff = orch.get("planner_effort", data.get("planner_effort"))
+                        e_eff = orch.get("executor_effort", data.get("executor_effort"))
+                        raw_map = orch.get("effortByBase")
+                        if isinstance(raw_map, dict):
+                            effort_by_base = raw_map
+        planner_label, planner_base, planner_effort = _normalize_orchestrator_member(
+            p_raw,
+            self.DEFAULT_ORCHESTRATOR_PLANNER_BASE,
+            effort_label,
+            p_eff if p_eff is not None else effort_by_base.get(self.DEFAULT_ORCHESTRATOR_PLANNER_BASE),
+        )
+        executor_label, executor_base, executor_effort = _normalize_orchestrator_member(
+            e_raw,
+            self.DEFAULT_ORCHESTRATOR_EXECUTOR_BASE,
+            effort_label,
+            e_eff if e_eff is not None else effort_by_base.get(self.DEFAULT_ORCHESTRATOR_EXECUTOR_BASE),
+        )
+        return json.dumps(
+            {
+                "model": self.ORCHESTRATOR_NEON_LABEL,
+                "orchestrator": {
+                    "planner": planner_label,
+                    "executor": executor_label,
+                    "effortByBase": {
+                        planner_base: planner_effort,
+                        executor_base: executor_effort,
+                    },
+                },
+            },
+            separators=(",", ":"),
+        )
 
     def _tool_signal(self, obj):
         step = obj.get("step_update")
@@ -80,6 +183,56 @@ class AntigravityAdapter(CliAdapter):
 
     def _cwd(self, workspace: Path, job: Job | None = None) -> Path:
         return self._stable_dir(workspace, job) or workspace
+
+    def _env(self, workspace: Path | None = None, job: Job | None = None) -> dict[str, str]:
+        env = super()._env(workspace, job)
+        if job is not None and job.provider == self.name:
+            bot_dir = self._bot_dir(workspace, job) if workspace is not None and job.bot_id is not None else None
+            defer_until = None
+            if bot_dir is not None:
+                state = smart_compact.read_state(bot_dir)
+                if state.get("engine") == self.name:
+                    defer_until = state.get("defer_until_tokens")
+            observed = self._observed_window(workspace, job) if workspace is not None else None
+            limit = compaction.effective_agy_compact_limit(
+                bot_dir,
+                self._job_model(job),
+                bot_name=job.bot_name,
+                app_admin=getattr(job, "app_admin", False),
+                observed_window=observed,
+                defer_until=defer_until,
+            )
+            env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = str(limit)
+        return env
+
+    def _prepare_session(self, workspace: Path, job: Job) -> None:
+        if not self._can_resume(job):
+            return
+        bot_dir = self._bot_dir(workspace, job)
+        if not compaction.is_long_context_bot(job.bot_name, app_admin=getattr(job, "app_admin", False)):
+            saved = self._saved_session(workspace, job)
+            state = smart_compact.read_state(bot_dir)
+            last_assignment_id = state.get("last_assignment_id")
+            prompt_head = (job.prompt or "").lstrip()
+            new_task_prompt = prompt_head.startswith(("Start assignment", "New assignment"))
+            same_assignment = (
+                job.assignment_id is not None
+                and bool(last_assignment_id)
+                and str(job.assignment_id) == str(last_assignment_id)
+            )
+            different_assignment = (
+                job.assignment_id is not None
+                and bool(last_assignment_id)
+                and str(job.assignment_id) != str(last_assignment_id)
+            )
+            if saved and not same_assignment and (
+                different_assignment or (new_task_prompt and job.assignment_turn in (None, 1))
+            ):
+                with contextlib.suppress(OSError):
+                    self.reset_session(bot_dir, tag="new-task")
+                smart_compact.forget_session(bot_dir)
+        if job.assignment_id is not None:
+            smart_compact.record_assignment(bot_dir, str(job.assignment_id))
 
     def _saved_session(self, workspace: Path, job: Job) -> str | None:
         session = super()._saved_session(workspace, job)
@@ -115,12 +268,12 @@ class AntigravityAdapter(CliAdapter):
         if session:
             args += ["--conversation", session]
         model = self._job_model(job)
-        if model:
-            args += ["--model", model]
         settings_json = self._orchestrator_settings(workspace, job, model)
         if settings_json:
             args += ["--settings", settings_json]
-        effort = effective_effort(self.name, model, self._job_effort(job))
+        elif model:
+            args += ["--model", model]
+        effort = None if settings_json else effective_effort(self.name, model, self._job_effort(job))
         if effort:
             args += ["--effort", effort]
         return args

@@ -18,6 +18,8 @@ import re
 import json
 from typing import Any
 
+from ..compaction import window_for_model
+
 Event = tuple[str, dict[str, Any]]
 
 SUMMARY_LIMIT = 200
@@ -263,6 +265,19 @@ def _usage(parser: StreamParser, usage: Any, cost: Any = None) -> None:
         parser.usage = {**(parser.usage or {}), "cost_usd": cost}
 
 
+def _agy_context_from_usage(usage: Any) -> int | None:
+    """Antigravity usage: input_tokens already includes cache_read_tokens (input + output == total)."""
+    if not isinstance(usage, dict):
+        return None
+    inp = _int(usage.get("input_tokens"))
+    out = _int(usage.get("output_tokens"))
+    if inp is not None:
+        total = inp + (out or 0)
+        return total if total > 0 else None
+    total = _int(usage.get("total_tokens"))
+    return total if total is not None and total > 0 else None
+
+
 class AntigravityParser(StreamParser):
     """``agy -p --output-format stream-json``: ``{"event": init|step_update|result, ...}`` lines.
 
@@ -277,10 +292,24 @@ class AntigravityParser(StreamParser):
         self._new_message = False
         self._open_tools: set[tuple[str, str]] = set()
 
+    def _record_context_usage(self, usage: Any) -> None:
+        tokens = _agy_context_from_usage(usage)
+        if tokens is not None:
+            self.context_tokens = tokens
+            if self.context_window is None:
+                self.context_window = 512_000
+
     def feed(self, obj: Any) -> list[Event]:
         if not isinstance(obj, dict):
             return []
         event = obj.get("event")
+        if event == "init" and isinstance(obj.get("init"), dict):
+            model = obj["init"].get("model")
+            if isinstance(model, str) and model.strip():
+                self.context_window = window_for_model("antigravity", model)
+            elif self.context_window is None:
+                self.context_window = 512_000
+            return []
         if event == "step_update" and isinstance(obj.get("step_update"), dict):
             step = obj["step_update"]
             conversation = step.get("conversation_id")
@@ -297,8 +326,11 @@ class AntigravityParser(StreamParser):
                     events.append(("text", {"text": delta}))
                 if state == "DONE":
                     _usage(self, step.get("usage"))
+                    self._record_context_usage(step.get("usage"))
                     self._new_message = True
                 return events
+            if state == "DONE" and isinstance(step.get("usage"), dict):
+                self._record_context_usage(step.get("usage"))
             if kind == "tool":
                 self._new_message = True
                 key = (str(step.get("tool_name") or "tool"), summarize_input(step.get("tool_info")))
@@ -313,6 +345,7 @@ class AntigravityParser(StreamParser):
         if event == "result" and isinstance(obj.get("result"), dict):
             result = obj["result"]
             _usage(self, result.get("usage"))
+            self._record_context_usage(result.get("usage"))
             if str(result.get("status") or "").upper() == "ERROR":
                 reason = str(result.get("error") or result.get("finished_reason") or "error")
                 self.error_text = reason

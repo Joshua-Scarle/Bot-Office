@@ -1001,7 +1001,8 @@ class Scheduler:
                 bot_dir = self.memory.bot_dir(bot.id)
                 state = isolation.state_dir(bot_dir)  # pointers, marker, snapshots
                 marker = state / ".handoff-pending"
-                effective_job = job.model_copy(update={"cli_access": bot.cli_access})
+                effective_job = job.model_copy(update={"cli_access": bot.cli_access, "bot_name": bot.name,
+                                                       "app_admin": bot.app_admin})
                 can_resume = getattr(adapter, "_can_resume", lambda job: True)(effective_job)
                 current = self.store.job_message(bot.id, job.id)
                 # the edit whose seed this turn carries (see prepare_bot_workspace)
@@ -1012,6 +1013,8 @@ class Scheduler:
                 # turn always starts a fresh one
                 self.reconcile_session(bot.id, seeding=bool(current and (current.edit_of is not None
                                                                          or seed_generation is not None)))
+                if not compact_trigger and hasattr(adapter, "_prepare_session"):
+                    adapter._prepare_session(workspace, effective_job)
                 # also on a seeded turn: the seed prompt names the switch, and a pending seed that
                 # outgrew its limits falls back to the handoff instead of a plain fresh start
                 saved_session = getattr(adapter, "_saved_session", lambda workspace, job: None)
@@ -1045,6 +1048,7 @@ class Scheduler:
                 )
                 self._snapshots[str(job.id)] = (bot_memory, shared)
                 run_job = job.model_copy(update={"prompt": prompt, "bot_name": bot.name,
+                    "app_admin": bot.app_admin,
                     "api_url": f"http://127.0.0.1:{self.settings.port}",
                     "agent_token": self.store.issue_agent_token(job),
                     "cli_access": bot.cli_access, "resume_prompt": job.resume_prompt,
@@ -1070,10 +1074,16 @@ class Scheduler:
                 run_job = job.model_copy(update={
                     "gate_command": f"{REPO_BIN / 'bot-office-gate'} {job.provider} --mode local",
                     "unattended": False})
-            result: RunResult = await asyncio.wait_for(
-                adapter.run(run_job, workspace, log_path, timeout),
-                timeout=timeout + 10,
-            )
+            agy_compact_line = None
+            if bot and compact_trigger and job.provider == "antigravity":
+                result, agy_compact_line = self._run_antigravity_compaction(
+                    adapter, bot, bot_dir, job, compact_trigger, log_path
+                )
+            else:
+                result = await asyncio.wait_for(
+                    adapter.run(run_job, workspace, log_path, timeout),
+                    timeout=timeout + 10,
+                )
             if result.status != "succeeded" and not self._stopping and (result.exit_code or 0) < 0:
                 # killed by a signal: the service's SIGTERM may reach this process a moment after the child
                 await asyncio.sleep(SIGNAL_GRACE_SECONDS)
@@ -1087,11 +1097,14 @@ class Scheduler:
             if status not in {JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.NEEDS_LOGIN}:
                 status = JobStatus.FAILED
             if bot:
-                try:
-                    line = self._record_context(job, bot, result, compact_trigger)
-                except Exception:
-                    log.exception("could not record the context use of job %s", job.id)
-                    line = None
+                if agy_compact_line is not None:
+                    line = agy_compact_line
+                else:
+                    try:
+                        line = self._record_context(job, bot, result, compact_trigger)
+                    except Exception:
+                        log.exception("could not record the context use of job %s", job.id)
+                        line = None
                 if line and status == JobStatus.SUCCEEDED:
                     self._compact_lines[str(job.id)] = line
                     result.final_text = sink.final_text = line
@@ -1185,6 +1198,60 @@ class Scheduler:
             sink.uninstall(token)
 
     # ---- 0.12.54: context meter and smart early compaction (smart_compact) ----
+    def _run_antigravity_compaction(
+        self,
+        adapter: ProviderAdapter,
+        bot: Bot,
+        bot_dir: Path,
+        job: Job,
+        trigger: str,
+        log_path: Path,
+    ) -> tuple[RunResult, str]:
+        """Headless Antigravity compaction: archive the session and reset context to 0 tokens."""
+        before_state = smart_compact.read_state(bot_dir)
+        before_tokens = (
+            before_state.get("tokens")
+            if before_state.get("engine") == job.provider and isinstance(before_state.get("tokens"), int)
+            else None
+        )
+        window = before_state.get("window") if before_state.get("engine") == job.provider else None
+        if hasattr(adapter, "reset_session"):
+            with contextlib.suppress(OSError):
+                adapter.reset_session(bot_dir, tag=f"compact-{trigger}")
+        else:
+            with contextlib.suppress(OSError):
+                archive_session(bot_dir, job.provider, f"compact-{trigger}")
+        smart_compact.forget_session(bot_dir)
+        smart_compact.record_usage(
+            bot_dir,
+            engine=job.provider,
+            model=job.model,
+            session=None,
+            tokens=0,
+            window=window,
+        )
+        smart_compact.log_compaction(
+            self.settings.data_dir,
+            bot_dir,
+            bot_id=str(bot.id),
+            engine=job.provider,
+            model=job.model,
+            trigger=trigger,
+            before=before_tokens,
+            after=0,
+            job_id=str(job.id),
+            ran=True,
+            duration_ms=0,
+        )
+        log_path.write_text(
+            f"Bot-Office: archived Antigravity session for {trigger} compaction (before={before_tokens}, after=0)\n",
+            encoding="utf-8",
+        )
+        with contextlib.suppress(OSError):
+            log_path.chmod(0o600)
+        line = smart_compact.status_line(trigger, before_tokens, 0, 0)
+        return RunResult("succeeded", exit_code=0, final_text=line), line
+
     def _record_context(self, job: Job, bot: Bot, result: RunResult, trigger: str | None) -> str | None:
         """Save what the turn reported about its context and log its compactions. A compaction turn gets
         its chat line back; a compaction the CLI did by itself inside a turn (the hard limit) gets one too."""
@@ -1287,7 +1354,8 @@ class Scheduler:
         if self._stopping or self.paused():
             return skipped("Bot Office is pausing")
         adapter = self.providers.get(bot.default_provider)
-        effective = job.model_copy(update={"cli_access": bot.cli_access})
+        effective = job.model_copy(update={"cli_access": bot.cli_access, "bot_name": bot.name,
+                                           "app_admin": bot.app_admin})
         workspace = self.settings.data_dir / "workspaces" / str(job.id)
         if bot.cli_access != "full" or adapter is None or not getattr(adapter, "_can_resume", lambda j: False)(effective):
             return skipped("the bot has no resumable session (full CLI access only)")
@@ -1295,14 +1363,14 @@ class Scheduler:
             return skipped("there is no saved session to compact")
         state = smart_compact.read_state(bot_dir)
         same = state.get("engine") == bot.default_provider
-        hard, _soft = smart_compact.limits(self.store, bot, state)
+        hard, soft = smart_compact.limits(self.store, bot, state)
         # a requested compaction (the bot's or the default) follows the bot-request rules: no smart cooldown or
         # thrash guard, only the two-minute guard and a minimum size
         go, why = smart_compact.decide(
             "bot" if requested else trigger, tokens=state.get("tokens") if same else None, hard=hard,
             settings=smart_compact.get(self.store),
             blockers=self.store.compaction_blockers(bot.id, job.id, requested=requested), last=state.get("last"),
-            now=datetime.now(UTC))
+            now=datetime.now(UTC), soft=soft)
         if not go:
             log.info("no early compaction for bot %s after job %s: %s", bot.id, job.id, why)
             return self._compaction_held(bot, job, why, asked, nudged, owed) if requested else skipped(why)
@@ -1399,14 +1467,15 @@ class Scheduler:
             return "not idle long enough or the context is small"
         adapter = self.providers.get(bot.default_provider)
         probe = Job(id=UUID(job_id), prompt="", status=JobStatus.QUEUED, created_at=now(), bot_id=bot.id,
-                    provider=bot.default_provider, cli_access=bot.cli_access)
+                    provider=bot.default_provider, cli_access=bot.cli_access, bot_name=bot.name,
+                    app_admin=bot.app_admin)
         workspace = self.settings.data_dir / "workspaces" / job_id
         if bot.cli_access != "full" or adapter is None or not getattr(adapter, "_can_resume", lambda j: False)(probe) \
                 or not getattr(adapter, "_saved_session", lambda w, j: None)(workspace, probe):
             return "no resumable session"
-        hard, _soft = smart_compact.limits(self.store, bot, state)
+        hard, soft = smart_compact.limits(self.store, bot, state)
         go, why = smart_compact.decide("idle", tokens=tokens, hard=hard, settings=settings, blockers=[],
-                                       last=state.get("last"), now=datetime.now(UTC))
+                                       last=state.get("last"), now=datetime.now(UTC), soft=soft)
         if not go:
             return why
         encoded = slash_mod.encode_slash("compact", "", "raw", trigger="idle")
