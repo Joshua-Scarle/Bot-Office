@@ -496,6 +496,16 @@ def _priority(source: str | None) -> int:
     return SOURCE_PRIORITY.get(source or "", 0)
 
 
+def usage_parked_note(not_before: str | None, model: str | None) -> str:
+    """1.1.4: shown with an owner message that did not join a usage-limit-parked turn (it runs as a fresh turn)."""
+    when = ""
+    with contextlib.suppress(Exception):
+        when = " until " + datetime.fromisoformat(not_before).astimezone(UTC).strftime("%b %-d %H:%M UTC")
+    return (f"An earlier turn is parked on the {model or 'engine'} usage limit{when}. Your message did not join it: "
+            "it runs as a new turn on this bot's current model, and waits only if that model is limited too. "
+            "Use Retry on another engine on the usage notice to run the parked turn now.")
+
+
 # a job parked on a usage limit (#10): queued, waiting for its retry time; *j* is the jobs row
 PARKED_SQL = "j.status='queued' AND j.failure_kind='usage_limit' AND j.not_before IS NOT NULL"
 # 1.0.20.2 (#13): seconds between the new start times of jobs released early from a usage-limit wait
@@ -1700,10 +1710,19 @@ class JobStore:
                 if not row:
                     # never an automatic turn (a queued or cap-held continuation): the owner's message
                     # is a turn of its own, which supersedes a queued chat continuation (enqueue_message)
+                    # 1.1.4: never into a job parked on a usage limit (its retry can be days away, and it is
+                    # pinned to the model that hit the limit): the message is a fresh turn on the bot's model
                     row = db.execute("SELECT * FROM jobs WHERE bot_id=? AND status='queued' "
                                      "AND source IN ('chat','api') AND auto_kind IS NULL AND slash IS NULL "
-                                     "AND COALESCE(failure_kind,'')!=? ORDER BY created_at, id LIMIT 1",
-                                     (str(bot_id), continuation.HELD)).fetchone()
+                                     "AND COALESCE(failure_kind,'') NOT IN (?, ?) ORDER BY created_at, id LIMIT 1",
+                                     (str(bot_id), continuation.HELD, failures.USAGE_LIMIT)).fetchone()
+                if not row:
+                    parked = db.execute("SELECT j.not_before, j.model FROM jobs j WHERE j.bot_id=? AND "
+                                        + PARKED_SQL + " ORDER BY j.not_before LIMIT 1", (str(bot_id),)).fetchone()
+                    if parked is not None and not db.execute(
+                            "SELECT 1 FROM jobs WHERE bot_id=? AND status='running' LIMIT 1", (str(bot_id),)).fetchone():
+                        db.rollback()
+                        return None, usage_parked_note(parked["not_before"], parked["model"])
                 if not row:
                     busy = db.execute("SELECT slash FROM jobs WHERE bot_id=? AND status='running' "
                                       "ORDER BY slash IS NULL LIMIT 1", (str(bot_id),)).fetchone()
@@ -1920,11 +1939,11 @@ class JobStore:
 
     @staticmethod
     def _queue_steers(db: sqlite3.Connection, job_id: str, note: str | None = None) -> list[int]:
-        # the steered job's settings; the bot's if that job row is gone
-        rows = db.execute("SELECT m.*, j.id AS steered, COALESCE(j.provider, b.default_provider) AS provider, "
+        # 1.1.4: the turn runs on the bot's current provider, model and effort, never the steered job's (a job
+        # parked on a usage limit keeps the model that hit it; the owner may have switched the bot since)
+        rows = db.execute("SELECT m.*, j.id AS steered, b.default_provider AS provider, "
                           "COALESCE(m.steer_reason, j.reason, b.reason) AS turn_reason, "
-                          "j.created_at AS steered_at, CASE WHEN j.id IS NULL THEN b.model ELSE j.model END AS turn_model, "
-                          "CASE WHEN j.id IS NULL THEN b.effort ELSE j.effort END AS turn_effort "
+                          "j.created_at AS steered_at, b.model AS turn_model, b.effort AS turn_effort "
                           "FROM messages m JOIN bots b ON b.id=m.bot_id LEFT JOIN jobs j ON j.id=m.steer_job_id "
                           "WHERE m.steer_job_id=? AND m.steer_status='pending' AND m.archived_at IS NULL "
                           "ORDER BY m.id", (job_id,)).fetchall()
@@ -1935,7 +1954,7 @@ class JobStore:
             # steered jobs' turns in the order of their jobs. Not "now", which would sort behind them.
             created = (datetime.fromisoformat(row['steered_at']) + timedelta(milliseconds=index)
                        if row['steered_at'] else now())
-            effort = row['turn_effort'] or (None if row['steered'] else default_effort(row['provider']))
+            effort = row['turn_effort'] or default_effort(row['provider'])
             source, prompt = 'chat', with_reply(row['reply_quote'], row['text'])
             if row['source'] == 'inbox':
                 # 0.11.10: another bot's steer becomes an inbox turn of its own: its reply goes back to

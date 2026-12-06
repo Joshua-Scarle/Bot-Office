@@ -145,6 +145,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in NEXT (version set by Bot-Office Lead at ship time): messages to a usage-limited bot
+
+- **An owner message no longer disappears into a turn parked on a usage limit.** Before, every new message to a bot whose turn was parked (reset days away) was attached to that parked turn as a pending steer and never ran, and when the parked turn was cancelled each message became its own turn but kept the parked turn's model, so it parked again. Now a message sent while the bot's turn is parked on a usage limit starts a fresh turn on the bot's current provider and model (the reply says the earlier turn is parked and points to "Retry on another engine" on the usage notice), and a steer turned into its own turn always uses the bot's current provider, model and effort.
+
 ## What changed in 1.1.3
 
 - **Real Low / Medium / High effort for `gemini-pro-orchestrator-neon`.** When running `gemini-pro-orchestrator-neon`, Bot-Office omits `--model` and `--effort` and passes `--settings` with `"model": "Orchestrator (Neon)"`, human-labeled planner/executor (`Gemini 4 Neon (<Effort>)` / `Gemini 4 Hydrogen (<Effort>)`), and `effortByBase` so the requested effort actually takes effect on new and resumed sessions (instead of `agy` forcing High).
