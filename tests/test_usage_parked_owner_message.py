@@ -29,11 +29,12 @@ def test_released_steer_uses_the_bots_current_model(settings):
     parked = park(store, scheduler, bot)
     # a steer attached before this release (older rows, or a transient park) joined the parked turn
     steer_into(store, bot, parked, "hello")
-    store.update_bot(bot.id, default_provider="claude", model="claude-sonnet-5-5")
+    store.update_bot(bot.id, default_provider="claude", model="claude-sonnet-5-5", effort="high")
     store.cancel(parked.id)
     queued = [j for j in store.list() if j.id != parked.id]
     assert len(queued) == 1
     assert queued[0].prompt == "hello" and queued[0].model == "claude-sonnet-5-5" and queued[0].provider == "claude"
+    assert queued[0].effort == "high"
     assert queued[0].status == JobStatus.QUEUED and queued[0].not_before is None
 
 
@@ -57,6 +58,7 @@ def test_api_owner_message_to_usage_parked_bot_returns_delivery_note_and_uses_cu
     with TestClient(app) as client:
         store = app.state.store
         scheduler = app.state.scheduler
+        scheduler._stopping = True
         created = client.post("/v1/bots", json={"name": "Ada", "default_provider": "codex"}, headers=H).json()
         bot = store.get_bot(created["id"])
         _, parked_job = scheduler.turns.post_message(bot, "first")
@@ -67,7 +69,7 @@ def test_api_owner_message_to_usage_parked_bot_returns_delivery_note_and_uses_cu
         # Switch bot to claude and send a new owner message via the HTTP API (the UI reads delivery + delivery_note)
         store.update_bot(bot.id, default_provider="claude", model="claude-sonnet-5-5")
         resp = client.post(f"/v1/bots/{bot.id}/messages", json={"text": "ping"}, headers=H)
-        assert resp.status_code == 200
+        assert resp.status_code == 201
         data = resp.json()
         assert data["delivery"] == "queue"
         assert "earlier turn is parked" in data["delivery_note"]
