@@ -144,7 +144,7 @@ def test_weekly_pacing_allowance_shadow_enforce_exempt_and_rollover(settings, ca
 
         # Held job has not_before=roll1 and one daily notice posted
         row = db.execute("SELECT not_before, failure_kind, error FROM jobs WHERE id=?", (str(routine_job.id),)).fetchone()
-        assert row["not_before"] == roll1.isoformat() and row["failure_kind"] == "held"
+        assert row["not_before"] == roll1.isoformat() and row["failure_kind"] == "auto_cap"  # continuation.HELD
         assert weekly_pacing.is_weekly_paced(row["error"])
         notices = db.execute("SELECT text FROM messages WHERE bot_id=? AND role='system'", (str(bot.id),)).fetchall()
         assert len(notices) == 1 and "Weekly pacing (antigravity)" in notices[0]["text"]

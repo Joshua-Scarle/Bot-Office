@@ -41,7 +41,7 @@ def test_soft_threshold_is_about_150k_of_the_400k_hard_limit(settings, monkeypat
     monkeypatch.delenv("BOT_OFFICE_SMART_COMPACT_PCT", raising=False)
     store, _scheduler, bot = _setup(settings, ContextAdapter())
     assert smart_compact.DEFAULTS["soft_pct"] == 38
-    assert smart_compact.limits(store, bot) == (400_000, 152_000)
+    assert smart_compact.limits(store, bot) == (400_000, 150_000)  # 1.1.5: unified 150k first nudge
     merged = smart_compact.get(store)
     assert smart_compact.decide("smart", tokens=160_000, hard=400_000, settings=merged, blockers=[], last=None,
                                 now=datetime.now(UTC))[0] is True
