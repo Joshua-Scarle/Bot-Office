@@ -11,7 +11,6 @@ from teamkit import MASTER, Desk
 
 from botoffice import compaction, smart_compact, weekly_pacing
 from botoffice import slash as slash_mod
-from botoffice.domain import JobStatus, Slot
 from botoffice.memory import Memory
 from botoffice.store import JobStore
 
@@ -235,3 +234,62 @@ def test_weekly_pacing_unknown_usage_guard_and_api(settings):
         # record_usage_hit ignores 5h hits (<=12h) and records weekly hits (>12h)
         assert weekly_pacing.record_usage_hit(d.store, "claude", now_utc + timedelta(hours=3), now_utc) is False
         assert weekly_pacing.record_usage_hit(d.store, "claude", now_utc + timedelta(days=4), now_utc) is True
+
+
+def test_weekly_pacing_subscription_aware_opencode_exempt(settings):
+    """1.1.6: OpenCode has no subscription (free/provider-limited) so it is never held or
+    calibrated; Claude/Antigravity are enforceable by default; a per-provider
+    ``subscription`` flag can override the default for either direction."""
+    settings.ensure_dirs()
+    store = JobStore(settings.data_dir / "wpacing-sub.sqlite3")
+    store.initialize()
+    bot = store.create_bot("Worker", "", "opencode", "opencode/tinsel-alpha-free")
+
+    anchor = datetime(2026, 12, 7, 5, 0, tzinfo=UTC)
+    day1 = anchor + timedelta(hours=4)
+
+    assert weekly_pacing.is_subscription_provider("claude")
+    assert weekly_pacing.is_subscription_provider("antigravity")
+    assert not weekly_pacing.is_subscription_provider("opencode")
+    assert not weekly_pacing.is_subscription_provider("codex")
+    assert not weekly_pacing.is_subscription_provider(None)
+
+    # Calibrate OpenCode anyway and spend 25% on day 1 (allowance 20%): exempt, never held.
+    weekly_pacing.update(store, {
+        "mode": "enforce",
+        "providers": {
+            "opencode": {
+                "reset_anchor": anchor.isoformat(),
+                "calibrated_weekly_usd": 100.0,
+                "calibrated_weekly_units": 100_000_000.0,
+            }
+        },
+    })
+    _seed_finished_job(
+        store, bot, provider="opencode", model="opencode/tinsel-alpha-free",
+        started_at=day1 - timedelta(hours=1),
+        usage_dict={"input_tokens": 10_000, "output_tokens": 2_100_000},
+    )
+    routine_job = _queued(store, bot, "routine", source="routine", provider="opencode",
+                          model="opencode/tinsel-alpha-free")
+    with closing(store._connect()) as db:
+        assert weekly_pacing.gate(db, str(routine_job.id), day1) is None
+        summary = weekly_pacing.summarize_provider(db, "opencode", day1)
+        assert summary["over_allowance"] is True
+        assert summary["subscription"] is False and summary["enforceable"] is False
+        assert summary["effective_mode"] == "exempt"
+
+    # A weekly-looking hit on a non-subscription provider never calibrates pacing.
+    assert weekly_pacing.record_usage_hit(store, "opencode", day1 + timedelta(days=4), day1) is False
+
+    # Opting OpenCode in as a subscription provider makes the same spend hold.
+    weekly_pacing.update(store, {"providers": {"opencode": {"subscription": True}}})
+    with closing(store._connect()) as db:
+        assert weekly_pacing.gate(db, str(routine_job.id), day1) is not None
+        summary = weekly_pacing.summarize_provider(db, "opencode", day1)
+        assert summary["subscription"] is True and summary["effective_mode"] == "enforce"
+
+    # And opting a default subscription provider out exempts it again.
+    weekly_pacing.update(store, {"providers": {"antigravity": {"subscription": False}}})
+    with closing(store._connect()) as db:
+        assert weekly_pacing.summarize_provider(db, "antigravity", day1)["effective_mode"] == "exempt"

@@ -1,5 +1,10 @@
 """1.1.5 weekly quota pacing (shadow-first): measure API-equivalent spend & quota units, pause non-exempt
 background work when ``pct_per_day * day_index_since_reset <= pct_of_weekly_quota_used``.
+
+1.1.6 subscription-aware: only providers with a weekly subscription quota (Claude and
+Antigravity by default; overridable per provider in settings) can ever be held. OpenCode
+has no subscription — it is free/provider-rate-limited — so it is exempt and its usage
+never calibrates or trips pacing, however it is configured.
 """
 from __future__ import annotations
 
@@ -66,6 +71,26 @@ DEFAULTS: dict[str, Any] = {
 
 MODES = ("shadow", "enforce")
 BOUNDS = {"pct_per_day": (1.0, 100.0), "unknown_usage_max_pct": (0.0, 100.0)}
+
+# Providers whose weekly quota pacing may hold work. OpenCode is deliberately absent:
+# it has no subscription (free, rate-limited by the provider), so it is never paced here.
+DEFAULT_SUBSCRIPTION_PROVIDERS = frozenset({"claude", "antigravity"})
+
+
+def is_subscription_provider(provider: str | None, settings: dict[str, Any] | None = None) -> bool:
+    """True only for providers with a weekly subscription quota that pacing may enforce.
+
+    A per-provider ``subscription`` flag in settings overrides the default allowlist, so a
+    future subscription provider can opt in (or Claude/Antigravity opt out) without code.
+    """
+    if not provider:
+        return False
+    if settings:
+        prov_cfg = (settings.get("providers") or {}).get(provider) or {}
+        flag = prov_cfg.get("subscription") if isinstance(prov_cfg, dict) else None
+        if isinstance(flag, bool):
+            return flag
+    return str(provider).lower() in DEFAULT_SUBSCRIPTION_PROVIDERS
 
 
 def _is_num(value: object) -> bool:
@@ -138,6 +163,9 @@ def _merge_providers(raw: object) -> dict[str, dict[str, Any]]:
         hit = entry.get("last_hit_at")
         if isinstance(hit, str) and hit.strip():
             clean["last_hit_at"] = hit.strip()
+        sub = entry.get("subscription")
+        if isinstance(sub, bool):
+            clean["subscription"] = sub
         if clean:
             out[prov] = clean
     return out
@@ -339,9 +367,12 @@ def summarize_provider(
     guard_tripped = turns > 0 and unknown_pct > float(settings["unknown_usage_max_pct"])
     over_allowance = calibrated and pct_used >= allowance_pct
 
+    subscription = is_subscription_provider(provider, settings)
     configured_mode = settings["mode"]
     effective_mode = (
-        "enforce"
+        "exempt"
+        if not subscription
+        else "enforce"
         if settings["enabled"] and configured_mode == "enforce" and calibrated and not guard_tripped
         else "shadow"
     )
@@ -367,6 +398,9 @@ def summarize_provider(
         "over_allowance": over_allowance,
         "configured_mode": configured_mode,
         "effective_mode": effective_mode,
+        "subscription": subscription,
+        "enforceable": subscription,
+        "exempt_reason": None if subscription else "no subscription (free/provider-limited)",
     }
 
 
@@ -402,6 +436,8 @@ def gate(db: sqlite3.Connection, job_id: str, stamp: datetime) -> tuple[str, dat
     ).fetchone()
     if job is None or not job["provider"] or is_exempt(db, job):
         return None
+    if not is_subscription_provider(job["provider"], settings):
+        return None  # no subscription quota to pace (e.g. free OpenCode): never held
     summary = summarize_provider(db, job["provider"], stamp, settings)
     if summary["guard_tripped"] and settings["mode"] == "enforce":
         day = usage.day_key(stamp)
@@ -483,6 +519,8 @@ def record_usage_hit(store, provider: str | None, reset_at: datetime | None, sta
     """Record a weekly reset anchor & calibration estimate when *reset_at* is > 12h away."""
     if not provider or reset_at is None:
         return False
+    if not is_subscription_provider(provider, get(store)):
+        return False  # free/no-subscription providers (e.g. OpenCode) never calibrate pacing
     now_utc = (stamp or datetime.now(UTC))
     now_utc = now_utc.replace(tzinfo=UTC) if now_utc.tzinfo is None else now_utc.astimezone(UTC)
     reset_utc = reset_at.replace(tzinfo=UTC) if reset_at.tzinfo is None else reset_at.astimezone(UTC)
