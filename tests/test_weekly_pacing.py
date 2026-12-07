@@ -65,21 +65,29 @@ def test_unified_compaction_ladder_all_engines_and_resets(settings, monkeypatch)
 
 def _seed_finished_job(store: JobStore, bot, *, provider: str, model: str, started_at: datetime,
                        usage_dict: dict | None, source: str = "routine") -> str:
-    job = store.enqueue("work", source=source, bot_id=bot.id, provider=provider, model=model)
+    import json as _json
+    job = store.create("work", provider, source=source, bot_id=bot.id, model=model)
     with closing(store._connect()) as db:
         db.execute(
-            "UPDATE jobs SET status='succeeded', started_at=?, finished_at=? WHERE id=?",
-            (started_at.isoformat(), (started_at + timedelta(minutes=2)).isoformat(), str(job.id)),
-        )
-        db.commit()
-    store.finish(job.id, JobStatus.SUCCEEDED, usage=usage_dict)
-    with closing(store._connect()) as db:
-        db.execute(
-            "UPDATE jobs SET started_at=?, finished_at=? WHERE id=?",
-            (started_at.isoformat(), (started_at + timedelta(minutes=2)).isoformat(), str(job.id)),
+            "UPDATE jobs SET status='succeeded', started_at=?, finished_at=?, usage_json=? WHERE id=?",
+            (started_at.isoformat(), (started_at + timedelta(minutes=2)).isoformat(),
+             _json.dumps(usage_dict) if usage_dict else None, str(job.id)),
         )
         db.commit()
     return str(job.id)
+
+
+def _queued(store: JobStore, bot, prompt: str, **kw):
+    """store.create() wrapper naming the job in the test's terms; extra columns set directly."""
+    extra = {k: kw.pop(k) for k in list(kw) if k in ("auto_kind", "assignment_id", "priority")}
+    job = store.create(prompt, kw.pop("provider", "antigravity"), source=kw.pop("source", "routine"),
+                       bot_id=bot.id, **kw)
+    if extra:
+        cols = ", ".join(f"{k}=?" for k in extra)
+        with closing(store._connect()) as db:
+            db.execute(f"UPDATE jobs SET {cols} WHERE id=?", (*extra.values(), str(job.id)))
+            db.commit()
+    return job
 
 
 def test_weekly_pacing_allowance_shadow_enforce_exempt_and_rollover(settings, caplog):
@@ -121,7 +129,7 @@ def test_weekly_pacing_allowance_shadow_enforce_exempt_and_rollover(settings, ca
     )
 
     # Default mode is shadow -> logs but never holds
-    routine_job = store.enqueue("routine", source="routine", bot_id=bot.id, provider="antigravity", model="gemini-4-neon-medium")
+    routine_job = _queued(store, bot, "routine", source="routine", provider="antigravity", model="gemini-4-neon-medium")
     with closing(store._connect()) as db, caplog.at_level(logging.INFO, logger="botoffice.weekly_pacing"):
         assert weekly_pacing.gate(db, str(routine_job.id), day1) is None
     assert any("[shadow]" in rec.message for rec in caplog.records)
@@ -142,7 +150,7 @@ def test_weekly_pacing_allowance_shadow_enforce_exempt_and_rollover(settings, ca
         assert len(notices) == 1 and "Weekly pacing (antigravity)" in notices[0]["text"]
 
         # Second hold same day does not duplicate notice
-        wakeup_job = store.enqueue("wake", source="wakeup", bot_id=bot.id, provider="antigravity", auto_kind="wakeup")
+        wakeup_job = _queued(store, bot, "wake", source="wakeup", provider="antigravity", auto_kind="wakeup")
         res2 = weekly_pacing.gate(db, str(wakeup_job.id), day1)
         assert res2 is not None
         weekly_pacing.hold(db, str(wakeup_job.id), res2[0], res2[1], day1)
@@ -150,7 +158,7 @@ def test_weekly_pacing_allowance_shadow_enforce_exempt_and_rollover(settings, ca
         assert db.execute("SELECT COUNT(*) FROM messages WHERE bot_id=? AND role='system'", (str(bot.id),)).fetchone()[0] == 1
 
         # Exempt jobs are NEVER held: owner chat, urgent assignment, compaction turn
-        chat_job = store.enqueue("owner chat", source="chat", bot_id=bot.id, provider="antigravity")
+        chat_job = _queued(store, bot, "owner chat", source="chat", provider="antigravity")
         assert weekly_pacing.gate(db, str(chat_job.id), day1) is None
 
         urgent_id = str(uuid4())
@@ -160,11 +168,11 @@ def test_weekly_pacing_allowance_shadow_enforce_exempt_and_rollover(settings, ca
             (urgent_id, str(bot.id), day1.isoformat(), day1.isoformat()),
         )
         db.commit()
-        urgent_job = store.enqueue("urgent work", source="assignment", bot_id=bot.id, provider="antigravity",
+        urgent_job = _queued(store, bot, "urgent work", source="assignment", provider="antigravity",
                                    assignment_id=urgent_id, priority=10)
         assert weekly_pacing.gate(db, str(urgent_job.id), day1) is None
 
-        compact_job = store.enqueue("/compact", source="chat", bot_id=bot.id, provider="antigravity")
+        compact_job = _queued(store, bot, "/compact", source="chat", provider="antigravity")
         db.execute("UPDATE jobs SET slash=? WHERE id=?", (slash_mod.encode_slash("compact", "", "raw", trigger="smart"), str(compact_job.id)))
         db.commit()
         assert weekly_pacing.gate(db, str(compact_job.id), day1) is None
@@ -180,7 +188,7 @@ def test_weekly_pacing_allowance_shadow_enforce_exempt_and_rollover(settings, ca
 def test_weekly_pacing_unknown_usage_guard_and_api(settings):
     settings.ensure_dirs()
     with Desk(settings) as d:
-        bot = d.bot("GuardBot", provider="claude", model="claude-sonnet-5-5")
+        bot = d.store.create_bot("GuardBot", "", "claude", None, model="claude-sonnet-5-5")
         now_utc = datetime.now(UTC)
         anchor = now_utc - timedelta(hours=2)
 
@@ -220,7 +228,7 @@ def test_weekly_pacing_unknown_usage_guard_and_api(settings):
         assert claude_m["effective_mode"] == "shadow"
 
         # Because guard tripped, routine job is NOT held
-        routine_job = d.store.enqueue("routine", source="routine", bot_id=bot.id, provider="claude", model="claude-sonnet-5-5")
+        routine_job = _queued(d.store, bot, "routine", source="routine", provider="claude", model="claude-sonnet-5-5")
         with closing(d.store._connect()) as db:
             assert weekly_pacing.gate(db, str(routine_job.id), now_utc) is None
 
