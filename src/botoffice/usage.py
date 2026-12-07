@@ -98,14 +98,15 @@ def runs(db: sqlite3.Connection, since: datetime, until: datetime, bot_id: str |
     gate_a = " AND COALESCE(a.kind, '')!='gate'" if skip_gate else ""
     gate_j = " AND COALESCE(j.failure_kind, '')!='gate'" if skip_gate else ""
     rows = db.execute(
-        "SELECT j.bot_id, j.source, a.kind, a.started_at, a.finished_at, a.usage_json, 0 AS current "
+        "SELECT j.bot_id, j.provider, j.model, j.source, a.kind, a.started_at, a.finished_at, a.usage_json, 0 AS current "
         f"FROM job_attempts a JOIN jobs j ON j.id=a.job_id WHERE {clause.replace('started_at', 'a.started_at')}"
         f"{gate_a} "
-        "UNION ALL SELECT j.bot_id, j.source, COALESCE(j.failure_kind, j.status), j.started_at, j.finished_at, "
+        "UNION ALL SELECT j.bot_id, j.provider, j.model, j.source, COALESCE(j.failure_kind, j.status), j.started_at, j.finished_at, "
         f"j.usage_json, 1 FROM jobs j WHERE j.status!='queued' AND {clause.replace('started_at', 'j.started_at')}"
         f"{gate_j}",
         args + args).fetchall()
-    return [{"bot_id": row["bot_id"], "source": row["source"], "kind": row["kind"], "current": row["current"],
+    return [{"bot_id": row["bot_id"], "provider": row["provider"], "model": row["model"],
+             "source": row["source"], "kind": row["kind"], "current": row["current"],
              "minutes": _overlap(row["started_at"], row["finished_at"], since, until),
              "usage": _usage(row["usage_json"])} for row in rows]
 

@@ -49,12 +49,12 @@ def test_reminder_only_above_the_threshold_and_silence_counts_as_compact(setting
     _run_one(store, scheduler)  # 250k before it: asked, in the resumed and the fresh prompt
     third = _user_turns(adapter)[-1]
     assert MARK in third.resume_prompt and MARK in third.prompt
-    assert "250k of 400k tokens, past the 152k" in third.resume_prompt
+    assert "250k of 400k tokens, past the 150k" in third.resume_prompt
     assert '`desk compact --defer "<one-line reason>"`' in third.resume_prompt
     # it said nothing: compact by default, and the task in progress does not hold it back
     [entry] = _decisions(settings, bot)
     assert (entry["decision"], entry["by"], entry["outcome"]) == ("compact", "default", "queued")
-    assert entry["tokens"] == 250_000 and entry["soft"] == 152_000 and entry["hard"] == 400_000
+    assert entry["tokens"] == 250_000 and entry["soft"] == 150_000 and entry["hard"] == 400_000
     [queued] = _queued(store, bot)
     assert json.loads(queued["slash"])["trigger"] == "smart"
     _run_one(store, scheduler)  # the compaction turn is not asked
@@ -75,25 +75,29 @@ def test_a_deferral_is_logged_holds_back_compaction_and_is_asked_again(settings,
             smart_compact.request(scheduler.memory.bot_dir(bot_box["bot"].id), str(job.id),
                                   "mid-refactor of 14 files; the diff context is needed", defer=True)
 
-    adapter = ContextAdapter(reports=[{"tokens": 300_000}, {"tokens": 310_000}, {"tokens": 320_000}], during=defer)
+    adapter = ContextAdapter(reports=[{"tokens": 300_000}, {"tokens": 310_000}, {"tokens": 360_000}, {"tokens": 370_000}], during=defer)
     store, scheduler, bot = _setup(settings, adapter)
     bot_box["bot"] = bot
     _task(store, bot)
     for text in ("one", "two", "three"):
         scheduler.turns.post_message(bot, text)
         _run_one(store, scheduler)
+    # Turn 1 -> 300k; Turn 2 nudged at 150k -> defer pushes to 350k; Turn 3 at 310k is below 350k so not nudged
     entries = _decisions(settings, bot)
-    assert [(e["decision"], e["by"]) for e in entries] == [("defer", "bot"), ("defer", "bot")]
+    assert [(e["decision"], e["by"]) for e in entries] == [("defer", "bot")]
     assert entries[-1]["reason"] == "mid-refactor of 14 files; the diff context is needed"
     assert entries[-1]["outcome"].startswith("deferred")
+    assert smart_compact.read_state(scheduler.memory.bot_dir(bot.id))["defer_until_tokens"] == 350_000
     assert _queued(store, bot) == []  # not even the smart compaction at a break
     with closing(store._connect()) as db:
         db.execute("DELETE FROM assignments")
         db.commit()
+    # Turn 3 reported 360k (>= 350k), so Turn 4 ("four") is nudged again and defers to 400k
     scheduler.turns.post_message(bot, "four")
     _run_one(store, scheduler)  # at a natural break now, but the bot deferred again
-    assert _queued(store, bot) == [] and len(_decisions(settings, bot)) == 3
+    assert _queued(store, bot) == [] and len(_decisions(settings, bot)) == 2
     state = smart_compact.read_state(scheduler.memory.bot_dir(bot.id))
+    assert state["defer_until_tokens"] == 400_000
     assert state["decision"]["decision"] == "defer" and "nudge" not in state and "request" not in state
 
 

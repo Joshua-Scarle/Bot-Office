@@ -49,10 +49,11 @@ from typing import Any
 from . import isolation, safefs
 from .compaction import (
     DEFER_STEP_TOKENS,
+    FIRST_NUDGE_TOKENS,
     HARD_CAP_TOKENS,
     compact_token_limit,
+    first_threshold,
     hard_limit,
-    role_soft_limit,
     window_for,
 )
 
@@ -215,23 +216,28 @@ def request(bot_dir: Path, job_id: str, reason: str, *, defer: bool = False,
         data["request"] = {"job_id": job_id, "reason": " ".join(reason.split())[:300], "at": _now()}
         if defer:
             data["request"]["defer"] = True
-            eng = engine or data.get("engine")
-            if eng == "antigravity":
-                tokens = data.get("tokens") if isinstance(data.get("tokens"), int) else None
-                asked = data.get("nudge") if isinstance(data.get("nudge"), dict) else {}
-                if isinstance(soft, int) and not isinstance(soft, bool) and soft > 0:
-                    base_soft = soft
-                elif isinstance(asked.get("soft"), int) and not isinstance(asked.get("soft"), bool):
-                    base_soft = asked["soft"]
-                else:
-                    base_soft = role_soft_limit("antigravity", data.get("model"), observed_window=data.get("window"))
-                existing = data.get("defer_until_tokens")
-                existing_int = existing if isinstance(existing, int) and not isinstance(existing, bool) else 0
-                effective_soft = max(base_soft, existing_int)
-                data["defer_until_tokens"] = min(
-                    HARD_CAP_TOKENS,
-                    max(tokens or 0, effective_soft) + DEFER_STEP_TOKENS,
-                )
+            eng = engine or data.get("engine") or "claude"
+            tokens = data.get("tokens") if isinstance(data.get("tokens"), int) else None
+            asked = data.get("nudge") if isinstance(data.get("nudge"), dict) else {}
+            if isinstance(soft, int) and not isinstance(soft, bool) and soft > 0:
+                base_soft = soft
+            elif isinstance(asked.get("soft"), int) and not isinstance(asked.get("soft"), bool):
+                base_soft = asked["soft"]
+            else:
+                base_soft = first_threshold(eng, data.get("model"), observed_window=data.get("window"))
+            if isinstance(asked.get("hard"), int) and not isinstance(asked.get("hard"), bool) and asked["hard"] > 0:
+                hard_cap = asked["hard"]
+            else:
+                win = window_for(eng, data.get("window"), data.get("model"))
+                hard_cap = min(HARD_CAP_TOKENS, hard_limit(win)) if eng == "antigravity" else hard_limit(win)
+            existing = data.get("defer_until_tokens")
+            existing_int = existing if isinstance(existing, int) and not isinstance(existing, bool) else 0
+            effective_soft = max(base_soft, existing_int)
+            if tokens is None or tokens < effective_soft + DEFER_STEP_TOKENS:
+                next_rung = min(hard_cap, effective_soft + DEFER_STEP_TOKENS)
+            else:
+                next_rung = min(hard_cap, tokens + DEFER_STEP_TOKENS)
+            data["defer_until_tokens"] = next_rung
     return _change_state(bot_dir, change)
 
 
@@ -297,15 +303,16 @@ def limits(store, bot, data: dict[str, Any] | None = None) -> tuple[int, int]:
     same = data.get("engine") == engine
     observed = data.get("window") if same and data.get("model") == bot.model else None
     window = window_for(engine, observed, bot.model)
-    if engine == "antigravity":
-        hard = min(HARD_CAP_TOKENS, hard_limit(window))
-        soft = role_soft_limit(engine, bot.model, bot=bot, observed_window=observed)
-        defer_until = data.get("defer_until_tokens") if same else None
-        if isinstance(defer_until, int) and not isinstance(defer_until, bool):
-            soft = max(soft, min(hard, defer_until))
-        return hard, min(hard, soft)
-    hard = hard_limit(window)
-    return hard, int(hard * get(store)["soft_pct"] / 100)
+    hard = min(HARD_CAP_TOKENS, hard_limit(window)) if engine == "antigravity" else hard_limit(window)
+    settings = get(store)
+    if settings["soft_pct"] != DEFAULTS["soft_pct"]:
+        soft = int(hard * settings["soft_pct"] / 100)
+    else:
+        soft = first_threshold(engine, bot.model, observed_window=observed)
+    defer_until = data.get("defer_until_tokens") if same else None
+    if isinstance(defer_until, int) and not isinstance(defer_until, bool):
+        soft = max(soft, min(hard, defer_until))
+    return hard, min(hard, soft)
 
 
 def nudge(store, bot, bot_dir: Path, job) -> dict[str, Any] | None:
@@ -329,12 +336,25 @@ def nudge(store, bot, bot_dir: Path, job) -> dict[str, Any] | None:
     return asked
 
 
+def _next_rung(asked: dict[str, Any]) -> int:
+    soft = asked.get("soft") if isinstance(asked.get("soft"), int) else FIRST_NUDGE_TOKENS
+    hard = asked.get("hard") if isinstance(asked.get("hard"), int) else HARD_CAP_TOKENS
+    tokens = asked.get("tokens") if isinstance(asked.get("tokens"), int) else None
+    if tokens is None or tokens < soft + DEFER_STEP_TOKENS:
+        return min(hard, soft + DEFER_STEP_TOKENS)
+    return min(hard, tokens + DEFER_STEP_TOKENS)
+
+
 def nudge_note(asked: dict[str, Any]) -> str:
     """The reminder (kept short: it is in every resumed turn's prompt while the context stays high)."""
+    nxt = _next_rung(asked)
+    hard = asked.get("hard") if isinstance(asked.get("hard"), int) else HARD_CAP_TOKENS
+    defer_info = (f"deferring buys 50k more, to {tokens_label(nxt)}; you'll be asked again there."
+                  if nxt < hard else f"deferring pushes to the {tokens_label(hard)} hard limit.")
     return (f"\nContext: {tokens_label(asked['tokens'])} of {tokens_label(asked['hard'])} tokens, past the "
             f"{tokens_label(asked['soft'])} early-compaction threshold. Decide this turn: by default compact at the "
             "next break (run `desk compact` before you finish; WORKING.md and memory.md survive). Only if that would "
-            "meaningfully hurt your current work, run `desk compact --defer \"<one-line reason>\"` instead. "
+            f"meaningfully hurt your current work, run `desk compact --defer \"<one-line reason>\"` instead ({defer_info}) "
             "Saying nothing counts as compact.\n")
 
 
@@ -485,7 +505,9 @@ def decide(trigger: str, *, tokens: int | None, hard: int, settings: dict[str, A
         return False, "context use unknown"
     soft_limit = (
         soft if isinstance(soft, int) and not isinstance(soft, bool) and soft > 0
-        else int(hard * settings["soft_pct"] / 100)
+        else (int(hard * settings["soft_pct"] / 100)
+              if settings["soft_pct"] != DEFAULTS["soft_pct"]
+              else min(hard, FIRST_NUDGE_TOKENS))
     )
     if tokens < soft_limit:
         return False, f"{tokens_label(tokens)} is below the soft threshold {tokens_label(soft_limit)}"

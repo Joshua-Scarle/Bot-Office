@@ -22,6 +22,7 @@ HARD_CEILING = 1_000_000
 # 1.1.3: Antigravity role-based compaction constants (Neon = 512k, 400k hard cap, +50k defer steps).
 HARD_CAP_TOKENS = 400_000
 MIN_COMPACT_TOKENS = 40_000
+FIRST_NUDGE_TOKENS = 150_000
 DEFER_STEP_TOKENS = 50_000
 LEAD_COMPACT_RATIO = 0.75
 WORKER_COMPACT_RATIO = 0.35
@@ -113,6 +114,28 @@ def is_long_context_bot(bot_or_name=None, *, app_admin: bool = False) -> bool:
     return False
 
 
+def first_threshold(
+    engine: str,
+    model: str | None = None,
+    *,
+    observed_window: int | None = None,
+) -> int:
+    """Unified first compaction nudge threshold (150k tokens for all roles/engines, clamped to 90% of smaller windows)."""
+    base = FIRST_NUDGE_TOKENS
+    raw = os.environ.get("BOT_OFFICE_FIRST_COMPACT_TOKENS", "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+        except ValueError:
+            parsed = FIRST_NUDGE_TOKENS
+        base = min(compact_token_limit(), max(MIN_COMPACT_TOKENS, parsed))
+    window = window_for(engine, observed_window, model)
+    cap = hard_limit(window)
+    if cap <= MIN_COMPACT_TOKENS:
+        return max(1, cap)
+    return min(cap, max(MIN_COMPACT_TOKENS, base))
+
+
 def role_soft_limit(
     engine: str,
     model: str | None,
@@ -122,19 +145,8 @@ def role_soft_limit(
     app_admin: bool = False,
     observed_window: int | None = None,
 ) -> int:
-    """Role-based soft compaction limit in tokens, clamped cleanly to [MIN_COMPACT_TOKENS, HARD_CAP_TOKENS]."""
-    window = (
-        observed_window
-        if isinstance(observed_window, int) and not isinstance(observed_window, bool) and observed_window > 0
-        else (window_for_model(engine, model) or KNOWN_WINDOWS["antigravity"])
-    )
-    subject = bot if bot is not None else bot_name
-    ratio = LEAD_COMPACT_RATIO if is_long_context_bot(subject, app_admin=app_admin) else worker_compact_ratio()
-    raw = int(window * ratio)
-    cap = min(HARD_CAP_TOKENS, int(window * SAFE_FRACTION))
-    if cap <= MIN_COMPACT_TOKENS:
-        return max(1, cap)
-    return min(cap, max(MIN_COMPACT_TOKENS, raw))
+    """1.1.5: unified 150k first threshold for all roles and engines (replaces 1.1.3 role percentages)."""
+    return first_threshold(engine, model, observed_window=observed_window)
 
 
 def effective_agy_compact_limit(
@@ -147,18 +159,14 @@ def effective_agy_compact_limit(
     observed_window: int | None = None,
     defer_until: int | None = None,
 ) -> int:
-    """Effective Antigravity auto-compact limit (role soft limit raised by any active +50k deferral)."""
-    limit = role_soft_limit(
-        "antigravity",
-        model,
-        bot=bot,
-        bot_name=bot_name,
-        app_admin=app_admin,
-        observed_window=observed_window,
-    )
+    """Effective Antigravity auto-compact limit (unified 150k first threshold raised by any active +50k deferral)."""
+    cap = hard_limit(window_for("antigravity", observed_window, model))
+    limit = first_threshold("antigravity", model, observed_window=observed_window)
     if isinstance(defer_until, int) and not isinstance(defer_until, bool) and defer_until > limit:
-        limit = min(HARD_CAP_TOKENS, defer_until)
-    return min(HARD_CAP_TOKENS, max(MIN_COMPACT_TOKENS, limit))
+        limit = min(cap, defer_until)
+    if cap <= MIN_COMPACT_TOKENS:
+        return max(1, cap)
+    return min(cap, max(MIN_COMPACT_TOKENS, limit))
 
 
 def cli_limit(engine: str, window: int | None = None, model: str | None = None) -> int:

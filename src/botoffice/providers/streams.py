@@ -489,13 +489,60 @@ class CursorParser(StreamParser):
 
 
 class OpenCodeParser(StreamParser):
-    """OpenCode run --format json completed parts and session errors."""
+    """OpenCode run --format json completed parts, step_finish usage, and session errors."""
 
     def __init__(self) -> None:
         super().__init__()
         self.session_id: str | None = None
         self.error: str | None = None
         self._has_text = False
+        self._input_tokens = 0
+        self._output_tokens = 0
+        self._reasoning_tokens = 0
+        self._cache_read_tokens = 0
+        self._cache_write_tokens = 0
+        self._cost_usd = 0.0
+        self._seen_tokens = False
+        self._seen_cost = False
+
+    def _record_step_finish(self, part: dict[str, Any]) -> None:
+        tokens = part.get("tokens")
+        if isinstance(tokens, dict):
+            inp = _int(tokens.get("input"))
+            out = _int(tokens.get("output"))
+            reasoning = _int(tokens.get("reasoning"))
+            total = _int(tokens.get("total"))
+            cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+            cache_read = _int(cache.get("read"))
+            cache_write = _int(cache.get("write"))
+            step_parts = (inp, out, reasoning, cache_read, cache_write)
+            if any(v is not None for v in step_parts):
+                self._seen_tokens = True
+                self._input_tokens += inp or 0
+                self._output_tokens += out or 0
+                self._reasoning_tokens += reasoning or 0
+                self._cache_read_tokens += cache_read or 0
+                self._cache_write_tokens += cache_write or 0
+            step_total = total if (total is not None and total > 0) else sum(v or 0 for v in step_parts)
+            if step_total > 0:
+                self.context_tokens = step_total
+        cost = part.get("cost")
+        if isinstance(cost, int | float) and not isinstance(cost, bool) and cost >= 0:
+            self._seen_cost = True
+            self._cost_usd += float(cost)
+        if self._seen_tokens or self._seen_cost:
+            usage: dict[str, Any] = {}
+            if self._seen_tokens:
+                usage.update(
+                    input_tokens=self._input_tokens,
+                    output_tokens=self._output_tokens,
+                    reasoning_tokens=self._reasoning_tokens,
+                    cache_read_input_tokens=self._cache_read_tokens,
+                    cache_creation_input_tokens=self._cache_write_tokens,
+                )
+            if self._seen_cost:
+                usage["cost_usd"] = round(self._cost_usd, 6)
+            self.usage = usage
 
     def feed(self, obj: Any) -> list[Event]:
         if not isinstance(obj, dict):
@@ -517,6 +564,9 @@ class OpenCodeParser(StreamParser):
             state = part.get("state") if isinstance(part.get("state"), dict) else {}
             return [("tool", {"name": str(part.get("tool") or "tool"),
                               "summary": summarize_input(state.get("input"))})]
+        if kind == "step_finish":
+            self._record_step_finish(part)
+            return []
         if kind == "error":
             error = obj.get("error")
             if isinstance(error, dict):

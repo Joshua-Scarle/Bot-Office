@@ -23,6 +23,7 @@ from . import attachments, autocontinue, baseline, continuation, failures, git_g
 from . import freshness, house_style, quiet, rules_sync, safefs, shared_work, smart_compact, stall_sweep
 from . import slash as slash_mod
 from . import usage as budgets
+from . import weekly_pacing
 from .assignments import BOT_ROUTINE_MIN_GAP, Assignments
 from .catalog import ENGINE_LABELS
 from .compaction import WORKING_FILE, cap_working
@@ -1615,6 +1616,9 @@ class Scheduler:
             next_try = failures.retry_at(kind, retries_done, reset, now()) if status == JobStatus.FAILED and kind and retryable else None
             # 1.1.2: usage-limit parks have their own hourly bucket (store.requeue), never the shared one
             usage_park = kind == failures.USAGE_LIMIT and status == JobStatus.FAILED
+            if usage_park and reset is not None:
+                with contextlib.suppress(Exception):
+                    weekly_pacing.record_usage_hit(self.store, job.provider, reset)
             cap = failures.USAGE_PARK_MAX_PER_HOUR if usage_park else self.settings.max_retries_per_hour
         if sink is not None:
             self._queue_pending_steers(job.id, sink)  # before the terminal state a client may poll
@@ -1716,6 +1720,8 @@ class Scheduler:
         if released:
             log.info("%s usage is back (a turn succeeded): released %d job(s) parked on its usage limit",
                      job.provider, released)
+        with contextlib.suppress(Exception):
+            weekly_pacing.release_held(self.store, provider=job.provider)
 
     def _reply_to_sender(self, agent_message: dict, job: Job, chat_job_id: UUID | str, workspace: Path,
                          status: JobStatus, full: str, error: str | None, kind: str | None) -> bool:

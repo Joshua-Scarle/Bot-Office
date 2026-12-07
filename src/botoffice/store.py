@@ -18,7 +18,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from . import attachments as attachment_files
-from . import avatars, continuation, failures, msg_guard, pacing, sections, team
+from . import avatars, continuation, failures, msg_guard, pacing, sections, team, weekly_pacing
 from . import history as chat_history
 from . import usage as budgets
 from .catalog import DEFAULT_ICON, DEFAULT_ICONS, default_effort, default_model
@@ -2187,6 +2187,10 @@ class JobStore:
                 if paced is not None:
                     pacing.hold(db, job_id, paced[0], paced[1], now())
                     continue
+                wpaced = weekly_pacing.gate(db, job_id, now())
+                if wpaced is not None:
+                    weekly_pacing.hold(db, job_id, wpaced[0], wpaced[1], now())
+                    continue
                 refused = _assignment_gate(db, job_id)
                 if refused is None:
                     continuation.unhold(db, job_id)
@@ -2265,7 +2269,9 @@ class JobStore:
         if row["provider"] not in enabled_providers:
             why.append(f"the provider {row['provider']} is not enabled")
         if row["not_before"] and _after(row["not_before"], stamp):
-            kind = {continuation.HELD: "a pacing hold" if pacing.is_paced(row["error"]) else "office pacing",
+            kind = {continuation.HELD: ("a pacing hold" if pacing.is_paced(row["error"])
+                                        else ("weekly quota pacing" if weekly_pacing.is_weekly_paced(row["error"])
+                                              else "office pacing")),
                     failures.BUDGET: "a daily-budget hold made before 1.0.14",
                     failures.USAGE_LIMIT: "a usage-limit park"}.get(row["failure_kind"] or "", "a retry wait")
             why.append(f"not_before {row['not_before']} is in the future ({kind})")
@@ -2286,6 +2292,9 @@ class JobStore:
             paced = pacing.gate(db, job_id, stamp)
             if paced is not None:
                 return [f"pacing: {paced[0]} (the next claim holds it until {paced[1].isoformat()}; not dropped)"], True
+            wpaced = weekly_pacing.gate(db, job_id, stamp)
+            if wpaced is not None:
+                return [f"weekly_pacing: {wpaced[0]} (the next claim holds it until {wpaced[1].isoformat()}; not dropped)"], True
             refused = _assignment_gate(db, job_id)
             if refused is not None:
                 return [f"_assignment_gate: {refused} (the next claim cancels it)"], True

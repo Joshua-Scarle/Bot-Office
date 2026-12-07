@@ -188,35 +188,27 @@ def test_role_based_compaction_limits_and_overrides(monkeypatch, tmp_path):
     assert compaction.window_for("codex", None, "gpt-6.1-terra") == 475_000
     assert compaction.window_for("codex", None, "gpt-6.2-sol") is None
 
-    # Long-context bots -> 75% of 512k = 384_000
+    # 1.1.5: unified 150k first threshold for all roles and engines (replaces 1.1.3 role percentages)
     for name in ("Chief of Staff", "Head of Engineering", "Engineering Lead", "Project Lead"):
         assert compaction.is_long_context_bot(name) is True
-        assert compaction.role_soft_limit("antigravity", "gemini-4-neon-medium", bot_name=name) == 384_000
+        assert compaction.role_soft_limit("antigravity", "gemini-4-neon-medium", bot_name=name) == 150_000
 
     assert compaction.is_long_context_bot("Worker", app_admin=True) is True
-    assert compaction.role_soft_limit("antigravity", "gemini-4-neon-medium", bot_name="Worker", app_admin=True) == 384_000
+    assert compaction.role_soft_limit("antigravity", "gemini-4-neon-medium", bot_name="Worker", app_admin=True) == 150_000
 
-    # Workers (including Lead Generator) -> 35% of 512k = 179_200
     for name in ("Lead Generator", "Scout", "Extractor", "Paper Downloader", "DPE", "Tester", "Worker"):
         assert compaction.is_long_context_bot(name) is False
-        assert compaction.role_soft_limit("antigravity", "gemini-4-neon-medium", bot_name=name) == 179_200
+        assert compaction.role_soft_limit("antigravity", "gemini-4-neon-medium", bot_name=name) == 150_000
 
-    # BOT_OFFICE_WORKER_COMPACT_PCT supports percentage or fraction and clamps to 0.20..0.75
-    monkeypatch.setenv("BOT_OFFICE_WORKER_COMPACT_PCT", "50")
-    assert compaction.role_soft_limit("antigravity", "gemini-4-neon-medium", bot_name="Scout") == 256_000
-    monkeypatch.setenv("BOT_OFFICE_WORKER_COMPACT_PCT", "0.05")
-    assert compaction.role_soft_limit("antigravity", "gemini-4-neon-medium", bot_name="Scout") == int(512_000 * 0.20)
-    monkeypatch.setenv("BOT_OFFICE_WORKER_COMPACT_PCT", "95")
-    assert compaction.role_soft_limit("antigravity", "gemini-4-neon-medium", bot_name="Scout") == 384_000
-    monkeypatch.delenv("BOT_OFFICE_WORKER_COMPACT_PCT", raising=False)
-
-    # Hard cap 400k (e.g., 1M Claude window for a Lead -> 750k clamped to 400k) and floor 40k
-    assert compaction.role_soft_limit("antigravity", "claude-opus-5-5", bot_name="Chief of Staff") == 400_000
-    assert compaction.role_soft_limit("antigravity", "gemini-4-neon-medium", bot_name="Scout", observed_window=60_000) == 40_000
+    # Small window (60k) clamps to 90% = 54k; Claude 1M window keeps 150k
+    assert compaction.first_threshold("antigravity", "claude-opus-5-5") == 150_000
+    assert compaction.first_threshold("antigravity", "gemini-4-neon-medium", observed_window=60_000) == 54_000
+    assert compaction.first_threshold("claude", "claude-sonnet-5-5") == 150_000
+    assert compaction.first_threshold("codex", "gpt-6.1-terra") == 150_000
 
     # Deferral steps up by +50k up to 400k hard cap
     bot_dir = tmp_path / "bot"
-    assert compaction.effective_agy_compact_limit(bot_dir, "gemini-4-neon-medium", bot_name="Scout", defer_until=230_000) == 230_000
+    assert compaction.effective_agy_compact_limit(bot_dir, "gemini-4-neon-medium", bot_name="Scout", defer_until=200_000) == 200_000
     assert compaction.effective_agy_compact_limit(bot_dir, "gemini-4-neon-medium", bot_name="Scout", defer_until=500_000) == 400_000
 
 
@@ -231,33 +223,33 @@ def test_smart_compact_defer_steps_and_adapter_env(settings, monkeypatch):
 
     smart_compact.record_usage(worker_dir, engine="antigravity", model=worker.model, session=CONV, tokens=185_000, window=512_000)
     m = smart_compact.meter(store, worker, worker_dir)
-    assert (m["supported"], m["window"], m["hard_limit"], m["soft_limit"]) == (True, 512_000, 400_000, 179_200)
+    assert (m["supported"], m["window"], m["hard_limit"], m["soft_limit"]) == (True, 512_000, 400_000, 150_000)
 
-    # Nudge triggers at 185k >= 179.2k
+    # Nudge triggers at 185k >= 150k
     job_obj = SimpleNamespace(id=uuid4(), provider="antigravity")
     asked = smart_compact.nudge(store, worker, worker_dir, job_obj)
-    assert asked and asked["soft"] == 179_200 and asked["hard"] == 400_000
+    assert asked and asked["soft"] == 150_000 and asked["hard"] == 400_000
 
-    # Defer +50k -> 185k + 50k = 235k
-    smart_compact.request(worker_dir, str(job_obj.id), "mid-batch", defer=True, engine="antigravity", soft=179_200)
-    assert smart_compact.read_state(worker_dir)["defer_until_tokens"] == 235_000
-    assert smart_compact.meter(store, worker, worker_dir)["soft_limit"] == 235_000
+    # Defer +50k -> 150k + 50k = 200k (185k < 200k, so nudge stops until 200k)
+    smart_compact.request(worker_dir, str(job_obj.id), "mid-batch", defer=True, engine="antigravity", soft=150_000)
+    assert smart_compact.read_state(worker_dir)["defer_until_tokens"] == 200_000
+    assert smart_compact.meter(store, worker, worker_dir)["soft_limit"] == 200_000
     assert smart_compact.nudge(store, worker, worker_dir, job_obj) is None
 
-    # Adapter env reflects deferred limit for worker, and 384k for lead
+    # Adapter env reflects deferred limit (200k) for worker, and 150k for lead
     ws = _ws(settings.data_dir.parent)
     adapter = AntigravityAdapter(executable="agy")
     worker_env = adapter._env(ws, _job(ws, bot_id=worker.id, model=worker.model, bot_name=worker.name))
-    assert worker_env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] == "235000"
+    assert worker_env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] == "200000"
 
     lead_env = adapter._env(ws, _job(ws, bot_id=lead.id, model=lead.model, bot_name=lead.name))
-    assert lead_env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] == "384000"
+    assert lead_env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] == "150000"
 
-    # Reached 240k -> nudged again, second defer clamps at 400k if near cap
+    # Reached 370k -> nudged again, second defer clamps at 400k hard limit
     smart_compact.record_usage(worker_dir, engine="antigravity", model=worker.model, session=CONV, tokens=370_000, window=512_000)
     asked2 = smart_compact.nudge(store, worker, worker_dir, job_obj)
-    assert asked2 and asked2["soft"] == 235_000
-    smart_compact.request(worker_dir, str(job_obj.id), "almost done", defer=True, engine="antigravity", soft=235_000)
+    assert asked2 and asked2["soft"] == 200_000
+    smart_compact.request(worker_dir, str(job_obj.id), "almost done", defer=True, engine="antigravity", soft=200_000)
     assert smart_compact.read_state(worker_dir)["defer_until_tokens"] == 400_000
 
     # forget_session clears defer_until_tokens

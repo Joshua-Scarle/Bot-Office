@@ -39,7 +39,7 @@ from . import sections as sections_mod
 from . import slash as slash_mod
 from . import rules as action_rules
 from . import usage as budgets
-from . import pacing, passkey, remote_access
+from . import pacing, passkey, remote_access, weekly_pacing
 from . import ask_route, rules_sync, shared_work, smart_compact, stall_sweep
 from .auth import auth_dependency, bearer, require_owner_role
 from .catalog import (
@@ -262,10 +262,21 @@ class AgentCompactRequest(BaseModel):
     defer: bool = False  # 0.12.56: not now; *reason* says why compacting would hurt the current work
 
 
+class WeeklyPacingBody(BaseModel):
+    enabled: bool | None = None
+    mode: Literal["shadow", "enforce"] | None = None
+    pct_per_day: float | None = None
+    unknown_usage_max_pct: float | None = None
+    prices: dict[str, dict[str, float]] | None = None
+    weights: dict[str, Any] | None = None
+    providers: dict[str, dict[str, Any]] | None = None
+
+
 class SettingsBody(BaseModel):
     approval_mode: Literal["normal", "yolo"] | None = None
     auto_continue: AutoContinueBody | None = None
     pacing: PacingBody | None = None
+    weekly_pacing: WeeklyPacingBody | None = None
     compaction: CompactionBody | None = None
     approvals: ApprovalsBody | None = None
     notifications: NotificationsBody | None = None
@@ -1952,6 +1963,7 @@ def create_app(
                 "approvals": {**approval_classes.settings(store), "gates": gates,
                               "unpausable_bots": approval_classes.unpausable_bots(store)},
                 "compaction": smart_compact.view(store),
+                "weekly_pacing": weekly_pacing.view(store),
                 "notifications": _notifications_view()}
 
     @app.put("/v1/settings", dependencies=[Depends(auth)])
@@ -1970,6 +1982,11 @@ def create_app(
         if body.pacing is not None:
             try:
                 pacing.update(store, body.pacing.model_dump(exclude_none=True))
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if body.weekly_pacing is not None:
+            try:
+                weekly_pacing.update(store, body.weekly_pacing.model_dump(exclude_none=True))
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
         if body.compaction is not None:
@@ -1992,6 +2009,11 @@ def create_app(
             except approval_classes.ApprovalClassError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
         return await get_settings()
+
+    @app.get("/v1/weekly-pacing", dependencies=[Depends(auth)])
+    async def get_weekly_pacing() -> dict[str, object]:
+        """1.1.5 weekly quota pacing meter (API-$ and quota units per provider)."""
+        return await asyncio.to_thread(weekly_pacing.meter, store)
 
     @app.get("/v1/desktops", dependencies=[Depends(auth)])
     async def list_desktops() -> list[dict]:
@@ -2260,8 +2282,9 @@ def create_app(
         if defer:
             return {"requested": False, "deferred": True, "tokens": data["tokens"], "hard_limit": data["hard_limit"],
                     "soft_limit": data["soft_limit"],
-                    "detail": "Deferred: no early compaction after this turn (logged with your reason). You will be "
-                              "asked again next turn. Finish your reply as usual."}
+                    "detail": f"Deferred: no early compaction after this turn (logged with your reason). "
+                              f"Next compaction check is at {smart_compact.tokens_label(data['soft_limit'])}. "
+                              "Finish your reply as usual."}
         return {"requested": True, "tokens": data["tokens"], "hard_limit": data["hard_limit"],
                 "soft_limit": data["soft_limit"],
                 "detail": "Compaction requested: it runs after this turn ends, before your next queued turn "

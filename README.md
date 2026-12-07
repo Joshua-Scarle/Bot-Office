@@ -145,6 +145,12 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.1.5: unified compaction ladder, OpenCode usage, and shadow weekly pacing
+
+- **Unified 150k / +50k / 400k compaction ladder across all roles and engines.** Replaced the 1.1.3 role-percentage soft thresholds with a single 150k first nudge (`90%` clamp for smaller windows) and `+50k` per-defer steps up to the `400k` hard limit for Claude, Codex, and Antigravity (`bot-review` remains exempt at `384k`).
+- **OpenCode `step_finish` usage and context tracking.** `OpenCodeParser` now records cumulative token usage, `cost_usd`, and last-step `context_tokens` from `step_finish` events.
+- **Weekly quota pacing (shadow-first).** `weekly_pacing.py` aggregates per-provider API-equivalent spend and quota units since the weekly reset anchor, enforces `pct_per_day * day_index` (default `20%`/day) in shadow mode first (`GET /v1/weekly-pacing`, `GET/PUT /v1/settings`), and guards against >20% unknown usage while exempting owner chat, urgent tasks, and compaction turns.
+
 ## What changed in 1.1.4: messages to a usage-limited bot
 
 - **An owner message no longer disappears into a turn parked on a usage limit.** Before, every new message to a bot whose turn was parked (reset days away) was attached to that parked turn as a pending steer and never ran, and when the parked turn was cancelled each message became its own turn but kept the parked turn's model, so it parked again. Now a message sent while the bot's turn is parked on a usage limit starts a fresh turn on the bot's current provider and model (the reply says the earlier turn is parked and points to "Retry on another engine" on the usage notice), and a steer turned into its own turn always uses the bot's current provider, model and effort.

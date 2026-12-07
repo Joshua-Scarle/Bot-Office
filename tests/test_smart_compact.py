@@ -151,7 +151,7 @@ def _decide(trigger="smart", tokens=300_000, blockers=(), last=None, **settings)
 
 def test_decide_needs_a_natural_break_and_the_soft_threshold():
     assert _decide()[0] is True
-    assert _decide(tokens=140_000) == (False, "140k is below the soft threshold 152k")  # usage fixes: 38%
+    assert _decide(tokens=140_000) == (False, "140k is below the soft threshold 150k")
     assert _decide(blockers=["a question is open"])[1] == "not at a natural break: a question is open"
     assert _decide(smart=False)[0] is False
     assert _decide(tokens=None)[0] is False
@@ -401,7 +401,7 @@ def test_context_meter_settings_and_agent_request_api(settings):
         bot_dir = Memory(settings.data_dir).bot_dir(bot.id)
         smart_compact.record_usage(bot_dir, engine="codex", model=None, session=SID, tokens=120_000, window=475_000)
         meter = d.client.get(f"/v1/bots/{bot.id}/context", headers=MASTER).json()
-        assert meter["tokens"] == 120_000 and meter["hard_limit"] == 400_000 and meter["soft_limit"] == 152_000
+        assert meter["tokens"] == 120_000 and meter["hard_limit"] == 400_000 and meter["soft_limit"] == 150_000
         assert meter["percent"] == 30.0 and meter["supported"] and meter["recent"] == []
         out = d.client.put("/v1/settings", headers=MASTER, json={"compaction": {"soft_pct": 50, "cooldown_min": 0}})
         assert out.status_code == 200 and out.json()["compaction"]["soft_pct"] == 50

@@ -206,3 +206,48 @@ def test_opencode_error_after_text_still_reported():
     parser.feed(_text("partial"))
     parser.feed({"type": "error", "error": {"name": "Boom"}})
     assert parser.error == "Boom" and parser.error_text == "Boom"
+
+
+def test_opencode_parser_records_step_finish_usage_and_context():
+    parser = OpenCodeParser()
+    # Empty step_finish (no tokens or cost) leaves usage and context_tokens unset
+    assert parser.feed({"type": "step_finish", "sessionID": "ses_empty", "part": {"reason": "stop"}}) == []
+    assert parser.usage is None and parser.context_tokens is None
+
+    # Recorded multi-step opencode --format json stream fixture
+    step1 = {
+        "type": "step_finish",
+        "timestamp": 1795275061447,
+        "sessionID": "ses_e0144b99ffferKLRVdA0rr0muJ",
+        "part": {
+            "id": "prt_1",
+            "reason": "tool-calls",
+            "type": "step-finish",
+            "tokens": {"total": 20428, "input": 16762, "output": 193, "reasoning": 1169, "cache": {"write": 0, "read": 2304}},
+            "cost": 0.0125,
+        },
+    }
+    step2 = {
+        "type": "step_finish",
+        "timestamp": 1795275065111,
+        "sessionID": "ses_e0144b99ffferKLRVdA0rr0muJ",
+        "part": {
+            "id": "prt_2",
+            "reason": "stop",
+            "type": "step-finish",
+            "tokens": {"total": 28557, "input": 12000, "output": 250, "reasoning": 0, "cache": {"write": 500, "read": 15807}},
+            "cost": 0.0175,
+        },
+    }
+    assert parser.feed(step1) == []
+    assert parser.context_tokens == 20428
+    assert parser.feed(step2) == []
+    assert parser.context_tokens == 28557
+    assert parser.usage == {
+        "input_tokens": 28762,
+        "output_tokens": 443,
+        "reasoning_tokens": 1169,
+        "cache_read_input_tokens": 18111,
+        "cache_creation_input_tokens": 500,
+        "cost_usd": 0.03,
+    }
