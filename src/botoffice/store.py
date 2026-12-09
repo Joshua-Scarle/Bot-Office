@@ -203,6 +203,8 @@ def _init_assignment_tables(db: sqlite3.Connection) -> None:
         )"""
     )
     db.execute("CREATE INDEX IF NOT EXISTS assignment_events_a ON assignment_events(assignment_id, id)")
+    # 1.1.6 perf index; created here, next to its table, so a fresh database has the table first
+    db.execute("CREATE INDEX IF NOT EXISTS assignment_events_job ON assignment_events (job_id, kind, id)")
     # 0.11.4 task lists: optimistic version, list order, where a task came from, who changed it last
     # (user | bot:<id> | system), a reserved reviewer (peer review of done is not built); every
     # event records its actor and the task's version. Additive: 0.11.3 ignores these columns.
@@ -353,6 +355,7 @@ def _init_control_tables(db: sqlite3.Connection) -> None:
             PRIMARY KEY (job_id, attempt)
         )"""
     )
+    db.execute("CREATE INDEX IF NOT EXISTS usage_notices_message ON usage_notices (message_id)")
 
 
 def _init_notify_triggers(db: sqlite3.Connection) -> None:
@@ -1166,8 +1169,6 @@ class JobStore:
             )""")
             db.execute("CREATE INDEX IF NOT EXISTS reply_wake_jobs_open ON reply_wake_jobs (settled, bot_id)")
             db.execute("CREATE INDEX IF NOT EXISTS agent_messages_job ON agent_messages (job_id) WHERE job_id IS NOT NULL")
-            db.execute("CREATE INDEX IF NOT EXISTS assignment_events_job ON assignment_events (job_id, kind, id)")
-            db.execute("CREATE INDEX IF NOT EXISTS usage_notices_message ON usage_notices (message_id)")
             db.execute("CREATE INDEX IF NOT EXISTS agent_message_links_steered ON agent_message_links (steered_into)")
             db.execute("CREATE INDEX IF NOT EXISTS agent_message_links_reply ON agent_message_links (reply_to)")
             db.execute("CREATE INDEX IF NOT EXISTS agent_message_links_sent ON agent_message_links (sender_message_id)")
