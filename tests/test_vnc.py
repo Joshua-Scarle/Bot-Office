@@ -8,6 +8,7 @@ from starlette.websockets import WebSocketDisconnect
 from botoffice import vnc
 from botoffice.api import create_app
 from botoffice.providers.fake import FakeAdapter
+from botoffice.store import JobStore
 
 H = {"Authorization": "Bearer test-token"}
 
@@ -111,6 +112,36 @@ def test_desktop_listing_invokes_podman(settings, monkeypatch):
         result = client.get("/v1/desktops", headers=H).json()
     assert [(item["name"], item["status"], item["port"]) for item in result] == [
         ("desktop-1", "running", 5901), ("desktop-2", "stopped", 5902)]
+
+
+def test_desktop_listing_reports_the_last_bot_to_use_a_pool_desktop(settings, monkeypatch):
+    store = JobStore(settings.db_path)
+    achieve = store.create_bot("Achieve", "", "codex", None)
+    other = store.create_bot("Other", "", "codex", None)
+    old = store.create("old", bot_id=achieve.id)
+    new = store.create("new", bot_id=other.id)
+    with store._connect() as db:
+        db.execute("UPDATE jobs SET slot='desktop-1', status='done', started_at=? WHERE id=?",
+                   ("2026-01-01T00:00:00+00:00", str(old.id)))
+        db.execute("UPDATE jobs SET slot='desktop-1', status='done', started_at=? WHERE id=?",
+                   ("2026-02-01T00:00:00+00:00", str(new.id)))
+
+    async def desktops():
+        return [{"name": "desktop-1", "port": 5901, "status": "running"},
+                {"name": "desktop-2", "port": 5902, "status": "stopped"}]
+
+    monkeypatch.setattr(vnc, "desktops", desktops)
+    with TestClient(create_app(settings, {"codex": FakeAdapter()}, store=store)) as client:
+        result = client.get("/v1/desktops", headers=H).json()
+    by_name = {item["name"]: item for item in result}
+    assert by_name["desktop-1"]["kind"] == "pool"
+    assert by_name["desktop-1"]["bot_id"] is None            # no job holds it now
+    assert by_name["desktop-1"]["last_bot_id"] == str(other.id)
+    assert by_name["desktop-1"]["last_bot"] == "Other"
+    assert by_name["desktop-1"]["last_used_at"] == "2026-02-01T00:00:00+00:00"
+    assert by_name["desktop-2"]["last_bot_id"] is None
+    assert by_name["desktop-2"]["last_bot"] is None
+    assert by_name["desktop-2"]["last_used_at"] is None
 
 
 def handshake(filt, version=b"RFB 003.008\n"):

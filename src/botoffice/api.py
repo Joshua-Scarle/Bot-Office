@@ -2020,6 +2020,7 @@ def create_app(
         await bot_desks.refresh()
         result = await vnc.desktops()
         slots = {item["slot"]: item for item in scheduler.slots()}
+        last_used = store.slot_last_used()
         for desktop in result:
             name = desktop["name"]
             owner_bot = bot_desks.bot_of(name)
@@ -2037,6 +2038,11 @@ def create_app(
                 desktop["bot"] = bot.name if bot else None
                 desktop["bot_id"] = str(bot.id) if bot else None
                 desktop["job_id"] = str(job.id) if job else None
+                if desktop["kind"] == "pool":
+                    last = last_used.get(name, {})
+                    desktop["last_bot_id"] = last.get("bot_id")
+                    desktop["last_bot"] = last.get("bot")
+                    desktop["last_used_at"] = last.get("last_used_at")
             desktop["viewers"] = bot_desks.viewers.get(name, 0)
             desktop["owner_controlling"] = bot_desks.owner_controlling(name)
         return result

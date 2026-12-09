@@ -5230,7 +5230,8 @@ $("tools-dialog").addEventListener("close", disconnectDesktop);
 function desktopLabel(d) {
   // remote-desktop: a bot's own desktop reads "<bot> · desktop-N · running"; pool desktops as before
   if (d.kind === "per-bot") return (d.bot || "(deleted bot)") + " · " + d.name + " · " + d.status + (d.owner_controlling ? " · you control it" : "");
-  return d.name + " · " + d.status + (d.kind === "pool" ? " · shared" : "") + (d.bot ? " · " + d.bot : "");
+  return d.name + " · " + d.status + (d.kind === "pool" ? " · shared" : "")
+    + (d.bot ? " · " + d.bot : (d.kind === "pool" && d.last_bot ? " · last used by " + d.last_bot : ""));
 }
 async function loadDesktops(prefer, stale) {
   const fresh = await api("/v1/desktops");
@@ -5251,7 +5252,10 @@ async function loadDesktops(prefer, stale) {
   }
   list.replaceChildren(...options);
   const mine = bot && desktopList.find((d) => d.kind === "per-bot" && d.bot_id === bot.id);
-  list.value = prefer || (mine ? mine.name : bot ? "bot:" + bot.id : (desktopList.find((d) => d.status === "running") || {}).name || "");
+  // the bot's own desktop is stopped (or absent): show the pool desktop it last worked on
+  const recent = bot && (!mine || mine.status !== "running")
+    && desktopList.find((d) => d.kind === "pool" && d.status === "running" && d.last_bot_id === bot.id);
+  list.value = prefer || (recent ? recent.name : mine ? mine.name : bot ? "bot:" + bot.id : (desktopList.find((d) => d.status === "running") || {}).name || "");
   $("desktop-status").textContent = options.length ? "View only by default. Press Connect." : "No desktops yet.";
 }
 $("desktop-open").onclick = async () => {

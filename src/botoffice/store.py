@@ -1219,6 +1219,8 @@ class JobStore:
             db.execute("CREATE INDEX IF NOT EXISTS jobs_bot_latest ON jobs(bot_id, created_at, id)")
             # 1.0.16: a chain's turns (chain_turns, msg_guard's exchange usage of inbox continuations)
             db.execute("CREATE INDEX IF NOT EXISTS jobs_continued_from ON jobs(continued_from)")
+            # desktop panel: the last bot to use each leased pool slot, one grouped scan of a covering index
+            db.execute("CREATE INDEX IF NOT EXISTS jobs_slot_used ON jobs(slot, created_at, started_at, bot_id)")
             db.execute("CREATE TABLE IF NOT EXISTS agent_tokens (token_hash TEXT PRIMARY KEY, job_id TEXT NOT NULL, bot_id TEXT NOT NULL)")
 
             # Unread state per bot. revision changes on every "mark as unread" so a stale
@@ -1654,6 +1656,20 @@ class JobStore:
         rows = db.execute("SELECT j.* FROM bots b JOIN jobs j ON j.id = (SELECT id FROM jobs WHERE bot_id=b.id "
                           "ORDER BY created_at DESC, id DESC LIMIT 1)").fetchall()
         return {job.bot_id: job for job in map(self._job, rows) if job is not None and job.bot_id}
+
+    def slot_last_used(self) -> dict[str, dict[str, str | None]]:
+        """{desktop name: the bot that last used it} for every leased pool slot, from the most recent
+        job (any status) whose slot is that desktop. ``last_used_at`` is its start, or its creation for a
+        job that never ran. One grouped query; ``jobs_slot_used`` covers it."""
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                "SELECT j.slot AS slot, j.bot_id AS bot_id, b.name AS bot,"
+                " MAX(COALESCE(j.started_at, j.created_at)) AS last_used_at"
+                " FROM jobs j LEFT JOIN bots b ON b.id = j.bot_id"
+                " WHERE j.slot IS NOT NULL AND j.bot_id IS NOT NULL"
+                " GROUP BY j.slot").fetchall()
+        return {row["slot"]: {"bot_id": row["bot_id"], "bot": row["bot"],
+                              "last_used_at": row["last_used_at"]} for row in rows}
 
     def running_bot_ids(self) -> set[str]:
         """Bots with a running turn (per-bot desktops of these bots are never stopped as idle)."""
