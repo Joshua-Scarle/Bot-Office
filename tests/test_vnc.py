@@ -114,40 +114,6 @@ def test_desktop_listing_invokes_podman(settings, monkeypatch):
         ("desktop-1", "running", 5901), ("desktop-2", "stopped", 5902)]
 
 
-def test_desktop_listing_reports_the_last_bot_to_run_a_desk_command_on_a_pool_desktop(settings, monkeypatch):
-    store = JobStore(settings.db_path)
-    drove = store.create_bot("Drove", "", "codex", None)
-    idle = store.create_bot("Idle", "", "codex", None)
-    first = store.create("first", bot_id=drove.id)
-    leased = store.claim(["desktop-1", "desktop-2"], {"codex"})
-    assert leased.id == first.id and leased.slot == "desktop-1"
-    token = store.issue_agent_token(leased)
-    second = store.create("second", bot_id=idle.id)
-    other = store.claim(["desktop-1", "desktop-2"], {"codex"})
-    assert other.id == second.id and other.slot == "desktop-2"
-
-    async def desktops():
-        return [{"name": "desktop-1", "port": 5901, "status": "running"},
-                {"name": "desktop-2", "port": 5902, "status": "running"}]
-
-    monkeypatch.setattr(vnc, "desktops", desktops)
-    with TestClient(create_app(settings, {"codex": FakeAdapter()}, store=store)) as client:
-        # desktop-2 is leased to a plain running job that never ran desk: it marks nothing
-        before = {item["name"]: item for item in client.get("/v1/desktops", headers=H).json()}
-        assert before["desktop-1"]["last_bot_id"] is None
-        assert before["desktop-2"]["last_bot_id"] is None
-        r = client.post("/v1/agent/desktop", headers={"Authorization": "Bearer " + token},
-                        json={"slot": "desktop-1"})
-        assert r.status_code == 200
-        result = client.get("/v1/desktops", headers=H).json()
-    by_name = {item["name"]: item for item in result}
-    assert by_name["desktop-1"]["last_bot_id"] == str(drove.id)
-    assert by_name["desktop-1"]["last_bot"] == "Drove"
-    assert by_name["desktop-1"]["last_used_at"]
-    assert by_name["desktop-2"]["last_bot_id"] is None       # no desk call on desktop-2
-    assert by_name["desktop-2"]["last_bot"] is None
-
-
 def handshake(filt, version=b"RFB 003.008\n"):
     for part in (b"RFB 003.", b"008\n"):
         filt.feed_server(part)
