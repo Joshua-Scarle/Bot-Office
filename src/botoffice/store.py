@@ -1165,6 +1165,9 @@ class JobStore:
                 requeued INTEGER NOT NULL DEFAULT 0, settled INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (kind, key)
             )""")
             db.execute("CREATE INDEX IF NOT EXISTS reply_wake_jobs_open ON reply_wake_jobs (settled, bot_id)")
+            db.execute("CREATE INDEX IF NOT EXISTS agent_messages_job ON agent_messages (job_id) WHERE job_id IS NOT NULL")
+            db.execute("CREATE INDEX IF NOT EXISTS assignment_events_job ON assignment_events (job_id, kind, id)")
+            db.execute("CREATE INDEX IF NOT EXISTS usage_notices_message ON usage_notices (message_id)")
             db.execute("CREATE INDEX IF NOT EXISTS agent_message_links_steered ON agent_message_links (steered_into)")
             db.execute("CREATE INDEX IF NOT EXISTS agent_message_links_reply ON agent_message_links (reply_to)")
             db.execute("CREATE INDEX IF NOT EXISTS agent_message_links_sent ON agent_message_links (sender_message_id)")
@@ -2858,8 +2861,9 @@ class JobStore:
     # whose job is no longer parked is hidden from the chat (list_messages), so it never counts
     _UNREAD_WHERE = (
         "m.bot_id = bots.id AND (m.role IN ('assistant','system') OR (m.role='user' AND m.source='inbox'"
-        " AND EXISTS (SELECT 1 FROM agent_messages_x a WHERE (a.job_id=m.job_id OR a.sender_message_id=m.id)"
-        " AND a.from_bot=m.bot_id))"
+        " AND (EXISTS (SELECT 1 FROM agent_messages a WHERE a.job_id=m.job_id AND a.from_bot=m.bot_id)"
+        " OR EXISTS (SELECT 1 FROM agent_message_links l JOIN agent_messages a ON a.id=l.message_id"
+        " WHERE l.sender_message_id=m.id AND a.from_bot=m.bot_id)))"
         " OR (m.role='user' AND m.source='assignment' AND m.sender LIKE 'to %'))"
         " AND m.archived_at IS NULL AND m.hidden=0 AND m.quiet=0"
         " AND m.id > COALESCE(r.last_read_message_id, 0)"
@@ -3474,8 +3478,8 @@ class JobStore:
             " THEN COALESCE(j.evidence, (SELECT e.note FROM assignment_events e WHERE e.job_id=j.id AND e.kind='evidence'"
             " ORDER BY e.id DESC LIMIT 1)) END AS evidence,"
             " COALESCE((SELECT a.from_bot FROM agent_messages a WHERE a.job_id=m.job_id LIMIT 1),"
-            " (SELECT a.from_bot FROM agent_messages_x a WHERE a.sender_message_id=m.id OR a.target_message_id=m.id"
-            " LIMIT 1)) AS agent_from"
+            " (SELECT a.from_bot FROM agent_message_links l JOIN agent_messages a ON a.id=l.message_id WHERE l.sender_message_id=m.id LIMIT 1),"
+            " (SELECT a.from_bot FROM agent_message_links l JOIN agent_messages a ON a.id=l.message_id WHERE l.target_message_id=m.id LIMIT 1)) AS agent_from"
             f" FROM (SELECT * FROM messages WHERE {where} ORDER BY id DESC LIMIT ?) AS m"
             " LEFT JOIN jobs AS j ON j.id=m.job_id ORDER BY m.id",
             (*args, limit),
