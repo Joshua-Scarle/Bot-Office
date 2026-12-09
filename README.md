@@ -145,6 +145,11 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.1.8: the Desktop panel opens the desktop a bot actually used
+
+- **Desktop panel preselects the shared desktop a bot last worked on.** A bot working on a shared pool desktop (`desk --slot desktop-N`) is now remembered as that desktop's last user (`desktop_last_use`), and opening the Desktop panel from that bot's chat preselects that running desktop instead of the bot's own stopped desktop, which used to start a blank screen. Pool desktops show "last used by <bot>".
+- **Fresh databases initialise again.** The 1.1.6 performance indexes on `assignment_events` and `usage_notices` are now created right after their tables, so a new install (and the test suite) no longer fails with "no such table".
+
 ## What changed in 1.1.5: unified compaction ladder, OpenCode usage, and shadow weekly pacing
 
 - **Unified 150k / +50k / 400k compaction ladder across all roles and engines.** Replaced the 1.1.3 role-percentage soft thresholds with a single 150k first nudge (`90%` clamp for smaller windows) and `+50k` per-defer steps up to the `400k` hard limit for Claude, Codex, and Antigravity (`bot-review` remains exempt at `384k`).
