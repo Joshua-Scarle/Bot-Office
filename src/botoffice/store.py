@@ -1219,9 +1219,12 @@ class JobStore:
             db.execute("CREATE INDEX IF NOT EXISTS jobs_bot_latest ON jobs(bot_id, created_at, id)")
             # 1.0.16: a chain's turns (chain_turns, msg_guard's exchange usage of inbox continuations)
             db.execute("CREATE INDEX IF NOT EXISTS jobs_continued_from ON jobs(continued_from)")
-            # desktop panel: the last bot to use each leased pool slot, one grouped scan of a covering index
-            db.execute("CREATE INDEX IF NOT EXISTS jobs_slot_used ON jobs(slot, created_at, started_at, bot_id)")
             db.execute("CREATE TABLE IF NOT EXISTS agent_tokens (token_hash TEXT PRIMARY KEY, job_id TEXT NOT NULL, bot_id TEXT NOT NULL)")
+            # desktop panel: the last bot to actually run a desk command on each leased pool slot
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS desktop_last_use ("
+                "slot TEXT PRIMARY KEY, bot_id TEXT NOT NULL, used_at TEXT NOT NULL)"
+            )
 
             # Unread state per bot. revision changes on every "mark as unread" so a stale
             # read from another tab or an older poll can be rejected as a whole.
@@ -1657,17 +1660,21 @@ class JobStore:
                           "ORDER BY created_at DESC, id DESC LIMIT 1)").fetchall()
         return {job.bot_id: job for job in map(self._job, rows) if job is not None and job.bot_id}
 
+    def record_desktop_use(self, slot: str, bot_id: UUID | str) -> None:
+        """A bot ran a ``desk --slot`` command on a leased pool desktop: remember it for the panel."""
+        with closing(self._connect()) as db:
+            db.execute(
+                "INSERT INTO desktop_last_use (slot, bot_id, used_at) VALUES (?,?,?)"
+                " ON CONFLICT(slot) DO UPDATE SET bot_id=excluded.bot_id, used_at=excluded.used_at",
+                (slot, str(bot_id), now().isoformat()))
+
     def slot_last_used(self) -> dict[str, dict[str, str | None]]:
-        """{desktop name: the bot that last used it} for every leased pool slot, from the most recent
-        job (any status) whose slot is that desktop. ``last_used_at`` is its start, or its creation for a
-        job that never ran. One grouped query; ``jobs_slot_used`` covers it."""
+        """{desktop name: the bot that last ran a desk command on it} for every leased pool slot that has
+        seen one, from ``desktop_last_use``. ``last_used_at`` is when that command ran."""
         with closing(self._connect()) as db:
             rows = db.execute(
-                "SELECT j.slot AS slot, j.bot_id AS bot_id, b.name AS bot,"
-                " MAX(COALESCE(j.started_at, j.created_at)) AS last_used_at"
-                " FROM jobs j LEFT JOIN bots b ON b.id = j.bot_id"
-                " WHERE j.slot IS NOT NULL AND j.bot_id IS NOT NULL"
-                " GROUP BY j.slot").fetchall()
+                "SELECT d.slot AS slot, d.bot_id AS bot_id, b.name AS bot, d.used_at AS last_used_at"
+                " FROM desktop_last_use d LEFT JOIN bots b ON b.id = d.bot_id").fetchall()
         return {row["slot"]: {"bot_id": row["bot_id"], "bot": row["bot"],
                               "last_used_at": row["last_used_at"]} for row in rows}
 

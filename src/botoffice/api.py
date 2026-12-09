@@ -2226,6 +2226,8 @@ def create_app(
         if body is not None and body.slot is not None:
             if not job.slot or body.slot != job.slot:
                 raise HTTPException(status_code=403, detail="that desktop is not leased to this turn")
+            with contextlib.suppress(Exception):
+                store.record_desktop_use(job.slot, str(job.bot_id))
             return {"name": job.slot, "owner_controlling": bot_desks.owner_controlling(job.slot)}
         if not bot_desks.enabled:
             raise HTTPException(status_code=409, detail="per-bot desktops are off")

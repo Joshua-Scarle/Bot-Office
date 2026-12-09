@@ -114,34 +114,38 @@ def test_desktop_listing_invokes_podman(settings, monkeypatch):
         ("desktop-1", "running", 5901), ("desktop-2", "stopped", 5902)]
 
 
-def test_desktop_listing_reports_the_last_bot_to_use_a_pool_desktop(settings, monkeypatch):
+def test_desktop_listing_reports_the_last_bot_to_run_a_desk_command_on_a_pool_desktop(settings, monkeypatch):
     store = JobStore(settings.db_path)
-    achieve = store.create_bot("Achieve", "", "codex", None)
-    other = store.create_bot("Other", "", "codex", None)
-    old = store.create("old", bot_id=achieve.id)
-    new = store.create("new", bot_id=other.id)
-    with store._connect() as db:
-        db.execute("UPDATE jobs SET slot='desktop-1', status='done', started_at=? WHERE id=?",
-                   ("2026-01-01T00:00:00+00:00", str(old.id)))
-        db.execute("UPDATE jobs SET slot='desktop-1', status='done', started_at=? WHERE id=?",
-                   ("2026-02-01T00:00:00+00:00", str(new.id)))
+    drove = store.create_bot("Drove", "", "codex", None)
+    idle = store.create_bot("Idle", "", "codex", None)
+    first = store.create("first", bot_id=drove.id)
+    leased = store.claim(["desktop-1", "desktop-2"], {"codex"})
+    assert leased.id == first.id and leased.slot == "desktop-1"
+    token = store.issue_agent_token(leased)
+    second = store.create("second", bot_id=idle.id)
+    other = store.claim(["desktop-1", "desktop-2"], {"codex"})
+    assert other.id == second.id and other.slot == "desktop-2"
 
     async def desktops():
         return [{"name": "desktop-1", "port": 5901, "status": "running"},
-                {"name": "desktop-2", "port": 5902, "status": "stopped"}]
+                {"name": "desktop-2", "port": 5902, "status": "running"}]
 
     monkeypatch.setattr(vnc, "desktops", desktops)
     with TestClient(create_app(settings, {"codex": FakeAdapter()}, store=store)) as client:
+        # desktop-2 is leased to a plain running job that never ran desk: it marks nothing
+        before = {item["name"]: item for item in client.get("/v1/desktops", headers=H).json()}
+        assert before["desktop-1"]["last_bot_id"] is None
+        assert before["desktop-2"]["last_bot_id"] is None
+        r = client.post("/v1/agent/desktop", headers={"Authorization": "Bearer " + token},
+                        json={"slot": "desktop-1"})
+        assert r.status_code == 200
         result = client.get("/v1/desktops", headers=H).json()
     by_name = {item["name"]: item for item in result}
-    assert by_name["desktop-1"]["kind"] == "pool"
-    assert by_name["desktop-1"]["bot_id"] is None            # no job holds it now
-    assert by_name["desktop-1"]["last_bot_id"] == str(other.id)
-    assert by_name["desktop-1"]["last_bot"] == "Other"
-    assert by_name["desktop-1"]["last_used_at"] == "2026-02-01T00:00:00+00:00"
-    assert by_name["desktop-2"]["last_bot_id"] is None
+    assert by_name["desktop-1"]["last_bot_id"] == str(drove.id)
+    assert by_name["desktop-1"]["last_bot"] == "Drove"
+    assert by_name["desktop-1"]["last_used_at"]
+    assert by_name["desktop-2"]["last_bot_id"] is None       # no desk call on desktop-2
     assert by_name["desktop-2"]["last_bot"] is None
-    assert by_name["desktop-2"]["last_used_at"] is None
 
 
 def handshake(filt, version=b"RFB 003.008\n"):
