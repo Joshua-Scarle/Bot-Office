@@ -430,3 +430,31 @@ def test_bot_resume_from_inside_the_tasks_own_running_turn(tmp_path):
     store.finish(running.id, JobStatus.INCOMPLETE, outcome='continue')
     tasks.settle(running.id)
     assert tasks.get(item.id).status == 'active' and len(_queued(store, item)) == 1
+
+
+def test_bot_resumes_a_task_its_guard_paused(tmp_path):
+    """1.1.9: a waiting_on_user set by Bot-Office's own guard (nobody asked the owner) is the bot's to resume;
+    an open owner card still keeps it with the owner, and a real ask stays refused."""
+    store = JobStore(tmp_path / 'db.sqlite')
+    ada = store.create_bot('Ada', '', 'codex', None)
+    store.update_bot(ada.id, auto_start_tasks=0)
+    tasks = Assignments(store)
+    note = ("paused, not blocked: it says it waits on an external job or another bot but set no watch, "
+            "wake-up or bot message that would resume it. Reply to resume.")
+    guarded = _paused(store, tasks, ada, 'waiting_on_user', note)
+    assert tasks.agent_start(guarded.id, ada.id, 'job').status == 'active'
+    assert len(_queued(store, guarded)) == 1
+    assert any('resumed by the bot (was waiting on user' in event['note'] for event in tasks.events(guarded.id))
+
+    carded = _paused(store, tasks, ada, 'waiting_on_user', note)
+    with closing(store._connect()) as db:
+        db.execute("INSERT INTO questions (id, bot_id, assignment_id, message_id, payload, status, blocking, "
+                   "created_at) VALUES ('q1', ?, ?, 0, '{}', 'open', 1, '2026-12-09T00:00:00+00:00')",
+                   (str(ada.id), str(carded.id)))
+    with pytest.raises(AssignmentError) as error:
+        tasks.agent_start(carded.id, ada.id, 'job')
+    assert error.value.status == 409 and 'question card' in str(error.value)
+
+    asking = _paused(store, tasks, ada, 'waiting_on_user', 'which file?')
+    with pytest.raises(AssignmentError):
+        tasks.agent_start(asking.id, ada.id, 'job')

@@ -632,6 +632,15 @@ class Assignments:
                    "WHERE m.bot_id={0} AND lower(s.name)='retired')")
 
     SELF_RESUMABLE = ("blocked", "waiting_on_bot")  # 1.0.13: statuses the assigned bot may resume itself
+    # 1.1.9: a pause Bot-Office's own guard set ("paused, not blocked: <why>. Reply to resume.", e.g. "waits on
+    # an external job but set no watch") is waiting_on_user too, but nobody asked the owner anything: the bot
+    # may resume it once it has fixed the cause (an open owner card still keeps it with the owner)
+    GUARD_PAUSE_PREFIX = "paused, not blocked: "
+
+    @classmethod
+    def self_resumable(cls, row) -> bool:
+        return row["status"] in cls.SELF_RESUMABLE or (
+            row["status"] == "waiting_on_user" and (row["status_note"] or "").startswith(cls.GUARD_PAUSE_PREFIX))
 
     def agent_start(self, assignment_id: UUID | str, bot_id: UUID | str, job_id: UUID | str) -> Assignment:
         """A bot starts a never-started task on its own list, or (1.0.13) resumes its own task that
@@ -650,7 +659,7 @@ class Assignments:
                 self._check_writes(db, actor_of(bot_id))
                 if self._owner_stopped(db, row):
                     raise AssignmentError(409, "the owner stopped this task; only the owner starts it again")
-                if row["status"] in self.SELF_RESUMABLE:
+                if self.self_resumable(row):
                     if card := self._owner_card_open(db, row):
                         raise AssignmentError(409, f"not resumed: the owner has {card} open for this task or bot; "
                                                    "the task stays with the owner until it is answered")
@@ -1142,7 +1151,7 @@ class Assignments:
                                        "Start a not-started task, or resume your own blocked or waiting_on_bot task, "
                                        "with bot-task start ID; ask the owner to resume any other.")
         if row["status"] != "active":
-            hint = ("resume it with bot-task start ID" if row["status"] in Assignments.SELF_RESUMABLE
+            hint = ("resume it with bot-task start ID" if Assignments.self_resumable(row)
                     else "only the owner resumes it")
             raise AssignmentError(409, f"not continued: the task is {row['status'].replace('_', ' ')}, not active; "
                                        + hint)

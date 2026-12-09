@@ -145,6 +145,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.1.9: a bot can resume a task Bot-Office's own guard paused
+
+- **Guard pauses are the bot's to resume.** When Bot-Office pauses a task itself ("paused, not blocked: ... Reply to resume.", for example a turn that said it waits on an external job but set no watch), the task shows as waiting on you, but nobody asked you anything. The bot can now resume it with `bot-task start ID` once it has fixed the cause. A task where the bot really asked you something, or with an open approval or question card, still stays with you.
+
 ## What changed in 1.1.8: the Desktop panel opens the desktop a bot actually used
 
 - **Desktop panel preselects the shared desktop a bot last worked on.** A bot working on a shared pool desktop (`desk --slot desktop-N`) is now remembered as that desktop's last user (`desktop_last_use`), and opening the Desktop panel from that bot's chat preselects that running desktop instead of the bot's own stopped desktop, which used to start a blank screen. Pool desktops show "last used by <bot>".
