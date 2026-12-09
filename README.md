@@ -145,6 +145,15 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.1.10: click the red "!" to open what a bot needs from you
+
+The red badge on a bot in the list (it needs an approval, an answer, a decision on a task, or a reply) is now
+a shortcut: clicking it opens that bot's chat at the approval or question card, or at the reply that is waiting
+on you, and flashes it. For a task waiting on you it opens the bot's task list. With several open asks it goes
+to the first one the badge names (approvals, then questions, tasks, replies). Each bot in `GET /v1/bots`
+carries `needs_owner_target` (`kind`, `ref`, `mid` = the chat line id) for this; a new partial index
+`messages_approval` keeps the card lookup cheap on the polled bot list.
+
 ## What changed in 1.1.9: a bot can resume a task Bot-Office's own guard paused
 
 - **Guard pauses are the bot's to resume.** When Bot-Office pauses a task itself ("paused, not blocked: ... Reply to resume.", for example a turn that said it waits on an external job but set no watch), the task shows as waiting on you, but nobody asked you anything. The bot can now resume it with `bot-task start ID` once it has fixed the cause. A task where the bot really asked you something, or with an open approval or question card, still stays with you.

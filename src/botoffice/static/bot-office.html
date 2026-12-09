@@ -77,6 +77,8 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .unread { font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 999px; background: var(--accent); color: var(--accent-ink); white-space: nowrap; }
 .bot-item.has-unread .name { font-weight: 800; }
 .unread.needs-owner { background: var(--needs); color: var(--needs-ink); }
+.unread.needs-owner.clickable { cursor: pointer; }
+.unread.needs-owner.clickable:hover { outline: 2px solid var(--needs-ink); outline-offset: 1px; }
 .row-menu, .sec-menu { all: unset; box-sizing: border-box; cursor: pointer; width: 26px; height: 26px; display: grid; place-items: center; border-radius: 8px; color: var(--muted); font-size: 16px; line-height: 1; opacity: 0; }
 .row-menu { position: absolute; right: 6px; top: 13px; background: var(--raised); }
 .bot-row:hover .row-menu, .bot-row:focus-within .row-menu, .sec-head:hover .sec-menu, .sec-head:focus-within .sec-menu { opacity: 1; }
@@ -1918,7 +1920,20 @@ function unreadBadge(bot) {
   const what = (needs ? "needs you: " + (bot.needs_owner_reason || "waiting on you") + (unread ? ", " : "") : "") + unread;
   badge.setAttribute("aria-label", what + (long ? ", oldest " + long + " ago" : ""));
   badge.title = badge.getAttribute("aria-label");
+  if (needs) {
+    // Dec 9 (owner): a click on the red badge opens what the bot waits on (its card, its reply, or its tasks)
+    // (it sits inside the row's button, so it is a mouse/touch shortcut; the Needs-you list stays the keyboard way)
+    badge.classList.add("clickable");
+    badge.title += " (click to open it)";
+    badge.onclick = (event) => { event.preventDefault(); event.stopPropagation(); openOwnerAsk(bot).catch(handleError); };
+  }
   return badge;
+}
+async function openOwnerAsk(bot) {
+  const target = bot.needs_owner_target;
+  if (target && target.mid) { await jumpToMessage(bot.id, target.mid); return; }
+  if (state.selected !== bot.id) await selectBot(bot.id);
+  if (target && target.kind === "task") openAssignments();
 }
 function updateTitle() {
   const total = state.bots.reduce((n, b) => n + (b.unread_count || (b.marked_unread ? 1 : 0)), 0);
@@ -1928,7 +1943,7 @@ function updateTitle() {
 function applyUnread(fresh) {
   const bot = state.bots.find((b) => b.id === fresh.id);
   if (!bot) return;
-  for (const key of ["unread_count", "unread_since", "marked_unread", "read_revision", "needs_owner", "needs_owner_reason"]) bot[key] = fresh[key];
+  for (const key of ["unread_count", "unread_since", "marked_unread", "read_revision", "needs_owner", "needs_owner_reason", "needs_owner_target"]) bot[key] = fresh[key];
   renderBots();
   updateTitle();
 }

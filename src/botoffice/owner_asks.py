@@ -69,27 +69,33 @@ def _scope(column: str, bot_id: str | None) -> tuple[str, tuple]:
 def open_asks(db: sqlite3.Connection, bot_id: str | None = None,
               moment: datetime | None = None) -> dict[str, list[dict]]:
     """{bot id: [ask, ...]} for every bot (or only *bot_id*), oldest ask first within a kind, kinds in
-    REASONS order. Each ask: kind, ref (approval #, question id, task id or job id), what, since."""
+    REASONS order. Each ask: kind, ref (approval #, question id, task id or job id), what, since, and mid: the id of
+    the chat line that shows it (the approval or question card, the turn's reply; None for a task), so a click on
+    the badge can open it (Dec 9 owner request)."""
     stamp = (moment or datetime.now(UTC)).isoformat()
     bot = str(bot_id) if bot_id else None
     asks: dict[str, list[dict]] = {}
 
-    def add(owner: str, kind: str, ref: str, what: str, since: str | None) -> None:
-        asks.setdefault(str(owner), []).append({"kind": kind, "ref": str(ref), "what": what, "since": since})
+    def add(owner: str, kind: str, ref: str, what: str, since: str | None, mid: int | None = None) -> None:
+        asks.setdefault(str(owner), []).append({"kind": kind, "ref": str(ref), "what": what, "since": since,
+                                                "mid": int(mid) if mid else None})
 
     where, args = _scope("bot_id", bot)
-    for row in db.execute("SELECT id, bot_id, summary, created_at, reasked_at FROM approvals WHERE status='pending' "
-                          f"AND (expires_at IS NULL OR expires_at>?){where} ORDER BY id", (stamp, *args)):
+    # the card's chat line: messages_approval index (a re-ask posts a newer line, so the newest one)
+    for row in db.execute("SELECT id, bot_id, summary, created_at, reasked_at, (SELECT MAX(m.id) FROM messages m "
+                          "WHERE m.approval_id=approvals.id AND m.archived_at IS NULL) AS mid FROM approvals "
+                          f"WHERE status='pending' AND (expires_at IS NULL OR expires_at>?){where} ORDER BY id",
+                          (stamp, *args)):
         add(row["bot_id"], "approval", row["id"], f"approval card #{row['id']}: {_flat(row['summary'], 90)}",
-            row["reasked_at"] or row["created_at"])
-    for row in db.execute(f"SELECT id, bot_id, payload, created_at FROM questions WHERE status='open'{where} "
+            row["reasked_at"] or row["created_at"], row["mid"])
+    for row in db.execute(f"SELECT id, bot_id, payload, created_at, message_id FROM questions WHERE status='open'{where} "
                           "ORDER BY created_at", args):
         try:
             prompt = json.loads(row["payload"])["steps"][0]["prompt"]
         except (ValueError, KeyError, IndexError, TypeError):
             prompt = ""
         add(row["bot_id"], "question", row["id"], f"question card: {_flat(prompt, 90) or 'see the chat'}",
-            row["created_at"])
+            row["created_at"], row["message_id"])
     tasks: set[str] = set()
     for row in db.execute("SELECT id, bot_id, title, status, status_note, updated_at FROM assignments "
                           "WHERE dismissed_at IS NULL AND (status='waiting_on_user' "
@@ -121,7 +127,8 @@ def open_asks(db: sqlite3.Connection, bot_id: str | None = None,
             continue
         reason = (row["outcome"] or "").partition(":")[2]
         add(row["bot_id"], "reply", row["id"],
-            f"your last turn ended waiting on the owner: {_flat(reason, 110) or 'no reason given'}", row["finished_at"])
+            f"your last turn ended waiting on the owner: {_flat(reason, 110) or 'no reason given'}", row["finished_at"],
+            row["line"])
     order = list(REASONS)
     for items in asks.values():
         items.sort(key=lambda item: order.index(item["kind"]))  # stable: oldest first within a kind
@@ -134,6 +141,15 @@ def badge(asks: list[dict]) -> tuple[bool, str | None]:
         return False, None
     reason = REASONS[asks[0]["kind"]]
     return True, reason + (f" +{len(asks) - 1}" if len(asks) > 1 else "")
+
+
+def target(asks: list[dict]) -> dict | None:
+    """Where a click on the red badge goes: the first ask's kind, ref and chat line id (mid, None for a task,
+    which opens the bot's task list). None when nothing is open."""
+    if not asks:
+        return None
+    first = asks[0]
+    return {"kind": first["kind"], "ref": first["ref"], "mid": first.get("mid")}
 
 
 def prompt_block(asks: list[dict], moment: datetime | None = None) -> str:

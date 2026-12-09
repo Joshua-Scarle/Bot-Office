@@ -288,18 +288,20 @@ def test_badge_is_red_with_a_reason_and_shows_without_unread():
     code = PAGE[first:PAGE.index("function applyUnread(", first)]
     _run(r'''
 const assert = require("assert");
-function el(tag, cls, text) { const attrs = {}; return { className: cls, textContent: text, title: "",
-  setAttribute: (k, v) => { attrs[k] = v; }, getAttribute: (k) => attrs[k] }; }
+function el(tag, cls, text) { const attrs = {}; const node = { className: cls, textContent: text, title: "",
+  classList: { add: (c) => { node.className += " " + c; } },
+  setAttribute: (k, v) => { attrs[k] = v; }, getAttribute: (k) => attrs[k] }; return node; }
 const state = { bots: [] }; const document = { title: "" };
 ''' + code + r'''
 assert.strictEqual(unreadBadge({ unread_count: 0 }), null);
 let b = unreadBadge({ unread_count: 2, unread_since: new Date().toISOString() });
 assert.strictEqual(b.className, "unread");                           // plain unread stays accent
 b = unreadBadge({ unread_count: 0, needs_owner: true, needs_owner_reason: "approval" });
-assert.strictEqual(b.className, "unread needs-owner"); assert.strictEqual(b.textContent, "!");
-assert.strictEqual(b.getAttribute("aria-label"), "needs you: approval"); assert.strictEqual(b.title, "needs you: approval");
+assert.strictEqual(b.className, "unread needs-owner clickable"); assert.strictEqual(b.textContent, "!");
+assert.strictEqual(b.getAttribute("aria-label"), "needs you: approval");
+assert.strictEqual(b.title, "needs you: approval (click to open it)");
 b = unreadBadge({ unread_count: 3, unread_since: new Date().toISOString(), needs_owner: true, needs_owner_reason: "question" });
-assert.strictEqual(b.className, "unread needs-owner"); assert.ok(b.textContent.startsWith("3"));
+assert.strictEqual(b.className, "unread needs-owner clickable"); assert.ok(b.textContent.startsWith("3"));
 assert.ok(b.getAttribute("aria-label").startsWith("needs you: question, 3 unread messages"));
 state.bots = [{ unread_count: 2 }]; updateTitle(); assert.strictEqual(document.title, "(2) Bot-Office");
 state.bots = [{ unread_count: 2 }, { unread_count: 0, needs_owner: true }]; updateTitle();
@@ -332,4 +334,88 @@ b = badge([{ unread_count: 2, needs_owner: true }, { unread_count: 0, needs_owne
 assert.strictEqual(b.className, "unread needs-owner"); assert.strictEqual(b.textContent, "2");
 assert.strictEqual(b.getAttribute("aria-label"), "2 unread, 2 bots need you in Research");
 assert.strictEqual(badge([{ unread_count: 2, needs_owner: true }], true), null);     // an open section has no badge
+''')
+
+
+# Dec 9 (owner): a click on the red "!" opens what the bot waits on: its approval or question card, the turn's
+# reply that ended waiting on him (each by its chat line id), or the bot's task list for a task
+def _target(office, bot=None):
+    bot_id = (bot or office.bot).id
+    listed = {b.id: b for b in office.store.list_bots()}[bot_id]
+    assert listed.needs_owner_target == office.store.bot_unread(bot_id).needs_owner_target
+    return listed.needs_owner_target
+
+
+def test_badge_target_is_the_approval_cards_chat_line(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    assert _target(office) is None
+    card = office.approval()
+    line = office.store.add_message(office.bot.id, "system", "approval card", source="chat")
+    office.sql("UPDATE messages SET approval_id=? WHERE id=?", (card, line.id))
+    assert _target(office) == {"kind": "approval", "ref": str(card), "mid": line.id}
+    assert _target(office, office.other) is None
+
+
+def test_badge_target_is_the_question_cards_chat_line(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    qid = office.question()
+    line = office.store.add_message(office.bot.id, "assistant", "Ship W2?", source="chat")
+    office.sql("UPDATE questions SET message_id=? WHERE id=?", (line.id, qid))
+    assert _target(office) == {"kind": "question", "ref": qid, "mid": line.id}
+
+
+def test_badge_target_for_a_task_opens_the_task_list(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    tid = office.task("waiting_on_user", "on_block")
+    assert _target(office) == {"kind": "task", "ref": tid, "mid": None}
+
+
+def test_badge_target_is_the_waiting_turns_reply(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    job = office.turn("BOT-OFFICE-STATUS: waiting_on_user — pick W1 or W2", source="routine")
+    target = _target(office)
+    lines = [m.id for m in office.store.list_messages(office.bot.id, include_hidden=True)
+             if m.job_id == job.id and m.role in ("assistant", "system")]
+    assert target["kind"] == "reply" and target["ref"] == str(job.id) and target["mid"] == max(lines)
+
+
+def test_approval_line_lookup_uses_its_index(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    with closing(office.store._connect()) as db:
+        plan = " ".join(str(row[3]) for row in db.execute(
+            "EXPLAIN QUERY PLAN SELECT MAX(m.id) FROM messages m WHERE m.approval_id=? AND m.archived_at IS NULL", (1,)))
+    assert "messages_approval" in plan
+
+
+def test_clicking_the_red_badge_opens_the_ask():
+    first = PAGE.index("function ageText(")
+    code = PAGE[first:PAGE.index("function applyUnread(", first)]
+    _run(r'''
+const assert = require("assert");
+function el(tag, cls, text) { const attrs = {}; const node = { className: cls, textContent: text, title: "",
+  classList: { add: (c) => { node.className += " " + c; } },
+  setAttribute: (k, v) => { attrs[k] = v; }, getAttribute: (k) => attrs[k] }; return node; }
+const state = { bots: [], selected: "other" }; const document = { title: "" };
+const calls = [];
+async function jumpToMessage(id, mid) { calls.push(["jump", id, mid]); }
+async function selectBot(id) { calls.push(["select", id]); state.selected = id; }
+function openAssignments() { calls.push(["tasks"]); }
+function handleError(e) { throw e; }
+''' + code + r'''
+const event = { stopped: false, preventDefault() {}, stopPropagation() { this.stopped = true; } };
+(async () => {
+  assert.strictEqual(unreadBadge({ unread_count: 2, unread_since: new Date().toISOString() }).onclick, undefined);
+  let b = unreadBadge({ id: "a", needs_owner: true, needs_owner_reason: "approval", needs_owner_target: { kind: "approval", ref: "7", mid: 41 } });
+  b.onclick(event); await new Promise((r) => setTimeout(r, 0));
+  assert.ok(event.stopped);                                     // the row's own click (select only) does not run
+  assert.deepStrictEqual(calls, [["jump", "a", 41]]);
+  calls.length = 0;
+  b = unreadBadge({ id: "a", needs_owner: true, needs_owner_reason: "decision", needs_owner_target: { kind: "task", ref: "t", mid: null } });
+  b.onclick(event); await new Promise((r) => setTimeout(r, 0));
+  assert.deepStrictEqual(calls, [["select", "a"], ["tasks"]]);
+  calls.length = 0;
+  b = unreadBadge({ id: "a", needs_owner: true, needs_owner_reason: "approval" });   // an older server: just opens the chat
+  b.onclick(event); await new Promise((r) => setTimeout(r, 0));
+  assert.deepStrictEqual(calls, []);                            // already selected: nothing else to do
+})().catch((e) => { console.error(e); process.exit(1); });
 ''')

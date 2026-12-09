@@ -1093,6 +1093,8 @@ class JobStore:
             db.execute("CREATE INDEX IF NOT EXISTS messages_bot ON messages (bot_id, id)")
             # Dec 4: owner_asks finds each waiting turn's chat line on the polled bot list
             db.execute("CREATE INDEX IF NOT EXISTS messages_job ON messages (job_id) WHERE job_id IS NOT NULL")
+            # Dec 9: owner_asks finds an approval card's chat line (the badge click opens it)
+            db.execute("CREATE INDEX IF NOT EXISTS messages_approval ON messages (approval_id) WHERE approval_id IS NOT NULL")
             # 1.0.5: every running turn polls its pending steers every 50 ms on the event loop; without this
             # index each poll scanned the whole messages table, which starved uploads and every other request
             db.execute("CREATE INDEX IF NOT EXISTS messages_steer ON messages (steer_job_id, steer_status) "
@@ -2904,7 +2906,9 @@ class JobStore:
     def _bot_with_unread(row: sqlite3.Row, asks: dict[str, list[dict]] | None = None) -> Bot:
         from . import owner_asks
         values = dict(row)
-        values["needs_owner"], values["needs_owner_reason"] = owner_asks.badge((asks or {}).get(str(values["id"]), []))
+        mine = (asks or {}).get(str(values["id"]), [])
+        values["needs_owner"], values["needs_owner_reason"] = owner_asks.badge(mine)
+        values["needs_owner_target"] = owner_asks.target(mine)
         first, manual = values.pop("unread_first"), values.pop("manual_unread_at")
         values["marked_unread"] = bool(manual)
         since = first or manual
