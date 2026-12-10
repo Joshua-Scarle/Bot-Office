@@ -302,3 +302,5 @@ def test_working_md_past_the_hard_limit_is_still_cut_with_a_marker(settings):
     scheduler, bot, seen = _working_turn(settings, text)
     stored = scheduler.memory.read_working(bot.id)
     assert len(stored) <= WORKING_HARD_LIMIT and stored.count(WORKING_CUT_MARK) == 1
+    cut_note = f"to keep it under {WORKING_HARD_LIMIT} characters"
+    assert cut_note in seen["prompt"] and cut_note in seen["resume"]

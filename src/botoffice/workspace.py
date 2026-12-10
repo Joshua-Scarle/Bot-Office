@@ -13,7 +13,8 @@ from . import attachments, baseline as baseline_mod, context, continuation, fail
 from .assignments import BOT_BUDGET_MINUTES, BOT_BUDGET_TURNS, Assignments, drop_rule
 from .cron import _matches, parse_cron, to_cron_time
 from .catalog import ENGINE_LABELS
-from .compaction import RECENT_MESSAGES, WORKING_CUT_RE, WORKING_FILE, WORKING_LIMIT, cap_working, working_over_limit_note
+from .compaction import (RECENT_MESSAGES, WORKING_CUT_RE, WORKING_FILE, WORKING_HARD_LIMIT, WORKING_LIMIT, cap_working,
+                         working_over_limit_note)
 from .domain import Bot, Job
 from .memory import Memory, _atomic_write
 from .store import EditError, JobStore
