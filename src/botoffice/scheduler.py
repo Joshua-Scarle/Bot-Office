@@ -22,6 +22,7 @@ from uuid import UUID
 from . import attachments, autocontinue, baseline, continuation, failures, git_guard, isolation, needs_you, procs
 from . import freshness, house_style, quiet, rules_sync, safefs, shared_work, smart_compact, stall_sweep
 from . import groups as groups_mod
+from . import memory_upkeep
 from . import topics as topics_mod
 from . import slash as slash_mod
 from . import usage as budgets
@@ -160,6 +161,7 @@ class Scheduler:
         self.turns = Turns(store, settings, providers)
         self.turns.on_owner_turn = self.kick  # 1.1.0: an owner turn wakes the run loop at once
         self.assignments = Assignments(store)
+        self._upkeep_running = False
         self.assignments.watch_private_dir = settings.private_dir
         self.assignments.cancel_running = self._cancel_dropped
         self.rules = Rules(store, settings.approval_ttl_min, self.protected_paths(),
@@ -437,11 +439,26 @@ class Scheduler:
         except Exception:
             log.exception("rules sync failed")
         try:
+            if memory_upkeep.due(self.store) and not self._upkeep_running:
+                self._upkeep_running = True  # off the loop: a big memory tree (and the optional Haiku call) takes a while
+                threading.Thread(target=self._memory_upkeep, name="botoffice-memory-upkeep", daemon=True).start()
+        except Exception:
+            self._upkeep_running = False
+            log.exception("memory upkeep failed to start")
+        try:
             if shared_work.due(self.settings.data_dir, self.settings.shared_work_dir, self.settings.shared_work_minutes):
                 # 1.0.11: off the loop (copy, gitleaks, push can take minutes)
                 threading.Thread(target=self._shared_work_sync, name="botoffice-shared-work", daemon=True).start()
         except Exception:
             log.exception("shared work sync failed to start")
+
+    def _memory_upkeep(self) -> None:
+        try:
+            memory_upkeep.nightly(self.store, self.memory, self.settings.memory_upkeep_model)
+        except Exception:
+            log.exception("memory upkeep failed")
+        finally:
+            self._upkeep_running = False
 
     def _shared_work_sync(self) -> None:
         try:
@@ -2232,6 +2249,24 @@ class Scheduler:
         return [(slug, base) for slug, base in sorted(self._topic_bases.get(str(job.id), {}).items())
                 if slug not in mine and slug not in rejected]
 
+    def _upkeep_after_save(self, job: Job, who: str, target: Path, base: str, ours: str, is_topic: bool,
+                           is_group: bool, lint_hits: list[tuple[str, str]]) -> None:
+        """1.1.16 (memory_upkeep.py), no model, never blocks the save: a new fact value marks the other memories
+        holding that key stale, a re-verified topic loses its stale mark, and new lines that put a number next to
+        best/current/latest/now without a pointer are counted for one lint note."""
+        try:
+            if is_topic or is_group:
+                written = ("topic", str(job.bot_id), target.stem) if is_topic else ("group", target.parent.name,
+                                                                                   target.parent.name)
+                memory_upkeep.clear_if_reverified(self.memory, written, base, ours)
+                memory_upkeep.supersede(self.memory, self.store, who, base, ours, written)
+                name = f"memory/{target.stem}.md" if is_topic else f"groups/{target.parent.name}.md"
+            else:
+                name = "memory.md"
+            lint_hits += [(name, line) for line in memory_upkeep.lint_lines(base, ours)]
+        except Exception:
+            log.warning("memory upkeep after save failed for job %s", job.id, exc_info=True)
+
     def _prepare_memory(self, job: Job, workspace: Path) -> None:
         """Compute the memory merges ahead of _finish (called in a worker thread, so a large
         diff never blocks the event loop or holds the chat lock)."""
@@ -2256,6 +2291,7 @@ class Scheduler:
                     else:
                         self.store.add_event(job.id, self.store.last_event_seq(job.id) + 1, "memory", data)
         # merged, not overwritten: other bots (shared) or the GUI may have saved meanwhile
+        lint_hits: list[tuple[str, str]] = []
         for target, base, ours, merge in prepared:
             is_topic = target.parent.name == topics_mod.TOPICS_DIR
             is_group = target.parent.parent == self.memory.groups.root
@@ -2273,6 +2309,8 @@ class Scheduler:
                     groups_mod.save_rejects(self.memory.bot_dir(job.bot_id),
                                             [(dropped[0], f"you are not a member of {dropped[0]}")])
                 continue
+            if base != ours and target != self.memory.shared_path:
+                self._upkeep_after_save(job, who, target, base, ours, is_topic, is_group, lint_hits)
             if base != ours:
                 # 0.11.0: the edit as a job event, shown in timelines
                 name = "shared" if target == self.memory.shared_path else "memory"
@@ -2299,6 +2337,9 @@ class Scheduler:
                     job.bot_id, job.id, "system",
                     f"This turn's {name} edit could not be merged; the current file is kept and "
                     f"this turn's version is saved as {conflict.name}.", source=job.source)
+        if lint_hits:  # 1.1.16: one line for the whole turn, shown on the bot's next prompt
+            with contextlib.suppress(Exception):
+                memory_upkeep.add_note(self.memory.bot_dir(job.bot_id), memory_upkeep.lint_note(lint_hits))
 
     def _log_steer_turn(self, message_id: int) -> None:
         """Claude-use log entry (with the turn's reason) for the queued turn a steer became."""

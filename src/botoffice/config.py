@@ -85,6 +85,9 @@ class Settings:
     # 1.0.11 shared work (shared_work.py): local clone of the private work repo (None = off) and the sync period
     shared_work_dir: Path | None = None
     shared_work_minutes: int = 30
+    # 1.1.16 memory upkeep (memory_upkeep.py): model for the optional nightly pass over changed or stale topics
+    # (e.g. claude-haiku-5-5); empty = off (the deterministic stale check runs either way)
+    memory_upkeep_model: str = ""
     # upper bound of a bot's own turn timeout (bots.job_timeout, 60 s .. this)
     max_turn_timeout: int = 3600
     # 0.11.0: unattended approval requests expire after this many minutes
@@ -226,6 +229,7 @@ class Settings:
             shared_work_dir=None if (work_dir := (os.environ.get("BOT_OFFICE_WORK_DIR") or "").strip()).lower() == "off"
             else Path(work_dir or "~/printpilot-bot-work").expanduser(),
             shared_work_minutes=int(os.environ.get("BOT_OFFICE_WORK_MINUTES") or "30"),
+            memory_upkeep_model=(os.environ.get("BOT_OFFICE_MEMORY_UPKEEP_MODEL") or "").strip(),
             max_turn_timeout=int(os.environ.get("BOT_OFFICE_MAX_TURN_TIMEOUT") or "3600"),
             approval_ttl_min=int(os.environ.get("BOT_OFFICE_APPROVAL_TTL_MIN") or "1440"),  # 0.12.45: a day
             trigger_runs_per_hour=int(os.environ.get("BOT_OFFICE_TRIGGER_RUNS_PER_HOUR") or "60"),

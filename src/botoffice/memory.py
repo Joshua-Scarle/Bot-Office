@@ -283,6 +283,20 @@ class Memory:
         from . import topics
         return topics.read_dir(self.topics_dir(bot_id))
 
+    def update_topic(self, bot_id: UUID | str, slug: str, change) -> bool:
+        """1.1.16: replace a topic with ``change(current)`` under the directory lock (a stale mark, a link fix);
+        False when the topic is missing or *change* returns the same text."""
+        path = self.topic_path(bot_id, slug)
+        with self._lock(path.parent):
+            current = self._read(path)
+            if not current:
+                return False
+            after = change(current)
+            if after == current:
+                return False
+            _atomic_write(path, after)
+            return True
+
     def delete_topic(self, bot_id: UUID | str, slug: str, base: str) -> bool:
         """Remove a topic the bot deleted in its job dir, only if the file on disk is still the turn-start copy."""
         path = self.topic_path(bot_id, slug)

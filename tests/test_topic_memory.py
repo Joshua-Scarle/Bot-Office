@@ -58,7 +58,7 @@ def test_topic_is_copied_into_the_job_dir_and_indexed_in_both_prompts(settings):
     rig.put("calibration.md", topic(extra="tasks: [abcd1234ef]\n"))
     seen = rig.turn()
     assert seen["files"] == ["calibration.md"]
-    line = "- memory/calibration.md — how the printer is calibrated [tasks: abcd1234ef]"
+    line = "- memory/calibration.md — how the printer is calibrated [tasks: abcd1234ef] (unverified)"
     assert INDEX_HEADER in seen["prompt"] and line in seen["prompt"]
     assert INDEX_HEADER in seen["resume"] and line in seen["resume"]  # nothing saved yet: shown
     assert "memory/" in (seen["ws"] / "SELF.md").read_text()

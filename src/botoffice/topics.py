@@ -42,6 +42,50 @@ class Topic:
     tasks: list[str] = field(default_factory=list)
     status: str = "unconfirmed"
     body: str = ""
+    verified: str = ""  # 1.1.16: YYYY-MM-DD the bot last checked the topic against its source ("" = unverified)
+    source: list[str] = field(default_factory=list)  # 1.1.16: paths, task ids or message ids it rests on
+    stale: str = ""  # 1.1.16: why Bot-Office thinks it may be out of date ("" = no mark)
+    facts: dict[str, str] = field(default_factory=dict)  # 1.1.16: dotted key -> the value this topic states
+
+
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_FACT_KEY = re.compile(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*")
+_FACT_PAIR = re.compile(r"""([A-Za-z0-9_.-]+)\s*:\s*("(?:[^"\\]|\\.)*"|'[^']*'|[^,}]*)""")
+
+
+def _unquote(text: str) -> str:
+    text = " ".join(text.strip().split())
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1]
+    return text.replace('\\"', '"')
+
+
+def _source_list(parts: list[str]) -> list[str]:
+    items: list[str] = []
+    for part in parts:
+        part = part.strip()
+        if part.startswith("- "):
+            items.append(_unquote(part[2:]))
+        else:
+            items += [_unquote(x) for x in part.strip("[]").split(",")]
+    return [x for x in items if x][:20]
+
+
+def _facts(parts: list[str]) -> dict[str, str]:
+    """`facts:` as an inline map ({a.b: "v", c: d}) or a block of `key: value` lines (YAML-ish; values may be quoted)."""
+    out: dict[str, str] = {}
+    pairs: list[tuple[str, str]] = []
+    inline = parts[0].strip() if parts else ""
+    if inline.startswith("{"):
+        pairs += _FACT_PAIR.findall(inline.strip("{} "))
+    for line in parts[1:]:
+        name, _, value = line.partition(":")
+        pairs.append((name, value))
+    for name, value in pairs:
+        key = name.strip().strip("\"'").lower()
+        if _FACT_KEY.fullmatch(key) and "." in key:
+            out[key] = _unquote(value)
+    return out
 
 
 def slug_of(name: str) -> str | None:
@@ -64,15 +108,26 @@ def parse(slug: str, text: str) -> Topic:
             break
     else:
         return topic
+    fields: dict[str, list[str]] = {}
+    key = ""
     for line in lines[1:end]:
-        key, _, value = line.partition(":")
-        key, value = key.strip().lower(), value.strip()
-        if key == "description":
-            topic.description = " ".join(value.split())
-        elif key == "tasks":
-            topic.tasks = [m.lower().replace("-", "") for m in _TASK_RE.findall(value) if len(m.replace("-", "")) >= 8]
-        elif key == "status" and value.lower() in ("confirmed", "unconfirmed"):
-            topic.status = value.lower()
+        if key and (line[:1] in (" ", "\t") or line.lstrip().startswith("- ")):
+            fields[key].append(line.strip())  # a block value (a list or a map) continues the last key
+            continue
+        name, _, value = line.partition(":")
+        key = name.strip().lower()
+        fields[key] = [value.strip()]
+    value = fields.get("description", [""])[0]
+    topic.description = " ".join(value.split())
+    topic.tasks = [m.lower().replace("-", "") for m in _TASK_RE.findall(" ".join(fields.get("tasks", [])))
+                   if len(m.replace("-", "")) >= 8]
+    if fields.get("status", [""])[0].lower() in ("confirmed", "unconfirmed"):
+        topic.status = fields["status"][0].lower()
+    found = _DATE_RE.search(fields.get("verified", [""])[0])
+    topic.verified = found.group(0) if found else ""
+    topic.source = _source_list(fields.get("source", []))
+    topic.stale = " ".join(fields.get("stale", [""])[0].split())[:240]
+    topic.facts = _facts(fields.get("facts", []))
     topic.body = "\n".join(lines[end + 1:]).strip("\n")
     return topic
 
@@ -154,7 +209,10 @@ def copy_to_job(topics: dict[str, str], workspace: Path) -> None:
 
 def index_line(topic: Topic) -> str:
     line = f"- memory/{topic.slug}.md — {topic.description or '(no description: add one)'}"
-    return line + (f" [tasks: {', '.join(topic.tasks)}]" if topic.tasks else "")
+    line += f" [tasks: {', '.join(topic.tasks)}]" if topic.tasks else ""
+    if topic.stale:
+        return line + f" (stale: {topic.stale})"
+    return line + ("" if topic.verified else " (unverified)")
 
 
 def parse_all(topics: dict[str, str]) -> list[Topic]:

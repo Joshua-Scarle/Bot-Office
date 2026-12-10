@@ -1165,11 +1165,21 @@ def test_seal_guard_round2_patterns(tmp_path: Path) -> None:
     assert sw.sealed(root / "check" / "heldback_rows.tsv", root)
     assert sw.sealed(root / "check" / "x_rows.json", root)
     assert not sw.sealed(root / "check" / "summary.json", root)
-    for marker in ("Seal.md", ".SEALED", "seal.md"):
-        folder = root / f"m{marker}"
+    for n, marker in enumerate(("Seal.md", ".SEALED", "seal.md", ".Sealed")):
+        folder = root / f"folder{n}"  # a neutral name: the marker file alone must seal it
+        assert not sw.sealed(folder / "a.csv", root)
         write(folder / marker, "x\n")
         write(folder / "a.csv", "a\n")
+        assert (folder / marker).exists()
         assert sw.sealed(folder / "a.csv", root), marker
+
+
+def test_seal_guard_holdout_spellings(tmp_path: Path) -> None:
+    root = tmp_path / "bot"
+    for name in ("holdout_rows.csv", "hold-out-rows.tsv", "held_out.csv", "HELDOUT.csv", "Held-Out.md", "heldout_a.csv"):
+        assert sw.sealed(root / name, root), name
+    for name in ("holdout_metrics.md", "report.md"):
+        assert not sw.sealed(root / name, root), name
 
 
 def test_gitignore_backstop_appends_only_missing_seal_lines(tmp_path: Path) -> None:

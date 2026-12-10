@@ -40,7 +40,7 @@ from . import slash as slash_mod
 from . import rules as action_rules
 from . import usage as budgets
 from . import pacing, passkey, remote_access, weekly_pacing
-from . import ask_route, groups as groups_mod, rules_sync, shared_work, smart_compact, stall_sweep
+from . import ask_route, groups as groups_mod, memory_upkeep, rules_sync, shared_work, smart_compact, stall_sweep
 from .auth import auth_dependency, bearer, require_owner_role
 from .catalog import (
     ENGINE_LABELS,
@@ -3155,6 +3155,22 @@ def create_app(
         _group_call(lambda: memory.groups.change_members(slug, body.action, str(bot.id), actor))
         return _group_view(slug, actor)
 
+    # ---- memory upkeep (1.1.16, memory_upkeep.py): the stale check on demand, and its nightly numbers ------------
+    @app.post("/v1/agent/memory/check")
+    async def agent_memory_check(body: dict | None = None, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        """`desk memory check [BOT]`: the deterministic stale check (no model) for the caller's own topics, or for
+        another bot's when named (it only adds or clears stale marks)."""
+        ref = str((body or {}).get("bot") or "").strip()
+        bot = store.find_bot(ref) if ref else store.get_bot(job.bot_id)
+        if not bot:
+            raise HTTPException(status_code=404, detail="bot not found")
+        counts = await asyncio.to_thread(memory_upkeep.check_all, store, memory, str(bot.id))
+        return {"bot": bot.name, **counts}
+
+    @app.get("/v1/agent/memory/stats")
+    async def agent_memory_stats(job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        return {**memory_upkeep.stats(store), "haiku_model": settings.memory_upkeep_model or "off"}
+
     @app.get("/v1/agent/groups")
     async def agent_groups(job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
         return {"groups": [_group_view(slug, str(job.bot_id)) for slug in memory.groups.slugs()]}
@@ -3173,7 +3189,7 @@ def create_app(
     async def list_groups() -> dict:
         return {"groups": [_group_view(slug) for slug in memory.groups.slugs()]}
 
-    @app.post("/v1/groups", dependencies=[Depends(auth)])
+    @app.post("/v1/groups", dependencies=[Depends(auth), Depends(require_owner_role)])
     async def create_group(body: GroupCreate) -> dict:
         ids = []
         for ref in body.members:
@@ -3190,18 +3206,18 @@ def create_app(
             raise HTTPException(status_code=404, detail="no such group")
         return {**_group_view(slug), "text": memory.groups.read(slug)}
 
-    @app.put("/v1/groups/{slug}/memory", dependencies=[Depends(auth)])
+    @app.put("/v1/groups/{slug}/memory", dependencies=[Depends(auth), Depends(require_owner_role)])
     async def put_group_memory(slug: str, body: TextBody) -> dict[str, str]:
         _group_call(lambda: memory.groups.write(slug, body.text))
         return {"text": body.text}
 
-    @app.delete("/v1/groups/{slug}", dependencies=[Depends(auth)])
+    @app.delete("/v1/groups/{slug}", dependencies=[Depends(auth), Depends(require_owner_role)])
     async def delete_group(slug: str) -> dict[str, str]:
         """Owner: the group is moved to data/groups/_deleted/<slug>-<stamp>/ (text kept), logged as an event."""
         dest = _group_call(lambda: memory.groups.delete(slug))
         return {"deleted": slug, "kept_at": str(dest)}
 
-    @app.post("/v1/groups/{slug}/members", dependencies=[Depends(auth)])
+    @app.post("/v1/groups/{slug}/members", dependencies=[Depends(auth), Depends(require_owner_role)])
     async def group_members(slug: str, body: GroupMemberChange) -> dict:
         return _group_change(slug, body, None)
 

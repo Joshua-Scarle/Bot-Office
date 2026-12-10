@@ -87,6 +87,12 @@ class TeamClient:
     def memory(self, bot: str) -> dict:
         return self.call("GET", f"/v1/agent/team/{urllib.parse.quote(bot, safe='')}/memory")
 
+    def memory_check(self, bot: str | None = None) -> dict:
+        return self.call("POST", "/v1/agent/memory/check", {"bot": bot} if bot else {}, timeout=120)
+
+    def memory_stats(self) -> dict:
+        return self.call("GET", "/v1/agent/memory/stats")
+
     def groups(self) -> dict:
         return self.call("GET", "/v1/agent/groups")
 
@@ -257,5 +263,38 @@ def main(argv: list[str]) -> int:
             raise TeamClientError(USAGE) from None
     except TeamClientError as exc:
         print(f"desk team: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+MEMORY_USAGE = "usage: desk memory check [BOT] | desk memory check --stats"
+
+
+def memory_main(argv: list[str]) -> int:
+    """`desk memory check [BOT]` (the stale check, no model) and `desk memory check --stats` (the nightly numbers)."""
+    import sys
+    args = list(argv)
+    try:
+        if not args or args[0] != "check":
+            raise TeamClientError(MEMORY_USAGE)
+        rest = args[1:]
+        client = TeamClient()
+        if rest == ["--stats"]:
+            data = client.memory_stats()
+            print(f"Nightly memory upkeep (stale check runs daily; Haiku pass: {data.get('haiku_model', 'off')}); "
+                  f"last run {data.get('last_day') or 'never'}")
+            for night in data.get("nights", []):
+                print(f"{night['day']}: {night.get('bots', 0)} bots, {night.get('topics', 0)} topics checked, "
+                      f"{night.get('marked', 0)} stale marked, {night.get('cleared', 0)} cleared, "
+                      f"{night.get('superseded', 0)} superseded, Haiku {night.get('haiku_runs', 0)} runs / "
+                      f"{night.get('haiku_tokens', 0):,} tokens (estimated)")
+        elif len(rest) <= 1 and not (rest and rest[0].startswith("--")):
+            data = client.memory_check(rest[0] if rest else None)
+            print(f"{data.get('bot')}: {data.get('topics', 0)} topic(s) checked, {data.get('marked', 0)} marked stale, "
+                  f"{data.get('cleared', 0)} cleared.")
+        else:
+            raise TeamClientError(MEMORY_USAGE)
+    except TeamClientError as exc:
+        print(f"desk memory: {exc}", file=sys.stderr)
         return 1
     return 0
