@@ -2027,7 +2027,7 @@ class Scheduler:
             # the ⟦date · age · by⟧ tags shown in the workspace are never stored (freshness)
             with self.store.chat_lock:
                 before = self.memory.read_working(job.bot_id)
-                # read with room for the tags; the limit applies to the stripped text
+                # read with room for the tags; only the runaway hard limit applies to the stripped text
                 text = cap_working(freshness.strip(self._read_text(working, 2 * MAX_MEMORY_BYTES), before))
                 if text != before and self.store.snapshot_working(job.bot_id, job.id, before):
                     bot = self.store.get_bot(job.bot_id)

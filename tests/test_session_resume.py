@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import pytest
 
-from botoffice.compaction import WORKING_CUT_MARK, WORKING_LIMIT, cap_working
+from botoffice.compaction import WORKING_CUT_MARK, WORKING_HARD_LIMIT, WORKING_LIMIT, cap_working
 from botoffice.domain import Job, JobStatus, Slot
 from botoffice.providers.antigravity import AntigravityAdapter
 from botoffice.providers.claude import ClaudeAdapter
@@ -179,9 +179,9 @@ def test_working_md_is_capped():
     short = "# State\n## A\nnote\n## B\nmore\n"
     assert cap_working(short) == short
     # no newlines at all: still capped, the newest characters survive
-    flat = "a" * WORKING_LIMIT + "z" * 500
+    flat = "a" * WORKING_HARD_LIMIT + "z" * 500
     capped = cap_working(flat)
-    assert len(capped) <= WORKING_LIMIT and WORKING_CUT_MARK in capped and capped.endswith("z" * 500)
+    assert len(capped) <= WORKING_HARD_LIMIT and WORKING_CUT_MARK in capped and capped.endswith("z" * 500)
     assert capped.startswith("a" * 1000)
 
 
@@ -190,15 +190,15 @@ def test_working_md_cap_keeps_head_and_newest_tail():
     old = "".join(f"## Dec 2 note {i}\n" + "old detail line\n" * 20 for i in range(40))
     newest = "## Dec 4\nnewest state: PR 123 merged, next step deploy\n"
     text = head + old + newest
-    assert len(text) > WORKING_LIMIT
+    assert len(text) > WORKING_HARD_LIMIT
     capped = cap_working(text)
-    assert len(capped) <= WORKING_LIMIT
+    assert len(capped) <= WORKING_HARD_LIMIT
     assert capped.endswith(newest)
     # head = everything up to the second "## " line
     assert capped.startswith(head + "## Dec 2 note 0\n" + "old detail line\n" * 20)
     assert "## Dec 2 note 1\n" not in capped
     marker = next(line for line in capped.splitlines() if WORKING_CUT_MARK in line)
-    assert "older characters" in marker and str(WORKING_LIMIT) in marker
+    assert "older characters" in marker and str(WORKING_HARD_LIMIT) in marker
     # cut on line boundaries: every kept line is a whole line of the original (blank lines frame the marker)
     original = set(text.splitlines())
     assert all(line in original for line in capped.splitlines() if line and line != marker)
@@ -207,13 +207,13 @@ def test_working_md_cap_keeps_head_and_newest_tail():
     assert cut == len(text) - (len(capped) - len(marker) - 3)  # marker framed by "\n" + marker + "\n\n"
     # capping again after more notes keeps a single marker
     again = cap_working(capped + "more\n" * 50)
-    assert len(again) <= WORKING_LIMIT and again.count(WORKING_CUT_MARK) == 1
+    assert len(again) <= WORKING_HARD_LIMIT and again.count(WORKING_CUT_MARK) == 1
 
 
 def test_working_md_cap_head_limited_without_headings():
     lines = "".join(f"line {i:05d}\n" for i in range(2000))
     capped = cap_working(lines)
-    assert len(capped) <= WORKING_LIMIT and capped.startswith("line 00000\n")
+    assert len(capped) <= WORKING_HARD_LIMIT and capped.startswith("line 00000\n")
     head = capped[: capped.index(WORKING_CUT_MARK)]
     assert len(head) <= 1500 and head.endswith("\n")
     assert capped.endswith("line 01999\n")
@@ -251,7 +251,54 @@ def test_repeated_transient_resume_failure_keeps_the_session_and_fails_as_transi
 def test_cap_working_quoted_marker_text_is_kept():
     from botoffice.compaction import WORKING_CUT_RE
     note = "- ignore the [Bot-Office cut 12 older chars] mention in my notes\n"
-    text = "## Head\n" + note + ("x" * 80 + "\n") * 100
+    text = "## Head\n" + note + ("x" * 80 + "\n") * 700
     capped = cap_working(text)
-    assert len(capped) <= WORKING_LIMIT and note in capped and len(WORKING_CUT_RE.findall(capped)) == 1
+    assert len(capped) <= WORKING_HARD_LIMIT and note in capped and len(WORKING_CUT_RE.findall(capped)) == 1
     assert len(WORKING_CUT_RE.findall(cap_working(capped + ("y" * 80 + "\n") * 30))) == 1
+
+
+def _working_turn(settings, text):
+    """Run one fake turn whose bot leaves `text` in WORKING.md; return (store, scheduler, bot, seen prompts)."""
+    from botoffice.providers.fake import FakeAdapter
+    from botoffice.scheduler import Scheduler
+    from botoffice.store import JobStore
+    settings.ensure_dirs()
+    store = JobStore(settings.data_dir / "agentdesk.sqlite3")
+    scheduler = Scheduler(store, settings, {"codex": FakeAdapter()})
+    bot = store.create_bot("Ada", "", "codex", None)
+    scheduler.memory.write_working(bot.id, text, who="Ada")
+    seen = {}
+
+    class Reads(FakeAdapter):
+        async def run(self, job, ws, log_path, timeout):
+            seen["prompt"] = (ws / "prompt.txt").read_text()
+            seen["resume"] = (ws / "prompt-resume.txt").read_text()
+            return await super().run(job, ws, log_path, timeout)
+
+    scheduler.providers["codex"] = Reads()
+    scheduler.turns.post_message(bot, "go")
+    asyncio.run(scheduler._execute(0, store.claim(("desktop-1",), {"codex"})))
+    return scheduler, bot, seen
+
+
+def test_working_md_between_limits_is_saved_untouched_and_the_prompts_carry_the_error(settings):
+    text = "## State\n" + "- keep this note going\n" * 700  # about 16,000 characters
+    assert WORKING_LIMIT < len(text) < WORKING_HARD_LIMIT
+    scheduler, bot, seen = _working_turn(settings, text)
+    assert scheduler.memory.read_working(bot.id) == text  # saved untouched, no marker
+    note = f"ERROR: your WORKING.md is {len(text):,} characters, over the {WORKING_LIMIT:,}-character limit."
+    assert note in seen["prompt"] and note in seen["resume"]
+    assert "Bot-Office does not trim it for you" in seen["prompt"] and WORKING_CUT_MARK not in seen["prompt"]
+
+
+def test_working_md_under_the_limit_has_no_error_note(settings):
+    scheduler, bot, seen = _working_turn(settings, "## State\n" + "- note\n" * 100)
+    assert "ERROR: your WORKING.md" not in seen["prompt"] and "ERROR: your WORKING.md" not in seen["resume"]
+
+
+def test_working_md_past_the_hard_limit_is_still_cut_with_a_marker(settings):
+    text = "## State\n" + ("- runaway line of notes " + "x" * 40 + "\n") * 1000
+    assert len(text) > WORKING_HARD_LIMIT
+    scheduler, bot, seen = _working_turn(settings, text)
+    stored = scheduler.memory.read_working(bot.id)
+    assert len(stored) <= WORKING_HARD_LIMIT and stored.count(WORKING_CUT_MARK) == 1

@@ -13,7 +13,7 @@ from . import attachments, baseline as baseline_mod, context, continuation, fail
 from .assignments import BOT_BUDGET_MINUTES, BOT_BUDGET_TURNS, Assignments, drop_rule
 from .cron import _matches, parse_cron, to_cron_time
 from .catalog import ENGINE_LABELS
-from .compaction import RECENT_MESSAGES, WORKING_CUT_RE, WORKING_FILE, WORKING_LIMIT, cap_working
+from .compaction import RECENT_MESSAGES, WORKING_CUT_RE, WORKING_FILE, WORKING_LIMIT, cap_working, working_over_limit_note
 from .domain import Bot, Job
 from .memory import Memory, _atomic_write
 from .store import EditError, JobStore
@@ -106,7 +106,7 @@ def _source_label(job: Job) -> str:
 
 RULES = """Rules:
 1. {reply_rule}
-2. Tasks and commitments are tracked by Bot-Office (`bot-task`); WORKING.md is for notes about how, key decisions and open questions. Keep it under 6000 characters and prune finished or irrelevant notes. It survives context compaction and session resets; it is not a diary.
+2. Tasks and commitments are tracked by Bot-Office (`bot-task`); WORKING.md is for notes about how, key decisions and open questions. Keep it under {WORKING_LIMIT} characters and prune finished or irrelevant notes. It survives context compaction and session resets; it is not a diary.
 3. If you learned something durable, update memory.md. Never put secrets in memory. It is re-read in full on a fresh session, so keep it to durable facts and fold in or replace notes that a later note supersedes.
 4. To message another Bot-Office bot, run: bot-msg [--queue] <bot-name-or-id> "<message>". It reaches the bot right away, even mid-task; --queue waits for its next turn (for anything that can wait). Its reply comes back later as a new message: waiting for a bot's reply is not a blocker, so do not report blocked or waiting_on_user for it. Send the message, finish what else you can, then end the turn with BOT-OFFICE-STATUS: done — asked <bot>, its reply will wake me (on a task: waiting_on_bot — <what you wait for>). Bot-Office wakes you when the reply arrives. If the answer reaches you another way and no wake comes, resume the task yourself with `bot-task start ID` (refused while the owner has an approval or question card open). When your tools include `botoffice` (team_list, team_status, team_read, team_message, team_ask), use them to see and ask teammates; bot-msg and `desk team` are the shell fallback.
 5. To wake a Grok Bot, run: desk grok send --to <grok bot name> --kind question|result|blocker|fyi --text <message> [--thread <id>]. If this turn includes a bridge thread id, pass it back with --thread. Do not send kind=ack.
@@ -542,7 +542,7 @@ Your WORKING.md (working state saved from earlier sessions{f"; last saved {worki
 Your task: reply to {_source_label(job)} below. Answer follow-ups directly from \
 the messages above.
 
-{RULES.format(reply_rule=_reply_rule(job))}
+{RULES.format(reply_rule=_reply_rule(job), WORKING_LIMIT=f"{WORKING_LIMIT:,}")}
 
 {house_style.HOUSE_STYLE}
 
@@ -1044,7 +1044,7 @@ def prepare_bot_workspace(
     inline = None
     if current and seed is not None:
         inline = history if len(history.encode()) <= SEED_INLINE_BYTES else ""
-    working_raw = cap_working(memory.read_working(bot.id))
+    working_raw = cap_working(memory.read_working(bot.id))  # only the runaway hard limit cuts
     # 0.12.24 freshness: every note shown to the bot carries its date, age and author; stripped on save
     now = moment or datetime.now(UTC)
     working_file = freshness.annotate(working_raw, memory.working_path(bot.id), now, bot.name)
@@ -1074,10 +1074,11 @@ def prepare_bot_workspace(
     layers = baseline_mod.effective_layers(store)
     job.layer_texts = layers
     clock = time_note(store, bot, job, now)
-    prompt = (build_prompt(bot, job, working, recent, inline, handoff, layers, saved) + clock + retry + steered
+    over = working_over_limit_note(working_raw)  # 1.1.12: over the limit is an error for the bot, never a silent trim
+    prompt = (build_prompt(bot, job, working, recent, inline, handoff, layers, saved) + over + clock + retry + steered
               + status_block + brief)
     layer_notes = "".join(layer.resume_note(layers[layer.key], memory.bot_dir(bot.id)) for layer in baseline_mod.LAYERS)
-    resume_prompt = (build_resume_prompt(job) + clock + retry + steered + status_block + settings_note(bot, memory.bot_dir(bot.id), stable_extra)
+    resume_prompt = (build_resume_prompt(job) + over + clock + retry + steered + status_block + settings_note(bot, memory.bot_dir(bot.id), stable_extra)
                      + rules_note(shared, memory.bot_dir(bot.id)) + office_rules_note(memory.bot_dir(bot.id)) + layer_notes
                      + brief)
     # 0.12.56: past the early-compaction threshold, every turn asks the bot to compact or say why not
@@ -1088,8 +1089,8 @@ def prepare_bot_workspace(
     queued = queued_context_note(store, bot, job)  # usage fixes: acks and FYIs that did not wake the bot
     prompt += queued
     resume_prompt += queued
-    if WORKING_CUT_RE.search(working_raw):  # Bot-Office cut the file after an earlier turn (cap_working)
-        cut = (f"\nBot-Office cut older middle sections of your WORKING.md to keep it under {WORKING_LIMIT} characters "
+    if WORKING_CUT_RE.search(working_raw):  # Bot-Office cut a runaway file after an earlier turn (cap_working)
+        cut = (f"\nBot-Office cut older middle sections of your WORKING.md to keep it under {WORKING_HARD_LIMIT} characters "
                "(see the marker line): prune finished items and delete the marker line.\n")
         prompt += cut
         resume_prompt += cut

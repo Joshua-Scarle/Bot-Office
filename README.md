@@ -145,6 +145,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.1.12: WORKING.md over the limit is an error for the bot, never silently trimmed
+
+- **No silent trim.** The limit is now 10,000 characters (measured lead files reach 5,500, p90 4,700). Bot-Office stores the bot's full WORKING.md after every turn. When the stored file is over 10,000 characters, every prompt (fresh and resume) opens its notes with `ERROR: your WORKING.md is N characters, over the 10,000-character limit. Before other work this turn, clean it up ...`; the bot prunes it itself. Only a runaway file past 50,000 characters (`WORKING_HARD_LIMIT`) is still cut, with the usual marker line, and the next prompt says so.
+
 ## What changed in 1.1.11: Gmail for every bot (read, search, label, draft), and a send always asks
 
 - **Gmail for one account only (the owner's, named in `~/.config/bot-office/gmail/account`, never in the repo).** Every engine (Claude, Codex, OpenCode, Antigravity, Cursor) gets a `gmail` MCP server:
@@ -1632,7 +1636,7 @@ The compaction is a turn of its own, between turns, never inside one: Claude Cod
 
 **Context meter and log.** After every turn Bot Office records the bot's context use: Claude, from the last top-level model call in the stream (input + cache write + cache read + output tokens); Codex, from the session rollout file (`$CODEX_HOME/sessions/.../rollout-*-<thread>.jsonl`, the last `token_count`'s `last_token_usage`, read from where the previous job stopped), since `codex exec --json` reports only the thread's running total. It is kept in `data/bots/<id>/context.json` (the private state dir when isolated) and shown as a bar in the bot's settings with the hard limit, the soft threshold mark and the last compaction (`GET /v1/bots/{id}/context`). Reset session clears it. Every compaction, by trigger `hard` (the CLI's own, inside a turn), `smart`, `bot` or `manual`, is appended to `data/compactions.jsonl` (0600: time, bot, engine, model, trigger, tokens before and after, job, whether it ran), and the chat gets one line, e.g. `Conversation compacted (smart, 262k → 21k tokens, 38.4s)`.
 
-`WORKING.md` is the bot's bounded working state (current tasks, upcoming tasks plus how-to, decisions, open questions; the bot prunes finished items). It is copied into each job directory, saved back to `data/bots/<id>/WORKING.md` after every turn and hard-capped at 6000 characters.
+`WORKING.md` is the bot's bounded working state (current tasks, upcoming tasks plus how-to, decisions, open questions; the bot prunes finished items). It is copied into each job directory, saved back to `data/bots/<id>/WORKING.md` after every turn and kept whole; over 10,000 characters the bot gets an error note in every prompt to clean it up, and only a runaway file past 50,000 characters is cut.
 
 **Reset session:** bot settings → *Reset session*, or `POST /v1/bots/{id}/session/reset` (409 while the bot has a queued or running job). Saved pointers are renamed `*-session.reset-<epoch>`; chat history, memory and WORKING.md are kept. Editing a sent message resets the session the same way (`*-session.edit-<n>`), see [Editing messages](#editing-messages-rewind).
 

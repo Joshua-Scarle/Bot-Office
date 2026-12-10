@@ -7,7 +7,8 @@ import re
 from pathlib import Path
 
 WORKING_FILE = "WORKING.md"
-WORKING_LIMIT = 6000  # characters; hard cap enforced by Bot-Office after every turn
+WORKING_LIMIT = 10_000  # characters; over this the bot is told (error note in every prompt) to clean up; never trimmed
+WORKING_HARD_LIMIT = 50_000  # runaway backstop: only a file past this is cut by Bot-Office
 WORKING_HEAD = 1500  # most characters of the file's first section kept when it is cut
 WORKING_CUT_MARK = "[Bot-Office cut "  # start of the marker line cap_working leaves where it cut
 WORKING_CUT_RE = re.compile(r"(?m)^\[Bot-Office cut \d+ older characters here to keep WORKING\.md under \d+; prune finished items\]$")
@@ -192,26 +193,26 @@ error strings only where they are still needed. The bot also keeps WORKING.md (b
 state) in its job directory; stay consistent with it."""
 
 
-def _cut_line(cut: int) -> str:
-    return f"{WORKING_CUT_MARK}{cut} older characters here to keep WORKING.md under {WORKING_LIMIT}; prune finished items]"
+def _cut_line(cut: int, limit: int = WORKING_HARD_LIMIT) -> str:
+    return f"{WORKING_CUT_MARK}{cut} older characters here to keep WORKING.md under {limit}; prune finished items]"
 
 
-def cap_working(text: str) -> str:
-    """Bound WORKING.md to WORKING_LIMIT characters. Bots append notes, so the newest state is at the
+def cap_working(text: str, limit: int = WORKING_HARD_LIMIT) -> str:
+    """Bound WORKING.md to `limit` characters (default: the runaway backstop WORKING_HARD_LIMIT). Bots append notes, so the newest state is at the
     end: keep the head (the first section, at most WORKING_HEAD characters) and as much of the newest
     tail as fits, cut on line boundaries, with one marker line in between saying how much was cut."""
-    if len(text) <= WORKING_LIMIT:
+    if len(text) <= limit:
         return text
     # an earlier cut's marker would only mislead once the file is cut again
     text = "".join(line for line in text.splitlines(keepends=True) if not WORKING_CUT_RE.fullmatch(line.rstrip("\n")))
-    if len(text) <= WORKING_LIMIT:
+    if len(text) <= limit:
         return text
     sections = [m.start() for m in re.finditer(r"(?m)^## ", text)]
     head = text[: min(WORKING_HEAD, sections[1]) if len(sections) >= 2 else WORKING_HEAD]
     if not head.endswith("\n") and "\n" in head:
         head = head[: head.rindex("\n") + 1]  # end the head on a line boundary when there is one
     # the count in the marker never has more digits than the text's length
-    budget = WORKING_LIMIT - len(head) - len(_cut_line(len(text))) - 4
+    budget = limit - len(head) - len(_cut_line(len(text), limit)) - 4
     tail = text[len(text) - budget:] if budget > 0 else ""
     if tail and text[len(text) - len(tail) - 1] != "\n" and "\n" in tail:
         rest = tail[tail.index("\n") + 1:]
@@ -219,4 +220,14 @@ def cap_working(text: str) -> str:
             tail = rest
     cut = len(text) - len(head) - len(tail)
     sep = "\n" if head.endswith("\n") else "\n\n"  # blank lines keep the marker its own note
-    return head + sep + _cut_line(cut) + "\n\n" + tail
+    return head + sep + _cut_line(cut, limit) + "\n\n" + tail
+
+
+def working_over_limit_note(text: str) -> str:
+    """The error note for a bot whose stored WORKING.md is over WORKING_LIMIT ("" when it is not)."""
+    if len(text) <= WORKING_LIMIT:
+        return ""
+    return (f"\nERROR: your WORKING.md is {len(text):,} characters, over the {WORKING_LIMIT:,}-character limit. "
+            "Before other work this turn, clean it up: delete finished or stale items, move durable facts to "
+            "memory.md, and keep only current state. Bot-Office does not trim it for you "
+            f"(only a runaway file past {WORKING_HARD_LIMIT:,} characters is cut).\n")
