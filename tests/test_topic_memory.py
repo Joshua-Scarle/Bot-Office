@@ -240,6 +240,8 @@ def test_rejected_topics_show_an_error_note_once(settings):
 def assignment_turn(rig, item, turn):
     """Queue turn *turn* of the assignment and run it."""
     with closing(rig.store._connect()) as db:
+        # the claim gate only runs turns of an active assignment; a fake turn may leave it waiting or done
+        db.execute("UPDATE assignments SET status='active' WHERE id=?", (str(item.id),))
         bot = db.execute("SELECT * FROM bots WHERE id=?", (str(rig.bot.id),)).fetchone()
         Assignments._insert_turn(db, bot, "step", "step", sender=None, priority=0, source="assignment",
                                  assignment_id=str(item.id), turn=turn)
