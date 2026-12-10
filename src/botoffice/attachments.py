@@ -15,14 +15,14 @@ from . import isolation
 from .outgoing_images import SIDECAR
 
 MAX_BYTES = 10 * 1024 * 1024
-MAX_COUNT = 1000
+MAX_COUNT = 10000  # 1.1.17: bulk uploads; the disk guard (min_free_bytes) is the real limit
 MAX_OUTGOING = 6
 MAX_SIDECAR_BYTES = 64 * 1024
 MAX_CANDIDATES = 32
 SNIFF_BYTES = 32
 INDEX_FILE = "INDEX.md"
-MAX_TOTAL = 500 * 1024 * 1024
-GLOBAL_MAX_TOTAL = 2 * 1024 * 1024 * 1024
+MAX_TOTAL = 4 * 1024 * 1024 * 1024
+GLOBAL_MAX_TOTAL = 16 * 1024 * 1024 * 1024  # 1.1.17: raised with the disk guard
 UNREFERENCED_TTL = 24 * 60 * 60
 ID_RE = re.compile(r"\d{4}-\d{2}-\d{2}-[0-9a-f]{32}\.(?:png|jpg|gif|webp)\Z")
 EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
@@ -32,8 +32,8 @@ EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "imag
 UPLOADS_DIR = "uploads"
 FILE_ID_RE = re.compile(r"\d{4}-\d{2}-\d{2}-[0-9a-f]{32}-[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
 DEFAULT_MAX_FILE_MB = 50
-FILE_MAX_COUNT = 1000
-FILE_MAX_TOTAL = 1024 * 1024 * 1024
+FILE_MAX_COUNT = 10000  # 1.1.17: bulk uploads; the disk guard is the real limit
+FILE_MAX_TOTAL = 20 * 1024 * 1024 * 1024
 
 # 0.12.4: how a stored file is served. Chosen from the stored extension only, never from what the bytes claim:
 # a PDF and plain text may be previewed; everything else (xml, scripts as pages, archives...) is a download.

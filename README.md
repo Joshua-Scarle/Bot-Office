@@ -147,6 +147,7 @@ In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS u
 
 ## What changed in 1.1.17: upload far more files at once
 
+- Storage caps raised for bulk uploads: each bot may keep 10,000 files (20 GiB) and 10,000 images (4 GiB), 16 GiB of images across all bots; the free-disk floor (3 GB) is the real limit.
 - **200 attachments per message** (was 6). One value, `BOT_OFFICE_MAX_ATTACHMENTS` (default 200), read by the message models, the store and the page (`GET /v1/settings` returns `max_attachments`). The per-file limit stays 50 MB (`BOT_OFFICE_MAX_UPLOAD_MB`); a bot's reply still carries up to 6 files.
 - **Upload queue in the page.** At most 3 files upload at a time; the rest show "Queued". A queued chip's × just drops it; a failed chip shows its error with Retry and ×, and the others carry on. Send waits for every upload that can still finish; a failed chip is not sent.
 - **The server waits for a slot.** A busy upload slot is waited for (up to 60 s, then 429 "the server is busy with other uploads; try this file again in a minute") instead of an instant 429. The per-bot limit is 600 uploads a minute (`BOT_OFFICE_UPLOADS_PER_MINUTE`), was 30.
