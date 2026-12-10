@@ -3195,6 +3195,12 @@ def create_app(
         _group_call(lambda: memory.groups.write(slug, body.text))
         return {"text": body.text}
 
+    @app.delete("/v1/groups/{slug}", dependencies=[Depends(auth)])
+    async def delete_group(slug: str) -> dict[str, str]:
+        """Owner: the group is moved to data/groups/_deleted/<slug>-<stamp>/ (text kept), logged as an event."""
+        dest = _group_call(lambda: memory.groups.delete(slug))
+        return {"deleted": slug, "kept_at": str(dest)}
+
     @app.post("/v1/groups/{slug}/members", dependencies=[Depends(auth)])
     async def group_members(slug: str, body: GroupMemberChange) -> dict:
         return _group_change(slug, body, None)

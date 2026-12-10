@@ -182,7 +182,9 @@ def render(tool: str, data: dict, bot: str = "") -> str:
         lines = [f'#{m["id"]} {m["at"]} {m["from"]} ({m["role"]}): {m["text"]}' for m in data.get("messages", [])]
         return wrap_untrusted(f"team_read:{bot}", "\n".join(lines) or "(no retained messages)")
     if tool == "team_memory":
-        parts = [f"=== {name} ===\n{text}" for name, text in data.get("files", {}).items()]
+        cuts = {item["file"]: item["cut_at"] for item in data.get("truncated", [])}
+        parts = [f"=== {name} ===\n{text}" + (f"\n(cut at {cuts[name]} chars)" if name in cuts else "")
+                 for name, text in data.get("files", {}).items()]
         if data.get("not_shown"):
             parts.append("(over the size budget, not shown: " + ", ".join(data["not_shown"]) + ")")
         return wrap_untrusted(f"team_memory:{bot}", "\n\n".join(parts) or "(no memory files)")

@@ -2192,14 +2192,19 @@ class Scheduler:
         info = safefs.lstat(directory)
         if info is None or not stat.S_ISDIR(info.st_mode):
             return []
-        edits = []
+        edits, rejects = [], []
         for slug, base in sorted(self._group_bases.get(str(job.id), {}).items()):
-            if not self.memory.groups.is_member(slug, job.bot_id):
-                continue
             ours = self._read_own_file(directory / f"{slug}.md", 2 * MAX_MEMORY_BYTES)
             ours = freshness.strip(ours, base)[:MAX_MEMORY_BYTES] if ours is not None else None
-            if ours is not None and ours != base:
-                edits.append((self.memory.groups.path(slug), base, ours))
+            if ours is None or ours == base:
+                continue  # unchanged or deleted: nothing to save, nothing lost
+            if not self.memory.groups.is_member(slug, job.bot_id):
+                rejects.append((slug, f"you are not a member of {slug}"))
+                continue
+            edits.append((self.memory.groups.path(slug), base, ours))
+        if rejects:  # shown as an ERROR note on the bot's next prompt, once
+            with contextlib.suppress(OSError):
+                groups_mod.save_rejects(self.memory.bot_dir(job.bot_id), rejects)
         return edits
 
     def _topic_deletions(self, job: Job, workspace: Path) -> list[tuple[str, str]]:
@@ -2245,7 +2250,20 @@ class Scheduler:
         for target, base, ours, merge in prepared:
             is_topic = target.parent.name == topics_mod.TOPICS_DIR
             is_group = target.parent.parent == self.memory.groups.root
-            _, conflict = self.memory.merge_write(target, base, ours, job.id, merge, who=who, dated=not is_topic)
+            dropped = []
+
+            def allow(target=target, is_group=is_group, dropped=dropped) -> bool:
+                if is_group and not self.memory.groups.is_member(target.parent.name, job.bot_id):
+                    dropped.append(target.parent.name)  # removed from the group after the check in _group_edits
+                    return False
+                return True
+            _, conflict = self.memory.merge_write(target, base, ours, job.id, merge, who=who, dated=not is_topic,
+                                                  allow=allow if is_group else None)
+            if dropped:
+                with contextlib.suppress(OSError):
+                    groups_mod.save_rejects(self.memory.bot_dir(job.bot_id),
+                                            [(dropped[0], f"you are not a member of {dropped[0]}")])
+                continue
             if base != ours:
                 # 0.11.0: the edit as a job event, shown in timelines
                 name = "shared" if target == self.memory.shared_path else "memory"

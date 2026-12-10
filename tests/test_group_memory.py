@@ -159,3 +159,34 @@ def test_no_telegraphic_wording_is_left_and_the_style_is_defined_once(settings):
     for text in (rendered, COMPACT_POLICY, working_over_limit_note("x" * 100_000)):
         assert "telegraph" not in text.lower() and COMPACT_STYLE in text
     assert "negations" in COMPACT_STYLE and "owner's words verbatim" in COMPACT_STYLE
+
+
+def test_fix_round_1115(settings):
+    # M1: no "groups/" in the rules every bot gets; m1: SELF.md names the real command
+    assert "groups/" not in render_rules("Reply plainly.")
+    rig = Rig(settings)
+    rig.memory.groups.create("ship", [str(rig.ada.id)], text="- one\n")
+    assert "desk team group ship add|remove BOT" in rig.turn(rig.ada)["self"]
+    groups = rig.memory.groups
+    # m4: unknown slug leaves nothing behind
+    with pytest.raises(groups_mod.GroupError):
+        groups.change_members("nope", "add", "a", actor=None)
+    with pytest.raises(groups_mod.GroupError):
+        groups.write("nope", "x")
+    assert not (groups.root / "nope").exists()
+    # m3: a dropped edit shows an ERROR note on the next prompt
+    rig.memory.groups.create("other", [str(rig.bea.id)], text="- x\n")
+    rig.edit = lambda ws: ((ws / "groups").mkdir(exist_ok=True), (ws / "groups" / "other.md").write_text("- hacked\n"))
+    rig.turn(rig.ada)
+    assert "groups/other.md not saved: you are not a member of other" in groups_mod.take_rejects_note(
+        rig.memory.bot_dir(rig.ada.id))
+    # m8: bots keep the last member, the owner may remove it and delete; the text is kept
+    groups.create("solo", ["a"], text="- keep\n")
+    with pytest.raises(groups_mod.GroupError):
+        groups.change_members("solo", "remove", "a", actor="a")
+    moved = groups.delete("solo")
+    assert not groups.exists("solo") and moved.parent.name == "_deleted" and "keep" in (moved / "memory.md").read_text()
+    # m11: a directory at the target path does not crash the copy
+    ws = settings.data_dir / "ws"
+    (ws / "groups" / "ship.md").mkdir(parents=True)
+    groups.copy_to_job(rig.ada.id, ws, __import__("datetime").datetime.now(__import__("datetime").UTC), "Ada")

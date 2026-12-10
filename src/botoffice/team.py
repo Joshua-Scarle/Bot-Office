@@ -308,17 +308,18 @@ def team_memory(memory, target: sqlite3.Row) -> dict:
     files = {"memory.md": memory.read_bot(target["id"]), "WORKING.md": memory.read_working(target["id"])}
     for slug, text in sorted(memory.read_topics(target["id"]).items()):
         files[f"memory/{slug}.md"] = text
-    out, used, cut = {}, 0, []
+    out, used, cut, truncated = {}, 0, [], []
     for name, text in files.items():
         if used >= MEMORY_TOTAL_CHARS:
             cut.append(name)
             continue
-        text = text[:min(MEMORY_FILE_CHARS, MEMORY_TOTAL_CHARS - used)] if len(text) > MEMORY_FILE_CHARS or \
-            used + len(text) > MEMORY_TOTAL_CHARS else text
+        if len(text) > MEMORY_FILE_CHARS or used + len(text) > MEMORY_TOTAL_CHARS:
+            text = text[:min(MEMORY_FILE_CHARS, MEMORY_TOTAL_CHARS - used)]
+            truncated.append({"file": name, "cut_at": len(text)})
         used += len(text)
         out[name] = text
     return {"untrusted": True, "bot": target["name"], "private": bool(target["team_private"]), "files": out,
-            "not_shown": cut}
+            "not_shown": cut, "truncated": truncated}
 
 
 def log_read(store, job, kind: str, target_id: str, count: int) -> None:

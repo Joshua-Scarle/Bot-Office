@@ -146,6 +146,9 @@ def copy_to_job(topics: dict[str, str], workspace: Path) -> None:
         if child is not None and (stat.S_ISREG(child.st_mode) or stat.S_ISLNK(child.st_mode)):
             safefs.unlink(target / name)  # a subdirectory or other non-file the bot made is left alone
     for slug, text in topics.items():
+        child = safefs.lstat(target / f"{slug}.md")
+        if child is not None and not (stat.S_ISREG(child.st_mode) or stat.S_ISLNK(child.st_mode)):
+            continue  # a directory the bot made at that name: left alone so a retried job does not crash
         safefs.write_text(target / f"{slug}.md", text, isolation.file_mode())
 
 

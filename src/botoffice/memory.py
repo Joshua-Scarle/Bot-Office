@@ -111,7 +111,14 @@ def merge_bounded(base: str, current: str, ours: str, seconds: float = MERGE_SEC
         return None
 
 
+def _in_group(path: Path) -> bool:
+    """data/groups or data/groups/<slug> (1.1.15: controller-written, bots read copies only)."""
+    return path.name == "groups" or path.parent.name == "groups"
+
+
 def _dir_mode(path: Path) -> int:
+    if _in_group(path):
+        return isolation.locked_dir_mode()
     # bots/<id> and the shared memory dir: sticky when isolated (see isolation.shared_dir_mode)
     return isolation.shared_dir_mode() if path.parent.name == "bots" or path.name in ("bots", "shared") \
         else isolation.dir_mode()
@@ -126,7 +133,7 @@ def _atomic_write(path: Path, text: str) -> None:
     """Replace *path* atomically; a link at *path* or above it (below the data dir) is refused or
     replaced, never written through."""
     _private_dir(path.parent)
-    safefs.write_text(path, text, isolation.file_mode())
+    safefs.write_text(path, text, isolation.locked_file_mode() if _in_group(path.parent) else isolation.file_mode())
 
 
 class Memory:
@@ -201,7 +208,7 @@ class Memory:
 
     def merge_write(self, path: Path, base: str, ours: str, job_id: UUID | str,
                     prepared: tuple[str, Merge] | None = None, who: str = "a job",
-                    dated: bool = True) -> tuple[str, Path | None]:
+                    dated: bool = True, allow=None) -> tuple[str, Path | None]:
         """Write a job's edit of *path* (made from *base*) without losing edits that other jobs
         or the GUI saved meanwhile: a three-way merge under the file's lock. Lines both sides
         changed keep the newer file's text; the job's version is appended under a marker.
@@ -209,9 +216,12 @@ class Memory:
         runs here within MERGE_SYNC_SECONDS. When no merge can be established (too large, over
         the time budget), the file is kept as it is and the job's whole version is saved next
         to it as ``<name>.conflict-<time>.md``, referenced under a dated heading. Returns the
-        file's text and that conflict file, if any."""
+        file's text and that conflict file, if any. *allow* (1.1.15 m2): a callable checked under the lock;
+        when it returns False nothing is written."""
         with self._lock(path.parent):
             current = self._read(path)
+            if allow is not None and not allow():
+                return current, None
             if prepared is not None and prepared[0] == current:
                 merge = prepared[1]
             else:
