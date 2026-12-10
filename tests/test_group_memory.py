@@ -126,8 +126,12 @@ def test_member_editing_over_http(settings):
         assert d.client.get("/v1/agent/groups/nope", headers=ha).status_code == 404
         for who in ("Bea", "Cy"):
             assert d.client.post("/v1/groups/ship/members", headers=MASTER, json={"action": "remove", "bot": who}).status_code == 200
+        # a bot that is the last member cannot remove itself
+        last_bot = d.client.post("/v1/agent/groups/ship/members", headers=ha, json={"action": "remove", "bot": "Ada"})
+        assert last_bot.status_code == 409
+        # the owner may remove the last member
         last = d.client.post("/v1/groups/ship/members", headers=MASTER, json={"action": "remove", "bot": "Ada"})
-        assert last.status_code == 409
+        assert last.status_code == 200
 
 
 def test_cross_bot_memory_read_includes_private_bots_and_is_read_only(settings):

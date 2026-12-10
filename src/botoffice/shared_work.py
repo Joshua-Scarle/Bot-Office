@@ -268,14 +268,26 @@ def health(data_dir: Path | None, clone: Path | None, interval_minutes: int) -> 
 # ---------------------------------------------------------------- seal guard
 
 SEAL_PATTERNS = ("*sealed*", "*heldout*", "*held_out*", "*held-out*", "test_clean*", "*check*_rows*",
-                 "mpg-ti64-check*", "*nist*", "pending_pool*")
-SEAL_MARKERS = ("SEAL.md", ".sealed")
+                 "mpg-ti64-check*", "pending_pool*", "*holdout*rows*", "*hold-out*rows*", "*ullah*", "*patel*",
+                 "*bagasol*", "*kaschel*", "*xu2022*", "*bjut*", "*brudler*", "context_only_bare_plate*",
+                 "heldout_*", "*deffley*")
+NIST_TOKEN = re.compile(r"(^|[^a-z])nist([^a-z]|$)")  # NIST as a word, not inside machinist/deterministic
+SEAL_MARKERS = ("seal.md", ".sealed")  # matched case-insensitively
+ROWS_SUFFIXES = (".csv", ".tsv", ".json", ".parquet")
+
+
+def _has_marker(folder: Path) -> bool:
+    try:
+        return any(name.lower() in SEAL_MARKERS for name in os.listdir(folder))
+    except OSError:
+        return False
 
 
 def sealed(path: Path, root: Path | None = None) -> bool:
-    """True when *path* is sealed test data (1.1.15): a path component matches SEAL_PATTERNS (case-insensitive),
-    a .csv/.parquet 'rows' file sits under a 'check' directory, or an ancestor directory (up to *root*, the bot
-    folder, or the allowed root; to the top when None) holds SEAL.md or .sealed. Sealed paths are never copied, pointed to or uploaded."""
+    """True when *path* is sealed test data (1.1.15): a path component matches SEAL_PATTERNS or holds NIST as a
+    token (case-insensitive), a .csv/.tsv/.json/.parquet 'rows' file sits under a 'check' directory, or an ancestor
+    directory (up to *root*, the bot folder, or the allowed root; to the top when None) holds a SEAL.md or
+    .sealed marker (any case). Sealed paths are never copied, pointed to or uploaded."""
     path = Path(path)
     if root is not None:
         try:
@@ -287,11 +299,13 @@ def sealed(path: Path, root: Path | None = None) -> bool:
     lowered = [p.lower() for p in parts]
     if any(fnmatch.fnmatchcase(p, pat) for p in lowered for pat in SEAL_PATTERNS):
         return True
-    if (path.suffix.lower() in (".csv", ".parquet") and "rows" in path.name.lower()
+    if any(NIST_TOKEN.search(p) for p in lowered):
+        return True
+    if (path.suffix.lower() in ROWS_SUFFIXES and "rows" in path.name.lower()
             and any("check" in p for p in lowered[:-1])):
         return True
     for folder in (path, *path.parents):
-        if folder.is_dir() and any((folder / m).exists() for m in SEAL_MARKERS):
+        if folder.is_dir() and _has_marker(folder):
             return True
         if root is not None and folder == Path(root):
             break
@@ -537,9 +551,12 @@ def save(clone: Path, bot_name: str, paths: list[str], project: str = "", data_d
             if count > SAVE_MAX_FILES * 4:
                 report[raw] = f"refused: {count} files; save the summary files, not the whole tree"
                 continue
+            sealed_before = copier.sealed
             copier.tree(src, f"{base}/{src.name}")
             files_seen += count
-            report[raw] = f"folder: {copier.copied + copier.pointers - before} new or changed files"
+            skipped = copier.sealed - sealed_before
+            report[raw] = (f"folder: {copier.copied + copier.pointers - before} new or changed files"
+                           + (f" ({skipped} sealed files skipped)" if skipped else ""))
         else:
             outcome = copier.file(src, f"{base}/{src.name}", sroot)
             report[raw] = {"copy": "saved", "same": "already saved (unchanged)", "pointer": "too big: pointer saved",
@@ -782,8 +799,8 @@ __pycache__/
 venv*/
 node_modules/
 # sealed test data (1.1.15): never committed
-SEAL.md
-.sealed
+[sS][eE][aA][lL].[mM][dD]
+.[sS][eE][aA][lL][eE][dD]
 *[sS][eE][aA][lL][eE][dD]*
 *[hH][eE][lL][dD][oO][uU][tT]*
 *[hH][eE][lL][dD]_[oO][uU][tT]*
@@ -791,9 +808,50 @@ SEAL.md
 [tT][eE][sS][tT]_[cC][lL][eE][aA][nN]*
 *[cC][hH][eE][cC][kK]*_[rR][oO][wW][sS]*
 [mM][pP][gG]-[tT][iI]64-[cC][hH][eE][cC][kK]*/
-*[nN][iI][sS][tT]*
 [pP][eE][nN][dD][iI][nN][gG]_[pP][oO][oO][lL]*
+*[hH][oO][lL][dD][oO][uU][tT]*[rR][oO][wW][sS]*
+*[hH][oO][lL][dD]-[oO][uU][tT]*[rR][oO][wW][sS]*
+*[uU][lL][lL][aA][hH]*
+*[pP][aA][tT][eE][lL]*
+*[bB][aA][gG][aA][sS][oO][lL]*
+*[kK][aA][sS][cC][hH][eE][lL]*
+*[xX][uU]2022*
+*[bB][jJ][uU][tT]*
+*[bB][rR][uU][dD][lL][eE][rR]*
+[cC][oO][nN][tT][eE][xX][tT]_[oO][nN][lL][yY]_[bB][aA][rR][eE]_[pP][lL][aA][tT][eE]*
+[hH][eE][lL][dD][oO][uU][tT]_*
+*[dD][eE][fF][fF][lL][eE][yY]*
+[nN][iI][sS][tT]_*
+*_[nN][iI][sS][tT]*
+*-[nN][iI][sS][tT]*
+[nN][iI][sS][tT]-*
+*[nN][iI][sS][tT].*
 """
+
+
+SEAL_IGNORE_MARKER = "# sealed test data backstop (added by Bot-Office sync)"
+
+
+def ensure_gitignore(clone: Path) -> None:
+    """Write the .gitignore of a new clone; for an existing one append only the seal lines it lacks, under a marker
+    comment (the user's own lines are never rewritten or removed)."""
+    path = Path(clone) / ".gitignore"
+    if not path.exists():
+        path.write_text(GITIGNORE)
+        return
+    try:
+        have = path.read_text()
+    except OSError:
+        return
+    present = {line.strip() for line in have.splitlines()}
+    block = GITIGNORE.split("# sealed test data (1.1.15): never committed\n", 1)[1]
+    missing = [line for line in block.splitlines() if line.strip() and line.strip() not in present]
+    if not missing:
+        return
+    head = "" if have.endswith("\n") or not have else "\n"
+    marker = "" if SEAL_IGNORE_MARKER in present else SEAL_IGNORE_MARKER + "\n"
+    with path.open("a") as f:
+        f.write(head + marker + "\n".join(missing) + "\n")
 
 
 # ---------------------------------------------------------------- drive
@@ -1184,8 +1242,7 @@ def _sync(clone: Path, data_dir: Path, sources, push: bool, check_private, drive
     quarantine = _read_json(data_dir / QUARANTINE_FILE, {})
     copier = _Copier(clone, quarantine)
     mirror_sources(copier, sources)
-    if not (clone / ".gitignore").exists():
-        (clone / ".gitignore").write_text(GITIGNORE)
+    ensure_gitignore(clone)
     result.copied, result.pointers = copier.copied, copier.pointers
     if copier.sealed:
         result.notes.append(f"{copier.sealed} sealed files skipped")

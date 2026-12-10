@@ -1150,3 +1150,47 @@ def test_seal_guard_big_sealed_file_gets_no_pointer(tmp_path: Path) -> None:
     assert [p.name for p in clone.rglob("*.pointer.md")] == ["big.csv.pointer.md"]
     assert [rel for _, rel in copier.large] == ["bots/bot/work/big.csv"]
     assert copier.sealed == 1
+
+
+def test_seal_guard_round2_patterns(tmp_path: Path) -> None:
+    root = tmp_path / "ws"
+    for name in ("machinist-forum-post.md", "deterministic.py", "report.md", "holdout_metrics.md"):
+        assert not sw.sealed(root / name, root), name
+    assert not sw.sealed(root / "HOLDOUT_FINAL_PREREG.md", root)
+    assert not sw.sealed(root / "holdout_metrics.json", root)
+    for name in ("nist_specimens.csv", "run-nist-rows.md", "NIST.csv", "data_nist.csv", "holdout_rows.csv",
+                 "hold-out-rows.tsv", "ullah_2020.csv", "Patel.csv", "bagasol.md", "kaschel.csv", "xu2022.csv",
+                 "bjut_data.csv", "brudler.csv", "context_only_bare_plate_1.csv", "heldout_a.csv", "deffley.md"):
+        assert sw.sealed(root / name, root), name
+    assert sw.sealed(root / "check" / "heldback_rows.tsv", root)
+    assert sw.sealed(root / "check" / "x_rows.json", root)
+    assert not sw.sealed(root / "check" / "summary.json", root)
+    for marker in ("Seal.md", ".SEALED", "seal.md"):
+        folder = root / f"m{marker}"
+        write(folder / marker, "x\n")
+        write(folder / "a.csv", "a\n")
+        assert sw.sealed(folder / "a.csv", root), marker
+
+
+def test_gitignore_backstop_appends_only_missing_seal_lines(tmp_path: Path) -> None:
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    (clone / ".gitignore").write_text("mine.txt\n*nist*")  # no trailing newline
+    sw.ensure_gitignore(clone)
+    text = (clone / ".gitignore").read_text()
+    assert text.startswith("mine.txt\n*nist*\n") and sw.SEAL_IGNORE_MARKER in text
+    assert "[nN][iI][sS][tT]_*" in text and "*[dD][eE][fF][fF][lL][eE][yY]*" in text
+    sw.ensure_gitignore(clone)  # nothing missing now: unchanged
+    assert (clone / ".gitignore").read_text() == text
+    assert text.count(sw.SEAL_IGNORE_MARKER) == 1
+
+
+def test_save_folder_reports_sealed_count_without_names(tmp_path: Path, remote) -> None:
+    _, clone = remote
+    ws = tmp_path / "ws"
+    write(ws / "run" / "report.md", "# ok\n")
+    write(ws / "run" / "heldout" / "a.csv", "a\n")
+    write(ws / "run" / "heldout" / "b.csv", "a\n")
+    out = sw.save(clone, "MPG Lead (BO)", [str(ws / "run")], "p", None, allowed_roots=[ws])
+    msg = out["results"][str(ws / "run")]
+    assert "2 sealed files skipped" in msg and "heldout" not in msg and "a.csv" not in msg

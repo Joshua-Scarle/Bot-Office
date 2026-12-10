@@ -2202,6 +2202,15 @@ class Scheduler:
                 rejects.append((slug, f"you are not a member of {slug}"))
                 continue
             edits.append((self.memory.groups.path(slug), base, ours))
+        known = set(self._group_bases.get(str(job.id), {}))
+        for name in safefs.names(directory, "*.md"):  # a group the bot is not in: it was never copied, so this is a stray file
+            slug = name[:-3]
+            if slug in known or not groups_mod.valid_slug(slug):
+                continue
+            if self._read_own_file(directory / name, 2 * MAX_MEMORY_BYTES) is None:
+                continue
+            exists = self.memory.groups.exists(slug)
+            rejects.append((slug, f"you are not a member of {slug}" if exists else f"no such group {slug}"))
         if rejects:  # shown as an ERROR note on the bot's next prompt, once
             with contextlib.suppress(OSError):
                 groups_mod.save_rejects(self.memory.bot_dir(job.bot_id), rejects)
