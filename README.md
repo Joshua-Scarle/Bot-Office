@@ -148,7 +148,7 @@ In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS u
 ## What changed in 1.1.13: WORKING.md limit is 6,000 tokens, memory files are telegraphic, rule-change notice names the rules
 
 - WORKING.md limit is now 6,000 tokens (about 24,000 characters, estimated at 4 characters per token); over it is still an error note for the bot, never a silent trim. Only a runaway file past 100,000 characters is cut.
-- Rules 2 and 3 tell bots to write WORKING.md and memory files in telegraphic English and point to other files for depth, except where exact wording matters (owner's words, commands, paths, ids, errors, legal or user-facing text).
+- Rules 2 and 3 tell bots to write WORKING.md and memory files in telegraphic English and point to other files for depth, except where exact wording matters (owner's words, commands, paths, ids, errors, legal or user-facing text); telegraphic still keeps negations, modals, conditions, numbers and dates (reading text with those dropped costs accuracy: CAVEWOMAN, arXiv 2606.24083).
 - A resumed session is told which numbered rules changed (it saves the rendered rules as `office-rules.txt`); it used to always say rule 12 was added.
 
 ## What changed in 1.1.12: WORKING.md over the limit is an error for the bot, never silently trimmed
