@@ -170,10 +170,10 @@ def test_client_disconnect_mid_upload_is_one_log_line(settings, caplog):
 def test_page_gives_image_uploads_no_30_second_deadline_and_x_cancels():
     page = PAGE.read_text()
     assert re.search(r"const UPLOAD_TIMEOUT_MS = 0;", page)
-    call = re.search(r'api\(url, \{method: "POST", body: file, timeoutMs: ([^,}]+), signal: item\.abort\.signal\}\)', page)
+    call = re.search(r'api\(url, \{method: "POST", body: item\.blob, timeoutMs: ([^,}]+), signal: item\.abort\.signal\}\)', page)
     assert call and call.group(1).strip() == "UPLOAD_TIMEOUT_MS", "images and files share the no-deadline upload"
     assert "item.abort = new AbortController();" in page
-    assert "if (!item.id && item.abort) item.abort.abort();" in page  # × on a chip still uploading
+    assert "if (!item.id && item.uploading && item.abort) item.abort.abort();" in page  # × on a chip still uploading (a queued one just drops, 1.1.17)
     assert 'signal.addEventListener("abort", () => ctrl.abort(), {once: true})' in page
 
 

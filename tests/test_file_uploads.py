@@ -262,15 +262,14 @@ def test_attachment_limit_default_200_refuses_201_and_env_override(monkeypatch):
     assert attachments.max_attachments() == 200
 
 
-def test_store_accepts_200_and_refuses_201(client_bot, monkeypatch):
+def test_owner_send_accepts_200_attachments_and_refuses_201(client_bot, monkeypatch):
     client, bot, settings = client_bot
     monkeypatch.delenv("BOT_OFFICE_MAX_ATTACHMENTS", raising=False)
-    store = client.app.state.store if hasattr(client.app.state, "store") else None
-    if store is None:
-        pytest.skip("store not reachable from app.state")
-    ids = [f"2026-12-10-{i:032x}-a.txt" for i in range(201)]
-    with pytest.raises(ValueError):
-        store.publish_outcome(bot, "00000000-0000-0000-0000-000000000001", "assistant", "x", attachments=ids)
+    ids = [up(client, bot, f"f{i}.txt", b"x").json()["id"] for i in range(201)]
+    too_many = client.post(f"/v1/bots/{bot}/messages", headers=H, json={"text": "all", "attachments": ids})
+    assert too_many.status_code == 422
+    sent = client.post(f"/v1/bots/{bot}/messages", headers=H, json={"text": "all", "attachments": ids[:200]})
+    assert sent.status_code == 201 and len(sent.json()["message"]["attachments"]) == 200
 
 
 def test_settings_serve_the_limit(client_bot, monkeypatch):
@@ -303,6 +302,7 @@ def test_junk_names():
 
 def test_disk_guard_refuses_when_free_space_would_drop_below_3gb(client_bot, monkeypatch):
     client, bot, settings = client_bot
+    monkeypatch.setenv("BOT_OFFICE_MIN_FREE_GB", "3")  # the suite runs with no floor (conftest); this test is about it
     usage = namedtuple("usage", "total used free")
     gb = 1024 ** 3
     monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(100 * gb, 98 * gb, 2 * gb))
@@ -310,8 +310,8 @@ def test_disk_guard_refuses_when_free_space_would_drop_below_3gb(client_bot, mon
     assert response.status_code == 507 and "nearly full" in response.json()["detail"]
     monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(100 * gb, 90 * gb, 10 * gb))
     assert up(client, bot, "a.txt", b"hello").status_code == 201
-    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(100 * gb, 90 * gb, 3 * gb + 10))
-    assert attachments.disk_too_full(settings.data_dir, 100) is False
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(100 * gb, 90 * gb, 3 * gb + 500))
+    assert attachments.disk_too_full(settings.data_dir, 100) is False   # 3 GB + 400 left: still above the floor
     assert attachments.disk_too_full(settings.data_dir, 1000) is True
 
 
@@ -327,21 +327,37 @@ def test_owner_rate_limit_is_600_a_minute_and_configurable(client_bot, monkeypat
         assert up(client, bot, f"f{i}.txt", b"x").status_code == 201
 
 
-def test_busy_upload_slots_are_waited_for_not_refused(client_bot, monkeypatch):
-    client, bot, settings = client_bot
-    import threading
-    # hold more uploads than slots at once: all must succeed, none gets an instant 429
-    results = []
+def test_busy_upload_slots_are_waited_for_not_refused(settings):
+    """Four uploads hold every slot (their bodies are still arriving); a fifth must wait, not get an instant 429."""
+    import asyncio
+    import httpx
 
-    def go(i):
-        results.append(up(client, bot, f"p{i}.txt", b"y" * 1000).status_code)
+    async def scenario():
+        app = create_app(settings, {"codex": FakeAdapter()})
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                bot = (await client.post("/v1/bots", headers=H, json={"name": "slots"})).json()["id"]
+                url = f"/v1/bots/{bot}/attachments"
+                started, ready, release = 0, asyncio.Event(), asyncio.Event()
 
-    threads = [threading.Thread(target=go, args=(i,)) for i in range(10)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert results == [201] * 10
+                async def held():
+                    nonlocal started
+                    started += 1
+                    if started == 4:
+                        ready.set()
+                    await release.wait()
+                    yield b"held"
+
+                tasks = [asyncio.create_task(client.post(url, params={"name": f"h{i}.txt"}, headers=H, content=held()))
+                         for i in range(4)]
+                await asyncio.wait_for(ready.wait(), 5)
+                waiter = asyncio.create_task(client.post(url, params={"name": "w.txt"}, headers=H, content=b"waits"))
+                await asyncio.sleep(0.5)
+                assert not waiter.done()  # waiting for a slot: neither stored nor refused
+                release.set()
+                results = await asyncio.gather(*tasks, waiter)
+                assert [r.status_code for r in results] == [201] * 5
+    asyncio.run(scenario())
 
 
 def test_manifest_for_more_than_20_files(tmp_path):
@@ -353,16 +369,148 @@ def test_manifest_for_more_than_20_files(tmp_path):
         f = folder / f"2026-12-10-{i:032x}-f{i}.txt"
         f.write_text("x" * i)
         paths.append(str(f))
-
-    class Job:
-        id = "job1"
-
-    class Store:
-        path = tmp_path / "bot-office.db"
-
-    manifest = workspace.attachment_manifest(Store(), Job(), paths)
+    job_workspace = tmp_path / "data" / "workspaces" / "job1"   # where the bot works
+    manifest = workspace.attachment_manifest(job_workspace, paths)
+    assert manifest == str(job_workspace / "ATTACHMENTS.tsv")
     lines = open(manifest).read().splitlines()
     assert len(lines) == 26 and lines[0].startswith("#")
     name, size, where = lines[6].split("\t")
     assert name == "f5.txt" and size == "5" and where == paths[5]
     assert workspace.MANIFEST_OVER == 20 and workspace.MANIFEST_NAMES == 10
+
+
+# ---- 1.1.17 fix round ----
+def test_images_past_ten_go_to_the_manifest_not_the_engine(client_bot):
+    """A turn with 12 images and 25 files: only 10 images reach the provider; the other 2 are in the manifest,
+    which is written in the job's own workspace (not under the controller-only directory)."""
+    from botoffice import workspace as ws
+    from botoffice.memory import Memory
+    from botoffice.providers.codex import CodexAdapter
+    from botoffice.store import JobStore
+    client, bot, settings = client_bot
+    ids = [client.post(f"/v1/bots/{bot}/attachments", headers=H, content=PNG).json()["id"] for _ in range(12)]
+    ids += [up(client, bot, f"f{i}.txt", b"x" * i or b"x").json()["id"] for i in range(25)]
+    posted = client.post(f"/v1/bots/{bot}/messages", headers=H, json={"text": "all", "attachments": ids}).json()
+    store = JobStore(settings.data_dir / "agentdesk.sqlite3")
+    job = store.get(posted["job"]["id"])
+    work = settings.data_dir / "workspaces" / str(job.id)
+    work.mkdir(parents=True, exist_ok=True)
+    prompt, _, _ = ws.prepare_bot_workspace(store, Memory(settings.data_dir), store.get_bot(bot), job, work)
+    assert ws.MAX_PROVIDER_IMAGES == 10 and len(job.attachment_paths) == 10
+    args = CodexAdapter()._exec_args(work, job)
+    assert len([a for a in args if a.startswith("--image=")]) == 10
+    assert prompt.count("Attached images:") == 1
+    rows = (work / "ATTACHMENTS.tsv").read_text().splitlines()
+    assert len(rows) == 1 + 25 + 2 and f"{work}/ATTACHMENTS.tsv" in prompt
+    listed = {r.split("\t")[2] for r in rows[1:]}
+    assert not listed & set(job.attachment_paths) and len(listed) == 27   # the 2 extra images are named, not sent
+
+
+def test_history_lines_collapse_images_past_ten_like_files():
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+    from botoffice import workspace as ws
+    message = SimpleNamespace(text="look", role="user", created_at=datetime(2026, 12, 10, tzinfo=UTC), steer_job_id=None,
+                              sender=None)
+    images = [f"/d/bots/b/attachments/2026-12-10-{i:032x}.png" for i in range(40)]
+    line = ws._history_line(message, images)
+    shown = line.split("(attached images: ")[1].split(")")[0].split(", ")
+    assert shown == images[:10]
+    assert "(30 attached files" in line and "/d/bots/b/attachments" in line
+    few = ws._history_line(message, images[:10])
+    assert "attached files" not in few and few.count(".png") == 10
+
+
+def test_the_guard_covers_bot_written_attachments(client_bot, monkeypatch):
+    """save and save_file themselves refuse on a full disk, so a bot's reply files are covered too."""
+    client, bot, settings = client_bot
+    monkeypatch.setenv("BOT_OFFICE_MIN_FREE_GB", "3")
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(100, 100, 1024 ** 3))
+    with pytest.raises(attachments.DiskFull):
+        attachments.save_file(settings.data_dir, bot, b"data", "a.txt", {})
+    with pytest.raises(attachments.DiskFull):
+        attachments.save(settings.data_dir, bot, PNG, "image/png", {})
+    assert issubclass(attachments.DiskFull, OverflowError)
+    folder = settings.data_dir / "bots" / bot / "uploads"
+    assert not folder.exists() or not list(folder.iterdir())
+
+
+def test_concurrent_uploads_reserve_the_disk_space(settings, monkeypatch):
+    monkeypatch.setenv("BOT_OFFICE_MIN_FREE_GB", "3")
+    usage = namedtuple("usage", "total used free")
+    gb = 1024 ** 3
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(100 * gb, 0, 3 * gb + 100))
+    assert attachments.reserve_disk(settings.data_dir, 60) is True
+    assert attachments.reserve_disk(settings.data_dir, 60) is False   # each fits alone, not together
+    attachments.release_disk(60)
+    assert attachments.reserve_disk(settings.data_dir, 60) is True
+    attachments.release_disk(60)
+    assert attachments._reserved == 0
+
+
+def test_drop_lands_on_the_bot_it_was_dropped_on_and_folder_walk_reports():
+    from pathlib import Path
+    page = (Path(__file__).parent.parent / "src" / "botoffice" / "static" / "bot-office.html").read_text()
+    assert "async function addImages(files, forBot)" in page and "forBot !== bot.id" in page
+    assert "const botId = currentBot()?.id;" in page and "addImages(files, botId)" in page   # taken at drop time
+    assert "Reading folder… " in page and "out.truncated = true" in page   # progress, and it stops at the limit
+
+
+def test_retry_failed_and_remove_failed_actions():
+    from pathlib import Path
+    page = (Path(__file__).parent.parent / "src" / "botoffice" / "static" / "bot-office.html").read_text()
+    assert '"Retry failed"' in page and '"Remove failed"' in page and "function retryFailed()" in page
+    assert "Nothing to send: every attachment failed" in page   # no silent Send
+    assert "!pendingImages.some((item) => !item.error)" in page   # failed chips do not block a slash command
+
+
+def test_flattened_folder_names_stay_unique():
+    a = attachments.safe_relpath("a b", "x.csv")
+    b = attachments.safe_relpath("a_b", "x.csv")
+    assert a != b and b == "a_b__x.csv" and a.endswith("a_b__x.csv")
+    deep1 = attachments.safe_relpath("p" * 90 + "/one", "f.txt")
+    deep2 = attachments.safe_relpath("q" * 90 + "/one", "f.txt")
+    assert deep1 != deep2 and len(deep1) <= 100 and len(deep2) <= 100
+    for name in (a, b, deep1, deep2):
+        assert attachments.FILE_ID_RE.fullmatch("2026-12-10-" + "a" * 32 + "-" + name)
+    assert attachments.safe_relpath("run1/../sub", "m.csv") == "run1__sub__m.csv"   # a plain path is unchanged
+    assert attachments.safe_relpath("../../etc", "passwd") == "etc__passwd"
+
+
+def test_a_send_sniffs_only_the_first_bytes_of_an_image(client_bot, monkeypatch):
+    client, bot, settings = client_bot
+    image = client.post(f"/v1/bots/{bot}/attachments", headers=H, content=PNG).json()["id"]
+    monkeypatch.setattr(attachments, "read", lambda *a, **k: pytest.fail("the whole image was read"))
+    assert client.post(f"/v1/bots/{bot}/messages", headers=H, json={"text": "see", "attachments": [image]}).status_code == 201
+    assert attachments.read_head(settings.data_dir, bot, image, 4) == PNG[:4]
+
+
+def test_prune_runs_at_most_once_a_minute_and_never_without_the_reference_set(settings):
+    data = settings.data_dir
+    (data / "bots").mkdir(parents=True)
+    attachments._prune_at.pop(str(data), None)
+    assert attachments.prune_due(data)
+    attachments.prune_if_due(data, None)          # no reference set: nothing pruned, and the clock is not reset
+    assert attachments.prune_due(data)
+    attachments.prune_if_due(data, {})
+    assert not attachments.prune_due(data)
+
+
+def test_non_owner_identity_keeps_the_old_30_a_minute(monkeypatch):
+    from types import SimpleNamespace
+    from botoffice import api as api_mod, remote_access
+    monkeypatch.delenv("BOT_OFFICE_UPLOADS_PER_MINUTE", raising=False)
+    assert api_mod.upload_rate_limit() == 600
+    token = remote_access.current_remote_identity.set(SimpleNamespace(role="client"))
+    try:
+        assert api_mod.upload_rate_limit() == 30 == api_mod.NON_OWNER_UPLOADS_PER_MINUTE
+        monkeypatch.setenv("BOT_OFFICE_UPLOADS_PER_MINUTE", "5000")
+        assert api_mod.upload_rate_limit() == 30   # the owner's setting does not raise it
+    finally:
+        remote_access.current_remote_identity.reset(token)
+    token = remote_access.current_remote_identity.set(SimpleNamespace(role=remote_access.ROLE_OWNER))
+    try:
+        assert api_mod.upload_rate_limit() == 5000
+    finally:
+        remote_access.current_remote_identity.reset(token)

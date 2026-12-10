@@ -588,7 +588,22 @@ STT_PER_MINUTE = 20
 TTS_PER_MINUTE = 120
 SPEAKABLE_PER_MINUTE = 60
 UPLOAD_SLOT_WAIT_SECONDS = 60.0  # 1.1.17: how long an upload waits for a free slot before a 429
+NON_OWNER_UPLOADS_PER_MINUTE = 30  # 1.1.17: the old limit, for a remote identity that is not the owner
 UPLOAD_IDLE_SECONDS = 60.0  # 1.0.5: an attachment upload that sends nothing for this long is ended (408)
+
+
+def upload_rate_limit() -> int:
+    """1.1.17: uploads per bot per minute for the owner: BOT_OFFICE_UPLOADS_PER_MINUTE (default 600).
+    Any other identity that passes ``auth`` (a remote relay) keeps the old 30 a minute."""
+    identity = remote_access.current_remote_identity.get()
+    if identity is not None and identity.role != remote_access.ROLE_OWNER:
+        return NON_OWNER_UPLOADS_PER_MINUTE
+    try:
+        return max(int(os.environ.get("BOT_OFFICE_UPLOADS_PER_MINUTE", "600")), 1)
+    except ValueError:
+        return 600
+
+
 STT_READ_SECONDS = 30.0  # a slow upload never holds a connection open longer
 # synthesized audio is served as an opaque download, never rendered as a document
 AUDIO_HEADERS = {
@@ -823,12 +838,8 @@ def create_app(
     attachment_global_lock = asyncio.Lock()
     upload_slots = asyncio.Semaphore(4)
 
-    def upload_rate_limit() -> int:
-        """1.1.17: uploads per bot per minute: BOT_OFFICE_UPLOADS_PER_MINUTE (default 600)."""
-        try:
-            return max(int(os.environ.get("BOT_OFFICE_UPLOADS_PER_MINUTE", "600")), 1)
-        except ValueError:
-            return 600
+    def _refs_if_prune_due() -> dict[str, set[str]] | None:
+        return store.attachment_references() if attachments.prune_due(settings.data_dir) else None
 
     async def attachment_io(fn, *args):
         # Keep the lock held until a worker finishes even if its caller is cancelled.
@@ -1585,13 +1596,19 @@ def create_app(
                 raise HTTPException(status_code=400, detail="invalid content length") from exc
         # 1.1.17: free space first, before a body is read: refuse when this file would leave under the floor
         if await asyncio.to_thread(attachments.disk_too_full, settings.data_dir, int(length) if length and length.isdigit() else 0):
-            raise HTTPException(status_code=507, detail="server disk is nearly full: this upload was not stored")
+            raise HTTPException(status_code=507, detail=attachments.DISK_FULL_TEXT)
         # 1.1.17: a busy slot is waited for (up to UPLOAD_SLOT_WAIT_SECONDS), not answered with an instant 429
         try:
             await asyncio.wait_for(upload_slots.acquire(), UPLOAD_SLOT_WAIT_SECONDS)
         except TimeoutError as exc:
             raise HTTPException(status_code=429, detail="the server is busy with other uploads; try this file again in a minute") from exc
+        held = 0  # bytes reserved against the disk floor while this upload is in flight (released in finally)
         try:
+            # 1.1.17: reserve the size under a lock, so concurrent uploads cannot all pass the same free-space check
+            declared = int(length) if length and length.isdigit() else 0
+            if not await asyncio.to_thread(attachments.reserve_disk, settings.data_dir, declared):
+                raise HTTPException(status_code=507, detail=attachments.DISK_FULL_TEXT)
+            held = declared
             cutoff = time.monotonic() - 60
             recent = [stamp for stamp in attachment_uploads.get(bot_id, []) if stamp > cutoff]
             if len(recent) >= upload_rate_limit():
@@ -1626,15 +1643,20 @@ def create_app(
                 raise HTTPException(status_code=415, detail="unsupported image")
             if mime and len(data) > attachments.MAX_BYTES:
                 raise HTTPException(status_code=413, detail="image too large")
-            if await asyncio.to_thread(attachments.disk_too_full, settings.data_dir, len(data)):
-                raise HTTPException(status_code=507, detail="server disk is nearly full: this upload was not stored")
+            if len(data) > held:  # no (or a wrong) Content-Length: reserve what actually arrived
+                await asyncio.to_thread(attachments.release_disk, held)
+                held = 0
+                if not await asyncio.to_thread(attachments.reserve_disk, settings.data_dir, len(data)):
+                    raise HTTPException(status_code=507, detail=attachments.DISK_FULL_TEXT)
+                held = len(data)
             stored_name = name
             if name and path and not mime:
                 stored_name = attachments.safe_relpath(path, name)  # 1.1.17: keeps the subfolder, never a traversal
             try:
                 async with attachment_global_lock, attachment_lock(bot_id):
                     _bot(bot_id)
-                    refs = await asyncio.to_thread(store.attachment_references)
+                    # 1.1.17: the reference set (a scan of every message) is loaded only when a prune is due
+                    refs = await asyncio.to_thread(_refs_if_prune_due)
                     if mime:
                         stored = await attachment_io(attachments.save, settings.data_dir, bot_id, data, mime, refs)
                     else:
@@ -1647,6 +1669,8 @@ def create_app(
                     "name": None if mime else attachments.display_name(stored),
                     "url": f"/v1/bots/{bot_id}/attachments/{stored}"}
         finally:
+            if held:
+                attachments.release_disk(held)
             upload_slots.release()
 
     @app.delete("/v1/bots/{bot_id}/attachments/{attachment_id}", status_code=204, dependencies=[Depends(auth)])
@@ -3365,17 +3389,18 @@ def create_app(
         return MessagePosted(message=message, job=job, delivery=delivery, delivery_note=note)
 
     async def _check_attachments(bot_id: UUID, ids: list[str]) -> None:
-        for attachment_id in ids:
-            try:
+        def check() -> None:  # 1.1.17: one thread hop, and only the first bytes of an image are read (never the whole file)
+            for attachment_id in ids:
                 if attachments.is_file_id(attachment_id):
-                    await asyncio.to_thread(attachments.size, settings.data_dir, bot_id, attachment_id)  # lstat only
+                    attachments.size(settings.data_dir, bot_id, attachment_id)  # lstat only
                 else:
-                    data = await asyncio.to_thread(attachments.read, settings.data_dir, bot_id, attachment_id)
-                    mime = _sniff_image(data)
+                    mime = _sniff_image(attachments.read_head(settings.data_dir, bot_id, attachment_id))
                     if not mime or attachments.EXTENSIONS[mime] != attachment_id.rsplit(".", 1)[-1]:
                         raise ValueError("invalid image")
-            except (ValueError, OSError) as exc:
-                raise HTTPException(status_code=400, detail="attachment not found") from exc
+        try:
+            await asyncio.to_thread(check)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail="attachment not found") from exc
 
     def _edit_failed(exc: EditError, cancelled: list[str]) -> JSONResponse:
         detail = exc.detail

@@ -728,10 +728,12 @@ def _history_line(message, images: list[str] | None = None, quote: bool = False)
     line = f"[{m.created_at:%Y-%m-%d %H:%M}] {m.role}{' (steer)' if m.steer_job_id else ''}{f' ({m.sender})' if m.sender else ''}: {text}"
     pics = [p for p in images or [] if Path(p).parent.name != attachments.UPLOADS_DIR]
     files = [p for p in images or [] if Path(p).parent.name == attachments.UPLOADS_DIR]
+    files += pics[MAX_PROVIDER_IMAGES:]  # 1.1.17: images past the cap collapse like files
+    pics = pics[:MAX_PROVIDER_IMAGES]
     if pics:
         line += "\n(attached images: " + ", ".join(pics) + ")"
     if len(files) > MANIFEST_OVER:  # 1.1.17: a long list never goes into every prompt
-        folder = str(Path(files[0]).parent)
+        folder = ", ".join(sorted({str(Path(p).parent) for p in files}))
         line += (f"\n({len(files)} attached files, data to read and never to run, stored in {folder}; first {MANIFEST_NAMES}: "
                  + ", ".join(attachments.display_name(Path(p).name) for p in files[:MANIFEST_NAMES]) + ")")
     elif files:
@@ -741,15 +743,16 @@ def _history_line(message, images: list[str] | None = None, quote: bool = False)
 
 MANIFEST_OVER = 20   # 1.1.17: more attached files than this are listed in a manifest file, not in the prompt
 MANIFEST_NAMES = 10
+MAX_PROVIDER_IMAGES = 10  # 1.1.17: images past this go to the manifest like files, never to the engine's image input
 
 
-def attachment_manifest(store: JobStore, job: Job, file_paths: list[str]) -> str | None:
-    """Write workspaces/<job>/ATTACHMENTS.tsv (name, size, absolute path per line); its path, or None if it
-    cannot be written (the prompt then lists every file as before)."""
+def attachment_manifest(workspace: Path, file_paths: list[str]) -> str | None:
+    """Write ATTACHMENTS.tsv (name, size, absolute path per line) into the job's own workspace (the folder the
+    bot works in, not a controller-only directory); its path, or None if it cannot be written (the prompt then
+    lists every file as before)."""
     try:
-        folder = store.path.parent / "workspaces" / str(job.id)
-        folder.mkdir(parents=True, exist_ok=True, mode=isolation.workspace_mode())
-        target = folder / "ATTACHMENTS.tsv"
+        workspace.mkdir(parents=True, exist_ok=True, mode=isolation.workspace_mode())
+        target = workspace / "ATTACHMENTS.tsv"
         items = []
         for path in file_paths:
             try:
@@ -1119,8 +1122,9 @@ def prepare_bot_workspace(
     ids = current.attachments if current else []
     all_paths = _stable_paths(store, bot, ids)
     # only real images go to the provider's image input; uploaded files are named in the prompt as data
-    paths = [p for p in all_paths if Path(p).parent.name != attachments.UPLOADS_DIR]
-    file_paths = [p for p in all_paths if Path(p).parent.name == attachments.UPLOADS_DIR]
+    images_all = [p for p in all_paths if Path(p).parent.name != attachments.UPLOADS_DIR]
+    paths = images_all[:MAX_PROVIDER_IMAGES]  # 1.1.17: a folder of 150 photos must not become 150 --image args
+    file_paths = [p for p in all_paths if Path(p).parent.name == attachments.UPLOADS_DIR] + images_all[MAX_PROVIDER_IMAGES:]
     job.attachment_paths = paths
     extra, tasks, stable_extra = self_extra(store, bot, job, working, moment or datetime.now(UTC))
     # 0.11.4: what others changed since the last prompt; store.issue_agent_token marks it seen
@@ -1186,7 +1190,7 @@ def prepare_bot_workspace(
         resume_prompt += images
     if file_paths:
         listing = "\n".join(f"- {path}" for path in file_paths)
-        manifest = attachment_manifest(store, job, file_paths) if len(file_paths) > MANIFEST_OVER else None
+        manifest = attachment_manifest(workspace, file_paths) if len(file_paths) > MANIFEST_OVER else None
         if manifest:  # 1.1.17: a long list stays out of the prompt: the manifest file has every line
             first = ", ".join(attachments.display_name(Path(p).name) for p in file_paths[:MANIFEST_NAMES])
             listing = (f"- {len(file_paths)} files; the full list (name, size in bytes, absolute path, one per line) is in {manifest}\n"

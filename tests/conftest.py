@@ -16,6 +16,13 @@ def _allow_fake_voice(monkeypatch):
     monkeypatch.setenv("BOT_OFFICE_VOICE_FAKE", "1")
 
 
+@pytest.fixture(autouse=True)
+def _no_disk_floor(monkeypatch):
+    # 1.1.17: uploads refuse when free space would drop under 3 GB; a runner with less must not fail every upload test
+    # (tests of the guard itself set BOT_OFFICE_MIN_FREE_GB and fake shutil.disk_usage)
+    monkeypatch.setenv("BOT_OFFICE_MIN_FREE_GB", "0")
+
+
 def pytest_configure(config):
     config.addinivalue_line("markers", "continuation_defaults: run with the shipped evidence default (on)")
 

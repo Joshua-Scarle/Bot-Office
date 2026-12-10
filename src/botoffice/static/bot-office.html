@@ -2917,7 +2917,13 @@ function updateImages() {
     const toggle = el("button", "", attachListOpen ? "Hide list" : "Show list"); toggle.type = "button";
     toggle.onclick = () => { attachListOpen = !attachListOpen; updateImages(); };
     const drop = el("button", "", "Remove all"); drop.type = "button"; drop.onclick = () => clearImages();
-    row.append(el("span", "", attachSummary()), toggle, drop);
+    row.append(el("span", "", attachSummary()), toggle);
+    if (pendingImages.some((item) => item.error)) {  // 1.1.17: recover from a 507 or 429 mid-batch in one click
+      const retryAll = el("button", "", "Retry failed"); retryAll.type = "button"; retryAll.onclick = () => retryFailed();
+      const removeBad = el("button", "", "Remove failed"); removeBad.type = "button"; removeBad.onclick = () => removeFailed();
+      row.append(retryAll, removeBad);
+    }
+    row.append(drop);
     const nodes = [row];
     if (attachListOpen) { const full = el("div", "attachment-list attachment-list-full"); full.append(...pendingImages.map(attachmentBox)); nodes.push(full); }
     list.replaceChildren(...nodes);
@@ -2950,11 +2956,18 @@ function removeImage(item, sent = false) {
   if (!item.id && item.uploading && item.abort) item.abort.abort();  // 1.0.5: × on a chip still uploading cancels the upload itself (a queued one just drops, 1.1.17)
   if (item.preview) URL.revokeObjectURL(item.preview);
 }
+function retryFailed() {
+  for (const item of pendingImages) if (item.error) { item.error = null; item.abort = new AbortController(); }
+  updateImages(); pumpUploads();
+}
+function removeFailed() { for (const item of [...pendingImages]) if (item.error) removeImage(item); updateImages(); pumpUploads(); }
 function clearImages() { for (const item of [...pendingImages]) removeImage(item); updateImages(); pumpUploads(); }
 function clearImageCache() { for (const url of imageCache.values()) URL.revokeObjectURL(url); imageCache.clear(); }
 const JUNK_FILES = new Set([".ds_store", "thumbs.db", "desktop.ini"]);
-async function addImages(files) {
+async function addImages(files, forBot) {
   const bot = currentBot(); if (!bot) return 0;
+  // a folder walk takes a while: the files go to the chat they were dropped on, never to whichever is open by then
+  if (forBot && forBot !== bot.id) { setStatus("The drop was ignored: you switched to another chat while it was read.", true); return 0; }
   let added = 0, empty = 0, junk = 0, over = 0, tooBig = 0;
   for (const file of files) {
     const base = (file.name || "file");
@@ -2973,11 +2986,12 @@ async function addImages(files) {
     pendingImages.push(item); added++;
   }
   const notes = [];
+  if (files.truncated) notes.push("the folder is larger than the limit: reading stopped after " + files.length + " files");
   if (over) notes.push(over + " not added: maximum " + maxAttachments + " attachments per message");
   if (tooBig) notes.push(tooBig + " image(s) over 10 MiB skipped");
   if (empty) notes.push(empty + " empty file(s) skipped");
   if (junk) notes.push(junk + " system file(s) skipped");
-  if (notes.length) setStatus(notes.join("; ") + ".", !!(over || tooBig));
+  if (notes.length) setStatus(notes.join("; ") + ".", !!(over || tooBig || files.truncated));
   updateImages(); pumpUploads();
   return added;
 }
@@ -2990,12 +3004,19 @@ async function readAllEntries(reader) {
     all.push(...batch);
   }
 }
-async function walkEntry(entry, out, prefix = "") {
+async function walkEntry(entry, out, prefix = "", limit = Infinity) {
+  if (out.length >= limit) { out.truncated = true; return; }  // far past the limit: stop reading
   if (entry.isFile) {
     const file = await new Promise((resolve, reject) => entry.file(resolve, reject)).catch(() => null);
-    if (file) { file.relPath = prefix + file.name; out.push(file); }
+    if (file) {
+      file.relPath = prefix + file.name; out.push(file);
+      if (out.length % 25 === 0) setStatus("Reading folder… " + out.length + " files");
+    }
   } else if (entry.isDirectory) {
-    for (const child of await readAllEntries(entry.createReader()).catch(() => [])) await walkEntry(child, out, prefix + entry.name + "/");
+    for (const child of await readAllEntries(entry.createReader()).catch(() => [])) {
+      await walkEntry(child, out, prefix + entry.name + "/", limit);
+      if (out.truncated) return;
+    }
   }
 }
 async function droppedFiles(transfer) {
@@ -3003,7 +3024,9 @@ async function droppedFiles(transfer) {
   const entries = [...(transfer.items || [])].map((i) => (i.kind === "file" && i.webkitGetAsEntry) ? i.webkitGetAsEntry() : null);
   if (!entries.some(Boolean)) return [...transfer.files];
   const out = [];
-  for (const entry of entries) if (entry) await walkEntry(entry, out);
+  setStatus("Reading folder… 0 files");
+  const limit = Math.max(maxAttachments - pendingImages.length, 0) + 50;  // a few past the limit, so the "not added" note is right
+  for (const entry of entries) { if (entry) await walkEntry(entry, out, "", limit); if (out.truncated) break; }
   return out;
 }
 $("attach").onclick = () => $("image-file").click();
@@ -3141,7 +3164,9 @@ for (const zone of [$("composer"), $("messages")]) {
   zone.addEventListener("drop", (event) => {
     if (!event.dataTransfer.files.length && ![...(event.dataTransfer.items || [])].some((i) => i.kind === "file")) return;
     event.preventDefault();
-    droppedFiles(event.dataTransfer).then(addImages).catch(() => setStatus("Could not read the dropped files.", true));
+    const botId = currentBot()?.id;  // the chat the files were dropped on (a folder walk can take seconds)
+    droppedFiles(event.dataTransfer).then((files) => { setStatus(""); return addImages(files, botId); })
+      .catch(() => setStatus("Could not read the dropped files.", true));
   });
 }
 $("image-close").onclick = () => $("image-view").close();
@@ -4098,8 +4123,8 @@ $("composer").onsubmit = async (event) => {
   const draft = $("text").value;
   const text = draft.trim();
   if (!bot || (!text && !pendingImages.length)) return;
-  if (!text && !pendingImages.some((item) => item.id)) return;  // only failed chips left: nothing to send
-  if (text.startsWith("/") && !pendingImages.length) {
+  if (!text && !pendingImages.some((item) => item.id)) { setStatus("Nothing to send: every attachment failed. Retry them, remove them, or type a message.", true); return; }
+  if (text.startsWith("/") && !pendingImages.some((item) => !item.error)) {  // failed chips do not block a command
     if (submitting) return;  // the list may still be loading: a second Enter must not send the text twice
     submitting = true;
     let handled;

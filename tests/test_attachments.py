@@ -102,8 +102,9 @@ def test_provider_delivery(settings, client_bot):
     assert ClaudeAdapter()._stdin(job) == prompt.encode()
 
 
-def test_upload_rate_limit(client_bot):
+def test_upload_rate_limit(client_bot, monkeypatch):
     client, bot, _ = client_bot
+    monkeypatch.setenv('BOT_OFFICE_UPLOADS_PER_MINUTE', '30')  # 1.1.17: the owner default is 600 a minute
     url = f'/v1/bots/{bot}/attachments'
     for _ in range(30):
         assert client.post(url, headers=H, content=b'invalid').status_code == 415
@@ -112,6 +113,7 @@ def test_upload_rate_limit(client_bot):
 
 def test_new_bot_directory_and_retention(client_bot, monkeypatch):
     import time
+    monkeypatch.setattr(attachments, 'PRUNE_INTERVAL_SECONDS', 0)  # 1.1.17: a store prunes at most once a minute
     client, bot, settings = client_bot
     base = f'/v1/bots/{bot}'
     bot_dir = settings.data_dir / 'bots' / bot
@@ -286,6 +288,8 @@ def test_startup_cleans_only_inactive_job_copies(settings):
 def test_parallel_upload_limits(settings, monkeypatch):
     import asyncio
     import httpx
+    from botoffice import api as api_mod
+    monkeypatch.setattr(api_mod, 'UPLOAD_SLOT_WAIT_SECONDS', 0.2)  # 1.1.17: a busy slot is waited for; the test must not wait 60 s
     async def scenario():
         app = create_app(settings, {'codex': FakeAdapter()})
         async with app.router.lifespan_context(app):
