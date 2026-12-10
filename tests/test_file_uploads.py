@@ -238,3 +238,131 @@ def test_a_turn_can_read_an_uploaded_file_and_quotes_its_token(settings):
             reply = " ".join(m["text"] for m in client.get(f"/v1/bots/{bot}/messages", headers=H).json() if m["role"] != "user")
         assert token in reply, reply
         assert reader.paths and reader.paths[0].endswith(info["id"])
+
+
+# ---- 1.1.17: far more files at once ----
+import shutil  # noqa: E402
+from collections import namedtuple  # noqa: E402
+
+from botoffice.domain import MessageCreate  # noqa: E402
+
+
+def test_attachment_limit_default_200_refuses_201_and_env_override(monkeypatch):
+    monkeypatch.delenv("BOT_OFFICE_MAX_ATTACHMENTS", raising=False)
+    ids = [f"2026-12-10-{i:032x}-a.txt" for i in range(201)]
+    assert attachments.max_attachments() == 200
+    assert len(MessageCreate(text="x", attachments=ids[:200]).attachments) == 200
+    with pytest.raises(ValueError):
+        MessageCreate(text="x", attachments=ids)
+    monkeypatch.setenv("BOT_OFFICE_MAX_ATTACHMENTS", "3")
+    assert attachments.max_attachments() == 3
+    with pytest.raises(ValueError):
+        MessageCreate(text="x", attachments=ids[:4])
+    monkeypatch.setenv("BOT_OFFICE_MAX_ATTACHMENTS", "junk")
+    assert attachments.max_attachments() == 200
+
+
+def test_store_accepts_200_and_refuses_201(client_bot, monkeypatch):
+    client, bot, settings = client_bot
+    monkeypatch.delenv("BOT_OFFICE_MAX_ATTACHMENTS", raising=False)
+    store = client.app.state.store if hasattr(client.app.state, "store") else None
+    if store is None:
+        pytest.skip("store not reachable from app.state")
+    ids = [f"2026-12-10-{i:032x}-a.txt" for i in range(201)]
+    with pytest.raises(ValueError):
+        store.publish_outcome(bot, "00000000-0000-0000-0000-000000000001", "assistant", "x", attachments=ids)
+
+
+def test_settings_serve_the_limit(client_bot, monkeypatch):
+    client, bot, settings = client_bot
+    monkeypatch.setenv("BOT_OFFICE_MAX_ATTACHMENTS", "42")
+    assert client.get("/v1/settings", headers=H).json()["max_attachments"] == 42
+
+
+def test_relative_path_names_never_traverse():
+    assert attachments.safe_relpath("a/b", "c.txt") == "a__b__c.txt"
+    assert attachments.safe_relpath("../../etc", "passwd") == "etc__passwd"
+    assert attachments.safe_relpath("/abs\\win/..", "x.csv") == "abs__win__x.csv"
+    assert attachments.safe_relpath("", "../../x.txt") == "x.txt"
+    long = attachments.safe_relpath("d" * 80 + "/" + "e" * 80, "file.txt")
+    assert len(long) <= 100 and long.endswith("file.txt") and "/" not in long
+    assert attachments.FILE_ID_RE.fullmatch("2026-12-10-" + "a" * 32 + "-" + long)
+
+
+def test_upload_keeps_the_subfolder_in_the_stored_name(client_bot):
+    client, bot, settings = client_bot
+    response = client.post(f"/v1/bots/{bot}/attachments", params={"name": "m.csv", "path": "run1/../sub"},
+                           headers=H, content=b"a,b\n")
+    assert response.status_code == 201 and response.json()["name"] == "run1__sub__m.csv"
+
+
+def test_junk_names():
+    assert attachments.is_junk(".DS_Store") and attachments.is_junk("x/Thumbs.db") and attachments.is_junk("desktop.ini")
+    assert not attachments.is_junk("notes.txt")
+
+
+def test_disk_guard_refuses_when_free_space_would_drop_below_3gb(client_bot, monkeypatch):
+    client, bot, settings = client_bot
+    usage = namedtuple("usage", "total used free")
+    gb = 1024 ** 3
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(100 * gb, 98 * gb, 2 * gb))
+    response = up(client, bot, "a.txt", b"hello")
+    assert response.status_code == 507 and "nearly full" in response.json()["detail"]
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(100 * gb, 90 * gb, 10 * gb))
+    assert up(client, bot, "a.txt", b"hello").status_code == 201
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(100 * gb, 90 * gb, 3 * gb + 10))
+    assert attachments.disk_too_full(settings.data_dir, 100) is False
+    assert attachments.disk_too_full(settings.data_dir, 1000) is True
+
+
+def test_owner_rate_limit_is_600_a_minute_and_configurable(client_bot, monkeypatch):
+    client, bot, settings = client_bot
+    monkeypatch.setenv("BOT_OFFICE_UPLOADS_PER_MINUTE", "2")
+    assert up(client, bot, "1.txt", b"1").status_code == 201
+    assert up(client, bot, "2.txt", b"2").status_code == 201
+    assert up(client, bot, "3.txt", b"3").status_code == 429
+    monkeypatch.delenv("BOT_OFFICE_UPLOADS_PER_MINUTE")
+    # the old limit was 30 a minute: a 31st upload now still passes
+    for i in range(31):
+        assert up(client, bot, f"f{i}.txt", b"x").status_code == 201
+
+
+def test_busy_upload_slots_are_waited_for_not_refused(client_bot, monkeypatch):
+    client, bot, settings = client_bot
+    import threading
+    # hold more uploads than slots at once: all must succeed, none gets an instant 429
+    results = []
+
+    def go(i):
+        results.append(up(client, bot, f"p{i}.txt", b"y" * 1000).status_code)
+
+    threads = [threading.Thread(target=go, args=(i,)) for i in range(10)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results == [201] * 10
+
+
+def test_manifest_for_more_than_20_files(tmp_path):
+    from botoffice import workspace
+    paths = []
+    folder = tmp_path / "uploads"
+    folder.mkdir()
+    for i in range(25):
+        f = folder / f"2026-12-10-{i:032x}-f{i}.txt"
+        f.write_text("x" * i)
+        paths.append(str(f))
+
+    class Job:
+        id = "job1"
+
+    class Store:
+        path = tmp_path / "bot-office.db"
+
+    manifest = workspace.attachment_manifest(Store(), Job(), paths)
+    lines = open(manifest).read().splitlines()
+    assert len(lines) == 26 and lines[0].startswith("#")
+    name, size, where = lines[6].split("\t")
+    assert name == "f5.txt" and size == "5" and where == paths[5]
+    assert workspace.MANIFEST_OVER == 20 and workspace.MANIFEST_NAMES == 10

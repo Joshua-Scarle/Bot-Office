@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import stat
 import time
 from datetime import UTC, datetime
@@ -74,6 +75,67 @@ def max_file_bytes() -> int:
     except ValueError:
         mb = DEFAULT_MAX_FILE_MB
     return int(max(mb, 0.001) * 1024 * 1024)
+
+
+DEFAULT_MAX_ATTACHMENTS = 200
+DEFAULT_MIN_FREE_GB = 3.0
+JUNK_NAMES = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
+
+
+def max_attachments() -> int:
+    """1.1.17: attachments per owner message: BOT_OFFICE_MAX_ATTACHMENTS (default 200)."""
+    try:
+        count = int(os.environ.get("BOT_OFFICE_MAX_ATTACHMENTS", DEFAULT_MAX_ATTACHMENTS))
+    except ValueError:
+        count = DEFAULT_MAX_ATTACHMENTS
+    return max(count, 1)
+
+
+def min_free_bytes() -> int:
+    """1.1.17: an upload is refused when free space on the data volume would drop below this
+    (BOT_OFFICE_MIN_FREE_GB, default 3)."""
+    try:
+        gb = float(os.environ.get("BOT_OFFICE_MIN_FREE_GB", DEFAULT_MIN_FREE_GB))
+    except ValueError:
+        gb = DEFAULT_MIN_FREE_GB
+    return int(max(gb, 0.0) * 1024 * 1024 * 1024)
+
+
+def disk_too_full(data_dir: Path, incoming: int) -> bool:
+    """True if storing *incoming* more bytes would leave less than the free-space floor on the data volume."""
+    try:
+        free = shutil.disk_usage(data_dir).free
+    except OSError:
+        return False  # cannot tell: the store itself fails clearly if the disk is really full
+    return free - incoming < min_free_bytes()
+
+
+def is_junk(name: str) -> bool:
+    return re.split(r"[\\/]", name)[-1].lower() in JUNK_NAMES
+
+
+def safe_relpath(directory: str, raw_name: str) -> str:
+    """1.1.17: a file name that keeps its folder, for the stored id (which has no slash): each part is reduced to
+    plain characters (``.`` and ``..`` parts vanish, so no traversal) and joined with ``__``. Kept to 100
+    characters, from the end, so the file's own name survives a deep path."""
+    parts = []
+    for part in re.split(r"[\\/]", directory.replace("\x00", "")):
+        part = re.sub(r"[^A-Za-z0-9._-]+", "_", part).strip("._-")
+        if part:
+            parts.append(part)
+    leaf = safe_name(raw_name)
+    if not parts:
+        return leaf
+    joined = "__".join([*parts, leaf])
+    if len(joined) > 100:
+        joined = joined[-100:].lstrip("._-") or leaf
+    return joined
+
+
+def write_manifest(path: Path, items: list[tuple[str, int, str]]) -> None:
+    """1.1.17: one line per attached file: name, size in bytes, absolute path."""
+    lines = [f"{name}\t{size}\t{where}" for name, size, where in items]
+    path.write_text("# name<TAB>size in bytes<TAB>absolute path\n" + "\n".join(lines) + "\n", encoding="utf-8")
 
 
 def stored_limit(name: str) -> int:

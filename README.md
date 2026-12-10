@@ -145,6 +145,16 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.1.17: upload far more files at once
+
+- **200 attachments per message** (was 6). One value, `BOT_OFFICE_MAX_ATTACHMENTS` (default 200), read by the message models, the store and the page (`GET /v1/settings` returns `max_attachments`). The per-file limit stays 50 MB (`BOT_OFFICE_MAX_UPLOAD_MB`); a bot's reply still carries up to 6 files.
+- **Upload queue in the page.** At most 3 files upload at a time; the rest show "Queued". A queued chip's × just drops it; a failed chip shows its error with Retry and ×, and the others carry on. Send waits for every upload that can still finish; a failed chip is not sent.
+- **The server waits for a slot.** A busy upload slot is waited for (up to 60 s, then 429 "the server is busy with other uploads; try this file again in a minute") instead of an instant 429. The per-bot limit is 600 uploads a minute (`BOT_OFFICE_UPLOADS_PER_MINUTE`), was 30.
+- **A summary row for many files.** Over 8 chips the composer shows one row ("37 files: 30 uploaded, 5 uploading, 2 queued, 0 failed (120 MB)") with Show list / Hide list and Remove all.
+- **Folders and drag and drop.** The 📁 button attaches a whole folder (`webkitdirectory`); dropping files or folders on the composer or the chat works too (directories are walked with `webkitGetAsEntry`). A file keeps its subfolder in its stored name (`sub__dir__file.txt`, parts reduced to plain characters, `.`/`..` dropped, 100 characters, no traversal): `POST /v1/bots/{id}/attachments?name=<file>&path=<folder path>`. Empty files and `.DS_Store`, `Thumbs.db`, `desktop.ini` are skipped with one count in the status line.
+- **A manifest instead of a long prompt.** With more than 20 files in a message the prompt names `workspaces/<job>/ATTACHMENTS.tsv` (name, size, absolute path per line) and the first 10 names; chat history shows the count, the folder and the first 10.
+- **Disk guard.** An upload that would leave less than 3 GB free on the data volume (`BOT_OFFICE_MIN_FREE_GB`) is refused with 507 "server disk is nearly full: this upload was not stored"; the page shows it on the chip.
+
 ## What changed in 1.1.16: keeping memories current (cheap upkeep)
 
 - **`verified:` and `source:`.** A topic's frontmatter may carry `verified: YYYY-MM-DD` and `source:` (a path, a task id or a message id; a list is allowed). Topics without them still work and show `(unverified)` in the index.

@@ -587,6 +587,7 @@ STT_MIN_SECONDS, STT_MAX_SECONDS = 0.3, 120.0
 STT_PER_MINUTE = 20
 TTS_PER_MINUTE = 120
 SPEAKABLE_PER_MINUTE = 60
+UPLOAD_SLOT_WAIT_SECONDS = 60.0  # 1.1.17: how long an upload waits for a free slot before a 429
 UPLOAD_IDLE_SECONDS = 60.0  # 1.0.5: an attachment upload that sends nothing for this long is ended (408)
 STT_READ_SECONDS = 30.0  # a slow upload never holds a connection open longer
 # synthesized audio is served as an opaque download, never rendered as a document
@@ -821,6 +822,13 @@ def create_app(
     attachment_locks: dict[UUID, asyncio.Lock] = {}
     attachment_global_lock = asyncio.Lock()
     upload_slots = asyncio.Semaphore(4)
+
+    def upload_rate_limit() -> int:
+        """1.1.17: uploads per bot per minute: BOT_OFFICE_UPLOADS_PER_MINUTE (default 600)."""
+        try:
+            return max(int(os.environ.get("BOT_OFFICE_UPLOADS_PER_MINUTE", "600")), 1)
+        except ValueError:
+            return 600
 
     async def attachment_io(fn, *args):
         # Keep the lock held until a worker finishes even if its caller is cancelled.
@@ -1562,7 +1570,7 @@ def create_app(
         return memory.bot_dir(bot_id) / ICON_FILE
 
     @app.post("/v1/bots/{bot_id}/attachments", status_code=201, dependencies=[Depends(auth)])
-    async def upload_attachment(bot_id: UUID, request: Request, name: str | None = None) -> dict:
+    async def upload_attachment(bot_id: UUID, request: Request, name: str | None = None, path: str | None = None) -> dict:
         """Raw body upload. Without ``name`` the body must be an image (10 MiB). With ``name`` (0.11.13) an image is
         still stored as an image; anything else is stored as a file of that name (BOT_OFFICE_MAX_UPLOAD_MB, 50)."""
         _bot(bot_id)
@@ -1575,13 +1583,19 @@ def create_app(
                     raise HTTPException(status_code=413, detail=too_big)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail="invalid content length") from exc
-        if upload_slots.locked():
-            raise HTTPException(status_code=429, detail="too many concurrent uploads")
-        async with upload_slots:
+        # 1.1.17: free space first, before a body is read: refuse when this file would leave under the floor
+        if await asyncio.to_thread(attachments.disk_too_full, settings.data_dir, int(length) if length and length.isdigit() else 0):
+            raise HTTPException(status_code=507, detail="server disk is nearly full: this upload was not stored")
+        # 1.1.17: a busy slot is waited for (up to UPLOAD_SLOT_WAIT_SECONDS), not answered with an instant 429
+        try:
+            await asyncio.wait_for(upload_slots.acquire(), UPLOAD_SLOT_WAIT_SECONDS)
+        except TimeoutError as exc:
+            raise HTTPException(status_code=429, detail="the server is busy with other uploads; try this file again in a minute") from exc
+        try:
             cutoff = time.monotonic() - 60
             recent = [stamp for stamp in attachment_uploads.get(bot_id, []) if stamp > cutoff]
-            if len(recent) >= 30:
-                raise HTTPException(status_code=429, detail="too many attachment uploads")
+            if len(recent) >= upload_rate_limit():
+                raise HTTPException(status_code=429, detail="too many attachment uploads this minute; wait a moment and retry")
             recent.append(time.monotonic())
             attachment_uploads[bot_id] = recent
             data = bytearray()
@@ -1612,6 +1626,11 @@ def create_app(
                 raise HTTPException(status_code=415, detail="unsupported image")
             if mime and len(data) > attachments.MAX_BYTES:
                 raise HTTPException(status_code=413, detail="image too large")
+            if await asyncio.to_thread(attachments.disk_too_full, settings.data_dir, len(data)):
+                raise HTTPException(status_code=507, detail="server disk is nearly full: this upload was not stored")
+            stored_name = name
+            if name and path and not mime:
+                stored_name = attachments.safe_relpath(path, name)  # 1.1.17: keeps the subfolder, never a traversal
             try:
                 async with attachment_global_lock, attachment_lock(bot_id):
                     _bot(bot_id)
@@ -1619,7 +1638,7 @@ def create_app(
                     if mime:
                         stored = await attachment_io(attachments.save, settings.data_dir, bot_id, data, mime, refs)
                     else:
-                        stored = await attachment_io(attachments.save_file, settings.data_dir, bot_id, data, name or "file", refs)
+                        stored = await attachment_io(attachments.save_file, settings.data_dir, bot_id, data, stored_name or "file", refs)
             except OverflowError as exc:
                 raise HTTPException(status_code=507, detail=str(exc)) from exc
             except (ValueError, OSError) as exc:
@@ -1627,6 +1646,8 @@ def create_app(
             return {"id": stored, "mime": mime or "application/octet-stream", "size": len(data), "kind": "image" if mime else "file",
                     "name": None if mime else attachments.display_name(stored),
                     "url": f"/v1/bots/{bot_id}/attachments/{stored}"}
+        finally:
+            upload_slots.release()
 
     @app.delete("/v1/bots/{bot_id}/attachments/{attachment_id}", status_code=204, dependencies=[Depends(auth)])
     async def delete_attachment(bot_id: UUID, attachment_id: str) -> None:
@@ -1965,6 +1986,7 @@ def create_app(
         auto = baseline.auto_continue(store)
         from . import __version__ as running_version
         return {"approval_mode": yolo.office_mode(store),  # 0.12.72: YOLO until set
+                "max_attachments": attachments.max_attachments(),  # 1.1.17: the page's per-message limit
                 "version": running_version,  # 0.12.70: the bottom-right badge (public /healthz has no version)
                 "yolo_audit_count": yolo.count(store),
                 "auto_continue": auto,

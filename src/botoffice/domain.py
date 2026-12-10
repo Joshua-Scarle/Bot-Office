@@ -7,6 +7,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
 
+from . import attachments as attachment_files
 from .catalog import capability_tier, valid_model_id
 from .cron import parse_cron
 from .usage import budget_of
@@ -344,22 +345,40 @@ class TextBody(BaseModel):
     text: str = Field(max_length=200_000)
 
 
+def _check_attachment_count(value: list[str]) -> list[str]:
+    """1.1.17: BOT_OFFICE_MAX_ATTACHMENTS (default 200), read per request so one constant serves domain, store and page."""
+    limit = attachment_files.max_attachments()
+    if len(value) > limit:
+        raise ValueError(f"at most {limit} attachments per message")
+    return value
+
+
 class MessageCreate(BaseModel):
-    attachments: list[str] = Field(default_factory=list, max_length=6)
+    attachments: list[str] = Field(default_factory=list)
     text: str = Field(min_length=1, max_length=100_000)
     reason: str | None = Field(default=None, max_length=1000)
     mode: Literal["steer", "queue"] | None = None
     # 1.0.13: id of an earlier message of this bot's chat the owner replies to
     reply_to: int | None = Field(default=None, ge=1)
 
+    @field_validator("attachments")
+    @classmethod
+    def _attachment_count(cls, value: list[str]) -> list[str]:
+        return _check_attachment_count(value)
+
 
 class MessageEdit(BaseModel):
     text: str = Field(min_length=1, max_length=100_000)
     # None keeps the original message's images
-    attachments: list[str] | None = Field(default=None, max_length=6)
+    attachments: list[str] | None = Field(default=None)
     reason: str | None = Field(default=None, max_length=1000)
     # cancel this bot's queued/running jobs first instead of answering 409
     cancel_running: bool = False
+
+    @field_validator("attachments")
+    @classmethod
+    def _attachment_count(cls, value: list[str] | None) -> list[str] | None:
+        return value if value is None else _check_attachment_count(value)
 
 
 class ReadMark(BaseModel):

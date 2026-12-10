@@ -3923,7 +3923,7 @@ class JobStore:
         archived by an edit (checked and inserted in one transaction). Returns None if
         dropped; the job record keeps the reply either way. *quiet*: shown, never counted as unread."""
         ids = attachments or []
-        if len(ids) > 6 or any(not attachment_files.is_valid_id(name) for name in ids):
+        if len(ids) > max(attachment_files.max_attachments(), attachment_files.MAX_OUTGOING) or any(not attachment_files.is_valid_id(name) for name in ids):
             raise ValueError("invalid attachment ids")
         key, job_key = str(bot_id), str(job_id)
         with closing(self._connect()) as db:

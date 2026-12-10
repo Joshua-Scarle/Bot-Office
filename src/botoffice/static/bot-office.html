@@ -325,6 +325,9 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .composer { padding: 12px 20px 20px; border-top: 1px solid var(--line); }
 .attachment-list { display: flex; flex-wrap: wrap; gap: 8px; }
 .attachment-item { position: relative; font-size: 12px; }
+.attachment-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; width: 100%; }
+.attachment-list-full { max-height: 30vh; overflow-y: auto; width: 100%; }
+.attach-retry { position: static !important; margin-top: 2px; }
 .file-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 260px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); color: inherit; font: inherit; font-size: 12px; text-align: left; }
 button.file-chip { cursor: pointer; }
 button.file-chip:hover { border-color: var(--accent, #6385ad); }
@@ -622,9 +625,11 @@ dialog textarea { min-height: 90px; resize: vertical; }
         <div id="attachment-list" class="attachment-list"></div>
         <label id="queue-option" hidden><input id="queue-next" type="checkbox"> Send after this turn instead of steering</label>
         <input id="image-file" type="file" multiple hidden>
+        <input id="folder-file" type="file" webkitdirectory multiple hidden>
         <ul id="slash-list" class="slash-list" role="listbox" aria-label="Slash commands" hidden></ul>
         <div class="composer-row">
           <button id="attach" type="button" title="Attach files or images" aria-label="Attach files or images">📎</button>
+          <button id="attach-folder" type="button" title="Attach a folder (every file in it, subfolders kept)" aria-label="Attach folder">📁</button>
           <textarea id="text" rows="1" placeholder="Message (Ctrl+V or drop files to attach)" aria-label="Message" title="Type / for this bot's CLI commands" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded="false" aria-controls="slash-list"></textarea>
           <button id="mic" type="button" title="Dictate (Ctrl+Shift+M)" aria-label="Dictate" aria-pressed="false" hidden>🎤</button>
           <button id="stop" type="button" class="danger" title="Stop the turn that is running" hidden>Stop</button>
@@ -1887,6 +1892,7 @@ try {
 async function loadBots() {
   const [bots, , settings] = await Promise.all([api("/v1/bots"), loadSections(), api("/v1/settings")]);
   showVersionBadge(settings.version);
+  if (Number.isInteger(settings.max_attachments) && settings.max_attachments > 0) maxAttachments = settings.max_attachments;
   state.officeYolo = settings.approval_mode === "yolo";
   noteStatuses(state.bots, bots);
   state.bots = bots;
@@ -2873,18 +2879,67 @@ function fileChip(name, size) {
   chip.append(el("span", "file-icon", fileIconFor(name)), el("span", "file-name", name), el("span", "file-size", size === undefined ? "" : formatBytes(size)));
   return chip;
 }
+// 1.1.17: many files at once. At most UPLOAD_PARALLEL go up together, the rest are "Queued"; past ATTACH_COLLAPSE_OVER
+// chips the list folds into one summary row that opens to the full list.
+const UPLOAD_PARALLEL = 3;
+const ATTACH_COLLAPSE_OVER = 8;
+let maxAttachments = 200;  // replaced by the server's BOT_OFFICE_MAX_ATTACHMENTS (GET /v1/settings)
+let attachListOpen = false;
+function itemState(item) { return item.id ? "done" : item.error ? "failed" : item.uploading ? "uploading" : "queued"; }
+function itemSize(item) { return item.file ? item.file.size : (item.blobSize || 0); }
+function attachSummary() {
+  const counts = {done: 0, uploading: 0, queued: 0, failed: 0};
+  let total = 0;
+  for (const item of pendingImages) { counts[itemState(item)]++; total += itemSize(item); }
+  return pendingImages.length + " files: " + counts.done + " uploaded, " + counts.uploading + " uploading, " + counts.queued + " queued, " + counts.failed + " failed" + (total ? " (" + formatBytes(total) + ")" : "");
+}
+function attachmentBox(item) {
+  const box = el("div", "attachment-item" + (item.file ? " is-file" : ""));
+  let shown;
+  if (item.file) shown = fileChip(item.file.name, item.file.size);
+  else { shown = document.createElement("img"); shown.src = item.preview; shown.alt = "Selected image"; }
+  const remove = el("button", "", "×"); remove.type = "button"; remove.setAttribute("aria-label", item.file ? "Remove file " + item.file.name : "Remove image");
+  remove.onclick = () => { removeImage(item); updateImages(); };
+  const state = itemState(item);
+  const label = state === "failed" ? item.error : state === "done" ? "Ready" : state === "uploading" ? "Uploading…" : "Queued";
+  box.append(shown, remove, el("div", state === "failed" ? "bad" : "", label));
+  if (state === "failed") {
+    const retry = el("button", "attach-retry", "Retry"); retry.type = "button";
+    retry.onclick = () => { item.error = null; item.abort = new AbortController(); updateImages(); pumpUploads(); };
+    box.append(retry);
+  }
+  return box;
+}
 function updateImages() {
-  $("attachment-list").replaceChildren(...pendingImages.map((item) => {
-    const box = el("div", "attachment-item" + (item.file ? " is-file" : ""));
-    let shown;
-    if (item.file) shown = fileChip(item.file.name, item.file.size);
-    else { shown = document.createElement("img"); shown.src = item.preview; shown.alt = "Selected image"; }
-    const remove = el("button", "", "×"); remove.type = "button"; remove.setAttribute("aria-label", item.file ? "Remove file " + item.file.name : "Remove image");
-    remove.onclick = () => { removeImage(item); updateImages(); };
-    box.append(shown, remove, el("div", item.error ? "bad" : "", item.error || (item.id ? "Ready" : "Uploading…")));
-    return box;
-  }));
-  $("send").disabled = sendingImages || pendingImages.some((item) => !item.id);
+  const list = $("attachment-list");
+  if (pendingImages.length > ATTACH_COLLAPSE_OVER) {
+    const row = el("div", "attachment-summary");
+    const toggle = el("button", "", attachListOpen ? "Hide list" : "Show list"); toggle.type = "button";
+    toggle.onclick = () => { attachListOpen = !attachListOpen; updateImages(); };
+    const drop = el("button", "", "Remove all"); drop.type = "button"; drop.onclick = () => clearImages();
+    row.append(el("span", "", attachSummary()), toggle, drop);
+    const nodes = [row];
+    if (attachListOpen) { const full = el("div", "attachment-list attachment-list-full"); full.append(...pendingImages.map(attachmentBox)); nodes.push(full); }
+    list.replaceChildren(...nodes);
+  } else list.replaceChildren(...pendingImages.map(attachmentBox));
+  // Send waits for every upload that can still finish; a failed one stays on its chip (Retry or ×) and is not sent
+  $("send").disabled = sendingImages || pendingImages.some((item) => !item.id && !item.error);
+}
+// starts queued uploads while fewer than UPLOAD_PARALLEL are running; called after every add, finish and retry
+function pumpUploads() {
+  let running = pendingImages.filter((item) => item.uploading).length;
+  for (const item of pendingImages) {
+    if (running >= UPLOAD_PARALLEL) break;
+    if (item.id || item.error || item.uploading || item.removed || !item.blob) continue;
+    item.uploading = true; running++;
+    const url = "/v1/bots/" + item.bot + "/attachments" + (item.isImage ? "" : "?name=" + encodeURIComponent(item.blob.name || "file") + (item.dir ? "&path=" + encodeURIComponent(item.dir) : ""));
+    // 1.0.5: no 30 s deadline: a few MB on a slow uplink (or a busy server) takes longer; × cancels; the server ends a stalled one (408)
+    api(url, {method: "POST", body: item.blob, timeoutMs: UPLOAD_TIMEOUT_MS, signal: item.abort.signal})
+      .then((result) => { item.id = result.id; if (item.removed) deleteUpload(item); })
+      .catch((error) => { if (!item.removed) item.error = error.message || "Upload failed"; })
+      .finally(() => { item.uploading = false; updateImages(); pumpUploads(); });
+  }
+  updateImages();
 }
 function deleteUpload(item) {
   if (item.id && !item.sending) api("/v1/bots/" + item.bot + "/attachments/" + encodeURIComponent(item.id), {method: "DELETE"}).catch(() => {});
@@ -2892,32 +2947,69 @@ function deleteUpload(item) {
 function removeImage(item, sent = false) {
   const i = pendingImages.indexOf(item); if (i >= 0) pendingImages.splice(i, 1);
   item.removed = true; if (!sent) deleteUpload(item);
-  if (!item.id && item.abort) item.abort.abort();  // 1.0.5: × on a chip still uploading cancels the upload itself
+  if (!item.id && item.uploading && item.abort) item.abort.abort();  // 1.0.5: × on a chip still uploading cancels the upload itself (a queued one just drops, 1.1.17)
   if (item.preview) URL.revokeObjectURL(item.preview);
 }
-function clearImages() { for (const item of [...pendingImages]) removeImage(item); updateImages(); }
+function clearImages() { for (const item of [...pendingImages]) removeImage(item); updateImages(); pumpUploads(); }
 function clearImageCache() { for (const url of imageCache.values()) URL.revokeObjectURL(url); imageCache.clear(); }
+const JUNK_FILES = new Set([".ds_store", "thumbs.db", "desktop.ini"]);
 async function addImages(files) {
   const bot = currentBot(); if (!bot) return 0;
-  let added = 0;
+  let added = 0, empty = 0, junk = 0, over = 0, tooBig = 0;
   for (const file of files) {
-    if (pendingImages.length >= 6) { setStatus("Maximum 6 attachments per message.", true); break; }
+    const base = (file.name || "file");
+    if (JUNK_FILES.has(base.toLowerCase())) { junk++; continue; }
+    if (!file.size) { empty++; continue; }
+    if (pendingImages.length >= maxAttachments) { over++; continue; }
     const isImage = ["image/png", "image/jpeg", "image/gif", "image/webp"].includes(file.type);
-    if (isImage && file.size > 10 * 1024 * 1024) { setStatus("Images must be at most 10 MiB.", true); continue; }
-    if (!file.size) { setStatus((file.name || "That file") + " is empty.", true); continue; }
+    if (isImage && file.size > 10 * 1024 * 1024) { tooBig++; continue; }
+    // a file from a folder keeps its subfolder (relPath from a dropped directory, webkitRelativePath from the folder picker)
+    const rel = file.relPath || file.webkitRelativePath || "";
+    const dir = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
     // any other type is uploaded as a file by name; the server's limit (50 MB unless configured) answers with a clear error
-    const item = isImage ? { preview: URL.createObjectURL(file), bot: bot.id } : { file: { name: file.name || "file", size: file.size }, bot: bot.id };
+    const item = isImage ? { preview: URL.createObjectURL(file), blobSize: file.size, bot: bot.id } : { file: { name: base, size: file.size }, bot: bot.id };
+    item.blob = file; item.isImage = isImage; item.dir = dir;
     item.abort = new AbortController();
-    pendingImages.push(item); added++; updateImages();
-    const url = "/v1/bots/" + bot.id + "/attachments" + (isImage ? "" : "?name=" + encodeURIComponent(file.name || "file"));
-    // 1.0.5: no 30 s deadline for images either: a few MB on a slow uplink (or a busy server) takes longer, and the
-    // browser used to abort it mid-body. The chip says "Uploading…"; × cancels it; the server ends a stalled one (408).
-    api(url, {method: "POST", body: file, timeoutMs: UPLOAD_TIMEOUT_MS, signal: item.abort.signal}).then((result) => { item.id = result.id; if (item.removed) deleteUpload(item); }).catch((error) => { item.error = error.message; }).finally(updateImages);
+    pendingImages.push(item); added++;
   }
+  const notes = [];
+  if (over) notes.push(over + " not added: maximum " + maxAttachments + " attachments per message");
+  if (tooBig) notes.push(tooBig + " image(s) over 10 MiB skipped");
+  if (empty) notes.push(empty + " empty file(s) skipped");
+  if (junk) notes.push(junk + " system file(s) skipped");
+  if (notes.length) setStatus(notes.join("; ") + ".", !!(over || tooBig));
+  updateImages(); pumpUploads();
   return added;
+}
+// 1.1.17: a dropped folder is walked with webkitGetAsEntry (read in batches until empty); each file remembers its relative path
+async function readAllEntries(reader) {
+  const all = [];
+  for (;;) {
+    const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+    if (!batch.length) return all;
+    all.push(...batch);
+  }
+}
+async function walkEntry(entry, out, prefix = "") {
+  if (entry.isFile) {
+    const file = await new Promise((resolve, reject) => entry.file(resolve, reject)).catch(() => null);
+    if (file) { file.relPath = prefix + file.name; out.push(file); }
+  } else if (entry.isDirectory) {
+    for (const child of await readAllEntries(entry.createReader()).catch(() => [])) await walkEntry(child, out, prefix + entry.name + "/");
+  }
+}
+async function droppedFiles(transfer) {
+  // entries must be taken synchronously, before the first await: the browser clears the drop data afterwards
+  const entries = [...(transfer.items || [])].map((i) => (i.kind === "file" && i.webkitGetAsEntry) ? i.webkitGetAsEntry() : null);
+  if (!entries.some(Boolean)) return [...transfer.files];
+  const out = [];
+  for (const entry of entries) if (entry) await walkEntry(entry, out);
+  return out;
 }
 $("attach").onclick = () => $("image-file").click();
 $("image-file").onchange = (event) => { addImages(event.target.files); event.target.value = ""; };
+$("attach-folder").onclick = () => $("folder-file").click();
+$("folder-file").onchange = (event) => { addImages([...event.target.files]); event.target.value = ""; };
 // Clipboard access and cancellation must happen synchronously during the paste event.
 const pasteImageTypes = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 function pasteFocusAllowed() {
@@ -3046,7 +3138,11 @@ document.addEventListener("paste", (event) => {
 });
 for (const zone of [$("composer"), $("messages")]) {
   zone.addEventListener("dragover", (event) => { if (event.dataTransfer.types.includes("Files")) event.preventDefault(); });
-  zone.addEventListener("drop", (event) => { if (event.dataTransfer.files.length) { event.preventDefault(); addImages(event.dataTransfer.files); } });
+  zone.addEventListener("drop", (event) => {
+    if (!event.dataTransfer.files.length && ![...(event.dataTransfer.items || [])].some((i) => i.kind === "file")) return;
+    event.preventDefault();
+    droppedFiles(event.dataTransfer).then(addImages).catch(() => setStatus("Could not read the dropped files.", true));
+  });
 }
 $("image-close").onclick = () => $("image-view").close();
 $("file-preview-close").onclick = () => $("file-preview").close();
@@ -4002,6 +4098,7 @@ $("composer").onsubmit = async (event) => {
   const draft = $("text").value;
   const text = draft.trim();
   if (!bot || (!text && !pendingImages.length)) return;
+  if (!text && !pendingImages.some((item) => item.id)) return;  // only failed chips left: nothing to send
   if (text.startsWith("/") && !pendingImages.length) {
     if (submitting) return;  // the list may still be loading: a second Enter must not send the text twice
     submitting = true;
@@ -4010,8 +4107,8 @@ $("composer").onsubmit = async (event) => {
     if (handled) { if (state.reply) cancelReply(false); return; }  // a command is not a reply: the chip goes
   }
   if (sendingImages) { setStatus("Still sending the previous message… it gives up after " + Math.round(API_TIMEOUT_MS / 1000) + " s."); return; }
-  if (pendingImages.some((item) => !item.id || item.bot !== bot.id)) { setStatus("Waiting for the image upload to finish."); return; }
-  const sentImages = [...pendingImages];
+  if (pendingImages.some((item) => item.bot !== bot.id || (!item.id && !item.error))) { setStatus("Waiting for the uploads to finish."); return; }
+  const sentImages = pendingImages.filter((item) => item.id);  // a failed chip stays (Retry or ×) and is not sent
   const body = { text: text || (sentImages.every((item) => item.file) ? "Please see the attached files." : sentImages.some((item) => item.file) ? "Please see the attachments." : "Please see attached images."), attachments: sentImages.map((item) => item.id) };
   if (bot.activity === "running" || bot.activity === "queued") body.mode = $("queue-next").checked ? "queue" : "steer";
   const replying = state.reply && state.reply.bot === bot.id ? state.reply : null;
