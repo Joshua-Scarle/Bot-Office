@@ -1110,3 +1110,43 @@ def test_every_drive_subprocess_has_a_timeout(monkeypatch, tmp_path: Path, remot
     names = {name for name, _ in seen}
     assert {"rclone", "gitleaks", "tar"} <= names and any(n.startswith("git") for n in names)
     assert all(isinstance(timeout, (int, float)) and timeout > 0 for _, timeout in seen), seen
+
+
+# ---------------------------------------------------------------- 1.1.15 seal guard
+
+def test_seal_guard_skips_sealed_paths_and_counts_them(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    write(src / "bot" / "report.md", "# ok\n")
+    write(src / "bot" / "marked" / "SEAL.md", "sealed\n")
+    write(src / "bot" / "marked" / "data.csv", "a\n")
+    write(src / "bot" / "HELDOUT_X.csv", "a\n")
+    write(src / "bot" / "mpg-ti64-check" / "a.md", "a\n")
+    write(src / "bot" / "checks" / "ti64_rows.csv", "a\n")
+    clone = tmp_path / "clone"
+    copier = sw._Copier(clone, {})
+    sw.mirror_sources(copier, [(src, "work")])
+    assert sorted(p.name for p in clone.rglob("*") if p.is_file()) == ["report.md"]
+    assert copier.sealed == 5
+
+
+def test_seal_guard_save_refuses_sealed_path(tmp_path: Path, remote) -> None:
+    _, clone = remote
+    ws = tmp_path / "ws"
+    sealed_file = write(ws / "HELDOUT_Y.csv", "a\n")
+    ok = write(ws / "report.md", "# ok\n")
+    out = sw.save(clone, "MPG Lead (BO)", [str(sealed_file), str(ok)], "p", None, allowed_roots=[ws])
+    assert out["results"][str(sealed_file)] == "refused: sealed test data stays on the VPS"
+    assert out["results"][str(ok)] == "saved"
+    assert not list(clone.rglob("HELDOUT_Y.csv"))
+
+
+def test_seal_guard_big_sealed_file_gets_no_pointer(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    write(src / "bot" / "nist_specimens.csv", size=sw.MAX_FILE_BYTES + 1)
+    write(src / "bot" / "big.csv", size=sw.MAX_FILE_BYTES + 1)
+    clone = tmp_path / "clone"
+    copier = sw._Copier(clone, {})
+    sw.mirror_sources(copier, [(src, "work")])
+    assert [p.name for p in clone.rglob("*.pointer.md")] == ["big.csv.pointer.md"]
+    assert [rel for _, rel in copier.large] == ["bots/bot/work/big.csv"]
+    assert copier.sealed == 1

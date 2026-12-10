@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import fnmatch
 import hashlib
 import json
 import logging
@@ -264,6 +265,43 @@ def health(data_dir: Path | None, clone: Path | None, interval_minutes: int) -> 
             "stale": state != "ok" or age is None or age > max(3 * interval_minutes, 90)}
 
 
+# ---------------------------------------------------------------- seal guard
+
+SEAL_PATTERNS = ("*sealed*", "*heldout*", "*held_out*", "*held-out*", "test_clean*", "*check*_rows*",
+                 "mpg-ti64-check*", "*nist*", "pending_pool*")
+SEAL_MARKERS = ("SEAL.md", ".sealed")
+
+
+def sealed(path: Path, root: Path | None = None) -> bool:
+    """True when *path* is sealed test data (1.1.15): a path component matches SEAL_PATTERNS (case-insensitive),
+    a .csv/.parquet 'rows' file sits under a 'check' directory, or an ancestor directory (up to *root*, the bot
+    folder, or the allowed root; to the top when None) holds SEAL.md or .sealed. Sealed paths are never copied, pointed to or uploaded."""
+    path = Path(path)
+    if root is not None:
+        try:
+            parts = (Path(root).name, *path.relative_to(root).parts)
+        except ValueError:
+            parts = path.parts[1:]
+    else:
+        parts = path.parts[1:]
+    lowered = [p.lower() for p in parts]
+    if any(fnmatch.fnmatchcase(p, pat) for p in lowered for pat in SEAL_PATTERNS):
+        return True
+    if (path.suffix.lower() in (".csv", ".parquet") and "rows" in path.name.lower()
+            and any("check" in p for p in lowered[:-1])):
+        return True
+    for folder in (path, *path.parents):
+        if folder.is_dir() and any((folder / m).exists() for m in SEAL_MARKERS):
+            return True
+        if root is not None and folder == Path(root):
+            break
+    return False
+
+
+def _count_files(folder: Path) -> int:
+    return sum(len(f) for _, _, f in os.walk(folder))
+
+
 # ---------------------------------------------------------------- admission
 
 def admit(path: Path, *, code: bool = True) -> str:
@@ -323,6 +361,7 @@ class _Copier:
         self.quarantine = quarantine
         self.copied = 0
         self.pointers = 0
+        self.sealed = 0  # sealed files skipped (never listed by name)
         self.large: list[tuple[Path, str]] = []  # (source, repo-relative path) for the Drive mirror
 
     def _quarantined(self, src: Path, rel: str) -> bool:
@@ -336,7 +375,10 @@ class _Copier:
         self.quarantine.pop(rel, None)  # changed since: scan it again
         return False
 
-    def file(self, src: Path, rel: str) -> str:
+    def file(self, src: Path, rel: str, root: Path | None = None) -> str:
+        if sealed(src, root):
+            self.sealed += 1
+            return "skip"
         verdict = admit(src, code=self.code)
         if verdict == "skip" or self._quarantined(src, rel):
             return "skip"
@@ -366,6 +408,17 @@ class _Copier:
                 dirs[:] = []
                 continue
             dirs[:] = sorted(d for d in dirs if not SKIP_DIR.match(d) and not (here / d).is_symlink())
+            for d in list(dirs):
+                if sealed(here / d, root):
+                    self.sealed += _count_files(here / d)
+                    dirs.remove(d)
+            kept_files = []
+            for f in files:
+                if sealed(here / f, root):
+                    self.sealed += 1
+                else:
+                    kept_files.append(f)
+            files = kept_files
             rel_dir = (Path(rel_root) / here.relative_to(root)).as_posix()
             wanted = [f for f in sorted(files) if admit(here / f, code=self.code) != "skip"]
             if len(wanted) > MAX_DIR_FILES:
@@ -373,7 +426,7 @@ class _Copier:
                 continue
             for name in wanted:
                 with contextlib.suppress(OSError):
-                    self.file(here / name, f"{rel_dir}/{name}")
+                    self.file(here / name, f"{rel_dir}/{name}", root)
 
     def _bulk_pointer(self, here: Path, rel_dir: str, wanted: list[str]) -> None:
         dest = self.clone / rel_dir / "_BULK-POINTER.md"
@@ -421,7 +474,7 @@ def mirror_sources(copier: _Copier, sources: list[tuple[Path, str]]) -> None:
                     copier.tree(entry, f"bots/{bot_folder(entry.name)}/{label}")
             elif entry.is_file():
                 with contextlib.suppress(OSError):
-                    copier.file(entry, f"bots/_shared/{label}/{entry.name}")
+                    copier.file(entry, f"bots/_shared/{label}/{entry.name}", root)
 
 
 # ---------------------------------------------------------------- save (bot-work save)
@@ -471,6 +524,10 @@ def save(clone: Path, bot_name: str, paths: list[str], project: str = "", data_d
         if any(part.startswith(".") for part in src.parts[1:]):
             report[raw] = "refused: hidden file or folder"
             continue
+        sroot = next((r for r in roots or [] if _under(src, r)), None) or src.parent
+        if sealed(src, sroot):
+            report[raw] = "refused: sealed test data stays on the VPS"
+            continue
         if src.is_dir():
             before = copier.copied + copier.pointers
             if _is_code_tree(src, os.listdir(src)):
@@ -484,7 +541,7 @@ def save(clone: Path, bot_name: str, paths: list[str], project: str = "", data_d
             files_seen += count
             report[raw] = f"folder: {copier.copied + copier.pointers - before} new or changed files"
         else:
-            outcome = copier.file(src, f"{base}/{src.name}")
+            outcome = copier.file(src, f"{base}/{src.name}", sroot)
             report[raw] = {"copy": "saved", "same": "already saved (unchanged)", "pointer": "too big: pointer saved",
                            "skip": "skipped (type not allowed, secret-looking name, log, or quarantined)"}[outcome]
     request(data_dir, f"save by {bot_name}")
@@ -724,6 +781,18 @@ __pycache__/
 .venv/
 venv*/
 node_modules/
+# sealed test data (1.1.15): never committed
+SEAL.md
+.sealed
+*[sS][eE][aA][lL][eE][dD]*
+*[hH][eE][lL][dD][oO][uU][tT]*
+*[hH][eE][lL][dD]_[oO][uU][tT]*
+*[hH][eE][lL][dD]-[oO][uU][tT]*
+[tT][eE][sS][tT]_[cC][lL][eE][aA][nN]*
+*[cC][hH][eE][cC][kK]*_[rR][oO][wW][sS]*
+[mM][pP][gG]-[tT][iI]64-[cC][hH][eE][cC][kK]*/
+*[nN][iI][sS][tT]*
+[pP][eE][nN][dD][iI][nN][gG]_[pP][oO][oO][lL]*
 """
 
 
@@ -862,7 +931,11 @@ def _drive_mirror(clone: Path, large: list[tuple[Path, str]], notes: list[str], 
 
     deadline = time.monotonic() + DRIVE_LARGE_SECONDS
     todo = []
+    sealed_n = 0
     for src, rel in large:
+        if sealed(src):  # defence in depth: the copier never queues these
+            sealed_n += 1
+            continue
         sig, size = _sig(src)
         if not sig or size > DRIVE_MAX_LARGE_BYTES or copied.get(rel) == sig:
             continue  # gone, too big, or unchanged since its last good copy
@@ -870,6 +943,8 @@ def _drive_mirror(clone: Path, large: list[tuple[Path, str]], notes: list[str], 
             notes.append(f"large file not copied to Drive (secret scan flagged): {rel}")
             continue
         todo.append((src, rel, sig))
+    if sealed_n:
+        notes.append(f"{sealed_n} sealed files skipped")
     for i, (src, rel, sig) in enumerate(todo):
         left = deadline - time.monotonic()
         if left <= 0:
@@ -1112,6 +1187,8 @@ def _sync(clone: Path, data_dir: Path, sources, push: bool, check_private, drive
     if not (clone / ".gitignore").exists():
         (clone / ".gitignore").write_text(GITIGNORE)
     result.copied, result.pointers = copier.copied, copier.pointers
+    if copier.sealed:
+        result.notes.append(f"{copier.sealed} sealed files skipped")
     # the work first, then the index (built after quarantine, so it lists only what is really in the repo)
     for phase in ("work", "index"):
         if phase == "index":
