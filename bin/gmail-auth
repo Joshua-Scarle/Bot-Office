@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""One-time Google sign-in for the Bot-Office Gmail connection (one account, the owner's).
+
+Run by the owner or the bot-office lead, never by a bot's task. Nothing secret is printed: the client
+secret and the tokens are written to ~/.config/bot-office/gmail (directory 700, files 600), the folder
+the Bot-Office gate treats as a protected path.
+
+  gmail-auth set-account ADDRESS               the one Gmail address the connection serves
+  gmail-auth set-client < client_secret.json   store the Google Cloud OAuth client (Desktop app type)
+  gmail-auth start                             print the Google consent URL (PKCE; state kept in a 600 file)
+  gmail-auth finish [URL]                      exchange the code: URL is the address the browser ended on
+                                               (http://localhost:PORT/?state=...&code=...), argument or stdin
+  gmail-auth status                            signed in? (no token is shown)
+  gmail-auth revoke                            revoke at Google and delete the stored sign-in
+
+Only the account named by `gmail-auth set-account` is accepted: a different Google account is refused and nothing is stored.
+The scopes are the ones `workspace-mcp --permissions gmail:drafts` needs: read, labels, modify, compose.
+(gmail.modify and gmail.compose are Google's smallest scopes that allow labelling and drafts; the Gmail
+connection itself has no send tool, see gmail-mcp-safe.)
+"""
+import base64
+import hashlib
+import json
+import os
+import re
+import secrets
+import stat
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+STATE = os.environ.get("BOT_OFFICE_GMAIL_DIR") or os.path.join(os.path.expanduser("~"), ".config", "bot-office", "gmail")
+CLIENT_FILE = os.path.join(STATE, "client_secret.json")
+ACCOUNT_FILE = os.path.join(STATE, "account")
+CRED_DIR = os.path.join(STATE, "credentials")
+PENDING = os.path.join(STATE, "pending-auth.json")
+REDIRECT = "http://localhost:8765/"
+SCOPES = ["openid", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/userinfo.profile",
+          "https://www.googleapis.com/auth/gmail.readonly", "https://www.googleapis.com/auth/gmail.labels",
+          "https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.compose"]
+AUTH_URI = "https://accounts.google.com/o/oauth2/v2/auth"
+TOKEN_URI = "https://oauth2.googleapis.com/token"
+USERINFO = "https://openidconnect.googleapis.com/v1/userinfo"
+PENDING_MINUTES = 30
+
+
+def die(message, code=1):
+    sys.stderr.write(f"gmail-auth: {message}\n")
+    sys.exit(code)
+
+
+def private_dirs():
+    for path in (os.path.dirname(STATE), STATE, CRED_DIR):
+        os.makedirs(path, exist_ok=True)
+    os.chmod(STATE, 0o700)
+    os.chmod(CRED_DIR, 0o700)
+
+
+def write_private(path, text):
+    private_dirs()
+    tmp = f"{path}.tmp{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(text)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return None
+
+
+def account():
+    try:
+        with open(ACCOUNT_FILE, encoding="utf-8") as handle:
+            found = handle.read().strip().lower()
+    except OSError:
+        found = ""
+    if not found:
+        die("no account yet: run `gmail-auth set-account ADDRESS` first")
+    return found
+
+
+def cred_file():
+    return os.path.join(CRED_DIR, account() + ".json")
+
+
+def cmd_set_account(address):
+    address = (address or "").strip().lower()
+    if not re.fullmatch(r"[a-z0-9._%+-]+@(?:gmail|googlemail)\.com", address):
+        die("that is not a Gmail address")
+    write_private(ACCOUNT_FILE, address + "\n")
+    print("stored the account")
+
+
+def client():
+    data = read_json(CLIENT_FILE)
+    data = data.get("installed") if isinstance(data, dict) and isinstance(data.get("installed"), dict) else data
+    if not isinstance(data, dict) or not data.get("client_id") or not data.get("client_secret"):
+        die("no OAuth client yet: run `gmail-auth set-client < client_secret.json` first")
+    return data["client_id"], data["client_secret"]
+
+
+def cmd_set_client(stream):
+    try:
+        data = json.loads(stream.read())
+    except ValueError:
+        die("stdin is not JSON (use the client_secret JSON Google lets you download)")
+    section = data.get("installed") or data.get("web") or data if isinstance(data, dict) else None
+    if not isinstance(section, dict) or not section.get("client_id") or not section.get("client_secret"):
+        die("no client_id and client_secret in that JSON")
+    if not str(section["client_id"]).endswith(".apps.googleusercontent.com"):
+        die("that client_id does not look like a Google OAuth client (it should end in .apps.googleusercontent.com)")
+    # Google's own "installed app" file shape, which workspace-mcp reads (GOOGLE_CLIENT_SECRET_PATH) too
+    write_private(CLIENT_FILE, json.dumps({"installed": {
+        "client_id": section["client_id"], "client_secret": section["client_secret"], "auth_uri": AUTH_URI,
+        "token_uri": TOKEN_URI, "redirect_uris": ["http://localhost"]}}))
+    print("stored the OAuth client (mode 600); the secret is not shown")
+
+
+def cmd_start():
+    client_id, _ = client()
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    state = secrets.token_urlsafe(24)
+    expires = (datetime.now(timezone.utc) + timedelta(minutes=PENDING_MINUTES)).isoformat()
+    write_private(PENDING, json.dumps({"verifier": verifier, "state": state, "expires": expires}))
+    query = urllib.parse.urlencode({
+        "client_id": client_id, "redirect_uri": REDIRECT, "response_type": "code", "scope": " ".join(SCOPES),
+        "access_type": "offline", "prompt": "consent", "login_hint": account(), "state": state,
+        "code_challenge": challenge, "code_challenge_method": "S256"})
+    print(f"{AUTH_URI}?{query}")
+    print(f"\n(valid {PENDING_MINUTES} minutes; sign in as {account()})", file=sys.stderr)
+
+
+def post(url, fields):
+    request = urllib.request.Request(url, data=urllib.parse.urlencode(fields).encode(), method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=30) as reply:
+            return json.load(reply)
+    except urllib.error.HTTPError as exc:
+        try:
+            body = json.load(exc)
+            detail = body.get("error_description") or body.get("error")
+        except Exception:  # noqa: BLE001
+            detail = exc.reason
+        die(f"Google refused the request ({exc.code}: {detail})")
+    except (urllib.error.URLError, OSError) as exc:
+        die(f"could not reach Google: {exc}")
+
+
+def cmd_finish(arg):
+    pending = read_json(PENDING)
+    if not isinstance(pending, dict):
+        die("no sign-in in progress: run `gmail-auth start` first")
+    if datetime.fromisoformat(pending["expires"]) < datetime.now(timezone.utc):
+        os.remove(PENDING)
+        die("that sign-in expired: run `gmail-auth start` again")
+    url = (arg or sys.stdin.read()).strip()
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+    if "error" in query:
+        die(f"Google reported: {query['error'][0]}")
+    if query.get("state", [""])[0] != pending["state"] or not query.get("code"):
+        die("that address is not the redirect of the sign-in started here (state or code missing)")
+    client_id, client_secret = client()
+    token = post(TOKEN_URI, {"code": query["code"][0], "client_id": client_id, "client_secret": client_secret,
+                             "redirect_uri": REDIRECT, "grant_type": "authorization_code",
+                             "code_verifier": pending["verifier"]})
+    access, refresh = token.get("access_token"), token.get("refresh_token")
+    if not access or not refresh:
+        die("Google returned no refresh token (open the link again and approve every box)")
+    request = urllib.request.Request(USERINFO, headers={"Authorization": f"Bearer {access}"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as reply:
+            who = json.load(reply)
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        die(f"could not check which account signed in: {exc}")
+    email = str(who.get("email") or "").lower()
+    if email != account():
+        die("that was a different Google account than the one configured; nothing was stored")
+    granted = set(str(token.get("scope") or "").split())
+    missing = [s.rsplit("/", 1)[-1] for s in SCOPES[3:] if s not in granted]
+    if missing:
+        die(f"Google did not grant: {', '.join(missing)}; approve every box and try again")
+    expiry = datetime.now(timezone.utc) + timedelta(seconds=int(token.get("expires_in") or 3600))
+    write_private(cred_file(), json.dumps({
+        "token": access, "refresh_token": refresh, "token_uri": TOKEN_URI, "client_id": client_id,
+        "client_secret": client_secret, "scopes": sorted(granted), "expiry": expiry.replace(tzinfo=None).isoformat()}))
+    os.remove(PENDING)
+    print("signed in; tokens stored (mode 600). Bots can use Gmail now.")
+
+
+def cmd_status():
+    mode = lambda path: oct(stat.S_IMODE(os.stat(path).st_mode))  # noqa: E731
+    print("client:", "stored " + mode(CLIENT_FILE) if os.path.isfile(CLIENT_FILE) else "missing")
+    print("account:", "set" if os.path.isfile(ACCOUNT_FILE) else "missing")
+    creds = read_json(cred_file()) if os.path.isfile(ACCOUNT_FILE) else None
+    if isinstance(creds, dict) and creds.get("refresh_token"):
+        print(f"sign-in: done, stored {mode(cred_file())}; scopes {len(creds.get('scopes') or [])}")
+    else:
+        print("sign-in: not done")
+        return 3
+
+
+def cmd_revoke():
+    creds = read_json(cred_file())
+    if isinstance(creds, dict) and creds.get("refresh_token"):
+        try:
+            post("https://oauth2.googleapis.com/revoke", {"token": creds["refresh_token"]})
+        except SystemExit:
+            pass
+    for path in (cred_file(), PENDING):
+        if os.path.exists(path):
+            os.remove(path)
+    print("removed the stored sign-in")
+
+
+def main(argv):
+    command = argv[0] if argv else ""
+    if os.environ.get("BOT_OFFICE_JOB_ID") and command != "status":
+        die("this is the owner's one-time sign-in; a bot's task cannot run it (ask him to)", 4)
+    if command == "set-account":
+        return cmd_set_account(argv[1] if len(argv) > 1 else None)
+    if command == "set-client":
+        return cmd_set_client(sys.stdin)
+    if command == "start":
+        return cmd_start()
+    if command == "finish":
+        return cmd_finish(argv[1] if len(argv) > 1 else None)
+    if command == "status":
+        return cmd_status()
+    if command == "revoke":
+        return cmd_revoke()
+    sys.stderr.write(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

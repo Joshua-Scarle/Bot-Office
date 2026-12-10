@@ -145,6 +145,18 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.1.11: Gmail for every bot (read, search, label, draft), and a send always asks
+
+- **Gmail for one account only (the owner's, named in `~/.config/bot-office/gmail/account`, never in the repo).** Every engine (Claude, Codex, OpenCode, Antigravity, Cursor) gets a `gmail` MCP server:
+  `bin/gmail-mcp-safe` in front of the open-source `workspace-mcp` (taylorwilsdon/google_workspace_mcp). Bots can search and read mail,
+  list and change labels, and create, update and list drafts. **There is no send tool**: the server runs with
+  `--permissions gmail:drafts`, an allowlist hides everything else (send, forward, filters, settings, deleting a draft),
+  and the account is pinned. A message goes out when the owner presses Send on the draft in his own Gmail. Details: `docs/GMAIL.md`.
+- **YOLO no longer skips the send card.** Sending email or a message (a connector tool whose name sends, `sendmail`, a request to a
+  sending endpoint) always raises an approval card, in YOLO, in a bot's own YOLO setting, with allow rules, and in every run kind. Before,
+  YOLO let the send class through (with an audit line); now it is treated like a sudo hard stop.
+- Tokens live only in `~/.config/bot-office/gmail` (700/600), a protected path for the gate. `bin/gmail-auth` does the one-time Google sign-in.
+
 ## What changed in 1.1.10: click the red "!" to open what a bot needs from you
 
 The red badge on a bot in the list (it needs an approval, an answer, a decision on a task, or a reply) is now

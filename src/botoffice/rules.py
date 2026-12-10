@@ -159,7 +159,7 @@ ALERT_WINDOW = timedelta(hours=72)
 # only as a whole name (`/data/token` is not `/data/tokenizer.json`). The controller adds its own
 # resolved token/DB/private paths.
 SECRET_MARKERS = ("agentdesk.sqlite3", "grok_webhook.json", "/data/token", "bot-office/private",
-                  ".config/bot-office/token", "gate-capabilities.json")
+                  ".config/bot-office/token", "gate-capabilities.json", ".config/bot-office/gmail")
 # tool-input fields that carry content or search text, not a location: the tripwire skips them
 CONTENT_KEYS = frozenset({"content", "contents", "new_string", "old_string", "new_source", "text", "pattern",
                           "prompt", "description", "query", "message", "body", "edits", "todos",
@@ -1143,6 +1143,10 @@ class Rules:
             git_guard.learn_default(action.cwd, str(action.data.get("remote") or ""),
                                     str(action.data.get("default_branch") or "") or None)
         reviewed_out = False  # a sudo step the auto-review did not clear: always the owner's card, YOLO or not
+        if effect == "ask" and preset == git_guard.SEND_KEY:
+            # Owner's rule, 9 Dec 2026: sending email (or any message to people) never runs without his card, in YOLO
+            # or any other auto-approve mode: the send class is not YOLO-skippable (like a sudo hard stop)
+            reviewed_out = True
         if effect == "review":
             verdict, reason = self._sudo_review(job, action)
             if verdict == "allow" and self._sudo_log(job, action, "allowed", "auto-review", verdict, reason):
@@ -1536,7 +1540,7 @@ class Rules:
         forbidden = self._github_merge_refused(action)
         if effect == "never" or forbidden:
             return [], forbidden or why
-        yolo_on = yolo.enabled(self.store, job.bot_id)
+        yolo_on = yolo.enabled(self.store, job.bot_id) and preset != git_guard.SEND_KEY  # a send always asks
         if yolo_on and yolo.hard_stop(action):
             return [], yolo.hard_stop(action)
         if yolo_on and job.bot_id and self._owner_denied(job, action) is not None:

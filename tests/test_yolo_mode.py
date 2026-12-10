@@ -62,12 +62,16 @@ def test_mode_and_never(tmp_path):
     with closing(store._connect()) as db:
         db.execute("DELETE FROM approvals")
     store.update_bot(bot.id, approval_mode="yolo")
-    assert all(rules.decide(job, e).decision == "allow" for e in events)
+    # 9 Dec 2026 (the owner): a send of email or a message keeps its card in YOLO; everything else runs
+    sends = [e for e in events if e["tool_name"] == "mcp__gmail__send_message"]
+    others = [e for e in events if e not in sends]
+    assert all(rules.decide(job, e).decision == "allow" for e in others)
+    assert all((d := rules.decide(job, e)).decision == "deny" and d.effect == "ask" and d.preset == "send" for e in sends)
     assert rules.decide(job, bash("echo forbidden")).effect == "never"
     with closing(store._connect()) as db:
-        assert db.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 1  # the send's card only
     lines = [json.loads(line) for line in (tmp_path / "yolo-audit.jsonl").read_text().splitlines()]
-    assert len(lines) == 4 and all(row["job"] == str(job.id) for row in lines)
+    assert len(lines) == 3 and all(row["job"] == str(job.id) for row in lines)
     assert "private content" not in json.dumps(lines)
 
 

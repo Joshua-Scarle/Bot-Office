@@ -27,7 +27,7 @@ import urllib.request
 PROVIDERS = ("claude", "codex", "cursor", "antigravity", "opencode")
 # kept in sync with botoffice.rules.SECRET_MARKERS (a test checks)
 SECRET_MARKERS = ("agentdesk.sqlite3", "grok_webhook.json", "/data/token", "bot-office/private",
-                  ".config/bot-office/token", "gate-capabilities.json")
+                  ".config/bot-office/token", "gate-capabilities.json", ".config/bot-office/gmail")
 # kept in sync with botoffice.rules.CONTENT_KEYS: file content and search text are not locations
 CONTENT_KEYS = frozenset({"content", "contents", "new_string", "old_string", "new_source", "text", "pattern",
                           "prompt", "description", "query", "message", "body", "edits", "todos",
