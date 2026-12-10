@@ -1091,7 +1091,7 @@ def prepare_bot_workspace(
     prompt += queued
     resume_prompt += queued
     if WORKING_CUT_RE.search(working_raw):  # Bot-Office cut a runaway file after an earlier turn (cap_working)
-        cut = (f"\nBot-Office cut older middle sections of your WORKING.md to keep it under {WORKING_HARD_LIMIT} characters "
+        cut = (f"\nBot-Office cut older middle sections of your WORKING.md to keep it under {WORKING_HARD_LIMIT:,} characters "
                "(see the marker line): prune finished items and delete the marker line.\n")
         prompt += cut
         resume_prompt += cut

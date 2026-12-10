@@ -187,7 +187,7 @@ def test_working_md_is_capped():
 
 def test_working_md_cap_keeps_head_and_newest_tail():
     head = "# WORKING\nState as of Dec 2: goal X, branch fix/y\n"
-    old = "".join(f"## Dec 2 note {i}\n" + "old detail line\n" * 20 for i in range(40))
+    old = "".join(f"## Dec 2 note {i}\n" + "old detail line\n" * 20 for i in range(160))
     newest = "## Dec 4\nnewest state: PR 123 merged, next step deploy\n"
     text = head + old + newest
     assert len(text) > WORKING_HARD_LIMIT
@@ -211,12 +211,12 @@ def test_working_md_cap_keeps_head_and_newest_tail():
 
 
 def test_working_md_cap_head_limited_without_headings():
-    lines = "".join(f"line {i:05d}\n" for i in range(2000))
+    lines = "".join(f"line {i:05d}\n" for i in range(6000))
     capped = cap_working(lines)
     assert len(capped) <= WORKING_HARD_LIMIT and capped.startswith("line 00000\n")
     head = capped[: capped.index(WORKING_CUT_MARK)]
     assert len(head) <= 1500 and head.endswith("\n")
-    assert capped.endswith("line 01999\n")
+    assert capped.endswith("line 05999\n")
 
 
 def test_prompts_reply_rule_and_resume_prompt_is_small():
@@ -302,5 +302,5 @@ def test_working_md_past_the_hard_limit_is_still_cut_with_a_marker(settings):
     scheduler, bot, seen = _working_turn(settings, text)
     stored = scheduler.memory.read_working(bot.id)
     assert len(stored) <= WORKING_HARD_LIMIT and stored.count(WORKING_CUT_MARK) == 1
-    cut_note = f"to keep it under {WORKING_HARD_LIMIT} characters"
+    cut_note = f"to keep it under {WORKING_HARD_LIMIT:,} characters"
     assert cut_note in seen["prompt"] and cut_note in seen["resume"]
