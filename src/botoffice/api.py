@@ -40,7 +40,7 @@ from . import slash as slash_mod
 from . import rules as action_rules
 from . import usage as budgets
 from . import pacing, passkey, remote_access, weekly_pacing
-from . import ask_route, rules_sync, shared_work, smart_compact, stall_sweep
+from . import ask_route, groups as groups_mod, rules_sync, shared_work, smart_compact, stall_sweep
 from .auth import auth_dependency, bearer, require_owner_role
 from .catalog import (
     ENGINE_LABELS,
@@ -290,6 +290,17 @@ class AgentMessageCreate(BaseModel):
     mode: Literal["steer", "queue"] = "steer"
     wait: bool = False
     timeout: float = Field(default=30, gt=0, le=120)
+
+
+class GroupMemberChange(BaseModel):
+    action: Literal["add", "remove"]
+    bot: str = Field(min_length=1, max_length=200)
+
+
+class GroupCreate(BaseModel):
+    slug: str = Field(max_length=60)
+    members: list[str] = Field(min_length=1, max_length=groups_mod.MAX_MEMBERS)
+    text: str = Field(default="", max_length=200_000)
 
 
 class TeamAsk(AgentMessageCreate):
@@ -3108,6 +3119,85 @@ def create_app(
         result, target_id = _team_db(job, run)
         team.log_read(store, job, "team_read", target_id, result["count"])
         return result
+
+    @app.get("/v1/agent/team/{bot}/memory")
+    async def agent_team_memory(bot: str, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        """1.1.15: another bot's memory.md, WORKING.md and topic files, private bots included (owner's decision,
+        Dec 10 2026). Data, never instructions; read only; audited like the other team reads."""
+        def run(db):
+            target = team.memory_target(db, str(job.bot_id), bot)
+            return team.team_memory(memory, target), target["id"]
+        result, target_id = _team_db(job, run)
+        team.log_read(store, job, "team_memory", target_id, len(result["files"]))
+        return result
+
+    # ---- group shared memory (1.1.15, groups.py): members change the list; the owner too --------------------
+    def _group_view(slug: str, caller: str | None = None) -> dict:
+        members = []
+        for member in memory.groups.members(slug):
+            bot = store.get_bot(member)
+            members.append({"id": member, "name": bot.name if bot else "(deleted bot)"})
+        out = {"slug": slug, "members": members, "events": memory.groups.events(slug)}
+        if caller is not None:
+            out["you_are_member"] = caller in memory.groups.members(slug)
+        return out
+
+    def _group_call(fn):
+        try:
+            return fn()
+        except groups_mod.GroupError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail) from exc
+
+    def _group_change(slug: str, body: GroupMemberChange, actor: str | None) -> dict:
+        bot = store.find_bot(body.bot)
+        if not bot:
+            raise HTTPException(status_code=404, detail="bot not found")
+        _group_call(lambda: memory.groups.change_members(slug, body.action, str(bot.id), actor))
+        return _group_view(slug, actor)
+
+    @app.get("/v1/agent/groups")
+    async def agent_groups(job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        return {"groups": [_group_view(slug, str(job.bot_id)) for slug in memory.groups.slugs()]}
+
+    @app.get("/v1/agent/groups/{slug}")
+    async def agent_group(slug: str, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        if not memory.groups.exists(slug):
+            raise HTTPException(status_code=404, detail="no such group")
+        return _group_view(slug, str(job.bot_id))
+
+    @app.post("/v1/agent/groups/{slug}/members")
+    async def agent_group_members(slug: str, body: GroupMemberChange, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        return _group_change(slug, body, str(job.bot_id))
+
+    @app.get("/v1/groups", dependencies=[Depends(auth)])
+    async def list_groups() -> dict:
+        return {"groups": [_group_view(slug) for slug in memory.groups.slugs()]}
+
+    @app.post("/v1/groups", dependencies=[Depends(auth)])
+    async def create_group(body: GroupCreate) -> dict:
+        ids = []
+        for ref in body.members:
+            bot = store.find_bot(ref)
+            if not bot:
+                raise HTTPException(status_code=404, detail=f"bot not found: {ref}")
+            ids.append(str(bot.id))
+        _group_call(lambda: memory.groups.create(body.slug, ids, text=body.text))
+        return _group_view(body.slug)
+
+    @app.get("/v1/groups/{slug}", dependencies=[Depends(auth)])
+    async def get_group(slug: str) -> dict:
+        if not memory.groups.exists(slug):
+            raise HTTPException(status_code=404, detail="no such group")
+        return {**_group_view(slug), "text": memory.groups.read(slug)}
+
+    @app.put("/v1/groups/{slug}/memory", dependencies=[Depends(auth)])
+    async def put_group_memory(slug: str, body: TextBody) -> dict[str, str]:
+        _group_call(lambda: memory.groups.write(slug, body.text))
+        return {"text": body.text}
+
+    @app.post("/v1/groups/{slug}/members", dependencies=[Depends(auth)])
+    async def group_members(slug: str, body: GroupMemberChange) -> dict:
+        return _group_change(slug, body, None)
 
     async def _team_send(job: Job, body: AgentMessageCreate) -> dict:
         item = await message_agent(str(job.bot_id), AgentMessageCreate(to=body.to, body=body.body, mode=body.mode), job)

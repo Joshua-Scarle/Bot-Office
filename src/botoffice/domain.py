@@ -51,6 +51,8 @@ class Job(BaseModel):
     # 0.11.10: the owner-side layers this turn's prompt carried, by layer key (snapshots are saved once
     # the turn succeeds)
     layer_texts: dict[str, str] | None = Field(default=None, exclude=True)
+    # 1.1.15: group memory files copied into this turn (slug -> the stored text, the save-back merge base)
+    group_texts: dict[str, str] | None = Field(default=None, exclude=True)
     # 0.11.4: the last task event the prompt's "changes by others" line covered (store.issue_agent_token)
     tasks_seen_event: int | None = Field(default=None, exclude=True)
     id: UUID

@@ -133,6 +133,8 @@ class Memory:
     def __init__(self, data_dir: Path):
         self.data_dir = data_dir
         safefs.add_root(data_dir)
+        from .groups import Groups
+        self.groups = Groups(self)  # 1.1.15: group shared memory (groups.py)
 
     def bot_dir(self, bot_id: UUID | str) -> Path:
         return self.data_dir / "bots" / str(bot_id)

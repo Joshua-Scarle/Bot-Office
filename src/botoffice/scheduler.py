@@ -21,6 +21,7 @@ from uuid import UUID
 
 from . import attachments, autocontinue, baseline, continuation, failures, git_guard, isolation, needs_you, procs
 from . import freshness, house_style, quiet, rules_sync, safefs, shared_work, smart_compact, stall_sweep
+from . import groups as groups_mod
 from . import topics as topics_mod
 from . import slash as slash_mod
 from . import usage as budgets
@@ -167,6 +168,7 @@ class Scheduler:
         self._snapshots: dict[str, tuple[str, str]] = {}
         self._prepared: dict[str, list[tuple[Path, str, str, tuple[str, Merge] | None]]] = {}
         self._topic_bases: dict[str, dict[str, str]] = {}  # 1.1.14: the topic files a turn started from
+        self._group_bases: dict[str, dict[str, str]] = {}  # 1.1.15: the group memory files a turn started from
         self._reply_marks: dict[str, tuple[int, int]] = {}  # 0.12.76: reply.txt as last posted mid-turn
         self._early_replies: dict[str, list[str]] = {}  # 0.12.76: replies posted mid-turn, by job id
         self._sinks: dict[str, EventSink] = {}
@@ -1053,6 +1055,7 @@ class Scheduler:
                 )
                 self._snapshots[str(job.id)] = (bot_memory, shared)
                 self._topic_bases[str(job.id)] = topics_mod.read_dir(workspace / topics_mod.JOB_DIR)
+                self._group_bases[str(job.id)] = dict(job.group_texts or {})
                 run_job = job.model_copy(update={"prompt": prompt, "bot_name": bot.name,
                     "app_admin": bot.app_admin,
                     "api_url": f"http://127.0.0.1:{self.settings.port}",
@@ -1201,6 +1204,7 @@ class Scheduler:
                 self._record_refusals(job)
             self._snapshots.pop(str(job.id), None)
             self._topic_bases.pop(str(job.id), None)
+            self._group_bases.pop(str(job.id), None)
             self._prepared.pop(str(job.id), None)
             self._reply_marks.pop(str(job.id), None)
             self._early_replies.pop(str(job.id), None)
@@ -2155,6 +2159,7 @@ class Scheduler:
             ours = freshness.strip(ours, base)[:MAX_MEMORY_BYTES] if ours is not None else None
             if ours is not None and ours != base:
                 edits.append((target, base, ours))
+        edits += self._group_edits(job, workspace)
         base_topics = self._topic_bases.get(str(job.id), {})
         rejects: list[tuple[str, str]] = []
         try:
@@ -2177,6 +2182,24 @@ class Scheduler:
         if rejects:  # shown to the bot as an error note on its next prompt, then cleared
             with contextlib.suppress(OSError):
                 topics_mod.save_rejects(self.memory.bot_dir(job.bot_id), rejects)
+        return edits
+
+    def _group_edits(self, job: Job, workspace: Path) -> list[tuple[Path, str, str]]:
+        """(target, base, the job's version) of each group memory file the job changed. Only a bot that is still on
+        the group's member list is saved (a bot that was removed meanwhile, or never was, changes nothing)."""
+        assert job.bot_id
+        directory = workspace / groups_mod.GROUPS_DIR
+        info = safefs.lstat(directory)
+        if info is None or not stat.S_ISDIR(info.st_mode):
+            return []
+        edits = []
+        for slug, base in sorted(self._group_bases.get(str(job.id), {}).items()):
+            if not self.memory.groups.is_member(slug, job.bot_id):
+                continue
+            ours = self._read_own_file(directory / f"{slug}.md", 2 * MAX_MEMORY_BYTES)
+            ours = freshness.strip(ours, base)[:MAX_MEMORY_BYTES] if ours is not None else None
+            if ours is not None and ours != base:
+                edits.append((self.memory.groups.path(slug), base, ours))
         return edits
 
     def _topic_deletions(self, job: Job, workspace: Path) -> list[tuple[str, str]]:
@@ -2221,15 +2244,20 @@ class Scheduler:
         # merged, not overwritten: other bots (shared) or the GUI may have saved meanwhile
         for target, base, ours, merge in prepared:
             is_topic = target.parent.name == topics_mod.TOPICS_DIR
+            is_group = target.parent.parent == self.memory.groups.root
             _, conflict = self.memory.merge_write(target, base, ours, job.id, merge, who=who, dated=not is_topic)
             if base != ours:
                 # 0.11.0: the edit as a job event, shown in timelines
                 name = "shared" if target == self.memory.shared_path else "memory"
+                if is_group:
+                    name = "group"
                 diff = "\n".join(list(difflib.unified_diff(base.splitlines(), ours.splitlines(), "before", "after",
                                                            n=0, lineterm=""))[2:])
                 data = {"file": name, "diff": failures.redact(diff)[:2000]}
                 if is_topic:
                     data["topic"] = target.stem
+                if is_group:
+                    data["group"] = target.parent.name
                 sink = self._sinks.get(str(job.id))
                 with contextlib.suppress(Exception):
                     if sink is not None:
@@ -2238,6 +2266,8 @@ class Scheduler:
                         self.store.add_event(job.id, self.store.last_event_seq(job.id) + 1, "memory", data)
             if conflict is not None:
                 name = "shared memory" if target == self.memory.shared_path else "memory"
+                if is_group:
+                    name = f"group memory ({target.parent.name})"
                 self.store.publish_outcome(
                     job.bot_id, job.id, "system",
                     f"This turn's {name} edit could not be merged; the current file is kept and "

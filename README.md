@@ -145,6 +145,14 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.1.15: group shared memory, compact-style wording, cross-bot memory read
+
+- **Group memory.** `shared-memory.md` is meant for global rules only. Each group of bots has `data/groups/<slug>/memory.md` (slug `[a-z0-9-]`, up to 60 characters) with its member list in `members.json` and a change log in `events.jsonl` (who, what, when) in the same directory. A member gets the file in its job dir as `groups/<slug>.md` (listed in SELF.md "Files here"); its edits are saved back with the same three-way merge as `shared-memory.md`, so concurrent edits by members are not lost. A bot that is not a member gets no copy and nothing it writes there is saved; a bot removed during a turn is not saved either.
+- **Member editing.** `desk team groups` lists groups and members, `desk team group SLUG` shows one with its recent changes, `desk team group SLUG add|remove BOT` changes the list. Only a current member (or the owner, through `/v1/groups`) may change it; removing the last member is refused. HTTP: `/v1/agent/groups` (job token), `/v1/groups` (owner: list, create, read, `PUT /v1/groups/<slug>/memory`, members).
+- **Cross-bot memory read.** `desk team memory BOT` (`GET /v1/agent/team/<bot>/memory`) returns another bot's `memory.md`, `WORKING.md` and topic files as untrusted data, read only and audited. Private bots (`team_private`) are readable too, by the owner's decision (Dec 10 2026), whatever the reader's team_read setting.
+- **Compact style.** Rules 2 and 3, the compaction prompt and the WORKING.md error note no longer say "telegraphic"; they share one definition (`COMPACT_STYLE` in `compaction.py`): drop articles, filler, hedging, pleasantries and repeated context; keep negations, modals, conditions, prepositions, conjunctions, numbers, dates and the owner's words verbatim.
+- `scripts/load_group_memory.py` loads a split draft (`groups.md` plus `groups/*.md`) into the group store; dry run unless `--apply`. The live content swap is a separate, owner-reviewed step.
+
 ## What changed in 1.1.14: per-bot topic memories, a generated index, task-linked inlining
 
 - A bot can keep detail that only some work needs in topic files, `data/bots/<id>/topics/<slug>.md` (slug `[a-z0-9-]`, up to 60 characters), shown to it as `memory/<slug>.md`. Each starts with frontmatter: `description:` (required, one line), optional `tasks: [<task id prefix>, ...]` (8+ hex characters) and `status: confirmed|unconfirmed`. `memory.md` keeps core facts.
@@ -155,10 +163,10 @@ In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS u
 - Rule 3 and SELF.md mention the topic files (a resumed session is told through the rule-change notice).
 - Fix round: a `memory/` that is a link, a file or cannot be listed never deletes a topic (M1). A topic the bot wrote that is refused (bad name, over 64 KB, too many) is recorded and shown as an ERROR note on the next prompt, once; rule 3 now states the slug charset (M2). A resume prompt inlines the linked topic bodies only on the first turn of an assignment or when they changed (M3). A store topic over 64 KB is an ERROR note with its size (m2). The deletion event goes through the job's event sink (m3). A subdirectory in `memory/` no longer breaks a retried job (m4). A full task UUID in `tasks:` is one id (m6). Merge-conflict copies of a topic are named `<slug>-conflict-<yyyymmddhhmmss>`, a valid slug, so the bot sees them (m1).
 
-## What changed in 1.1.13: WORKING.md limit is 6,000 tokens, memory files are telegraphic, rule-change notice names the rules
+## What changed in 1.1.13: WORKING.md limit is 6,000 tokens, memory files are compact, rule-change notice names the rules
 
 - WORKING.md limit is now 6,000 tokens (about 24,000 characters, estimated at 4 characters per token); over it is still an error note for the bot, never a silent trim. Only a runaway file past 100,000 characters is cut.
-- Rules 2 and 3 tell bots to write WORKING.md and memory files in telegraphic English and point to other files for depth, except where exact wording matters (owner's words, commands, paths, ids, errors, legal or user-facing text); telegraphic still keeps negations, modals, conditions, numbers and dates (reading text with those dropped costs accuracy: CAVEWOMAN, arXiv 2606.24083).
+- Rules 2 and 3 tell bots to write WORKING.md and memory files in a compact style and point to other files for depth, except where exact wording matters (owner's words, commands, paths, ids, errors, legal or user-facing text); the style still keeps negations, modals, conditions, numbers and dates (reading text with those dropped costs accuracy: CAVEWOMAN, arXiv 2606.24083).
 - A resumed session is told which numbered rules changed (it saves the rendered rules as `office-rules.txt`); it used to always say rule 12 was added.
 
 ## What changed in 1.1.12: WORKING.md over the limit is an error for the bot, never silently trimmed

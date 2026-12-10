@@ -7,6 +7,11 @@ import re
 from pathlib import Path
 
 WORKING_FILE = "WORKING.md"
+# 1.1.15 (owner, Dec 10 2026: memory files never lose words that carry meaning): the one
+# definition of the writing style that rules 2 and 3, the compaction prompt and the WORKING.md error note share
+COMPACT_STYLE = ("compact style: drop articles, filler, hedging, pleasantries and repeated context; keep negations "
+                 "(not, never), modals (must, may), conditions (if, unless, until), prepositions, conjunctions, "
+                 "numbers, dates, and the owner's words verbatim")
 WORKING_LIMIT_TOKENS = 6_000  # over this the bot is told (error note in every prompt) to shrink WORKING.md; never trimmed
 CHARS_PER_TOKEN = 4  # about 4 characters per token
 
@@ -198,9 +203,10 @@ people, conditions, safety rules).
 Drop finished tasks and their details, directory listings, file contents, long command or test \
 output, superseded plans, greetings and small talk. Do not write a lifetime history or a diary; \
 a finished item only stays if a later task depends on it. Keep exact commands, ids, paths and \
-error strings only where they are still needed. Write the summary in telegraphic English (drop \
-filler; point to files for depth). The bot also keeps WORKING.md (a short index of current work, \
-telegraphic, linking other files) in its job directory; stay consistent with it."""
+error strings only where they are still needed. Write the summary in @@STYLE@@ (point to files for depth). \
+The bot also keeps WORKING.md (a short index of current work, \
+in the same style, linking other files) in its job directory; stay consistent with it."""
+COMPACT_POLICY = COMPACT_POLICY.replace("@@STYLE@@", COMPACT_STYLE)
 
 
 def _cut_line(cut: int, limit: int = WORKING_HARD_LIMIT) -> str:
@@ -238,7 +244,7 @@ def working_over_limit_note(text: str) -> str:
     if len(text) <= WORKING_LIMIT:
         return ""
     return (f"\nERROR: your WORKING.md is about {estimate_tokens(text):,} tokens ({len(text):,} characters), over the "
-            f"{WORKING_LIMIT_TOKENS:,}-token limit. Before other work this turn, shrink it: telegraphic English, delete "
+            f"{WORKING_LIMIT_TOKENS:,}-token limit. Before other work this turn, shrink it: write in " + COMPACT_STYLE + "; delete "
             "finished or stale items, move detail into other files and link them, durable facts to memory.md. "
             "Bot-Office does not trim it for you "
             f"(only a runaway file past {WORKING_HARD_LIMIT:,} characters is cut).\n")
