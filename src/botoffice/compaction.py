@@ -7,8 +7,17 @@ import re
 from pathlib import Path
 
 WORKING_FILE = "WORKING.md"
-WORKING_LIMIT = 10_000  # characters; over this the bot is told (error note in every prompt) to clean up; never trimmed
-WORKING_HARD_LIMIT = 50_000  # runaway backstop: only a file past this is cut by Bot-Office
+WORKING_LIMIT_TOKENS = 6_000  # over this the bot is told (error note in every prompt) to shrink WORKING.md; never trimmed
+CHARS_PER_TOKEN = 4  # about 4 characters per token
+
+
+def estimate_tokens(text: str) -> int:
+    """Token estimate for a text: about 4 characters per token (ceil(len / 4))."""
+    return math.ceil(len(text) / CHARS_PER_TOKEN)
+
+
+WORKING_LIMIT = WORKING_LIMIT_TOKENS * CHARS_PER_TOKEN  # 24,000 characters
+WORKING_HARD_LIMIT = 100_000  # characters; runaway backstop: only a file past this is cut by Bot-Office
 WORKING_HEAD = 1500  # most characters of the file's first section kept when it is cut
 WORKING_CUT_MARK = "[Bot-Office cut "  # start of the marker line cap_working leaves where it cut
 WORKING_CUT_RE = re.compile(r"(?m)^\[Bot-Office cut \d+ older characters here to keep WORKING\.md under \d+; prune finished items\]$")
@@ -189,8 +198,9 @@ people, conditions, safety rules).
 Drop finished tasks and their details, directory listings, file contents, long command or test \
 output, superseded plans, greetings and small talk. Do not write a lifetime history or a diary; \
 a finished item only stays if a later task depends on it. Keep exact commands, ids, paths and \
-error strings only where they are still needed. The bot also keeps WORKING.md (bounded working \
-state) in its job directory; stay consistent with it."""
+error strings only where they are still needed. Write the summary in telegraphic English (drop \
+filler; point to files for depth). The bot also keeps WORKING.md (a short index of current work, \
+telegraphic, linking other files) in its job directory; stay consistent with it."""
 
 
 def _cut_line(cut: int, limit: int = WORKING_HARD_LIMIT) -> str:
@@ -224,10 +234,11 @@ def cap_working(text: str, limit: int = WORKING_HARD_LIMIT) -> str:
 
 
 def working_over_limit_note(text: str) -> str:
-    """The error note for a bot whose stored WORKING.md is over WORKING_LIMIT ("" when it is not)."""
+    """The error note for a bot whose stored WORKING.md is over WORKING_LIMIT_TOKENS ("" when it is not)."""
     if len(text) <= WORKING_LIMIT:
         return ""
-    return (f"\nERROR: your WORKING.md is {len(text):,} characters, over the {WORKING_LIMIT:,}-character limit. "
-            "Before other work this turn, clean it up: delete finished or stale items, move durable facts to "
-            "memory.md, and keep only current state. Bot-Office does not trim it for you "
+    return (f"\nERROR: your WORKING.md is about {estimate_tokens(text):,} tokens ({len(text):,} characters), over the "
+            f"{WORKING_LIMIT_TOKENS:,}-token limit. Before other work this turn, shrink it: telegraphic English, delete "
+            "finished or stale items, move detail into other files and link them, durable facts to memory.md. "
+            "Bot-Office does not trim it for you "
             f"(only a runaway file past {WORKING_HARD_LIMIT:,} characters is cut).\n")

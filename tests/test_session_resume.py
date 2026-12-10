@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import pytest
 
-from botoffice.compaction import WORKING_CUT_MARK, WORKING_HARD_LIMIT, WORKING_LIMIT, cap_working
+from botoffice.compaction import WORKING_CUT_MARK, WORKING_HARD_LIMIT, WORKING_LIMIT, cap_working, estimate_tokens
 from botoffice.domain import Job, JobStatus, Slot
 from botoffice.providers.antigravity import AntigravityAdapter
 from botoffice.providers.claude import ClaudeAdapter
@@ -187,7 +187,7 @@ def test_working_md_is_capped():
 
 def test_working_md_cap_keeps_head_and_newest_tail():
     head = "# WORKING\nState as of Dec 2: goal X, branch fix/y\n"
-    old = "".join(f"## Dec 2 note {i}\n" + "old detail line\n" * 20 for i in range(160))
+    old = "".join(f"## Dec 2 note {i}\n" + "old detail line\n" * 20 for i in range(330))
     newest = "## Dec 4\nnewest state: PR 123 merged, next step deploy\n"
     text = head + old + newest
     assert len(text) > WORKING_HARD_LIMIT
@@ -211,12 +211,12 @@ def test_working_md_cap_keeps_head_and_newest_tail():
 
 
 def test_working_md_cap_head_limited_without_headings():
-    lines = "".join(f"line {i:05d}\n" for i in range(6000))
+    lines = "".join(f"line {i:05d}\n" for i in range(12000))
     capped = cap_working(lines)
     assert len(capped) <= WORKING_HARD_LIMIT and capped.startswith("line 00000\n")
     head = capped[: capped.index(WORKING_CUT_MARK)]
     assert len(head) <= 1500 and head.endswith("\n")
-    assert capped.endswith("line 05999\n")
+    assert capped.endswith("line 11999\n")
 
 
 def test_prompts_reply_rule_and_resume_prompt_is_small():
@@ -251,7 +251,7 @@ def test_repeated_transient_resume_failure_keeps_the_session_and_fails_as_transi
 def test_cap_working_quoted_marker_text_is_kept():
     from botoffice.compaction import WORKING_CUT_RE
     note = "- ignore the [Bot-Office cut 12 older chars] mention in my notes\n"
-    text = "## Head\n" + note + ("x" * 80 + "\n") * 700
+    text = "## Head\n" + note + ("x" * 80 + "\n") * 1400
     capped = cap_working(text)
     assert len(capped) <= WORKING_HARD_LIMIT and note in capped and len(WORKING_CUT_RE.findall(capped)) == 1
     assert len(WORKING_CUT_RE.findall(cap_working(capped + ("y" * 80 + "\n") * 30))) == 1
@@ -282,11 +282,13 @@ def _working_turn(settings, text):
 
 
 def test_working_md_between_limits_is_saved_untouched_and_the_prompts_carry_the_error(settings):
-    text = "## State\n" + "- keep this note going\n" * 700  # about 16,000 characters
+    text = "## State\n" + "- keep this note going\n" * 1400  # about 31,000 characters
     assert WORKING_LIMIT < len(text) < WORKING_HARD_LIMIT
     scheduler, bot, seen = _working_turn(settings, text)
     assert scheduler.memory.read_working(bot.id) == text  # saved untouched, no marker
-    note = f"ERROR: your WORKING.md is {len(text):,} characters, over the {WORKING_LIMIT:,}-character limit."
+    assert WORKING_LIMIT == 24_000 and WORKING_HARD_LIMIT == 100_000
+    note = (f"ERROR: your WORKING.md is about {estimate_tokens(text):,} tokens ({len(text):,} characters), "
+            "over the 6,000-token limit.")
     assert note in seen["prompt"] and note in seen["resume"]
     assert "Bot-Office does not trim it for you" in seen["prompt"] and WORKING_CUT_MARK not in seen["prompt"]
 
@@ -297,7 +299,7 @@ def test_working_md_under_the_limit_has_no_error_note(settings):
 
 
 def test_working_md_past_the_hard_limit_is_still_cut_with_a_marker(settings):
-    text = "## State\n" + ("- runaway line of notes " + "x" * 40 + "\n") * 1000
+    text = "## State\n" + ("- runaway line of notes " + "x" * 40 + "\n") * 2000
     assert len(text) > WORKING_HARD_LIMIT
     scheduler, bot, seen = _working_turn(settings, text)
     stored = scheduler.memory.read_working(bot.id)

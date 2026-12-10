@@ -145,6 +145,12 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.1.13: WORKING.md limit is 6,000 tokens, memory files are telegraphic, rule-change notice names the rules
+
+- WORKING.md limit is now 6,000 tokens (about 24,000 characters, estimated at 4 characters per token); over it is still an error note for the bot, never a silent trim. Only a runaway file past 100,000 characters is cut.
+- Rules 2 and 3 tell bots to write WORKING.md and memory files in telegraphic English and point to other files for depth, except where exact wording matters (owner's words, commands, paths, ids, errors, legal or user-facing text).
+- A resumed session is told which numbered rules changed (it saves the rendered rules as `office-rules.txt`); it used to always say rule 12 was added.
+
 ## What changed in 1.1.12: WORKING.md over the limit is an error for the bot, never silently trimmed
 
 - **No silent trim.** The limit is now 10,000 characters (measured lead files reach 5,500, p90 4,700). Bot-Office stores the bot's full WORKING.md after every turn. When the stored file is over 10,000 characters, every prompt (fresh and resume) opens its notes with `ERROR: your WORKING.md is N characters, over the 10,000-character limit. Before other work this turn, clean it up ...`; the bot prunes it itself. Only a runaway file past 50,000 characters (`WORKING_HARD_LIMIT`) is still cut, with the usual marker line, and the next prompt says so.

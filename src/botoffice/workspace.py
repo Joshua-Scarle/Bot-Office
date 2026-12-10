@@ -13,7 +13,7 @@ from . import attachments, baseline as baseline_mod, context, continuation, fail
 from .assignments import BOT_BUDGET_MINUTES, BOT_BUDGET_TURNS, Assignments, drop_rule
 from .cron import _matches, parse_cron, to_cron_time
 from .catalog import ENGINE_LABELS
-from .compaction import (RECENT_MESSAGES, WORKING_CUT_RE, WORKING_FILE, WORKING_HARD_LIMIT, WORKING_LIMIT, cap_working,
+from .compaction import (RECENT_MESSAGES, WORKING_CUT_RE, WORKING_FILE, WORKING_HARD_LIMIT, WORKING_LIMIT, WORKING_LIMIT_TOKENS, cap_working,
                          working_over_limit_note)
 from .domain import Bot, Job
 from .memory import Memory, _atomic_write
@@ -107,8 +107,8 @@ def _source_label(job: Job) -> str:
 
 RULES = """Rules:
 1. {reply_rule}
-2. Tasks and commitments are tracked by Bot-Office (`bot-task`); WORKING.md is for notes about how, key decisions and open questions. Keep it under {WORKING_LIMIT} characters and prune finished or irrelevant notes. It survives context compaction and session resets; it is not a diary.
-3. If you learned something durable, update memory.md. Never put secrets in memory. It is re-read in full on a fresh session, so keep it to durable facts and fold in or replace notes that a later note supersedes.
+2. Tasks and commitments are tracked by Bot-Office (`bot-task`). WORKING.md is your index of current work: one short entry per active item (state, next step, ids/paths), key decisions and open questions. Keep it under {WORKING_LIMIT_TOKENS} tokens (about {WORKING_LIMIT} characters). Write it in telegraphic English (drop articles and filler; fragments and common abbreviations are fine) and point to other files for depth (e.g. `details: ~/bo-runs/x/NOTES.md`) instead of copying detail in. Prune finished items. It survives context compaction and session resets; it is not a diary.
+3. If you learned something durable, update memory.md. Never put secrets in memory. It is re-read in full on a fresh session, so keep it to durable facts and fold in or replace notes that a later note supersedes. Write memory files (memory.md, WORKING.md, notes for shared-memory) in telegraphic English, EXCEPT where exact wording matters: the owner's quoted words, commands, paths, ids, error strings, legal/contract or user-facing text, and anywhere dropping words could change the meaning.
 4. To message another Bot-Office bot, run: bot-msg [--queue] <bot-name-or-id> "<message>". It reaches the bot right away, even mid-task; --queue waits for its next turn (for anything that can wait). Its reply comes back later as a new message: waiting for a bot's reply is not a blocker, so do not report blocked or waiting_on_user for it. Send the message, finish what else you can, then end the turn with BOT-OFFICE-STATUS: done — asked <bot>, its reply will wake me (on a task: waiting_on_bot — <what you wait for>). Bot-Office wakes you when the reply arrives. If the answer reaches you another way and no wake comes, resume the task yourself with `bot-task start ID` (refused while the owner has an approval or question card open). When your tools include `botoffice` (team_list, team_status, team_read, team_message, team_ask), use them to see and ask teammates; bot-msg and `desk team` are the shell fallback.
 5. To wake a Grok Bot, run: desk grok send --to <grok bot name> --kind question|result|blocker|fyi --text <message> [--thread <id>]. If this turn includes a bridge thread id, pass it back with --thread. Do not send kind=ack.
 6. To use your desktop, use the desk commands described in DESKTOP.md.
@@ -172,7 +172,8 @@ that the task needs one. These still work:
 SELF_FIELDS = ("name", "engine", "model", "effort", "cli_access", "instructions")
 SELF_SNAPSHOT = "self.sha256"
 RULES_SNAPSHOT = "rules.sha256"
-OFFICE_RULES_SNAPSHOT = "office-rules.sha256"  # Bot-Office's own RULES (workspace.RULES) a session last saw
+OFFICE_RULES_SNAPSHOT = "office-rules.sha256"  # legacy (<= 1.1.12): hash of the raw RULES template
+OFFICE_RULES_TEXT = "office-rules.txt"  # 1.1.13: the rendered Bot-Office rules a session last saw
 STANDING_RULES_NOTICE = ("Joshua's standing rules: read shared-memory.md (RULES) before acting; "
                          "they override your defaults except your own bot-specific safety rules")
 
@@ -185,23 +186,48 @@ def rules_note(shared: str, bot_dir: Path) -> str:
     return "" if previous == hashlib.sha256(shared.encode()).hexdigest() else f"\n{STANDING_RULES_NOTICE}\n"
 
 
+def render_rules(reply_rule: str) -> str:
+    return RULES.format(reply_rule=reply_rule, WORKING_LIMIT_TOKENS=f"{WORKING_LIMIT_TOKENS:,}", WORKING_LIMIT=f"{WORKING_LIMIT:,}")
+
+
+def _numbered_rules(text: str) -> dict[int, str]:
+    parts = re.split(r"(?m)^(\d+)\. ", text)
+    return {int(parts[i]): parts[i + 1].rstrip("\n") for i in range(1, len(parts) - 1, 2)}
+
+
+def _current_rules() -> dict[int, str]:
+    return _numbered_rules(render_rules("(per-job reply rule)"))
+
+
 def save_rules_snapshot(shared: str, bot_dir: Path) -> None:
     safefs.write_text(isolation.state_dir(bot_dir) / RULES_SNAPSHOT, hashlib.sha256(shared.encode()).hexdigest(),
                       isolation.file_mode(), dir_mode=isolation.dir_mode())
-    safefs.write_text(isolation.state_dir(bot_dir) / OFFICE_RULES_SNAPSHOT, hashlib.sha256(RULES.encode()).hexdigest(),
+    safefs.write_text(isolation.state_dir(bot_dir) / OFFICE_RULES_TEXT, render_rules("(per-job reply rule)"),
                       isolation.file_mode(), dir_mode=isolation.dir_mode())
 
 
 def office_rules_note(bot_dir: Path) -> str:
-    """0.12.50: a resumed session keeps the Bot-Office rules it started with; when they changed since its last
-    completed turn, it is told the newest rule once (the email-preferences rule)."""
+    """A resumed session keeps the Bot-Office rules it started with; when they changed since its last completed
+    turn, it is told the changed or new numbered rules once (rule 1, the per-job reply rule, never counts)."""
+    state = isolation.state_dir(bot_dir)
+    current = _current_rules()
     try:
-        previous = safefs.read_bytes(isolation.state_dir(bot_dir) / OFFICE_RULES_SNAPSHOT).decode()
+        previous = _numbered_rules(safefs.read_bytes(state / OFFICE_RULES_TEXT).decode())
     except (OSError, UnicodeError):
         previous = None
-    if previous == hashlib.sha256(RULES.encode()).hexdigest():
+    if previous is None:
+        try:
+            legacy = safefs.read_bytes(state / OFFICE_RULES_SNAPSHOT).decode()
+        except (OSError, UnicodeError):
+            legacy = None
+        # <= 1.1.12 stored only a hash of the template; rules 2, 3 and 12 are what changed since
+        changed = [] if legacy == hashlib.sha256(RULES.encode()).hexdigest() else [2, 3, 12]
+    else:
+        changed = [n for n in sorted(current) if n != 1 and previous.get(n) != current[n]]
+    if not changed:
         return ""
-    return "\nBot-Office added a rule since your session began:\n" + RULES.rsplit("\n12. ", 1)[-1].join(("12. ", "\n"))
+    return ("\nBot-Office changed these rules since your session began:\n"
+            + "\n".join(f"{n}. {current[n]}" for n in changed if n in current) + "\n")
 
 
 def _self_fields(bot: Bot) -> dict[str, str]:
@@ -543,7 +569,7 @@ Your WORKING.md (working state saved from earlier sessions{f"; last saved {worki
 Your task: reply to {_source_label(job)} below. Answer follow-ups directly from \
 the messages above.
 
-{RULES.format(reply_rule=_reply_rule(job), WORKING_LIMIT=f"{WORKING_LIMIT:,}")}
+{render_rules(_reply_rule(job))}
 
 {house_style.HOUSE_STYLE}
 
