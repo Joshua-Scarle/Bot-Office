@@ -1,0 +1,198 @@
+"""1.1.14: per-bot topic memories (data/bots/<id>/topics/<slug>.md, shown to the bot as memory/<slug>.md).
+
+A topic file starts with frontmatter (description required; tasks and status optional). Bot-Office builds an
+index from the frontmatter for every prompt, inlines the topics linked to the current assignment, and lints
+size and missing descriptions as error notes (never a silent trim).
+"""
+from __future__ import annotations
+
+import logging
+import re
+import stat
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import isolation, safefs
+from .compaction import estimate_tokens
+
+log = logging.getLogger("botoffice.topics")
+
+TOPICS_DIR = "topics"  # under data/bots/<id>/
+JOB_DIR = "memory"  # under the job workspace
+SLUG_RE = re.compile(r"[a-z0-9-]{1,60}")
+MAX_TOPIC_BYTES = 64 * 1024
+MAX_TOPICS = 200
+TOPIC_TOKEN_LIMIT = 3_000
+INDEX_TOKEN_LIMIT = 2_000
+LINKED_BUDGET_TOKENS = 4_000
+INDEX_HEADER = "Your topic memories (memory/; open one when the work needs it):"
+INDEX_SNAPSHOT = "topic-index.txt"  # controller state: the index a session last saw
+_TASK_RE = re.compile(r"[0-9a-fA-F]{8,}")
+
+
+@dataclass
+class Topic:
+    slug: str
+    text: str
+    description: str = ""
+    tasks: list[str] = field(default_factory=list)
+    status: str = "unconfirmed"
+    body: str = ""
+
+
+def slug_of(name: str) -> str | None:
+    """The slug of a topic file name (``<slug>.md``), or None when the name is not valid."""
+    if not name.endswith(".md"):
+        return None
+    slug = name[:-3]
+    return slug if SLUG_RE.fullmatch(slug) else None
+
+
+def parse(slug: str, text: str) -> Topic:
+    topic = Topic(slug=slug, text=text, body=text)
+    if not text.startswith("---"):
+        return topic
+    lines = text.split("\n")
+    if lines[0].strip() != "---":
+        return topic
+    for end in range(1, len(lines)):
+        if lines[end].strip() == "---":
+            break
+    else:
+        return topic
+    for line in lines[1:end]:
+        key, _, value = line.partition(":")
+        key, value = key.strip().lower(), value.strip()
+        if key == "description":
+            topic.description = " ".join(value.split())
+        elif key == "tasks":
+            topic.tasks = [m.lower() for m in _TASK_RE.findall(value)]
+        elif key == "status" and value.lower() in ("confirmed", "unconfirmed"):
+            topic.status = value.lower()
+    topic.body = "\n".join(lines[end + 1:]).strip("\n")
+    return topic
+
+
+def read_dir(directory: Path) -> dict[str, str]:
+    """slug -> text of the valid topic files in *directory*. Skipped with a log line, never a crash: names
+    that are not valid slugs, non-.md files, links and other non-regular files, files over 64 KB, and
+    everything past the first 200 valid files. A link is never followed."""
+    found: dict[str, str] = {}
+    for name in safefs.names(directory, "*", regular=False):
+        if name.startswith("."):
+            continue  # a temp file of an atomic write
+        slug = slug_of(name)
+        if slug is None:
+            log.warning("topic memory %s/%s skipped: not a valid <slug>.md name", directory, name)
+            continue
+        info = safefs.lstat(directory / name)
+        if info is None or not stat.S_ISREG(info.st_mode):
+            log.warning("topic memory %s/%s skipped: a link or not a regular file", directory, name)
+            continue
+        if info.st_size > MAX_TOPIC_BYTES:
+            log.warning("topic memory %s/%s skipped: over %d bytes", directory, name, MAX_TOPIC_BYTES)
+            continue
+        if len(found) >= MAX_TOPICS:
+            log.warning("topic memory %s/%s skipped: more than %d topic files", directory, name, MAX_TOPICS)
+            continue
+        try:
+            data = safefs.read_bytes(directory / name, MAX_TOPIC_BYTES + 1)
+        except OSError:
+            log.warning("topic memory %s/%s skipped: unreadable", directory, name)
+            continue
+        if len(data) > MAX_TOPIC_BYTES:
+            log.warning("topic memory %s/%s skipped: over %d bytes", directory, name, MAX_TOPIC_BYTES)
+            continue
+        found[slug] = data.decode("utf-8", errors="replace")
+    return found
+
+
+def invalid_names(directory: Path) -> set[str]:
+    """Slugs present in *directory* as an entry that read_dir rejected (so a rejected file is never read as
+    'the bot deleted it')."""
+    valid = set(read_dir(directory))
+    return {s for n in safefs.names(directory, "*", regular=False) if (s := slug_of(n)) and s not in valid}
+
+
+def copy_to_job(topics: dict[str, str], workspace: Path) -> None:
+    """Put *topics* into <workspace>/memory/ (replacing what a retried job left there)."""
+    target = workspace / JOB_DIR
+    info = safefs.lstat(target)
+    if info is not None and not stat.S_ISDIR(info.st_mode):
+        safefs.unlink(target)  # a link or file the bot left: replaced, never followed
+        info = None
+    if not topics and info is None:
+        return
+    safefs.mkdir(target, isolation.dir_mode())
+    for name in safefs.names(target, "*", regular=False):
+        if slug_of(name) not in topics:
+            safefs.unlink(target / name)
+    for slug, text in topics.items():
+        safefs.write_text(target / f"{slug}.md", text, isolation.file_mode())
+
+
+def index_line(topic: Topic) -> str:
+    line = f"- memory/{topic.slug}.md — {topic.description or '(no description: add one)'}"
+    return line + (f" [tasks: {', '.join(topic.tasks)}]" if topic.tasks else "")
+
+
+def parse_all(topics: dict[str, str]) -> list[Topic]:
+    return [parse(slug, topics[slug]) for slug in sorted(topics)]
+
+
+def index_block(parsed: list[Topic]) -> str:
+    """The generated index ("" when there are no topics)."""
+    if not parsed:
+        return ""
+    return "\n" + INDEX_HEADER + "\n" + "\n".join(index_line(t) for t in parsed) + "\n"
+
+
+def lint_note(parsed: list[Topic], block: str) -> str:
+    """Error notes (never a trim): a topic without a description, a topic over its token limit, an index
+    over its token limit."""
+    notes = []
+    for topic in parsed:
+        if not topic.description:
+            notes.append(f"ERROR: memory/{topic.slug}.md has no description: start it with a frontmatter block "
+                         "(---, description: <one line: what it covers and when it is needed>, ---).")
+        tokens = estimate_tokens(topic.text)
+        if tokens > TOPIC_TOKEN_LIMIT:
+            notes.append(f"ERROR: memory/{topic.slug}.md is about {tokens:,} tokens, over the {TOPIC_TOKEN_LIMIT:,}-token "
+                         "limit: split it into smaller topics or cut it (Bot-Office does not trim it for you).")
+    tokens = estimate_tokens(block)
+    if tokens > INDEX_TOKEN_LIMIT:
+        notes.append(f"ERROR: your topic index is about {tokens:,} tokens, over the {INDEX_TOKEN_LIMIT:,}-token limit "
+                     "(too many topics): merge related topics.")
+    return "\n" + "\n".join(notes) + "\n" if notes else ""
+
+
+def linked_block(parsed: list[Topic], task_id: object) -> str:
+    """Bodies of the topics whose tasks match *task_id* (a prefix of 8+ hex characters), within
+    LINKED_BUDGET_TOKENS in all; the rest are listed as pointers."""
+    task = str(task_id or "").lower().replace("-", "")
+    if not task:
+        return ""
+    linked = [t for t in parsed if any(task.startswith(p.replace("-", "")) for p in t.tasks)]
+    if not linked:
+        return ""
+    used, inline, pointers = 0, [], []
+    for topic in linked:
+        cost = estimate_tokens(topic.body)
+        if used + cost <= LINKED_BUDGET_TOKENS:
+            used += cost
+            inline.append(f"--- memory/{topic.slug}.md ({topic.status}) ---\n{topic.body.strip()}")
+        else:
+            pointers.append(f"- memory/{topic.slug}.md (about {cost:,} tokens; over the inline budget, open it)")
+    out = "\nTopic memories linked to this task:\n" + "\n".join(inline) + "\n"
+    if pointers:
+        out += "Linked too, not inlined:\n" + "\n".join(pointers) + "\n"
+    return out
+
+
+def read_snapshot(bot_dir: Path) -> str:
+    return safefs.read_text(isolation.state_dir(bot_dir) / INDEX_SNAPSHOT)
+
+
+def save_snapshot(bot_dir: Path, block: str) -> None:
+    safefs.write_text(isolation.state_dir(bot_dir) / INDEX_SNAPSHOT, block, isolation.file_mode(),
+                      dir_mode=isolation.dir_mode())

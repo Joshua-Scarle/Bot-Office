@@ -198,7 +198,8 @@ class Memory:
         return current, merge_bounded(base, current, ours)
 
     def merge_write(self, path: Path, base: str, ours: str, job_id: UUID | str,
-                    prepared: tuple[str, Merge] | None = None, who: str = "a job") -> tuple[str, Path | None]:
+                    prepared: tuple[str, Merge] | None = None, who: str = "a job",
+                    dated: bool = True) -> tuple[str, Path | None]:
         """Write a job's edit of *path* (made from *base*) without losing edits that other jobs
         or the GUI saved meanwhile: a three-way merge under the file's lock. Lines both sides
         changed keep the newer file's text; the job's version is appended under a marker.
@@ -228,7 +229,8 @@ class Memory:
             if merged != current:
                 mtime = freshness._mtime(path)
                 _atomic_write(path, merged)
-                freshness.record(path, current, merged, who, mtime)
+                if dated:  # topic files carry no freshness tags (their ledger would be shared by all bots)
+                    freshness.record(path, current, merged, who, mtime)
             return merged, conflict
 
     def worklog_path(self, bot_id: UUID | str) -> Path:
@@ -254,6 +256,26 @@ class Memory:
         _private_dir(self.data_dir / "bots")
         # no lock (as before 0.12.24): its callers hold the chat lock, and a lock failure must not drop a reply
         self._write_dated(self.working_path(bot_id), text, who)
+
+    def topics_dir(self, bot_id: UUID | str) -> Path:
+        return self.bot_dir(bot_id) / "topics"
+
+    def topic_path(self, bot_id: UUID | str, slug: str) -> Path:
+        return self.topics_dir(bot_id) / f"{slug}.md"
+
+    def read_topics(self, bot_id: UUID | str) -> dict[str, str]:
+        """slug -> text of the bot's valid topic files (1.1.14; see topics.read_dir for what is skipped)."""
+        from . import topics
+        return topics.read_dir(self.topics_dir(bot_id))
+
+    def delete_topic(self, bot_id: UUID | str, slug: str, base: str) -> bool:
+        """Remove a topic the bot deleted in its job dir, only if the file on disk is still the turn-start copy."""
+        path = self.topic_path(bot_id, slug)
+        with self._lock(path.parent):
+            if self._read(path) != base:
+                return False
+            safefs.unlink(path)
+            return True
 
     def ensure_shared(self) -> None:
         if not self.shared_path.exists():

@@ -145,6 +145,15 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.1.14: per-bot topic memories, a generated index, task-linked inlining
+
+- A bot can keep detail that only some work needs in topic files, `data/bots/<id>/topics/<slug>.md` (slug `[a-z0-9-]`, up to 60 characters), shown to it as `memory/<slug>.md`. Each starts with frontmatter: `description:` (required, one line), optional `tasks: [<task id prefix>, ...]` (8+ hex characters) and `status: confirmed|unconfirmed`. `memory.md` keeps core facts.
+- Bot-Office copies the topics into the job dir and saves them back after the turn like `memory.md`: new files added, changed files three-way merged against the turn-start copy, deleted files removed (only if unchanged on disk since the turn began). Names that are not valid slugs, non-`.md` files, links, files over 64 KB and anything past 200 files are skipped with a log line.
+- Every fresh prompt carries a generated index ("Your topic memories", one line per topic with its description and tasks); a resume prompt carries it only when the index changed since the session's last turn. No topics, no block.
+- On an assignment turn, the bodies of topics whose `tasks` match the assignment id are inlined under "Topic memories linked to this task:" (4,000 tokens in all; the rest are listed as pointers).
+- Error notes, never a trim: a topic without a description, a topic over 3,000 tokens, an index over 2,000 tokens.
+- Rule 3 and SELF.md mention the topic files (a resumed session is told through the rule-change notice).
+
 ## What changed in 1.1.13: WORKING.md limit is 6,000 tokens, memory files are telegraphic, rule-change notice names the rules
 
 - WORKING.md limit is now 6,000 tokens (about 24,000 characters, estimated at 4 characters per token); over it is still an error note for the bot, never a silent trim. Only a runaway file past 100,000 characters is cut.

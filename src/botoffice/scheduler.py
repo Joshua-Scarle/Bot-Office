@@ -21,6 +21,7 @@ from uuid import UUID
 
 from . import attachments, autocontinue, baseline, continuation, failures, git_guard, isolation, needs_you, procs
 from . import freshness, house_style, quiet, rules_sync, safefs, shared_work, smart_compact, stall_sweep
+from . import topics as topics_mod
 from . import slash as slash_mod
 from . import usage as budgets
 from . import weekly_pacing
@@ -165,6 +166,7 @@ class Scheduler:
         self.watchers = Watchers(store, settings, self.turns, self.rules)
         self._snapshots: dict[str, tuple[str, str]] = {}
         self._prepared: dict[str, list[tuple[Path, str, str, tuple[str, Merge] | None]]] = {}
+        self._topic_bases: dict[str, dict[str, str]] = {}  # 1.1.14: the topic files a turn started from
         self._reply_marks: dict[str, tuple[int, int]] = {}  # 0.12.76: reply.txt as last posted mid-turn
         self._early_replies: dict[str, list[str]] = {}  # 0.12.76: replies posted mid-turn, by job id
         self._sinks: dict[str, EventSink] = {}
@@ -1050,6 +1052,7 @@ class Scheduler:
                     own_desktop=self.settings.desktop_mode == "per-bot",
                 )
                 self._snapshots[str(job.id)] = (bot_memory, shared)
+                self._topic_bases[str(job.id)] = topics_mod.read_dir(workspace / topics_mod.JOB_DIR)
                 run_job = job.model_copy(update={"prompt": prompt, "bot_name": bot.name,
                     "app_admin": bot.app_admin,
                     "api_url": f"http://127.0.0.1:{self.settings.port}",
@@ -1126,6 +1129,8 @@ class Scheduler:
                         safefs.unlink(marker)
                 try:
                     save_rules_snapshot(shared, self.memory.bot_dir(bot.id))
+                    topics_mod.save_snapshot(self.memory.bot_dir(bot.id), topics_mod.index_block(
+                        topics_mod.parse_all(self._topic_bases.get(str(job.id), {}))))
                 except OSError:
                     log.warning("Could not save rules snapshot for bot %s", bot.id, exc_info=True)
                 for layer in baseline.LAYERS:
@@ -1193,6 +1198,7 @@ class Scheduler:
             if not job.bot_id:
                 self._record_refusals(job)
             self._snapshots.pop(str(job.id), None)
+            self._topic_bases.pop(str(job.id), None)
             self._prepared.pop(str(job.id), None)
             self._reply_marks.pop(str(job.id), None)
             self._early_replies.pop(str(job.id), None)
@@ -2147,7 +2153,30 @@ class Scheduler:
             ours = freshness.strip(ours, base)[:MAX_MEMORY_BYTES] if ours is not None else None
             if ours is not None and ours != base:
                 edits.append((target, base, ours))
+        base_topics = self._topic_bases.get(str(job.id), {})
+        mine = topics_mod.read_dir(workspace / topics_mod.JOB_DIR)  # valid files only: never a link
+        known = len(self.memory.read_topics(job.bot_id))
+        for slug in sorted(mine):
+            base = base_topics.get(slug, "")
+            if mine[slug] == base:
+                continue
+            if slug not in base_topics:
+                if known >= topics_mod.MAX_TOPICS:
+                    log.warning("topic memory %s not saved: more than %d topic files", slug, topics_mod.MAX_TOPICS)
+                    continue
+                known += 1
+            edits.append((self.memory.topic_path(job.bot_id, slug), base, mine[slug]))
         return edits
+
+    def _topic_deletions(self, job: Job, workspace: Path) -> list[tuple[str, str]]:
+        """(slug, base) of each topic the job deleted from its memory/ dir (a rejected file is not a deletion)."""
+        directory = workspace / topics_mod.JOB_DIR
+        if safefs.lstat(directory) is None:
+            return []  # the whole dir gone: never read as 'delete every topic'
+        mine = topics_mod.read_dir(directory)
+        rejected = topics_mod.invalid_names(directory)
+        return [(slug, base) for slug, base in sorted(self._topic_bases.get(str(job.id), {}).items())
+                if slug not in mine and slug not in rejected]
 
     def _prepare_memory(self, job: Job, workspace: Path) -> None:
         """Compute the memory merges ahead of _finish (called in a worker thread, so a large
@@ -2162,15 +2191,24 @@ class Scheduler:
             prepared = [(*edit, None) for edit in self._memory_edits(job, workspace)]
         bot = self.store.get_bot(job.bot_id)
         who = bot.name if bot else "a bot"
+        for slug, base in self._topic_deletions(job, workspace):
+            # the bot removed it in its job dir; gone from the store too unless it changed there meanwhile
+            if self.memory.delete_topic(job.bot_id, slug, base):
+                with contextlib.suppress(Exception):
+                    self.store.add_event(job.id, self.store.last_event_seq(job.id) + 1, "memory",
+                                         {"file": "memory", "topic": slug, "diff": "(topic deleted)"})
         # merged, not overwritten: other bots (shared) or the GUI may have saved meanwhile
         for target, base, ours, merge in prepared:
-            _, conflict = self.memory.merge_write(target, base, ours, job.id, merge, who=who)
+            is_topic = target.parent.name == topics_mod.TOPICS_DIR
+            _, conflict = self.memory.merge_write(target, base, ours, job.id, merge, who=who, dated=not is_topic)
             if base != ours:
                 # 0.11.0: the edit as a job event, shown in timelines
                 name = "shared" if target == self.memory.shared_path else "memory"
                 diff = "\n".join(list(difflib.unified_diff(base.splitlines(), ours.splitlines(), "before", "after",
                                                            n=0, lineterm=""))[2:])
                 data = {"file": name, "diff": failures.redact(diff)[:2000]}
+                if is_topic:
+                    data["topic"] = target.stem
                 sink = self._sinks.get(str(job.id))
                 with contextlib.suppress(Exception):
                     if sink is not None:
