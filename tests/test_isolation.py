@@ -23,7 +23,7 @@ def _live_data() -> Path:
 
 
 LIVE_DATA = _live_data()
-SUITE_KNOBS = ("BOT_OFFICE_VOICE_FAKE", "BOT_OFFICE_DONE_NEEDS_EVIDENCE")
+SUITE_KNOBS = ("BOT_OFFICE_VOICE_FAKE", "BOT_OFFICE_DONE_NEEDS_EVIDENCE", "BOT_OFFICE_MIN_FREE_GB")
 
 
 def test_no_job_environment_reaches_the_tests():

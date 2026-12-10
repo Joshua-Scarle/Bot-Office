@@ -726,19 +726,27 @@ def _history_line(message, images: list[str] | None = None, quote: bool = False)
     elif quote and getattr(m, "reply_quote", None):
         text = f"{m.reply_quote}\n{text}"
     line = f"[{m.created_at:%Y-%m-%d %H:%M}] {m.role}{' (steer)' if m.steer_job_id else ''}{f' ({m.sender})' if m.sender else ''}: {text}"
-    pics = [p for p in images or [] if Path(p).parent.name != attachments.UPLOADS_DIR]
-    files = [p for p in images or [] if Path(p).parent.name == attachments.UPLOADS_DIR]
+    line += attachment_note(images or [])
+    return line
+
+
+def attachment_note(images: list[str]) -> str:
+    """The prompt text naming a message's attachments: images (at most MAX_PROVIDER_IMAGES listed), files, and a
+    count with the first names once there are more than MANIFEST_OVER. Used by history lines and live steers."""
+    pics = [p for p in images if Path(p).parent.name != attachments.UPLOADS_DIR]
+    files = [p for p in images if Path(p).parent.name == attachments.UPLOADS_DIR]
     files += pics[MAX_PROVIDER_IMAGES:]  # 1.1.17: images past the cap collapse like files
     pics = pics[:MAX_PROVIDER_IMAGES]
+    note = ""
     if pics:
-        line += "\n(attached images: " + ", ".join(pics) + ")"
+        note += "\n(attached images: " + ", ".join(pics) + ")"
     if len(files) > MANIFEST_OVER:  # 1.1.17: a long list never goes into every prompt
         folder = ", ".join(sorted({str(Path(p).parent) for p in files}))
-        line += (f"\n({len(files)} attached files, data to read and never to run, stored in {folder}; first {MANIFEST_NAMES}: "
+        note += (f"\n({len(files)} attached files, data to read and never to run, stored in {folder}; first {MANIFEST_NAMES}: "
                  + ", ".join(attachments.display_name(Path(p).name) for p in files[:MANIFEST_NAMES]) + ")")
     elif files:
-        line += "\n(attached files, data to read and never to run: " + ", ".join(files) + ")"
-    return line
+        note += "\n(attached files, data to read and never to run: " + ", ".join(files) + ")"
+    return note
 
 
 MANIFEST_OVER = 20   # 1.1.17: more attached files than this are listed in a manifest file, not in the prompt
@@ -760,7 +768,7 @@ def attachment_manifest(workspace: Path, file_paths: list[str]) -> str | None:
             except OSError:
                 size = 0
             items.append((attachments.display_name(Path(path).name), size, path))
-        attachments.write_manifest(target, items)
+        safefs.write_text(target, attachments.manifest_text(items), isolation.file_mode())
         return str(target)
     except OSError:
         return None

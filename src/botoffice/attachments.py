@@ -167,6 +167,8 @@ def safe_relpath(directory: str, raw_name: str) -> str:
         if clean:
             parts.append(clean)
     leaf = safe_name(raw_name)
+    if "__" in leaf:
+        lossy = True  # a "__" in the file name could mimic a folder split
     if not parts:
         return leaf
     joined = "__".join([*parts, leaf])
@@ -179,10 +181,10 @@ def safe_relpath(directory: str, raw_name: str) -> str:
     return joined
 
 
-def write_manifest(path: Path, items: list[tuple[str, int, str]]) -> None:
-    """1.1.17: one line per attached file: name, size in bytes, absolute path."""
+def manifest_text(items: list[tuple[str, int, str]]) -> str:
+    """1.1.17: one line per attached file: name, size in bytes, absolute path (written with safefs by the caller)."""
     lines = [f"{name}\t{size}\t{where}" for name, size, where in items]
-    path.write_text("# name<TAB>size in bytes<TAB>absolute path\n" + "\n".join(lines) + "\n", encoding="utf-8")
+    return "# name<TAB>size in bytes<TAB>absolute path\n" + "\n".join(lines) + "\n"
 
 
 def stored_limit(name: str) -> int:

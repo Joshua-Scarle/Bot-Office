@@ -166,6 +166,10 @@ In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS u
 - **Fix round: rate limit by identity.** 600 uploads a minute (`BOT_OFFICE_UPLOADS_PER_MINUTE`) is for the owner; a remote identity that is not the owner keeps 30 a minute.
 - **Fix round: disk reservation.** An upload reserves its size against the free-space floor under a lock for as long as it is in flight, so concurrent uploads cannot all pass the same check.
 - **Fix round: tests.** The suite sets `BOT_OFFICE_MIN_FREE_GB=0` (runners with under 3 GB free no longer 507), the 200-attachment test now sends 200 and refuses 201 through the owner route, the slot-wait test holds four slots open and shows a fifth waits, and the rate/parallel tests follow the new limits.
+- **Fix round 2: manifest write is symlink-safe.** `ATTACHMENTS.tsv` is written with `safefs.write_text` (mode `isolation.file_mode()`), replacing a link a bot planted instead of writing through it.
+- **Fix round 2: live steers collapse attachments.** A steer that interrupts a running turn lists at most 10 images and a count plus the first 10 names past 20 files (the same `attachment_note` as history lines); a restart prompt cuts an over-long steer so base + steer stays under the 120 KB limit.
+- **Fix round 2: disk reservation cannot leak.** Reserve and release run synchronously (a lock and one `statvfs`), so a cancelled request neither keeps nor double-releases a reservation.
+- **Fix round 2: smaller items.** A `__` in a file name now also gets the hash tag in a flattened name; tests: the suite's `BOT_OFFICE_MIN_FREE_GB` knob is allowed in the isolation test, the shipped 3 GB default is pinned, the reservation test resets its counter, and reservations are checked after refused uploads.
 
 ## What changed in 1.1.16: keeping memories current (cheap upkeep)
 

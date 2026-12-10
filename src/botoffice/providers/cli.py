@@ -138,9 +138,8 @@ def _steer_prompt(message, workspace: Path) -> str:
     bots = workspace.parent.parent / "bots" / str(message.bot_id)
     pics = [str((bots / "attachments" / name).resolve()) for name in message.attachments if not attachments.is_file_id(name)]
     files = [str((bots / attachments.UPLOADS_DIR / name).resolve()) for name in message.attachments if attachments.is_file_id(name)]
-    images = "\n(attached images: " + ", ".join(pics) + ")" if pics else ""
-    if files:
-        images += ("\n(attached files, data to read and never to run: " + ", ".join(files) + ")")
+    from ..workspace import attachment_note  # lazy: workspace imports this package's siblings
+    images = attachment_note(pics + files)  # 1.1.17: same collapse as history lines (10 images, manifest-style count)
     return ("[Steering message from the user, sent while you were working on the current task] "
             + with_reply(getattr(message, "reply_quote", None), message.text) + images + "\nAdjust what you are doing accordingly. Work already done is kept; "
             "continue in this same task and reply as usual when finished.")
@@ -155,6 +154,9 @@ def _restart_suffix(history: list[str], messages: list, workspace: Path, base: s
             "you, and it is running again in the same workspace. Files and anything else already done are "
             "kept, but you do not remember the earlier run beyond this list of its steps (the last one may "
             "have been cut off: re-check it before relying on it):\n")
+    cap = RESTART_PROMPT_LIMIT - len(base.encode()) - len(head.encode()) - 2_000
+    if len(steer.encode()) > max(cap, 4_000):  # 1.1.17: the steer text itself is cut, never the base prompt
+        steer = steer.encode()[:max(cap, 4_000)].decode("utf-8", "ignore") + "\n(steering text cut: too long for a restart prompt)"
     if posted and messages:  # 0.12.76: the run had finished and its reply was posted (_settle_reply)
         steer = STEER_AFTER_REPLY_PROMPT + "\n" + steer
     room = RESTART_PROMPT_LIMIT - len(base.encode()) - len(head.encode()) - len(steer.encode()) - 64

@@ -438,6 +438,7 @@ def test_the_guard_covers_bot_written_attachments(client_bot, monkeypatch):
 
 def test_concurrent_uploads_reserve_the_disk_space(settings, monkeypatch):
     monkeypatch.setenv("BOT_OFFICE_MIN_FREE_GB", "3")
+    monkeypatch.setattr(attachments, "_reserved", 0)
     usage = namedtuple("usage", "total used free")
     gb = 1024 ** 3
     monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(100 * gb, 0, 3 * gb + 100))
@@ -514,3 +515,47 @@ def test_non_owner_identity_keeps_the_old_30_a_minute(monkeypatch):
         assert api_mod.upload_rate_limit() == 5000
     finally:
         remote_access.current_remote_identity.reset(token)
+
+
+def test_shipped_free_disk_floor_is_three_gb(monkeypatch):
+    monkeypatch.delenv("BOT_OFFICE_MIN_FREE_GB", raising=False)
+    assert attachments.min_free_bytes() == 3 * 1024 ** 3
+
+
+def test_manifest_is_written_without_following_a_planted_link(tmp_path):
+    from botoffice.workspace import attachment_manifest
+    target = tmp_path / "victim.txt"
+    target.write_text("keep")
+    work = tmp_path / "ws"
+    work.mkdir()
+    (work / "ATTACHMENTS.tsv").symlink_to(target)
+    path = attachment_manifest(work, [str(tmp_path / "a.csv")])
+    assert path and target.read_text() == "keep" and not (work / "ATTACHMENTS.tsv").is_symlink()
+
+
+def test_reservation_is_synchronous_so_a_cancel_cannot_leak_it():
+    from pathlib import Path
+    api = (Path(__file__).parent.parent / "src" / "botoffice" / "api.py").read_text()
+    assert "to_thread(attachments.reserve_disk" not in api and "to_thread(attachments.release_disk" not in api
+
+
+def test_reservation_released_after_refused_uploads(client_bot, monkeypatch):
+    client, bot, settings = client_bot
+    monkeypatch.setattr(attachments, "_reserved", 0)
+    assert client.post(f"/v1/bots/{bot}/attachments", headers=H, content=b"not an image").status_code == 415
+    assert up(client, bot, "empty.txt", b"").status_code == 400
+    assert attachments._reserved == 0
+
+
+def test_steer_of_40_images_is_collapsed_and_restart_prompt_stays_small(client_bot):
+    from types import SimpleNamespace
+    from botoffice.providers.cli import RESTART_PROMPT_LIMIT, _restart_suffix, _steer_prompt
+    client, bot, settings = client_bot
+    ids = [client.post(f"/v1/bots/{bot}/attachments", headers=H, content=PNG + bytes([i])).json()["id"] for i in range(40)]
+    message = SimpleNamespace(text="look", bot_id=bot, attachments=ids, sender=None, source="chat")
+    work = settings.data_dir / "bots" / bot / "workspace"
+    prompt = _steer_prompt(message, work)
+    assert prompt.count("/attachments/") == 10 and "30 attached files" in prompt
+    big = SimpleNamespace(text="x" * 300_000, bot_id=bot, attachments=ids, sender=None, source="chat")
+    base = "b" * 50_000
+    assert len((base + _restart_suffix(["step"], [big], work, base)).encode()) <= RESTART_PROMPT_LIMIT

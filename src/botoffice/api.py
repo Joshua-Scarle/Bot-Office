@@ -1606,7 +1606,7 @@ def create_app(
         try:
             # 1.1.17: reserve the size under a lock, so concurrent uploads cannot all pass the same free-space check
             declared = int(length) if length and length.isdigit() else 0
-            if not await asyncio.to_thread(attachments.reserve_disk, settings.data_dir, declared):
+            if not attachments.reserve_disk(settings.data_dir, declared):
                 raise HTTPException(status_code=507, detail=attachments.DISK_FULL_TEXT)
             held = declared
             cutoff = time.monotonic() - 60
@@ -1644,9 +1644,9 @@ def create_app(
             if mime and len(data) > attachments.MAX_BYTES:
                 raise HTTPException(status_code=413, detail="image too large")
             if len(data) > held:  # no (or a wrong) Content-Length: reserve what actually arrived
-                await asyncio.to_thread(attachments.release_disk, held)
+                attachments.release_disk(held)
                 held = 0
-                if not await asyncio.to_thread(attachments.reserve_disk, settings.data_dir, len(data)):
+                if not attachments.reserve_disk(settings.data_dir, len(data)):
                     raise HTTPException(status_code=507, detail=attachments.DISK_FULL_TEXT)
                 held = len(data)
             stored_name = name
