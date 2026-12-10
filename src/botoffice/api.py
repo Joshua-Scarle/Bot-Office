@@ -3189,7 +3189,7 @@ def create_app(
     async def list_groups() -> dict:
         return {"groups": [_group_view(slug) for slug in memory.groups.slugs()]}
 
-    @app.post("/v1/groups", dependencies=[Depends(auth), Depends(require_owner_role)])
+    @app.post("/v1/groups", dependencies=[Depends(auth)])
     async def create_group(body: GroupCreate) -> dict:
         ids = []
         for ref in body.members:
@@ -3206,7 +3206,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="no such group")
         return {**_group_view(slug), "text": memory.groups.read(slug)}
 
-    @app.put("/v1/groups/{slug}/memory", dependencies=[Depends(auth), Depends(require_owner_role)])
+    @app.put("/v1/groups/{slug}/memory", dependencies=[Depends(auth)])
     async def put_group_memory(slug: str, body: TextBody) -> dict[str, str]:
         _group_call(lambda: memory.groups.write(slug, body.text))
         return {"text": body.text}
@@ -3217,8 +3217,12 @@ def create_app(
         dest = _group_call(lambda: memory.groups.delete(slug))
         return {"deleted": slug, "kept_at": str(dest)}
 
-    @app.post("/v1/groups/{slug}/members", dependencies=[Depends(auth), Depends(require_owner_role)])
+    @app.post("/v1/groups/{slug}/members", dependencies=[Depends(auth)])
     async def group_members(slug: str, body: GroupMemberChange) -> dict:
+        """Add or remove a member; removing the last member (the group is then empty) needs the owner role, a
+        relay token may do the rest (1.1.16, as in 1.1.15)."""
+        if body.action == "remove" and memory.groups.exists(slug) and len(memory.groups.members(slug)) <= 1:
+            await require_owner_role()
         return _group_change(slug, body, None)
 
     async def _team_send(job: Job, body: AgentMessageCreate) -> dict:

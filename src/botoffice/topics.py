@@ -210,8 +210,9 @@ def copy_to_job(topics: dict[str, str], workspace: Path) -> None:
 def index_line(topic: Topic) -> str:
     line = f"- memory/{topic.slug}.md — {topic.description or '(no description: add one)'}"
     line += f" [tasks: {', '.join(topic.tasks)}]" if topic.tasks else ""
-    if topic.stale:
-        return line + f" (stale: {topic.stale})"
+    if topic.stale:  # the full reason stays in the frontmatter; the index shows at most ~60 characters of it
+        reason = topic.stale if len(topic.stale) <= 60 else topic.stale[:59].rstrip() + "…"
+        return line + f" (stale: {reason})"
     return line + ("" if topic.verified else " (unverified)")
 
 

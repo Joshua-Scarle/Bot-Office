@@ -2259,7 +2259,7 @@ class Scheduler:
                 written = ("topic", str(job.bot_id), target.stem) if is_topic else ("group", target.parent.name,
                                                                                    target.parent.name)
                 memory_upkeep.clear_if_reverified(self.memory, written, base, ours)
-                memory_upkeep.supersede(self.memory, self.store, who, base, ours, written)
+                memory_upkeep.supersede(self.memory, self.store, who, base, ours, written, writer_id=str(job.bot_id))
                 name = f"memory/{target.stem}.md" if is_topic else f"groups/{target.parent.name}.md"
             else:
                 name = "memory.md"
@@ -2309,7 +2309,7 @@ class Scheduler:
                     groups_mod.save_rejects(self.memory.bot_dir(job.bot_id),
                                             [(dropped[0], f"you are not a member of {dropped[0]}")])
                 continue
-            if base != ours and target != self.memory.shared_path:
+            if base != ours and target != self.memory.shared_path and conflict is None:  # only a save that landed
                 self._upkeep_after_save(job, who, target, base, ours, is_topic, is_group, lint_hits)
             if base != ours:
                 # 0.11.0: the edit as a job event, shown in timelines
@@ -2337,6 +2337,8 @@ class Scheduler:
                     job.bot_id, job.id, "system",
                     f"This turn's {name} edit could not be merged; the current file is kept and "
                     f"this turn's version is saved as {conflict.name}.", source=job.source)
+        with contextlib.suppress(Exception):  # 1.1.16: the notes this turn's prompt showed are done with
+            memory_upkeep.finish_notes(self.memory.bot_dir(job.bot_id))
         if lint_hits:  # 1.1.16: one line for the whole turn, shown on the bot's next prompt
             with contextlib.suppress(Exception):
                 memory_upkeep.add_note(self.memory.bot_dir(job.bot_id), memory_upkeep.lint_note(lint_hits))

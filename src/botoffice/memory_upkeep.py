@@ -19,7 +19,8 @@ import re
 import subprocess
 import tempfile
 import threading
-from contextlib import closing, suppress
+from collections.abc import Iterator
+from contextlib import closing, contextmanager, suppress
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -32,11 +33,14 @@ log = logging.getLogger("botoffice.memory_upkeep")
 ET = ZoneInfo("America/New_York")
 META_KEY = "memory_upkeep"
 NOTES_FILE = "memory-notes.txt"  # controller state: one-line notes for the bot's next prompt
+SHOWN_FILE = "memory-notes-shown.txt"  # the lines the last prompt showed; removed once that turn finishes
 CLOSED_FILE = "memory-task-closed.txt"  # controller state: "slug task" pairs already told about
 MAX_NOTES = 12
 KEEP_NIGHTS = 60
 HAIKU_INPUT_TOKENS = 20_000
 HAIKU_TIMEOUT = 240
+MAX_SUPERSEDE = 20  # files one save may mark stale
+GUESS_AFTER_DAYS = 183  # an "until <month> <day>" with no year that far back means next year
 SUPERSEDED = "superseded by "
 _LOCK = threading.Lock()
 
@@ -147,7 +151,10 @@ def _until_dates(text: str, today: date) -> list[date]:
         number = _MONTHS.get(month[:3].lower())
         if number:
             with suppress(ValueError):
-                found.append(date(int(y) if y else today.year, number, int(d)))
+                guess = date(int(y) if y else today.year, number, int(d))
+                if not y and (today - guess).days > GUESS_AFTER_DAYS:
+                    guess = date(guess.year + 1, number, int(d))  # "until Jan 5" written in December
+                found.append(guess)
     return found
 
 
@@ -249,11 +256,28 @@ def check_bot(memory, bot_id: str, ctx: Context) -> dict:
     return counts
 
 
+@contextmanager
+def _group_locked(memory, slug: str) -> Iterator[bool]:
+    """The group lock, True only when the group still exists (the lock would re-create a folder the owner just
+    deleted, so it is checked before and again under the lock; an empty folder made in the gap is removed)."""
+    if not memory.groups.exists(slug):
+        yield False
+        return
+    with memory.groups._lock(slug):
+        alive = memory.groups.exists(slug)
+        yield alive
+    if not alive:
+        with suppress(OSError):
+            memory.groups.dir(slug).rmdir()
+
+
 def check_groups(memory, ctx: Context) -> dict:
     counts = {"topics": 0, "marked": 0, "cleared": 0}
     for slug in memory.groups.slugs():
         counts["topics"] += 1
-        with memory.groups._lock(slug):
+        with _group_locked(memory, slug) as alive:
+            if not alive:
+                continue
             current = memory.groups.read(slug)
             new, action = check_text(current, ctx)
             if new != current:
@@ -267,13 +291,20 @@ def check_all(store, memory, only_bot: str | None = None, now: datetime | None =
     """The stale check for every bot (and the group files), or for *only_bot* alone. Returns the counts."""
     ctx = make_context(store, memory, now, home)
     total = {"topics": 0, "marked": 0, "cleared": 0}
-    if only_bot:
-        parts = [check_bot(memory, only_bot, ctx)]
-    else:
-        parts = [check_bot(memory, d.name, ctx) for d in bot_dirs(memory)] + [check_groups(memory, ctx)]
-    for part in parts:
+    jobs = [lambda: check_bot(memory, only_bot, ctx)] if only_bot else \
+        [lambda d=d: check_bot(memory, d.name, ctx) for d in bot_dirs(memory)] + [lambda: check_groups(memory, ctx)]
+    failed, first = 0, None
+    for job in jobs:  # one unreadable file must not stop the rest (or make the whole run repeat every sweep)
+        try:
+            part = job()
+        except Exception as exc:
+            failed += 1
+            first = first or exc
+            continue
         for key in total:
             total[key] += part[key]
+    if failed:
+        log.error("memory upkeep: %d bot/group check(s) failed, first: %r", failed, first)
     return total
 
 
@@ -290,13 +321,29 @@ def add_note(bot_dir: Path, line: str) -> None:
 
 
 def take_notes(bot_dir: Path) -> str:
-    """The pending one-line notes ("" when none), then cleared."""
-    path = isolation.state_dir(bot_dir) / NOTES_FILE
-    text = safefs.read_text(path)
-    if not text.strip():
+    """The pending one-line notes ("" when none). They stay on disk until the turn that showed them finishes
+    (``finish_notes``), so a turn that fails before the provider runs does not lose them."""
+    state = isolation.state_dir(bot_dir)
+    text = safefs.read_text(state / NOTES_FILE)
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
         return ""
-    safefs.unlink(path)
-    return "\n" + "\n".join(f"NOTE (memory upkeep): {line}" for line in text.splitlines() if line.strip()) + "\n"
+    safefs.write_text(state / SHOWN_FILE, "\n".join(lines) + "\n", isolation.file_mode(), dir_mode=isolation.dir_mode())
+    return "\n" + "\n".join(f"NOTE (memory upkeep): {line}" for line in lines) + "\n"
+
+
+def finish_notes(bot_dir: Path) -> None:
+    """The turn finished: drop the notes it was shown (notes added meanwhile stay)."""
+    state = isolation.state_dir(bot_dir)
+    shown = set(safefs.read_text(state / SHOWN_FILE).splitlines())
+    if not shown:
+        return
+    keep = [line for line in safefs.read_text(state / NOTES_FILE).splitlines() if line.strip() and line not in shown]
+    if keep:
+        safefs.write_text(state / NOTES_FILE, "\n".join(keep) + "\n", isolation.file_mode(), dir_mode=isolation.dir_mode())
+    else:
+        safefs.unlink(state / NOTES_FILE)
+    safefs.unlink(state / SHOWN_FILE)
 
 
 # ------------------------------------------------------------------ fact keys
@@ -312,11 +359,18 @@ def _all_files(memory) -> list[tuple[str, str, str, str]]:
     return out
 
 
+def _quoted(value: str) -> str:
+    """A value another bot wrote, shortened and flattened before it goes into this bot's prompt."""
+    return " ".join(value.replace('"', "'").replace("`", "'").split())[:40]
+
+
 def supersede(memory, store, writer: str, base: str, ours: str, written: tuple[str, str, str],
-              now: datetime | None = None) -> int:
+              now: datetime | None = None, writer_id: str | None = None) -> int:
     """After *writer* saved ``ours`` (a topic or group file, ``written`` = (kind, owner, slug)): every other file
     holding a fact key the writer set to another value gets ``stale: superseded by <writer> <date>``, and its
-    owner (a group: its members) gets a one-line note. Returns how many files were marked. No model."""
+    owner (a group: its members) gets a one-line note. Group files are marked only when *writer_id* is a member
+    (a bot never writes into a group it is not in), and one save marks at most MAX_SUPERSEDE files. Returns how
+    many files were marked. No model."""
     before = topics_mod.parse("x", base).facts
     now_facts = topics_mod.parse("x", ours).facts
     changed = {k: v for k, v in now_facts.items() if before.get(k) != v}
@@ -332,13 +386,22 @@ def supersede(memory, store, writer: str, base: str, ours: str, written: tuple[s
         keys = [k for k, v in changed.items() if k in theirs and theirs[k] != v]
         if not keys:
             continue
+        if kind == "group" and (writer_id is None or not memory.groups.is_member(slug, writer_id)):
+            continue
+        if marked >= MAX_SUPERSEDE:
+            log.warning("memory upkeep: %s's save would mark more than %d files stale; the rest are left", writer,
+                        MAX_SUPERSEDE)
+            break
+        value = _quoted(changed[keys[0]])
         if kind == "topic":
             if memory.update_topic(owner, slug, lambda cur: set_stale(cur, reason)):
                 marked += 1
                 add_note(memory.bot_dir(owner), f"memory/{slug}.md is stale: {writer} set {', '.join(keys)} to "
-                         f"\"{changed[keys[0]][:80]}\" on {day}. Re-check it, then update `verified` (or retire it).")
+                         f"\"{value}\" on {day}. Re-check it, then update `verified` (or retire it).")
         else:
-            with memory.groups._lock(slug):
+            with _group_locked(memory, slug) as alive:
+                if not alive:
+                    continue
                 cur = memory.groups.read(slug)
                 new = set_stale(cur, reason)
                 if new != cur:
@@ -346,21 +409,31 @@ def supersede(memory, store, writer: str, base: str, ours: str, written: tuple[s
                     marked += 1
                     for member in memory.groups.members(slug):
                         add_note(memory.bot_dir(member), f"groups/{slug}.md is stale: {writer} set {', '.join(keys)} "
-                                 f"to \"{changed[keys[0]][:80]}\" on {day}. Re-check it, then update `verified`.")
+                                 f"to \"{value}\" on {day}. Re-check it, then update `verified`.")
     if marked:
         bump(store, "superseded", marked)
     return marked
 
 
 def clear_if_reverified(memory, written: tuple[str, str, str], base: str, ours: str) -> bool:
-    """A bot that set a new `verified` date has re-checked the topic: drop the stale mark (the merge may have kept
-    one that was added while its turn ran). The nightly check puts it back if the cause is still there."""
+    """A bot that set a new `verified` date has re-checked the topic or group file: drop the stale mark (the merge
+    may have kept one that was added while its turn ran). The nightly check puts it back if the cause is still there."""
     kind, owner, slug = written
     now_t, was = topics_mod.parse(slug, ours), topics_mod.parse(slug, base)
-    if kind != "topic" or not now_t.verified or now_t.verified == was.verified:
+    if not now_t.verified or now_t.verified == was.verified:
         return False
-    return memory.update_topic(owner, slug, lambda cur: set_stale(cur, None)
-                               if topics_mod.parse(slug, cur).stale else cur)
+    if kind == "topic":
+        return memory.update_topic(owner, slug, lambda cur: set_stale(cur, None)
+                                   if topics_mod.parse(slug, cur).stale else cur)
+    with _group_locked(memory, slug) as alive:
+        if not alive:
+            return False
+        cur = memory.groups.read(slug)
+        new = set_stale(cur, None) if topics_mod.parse(slug, cur).stale else cur
+        if new == cur:
+            return False
+        memory.groups.write_text(slug, new, "Bot-Office")
+        return True
 
 
 # ------------------------------------------------------------------ pointer lint
@@ -483,50 +556,66 @@ def is_owner_quote(line: str) -> bool:
     return bool(re.search(r"[\"“][^\"”]{8,}[\"”]", line)) or line.lstrip().startswith(">")
 
 
-def active_bots_today(store, day: str) -> set[str]:
-    start = datetime.fromisoformat(day).replace(tzinfo=ET).astimezone(UTC).isoformat()
+def review_window(now: datetime | None = None) -> tuple[str, str]:
+    """(first day, today) in ET: the pass runs just after midnight, so it looks at the day that just ended."""
+    today = today_et(now)
+    return (date.fromisoformat(today) - timedelta(days=1)).isoformat(), today
+
+
+def active_bots_between(store, first_day: str, end_day: str) -> set[str]:
+    """Bots that had a job created from 00:00 ET of *first_day* up to (not including) 00:00 ET of *end_day*."""
+    def start(day: str) -> str:
+        return datetime.fromisoformat(day).replace(tzinfo=ET).astimezone(UTC).isoformat()
     with closing(store._connect()) as db:
-        rows = db.execute("SELECT DISTINCT bot_id FROM jobs WHERE bot_id IS NOT NULL AND created_at >= ?",
-                          (start,)).fetchall()
+        rows = db.execute("SELECT DISTINCT bot_id FROM jobs WHERE bot_id IS NOT NULL AND created_at >= ? "
+                          "AND created_at < ?", (start(first_day), start(end_day))).fetchall()
     return {r["bot_id"] for r in rows}
 
 
-def _changed_today(memory, bot_id: str, slug: str, day: str) -> bool:
+def _changed_since(memory, bot_id: str, slug: str, first_day: str) -> bool:
     info = safefs.lstat(memory.topic_path(bot_id, slug))
-    return info is not None and datetime.fromtimestamp(info.st_mtime, UTC).astimezone(ET).date().isoformat() == day
+    return info is not None and datetime.fromtimestamp(info.st_mtime, UTC).astimezone(ET).date().isoformat() >= first_day
 
 
-def haiku_pass(store, memory, model: str, runner=None, now: datetime | None = None) -> dict:
-    """The optional nightly pass: only bots active today with topics that changed today or carry a stale mark; input
-    capped at about HAIKU_INPUT_TOKENS per bot. Auto-applies stale marks, link fixes (the new path exists, the old one
-    does not) and exact duplicates (moved to topics-removed/, never deleted); anything else becomes a review note.
-    Returns {"bots", "tokens", "applied", "notes"}."""
+def haiku_pass(store, memory, model: str, runner=None, now: datetime | None = None, home: Path | None = None) -> dict:
+    """The optional nightly pass over the day that just ended (yesterday, ET): only bots active then with topics
+    changed since then or carrying a stale mark; input capped at about HAIKU_INPUT_TOKENS per bot (a topic over the
+    cap is skipped, the rest still go). Auto-applies stale marks, link fixes (whole path tokens in the body, under
+    home, the new path exists, the old one does not) and exact duplicates (one copy kept; the other moved to
+    topics-removed/); anything else becomes a review note. Returns {"bots", "tokens", "applied", "notes"}."""
     runner = runner or (lambda prompt: run_claude(prompt, model))
-    day = today_et(now)
+    first_day, today = review_window(now)
+    home = Path(home) if home is not None else Path.home()
     summary = {"bots": 0, "tokens": 0, "applied": 0, "notes": 0}
-    for bot_id in sorted(active_bots_today(store, day)):
+    for bot_id in sorted(active_bots_between(store, first_day, today)):
         files = memory.read_topics(bot_id)
         parsed = {slug: topics_mod.parse(slug, text) for slug, text in files.items()}
-        picked = [s for s in sorted(parsed) if parsed[s].stale or _changed_today(memory, bot_id, s, day)]
-        if not picked:
-            continue
-        body, used = [], 0
+        picked = [s for s in sorted(parsed) if parsed[s].stale or _changed_since(memory, bot_id, s, first_day)]
+        body, used, left_out = [], 0, 0
         for slug in picked:
             cost = estimate_tokens(files[slug])
             if used + cost > HAIKU_INPUT_TOKENS:
-                break
+                left_out += 1
+                continue
             used += cost
             body.append(f"=== topic {slug} ===\n{files[slug]}")
+        if left_out:
+            log.info("memory upkeep haiku: bot %s, %d topic(s) left out (over the %d-token input cap)", bot_id,
+                     left_out, HAIKU_INPUT_TOKENS)
+        if not body:
+            continue
         prompt = HAIKU_INSTRUCTIONS + "\n\n" + "\n".join(body)
         answer = runner(prompt)
         summary["bots"] += 1
+        # an estimate: the characters of the prompt and the answer, not what the CLI really billed (its own default
+        # system prompt is not counted)
         tokens = estimate_tokens(prompt) + estimate_tokens(answer or "")
         summary["tokens"] += tokens
-        bump(store, "haiku_runs", 1, day)
-        bump(store, "haiku_tokens", tokens, day)
-        log.info("memory upkeep haiku: bot %s, %d topics, about %d tokens", bot_id, len(body), tokens)
+        bump(store, "haiku_runs", 1, today)
+        bump(store, "haiku_tokens", tokens, today)
+        log.info("memory upkeep haiku: bot %s, %d topics, about %d tokens (estimate)", bot_id, len(body), tokens)
         for action in _actions(answer):
-            outcome = _apply(memory, bot_id, files, parsed, action)
+            outcome = _apply(memory, bot_id, files, parsed, action, home)
             summary["applied" if outcome == "applied" else "notes"] += 1 if outcome else 0
     return summary
 
@@ -543,10 +632,37 @@ def _actions(answer: str | None) -> list[dict]:
     return [a for a in items[:30] if isinstance(a, dict)] if isinstance(items, list) else []
 
 
-def _apply(memory, bot_id: str, files: dict[str, str], parsed: dict, action: dict) -> str | None:
+def _same_text(a: str, b: str) -> bool:
+    """Two topic files that are the same apart from their `verified:` and `stale:` lines (tasks, source and facts
+    count)."""
+    def norm(text: str) -> str:
+        lines = text.split("\n")
+        end = _frontmatter_end(lines)
+        if end is not None:
+            lines = [lines[0], *[ln for ln in lines[1:end] if ln.split(":", 1)[0].strip().lower() not in ("verified", "stale")],
+                     *lines[end:]]
+        return "\n".join(lines).strip()
+    return norm(a) == norm(b)
+
+
+def _replace_path(text: str, old: str, new: str) -> str:
+    """*text* with the whole path token *old* replaced by *new*, in the body only (never the frontmatter) and never
+    on a line holding the owner's words in quotes."""
+    lines = text.split("\n")
+    end = _frontmatter_end(lines)
+    token = re.compile(r"(?<![\w/.~-])" + re.escape(old) + r"(?![\w/-])(?!\.\w)")
+    first = 0 if end is None else end + 1
+    for i in range(first, len(lines)):
+        if not is_owner_quote(lines[i]):
+            lines[i] = token.sub(lambda _m: new, lines[i])
+    return "\n".join(lines)
+
+
+def _apply(memory, bot_id: str, files: dict[str, str], parsed: dict, action: dict, home: Path | None = None) -> str | None:
     kind, slug = str(action.get("type", "")), str(action.get("topic", ""))
     if slug not in files:
         return None
+    home = Path(home) if home is not None else Path.home()
     bot_dir = memory.bot_dir(bot_id)
     if kind == "stale":
         reason = " ".join(str(action.get("reason", "")).split())[:160] or "may be out of date"
@@ -554,23 +670,26 @@ def _apply(memory, bot_id: str, files: dict[str, str], parsed: dict, action: dic
         return "applied"
     if kind == "duplicate":
         other = str(action.get("of", ""))
-        if other in files and other != slug and parsed[slug].body.strip() == parsed[other].body.strip() \
-                and parsed[slug].description == parsed[other].description:
+        # the other copy must still be there (a symmetric answer must not delete both) and be the same text
+        if other in files and other != slug and safefs.lstat(memory.topic_path(bot_id, other)) is not None \
+                and _same_text(files[slug], files[other]):
             archive = bot_dir / "topics-removed"
             safefs.mkdir(archive, isolation.dir_mode())
             stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
             safefs.write_text(archive / f"{slug}-{stamp}.md", files[slug], isolation.file_mode())
             if memory.delete_topic(bot_id, slug, files[slug]):
+                files.pop(slug, None)
+                parsed.pop(slug, None)
                 add_note(bot_dir, f"memory/{slug}.md was an exact duplicate of memory/{other}.md; removed "
                          f"(a copy is in topics-removed/).")
                 return "applied"
         return None
     if kind == "link":
-        old, new = str(action.get("old", "")), str(action.get("new", ""))
-        if old and new and old != new and not Path(old).expanduser().exists() and Path(new).expanduser().exists():
-            def fix(cur: str) -> str:
-                return "\n".join(line if is_owner_quote(line) else line.replace(old, new) for line in cur.split("\n"))
-            if memory.update_topic(bot_id, slug, fix):
+        old, new = str(action.get("old", "")).strip(), str(action.get("new", "")).strip()
+        old_path, new_path = _path_of(old, home), _path_of(new, home)
+        if old and new and old != new and "/" in old and old_path is not None and new_path is not None \
+                and not old_path.exists() and new_path.exists():
+            if memory.update_topic(bot_id, slug, lambda cur: _replace_path(cur, old, new)):
                 return "applied"
         return None
     if kind == "review":
@@ -586,18 +705,26 @@ def _apply(memory, bot_id: str, files: dict[str, str], parsed: dict, action: dic
 def nightly(store, memory, model: str = "", runner=None, now: datetime | None = None,
             home: Path | None = None) -> dict:
     """Once a day: the deterministic check over every bot and the group files, then (only when *model* is set) the
-    Haiku pass. Records the night's counts for `desk memory check --stats`."""
+    Haiku pass over the day that just ended. Records the night's counts for `desk memory check --stats`. The day is
+    marked done even when a part fails (one logged error), so a failing run waits for the next night instead of
+    repeating every sweep."""
     day = today_et(now)
-    counts = check_all(store, memory, now=now, home=home)
-    with _LOCK:
-        state = _state(store)
-        entry = _night(state, day)
-        entry["topics"] = counts["topics"]
-        entry["bots"] = len(bot_dirs(memory))
-        entry["marked"] += counts["marked"]
-        entry["cleared"] += counts["cleared"]
-        state["last_day"] = day
-        store.set_meta(META_KEY, json.dumps(state))
-    if model:
-        counts["haiku"] = haiku_pass(store, memory, model, runner, now)
+    counts = {"topics": 0, "marked": 0, "cleared": 0}
+    try:
+        counts = check_all(store, memory, now=now, home=home)
+        with _LOCK:
+            state = _state(store)
+            entry = _night(state, day)
+            entry["topics"] = counts["topics"]
+            entry["bots"] = len(bot_dirs(memory))
+            entry["marked"] += counts["marked"]
+            entry["cleared"] += counts["cleared"]
+            store.set_meta(META_KEY, json.dumps(state))
+        if model:
+            counts["haiku"] = haiku_pass(store, memory, model, runner, now, home)
+    finally:
+        with _LOCK:
+            state = _state(store)
+            state["last_day"] = day
+            store.set_meta(META_KEY, json.dumps(state))
     return counts
