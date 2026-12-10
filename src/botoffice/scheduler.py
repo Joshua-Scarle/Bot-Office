@@ -1129,8 +1129,10 @@ class Scheduler:
                         safefs.unlink(marker)
                 try:
                     save_rules_snapshot(shared, self.memory.bot_dir(bot.id))
-                    topics_mod.save_snapshot(self.memory.bot_dir(bot.id), topics_mod.index_block(
-                        topics_mod.parse_all(self._topic_bases.get(str(job.id), {}))))
+                    seen_topics = topics_mod.parse_all(self._topic_bases.get(str(job.id), {}))
+                    topics_mod.save_snapshot(self.memory.bot_dir(bot.id), topics_mod.index_block(seen_topics))
+                    topics_mod.save_linked_snapshot(self.memory.bot_dir(bot.id), topics_mod.linked_hash(
+                        topics_mod.linked_block(seen_topics, job.assignment_id), job.assignment_id))
                 except OSError:
                     log.warning("Could not save rules snapshot for bot %s", bot.id, exc_info=True)
                 for layer in baseline.LAYERS:
@@ -2154,7 +2156,12 @@ class Scheduler:
             if ours is not None and ours != base:
                 edits.append((target, base, ours))
         base_topics = self._topic_bases.get(str(job.id), {})
-        mine = topics_mod.read_dir(workspace / topics_mod.JOB_DIR)  # valid files only: never a link
+        rejects: list[tuple[str, str]] = []
+        try:
+            mine = topics_mod.read_dir(workspace / topics_mod.JOB_DIR, rejects)  # valid files only: never a link
+        except OSError:
+            log.warning("topic memory dir of job %s could not be listed", job.id, exc_info=True)
+            return edits
         known = len(self.memory.read_topics(job.bot_id))
         for slug in sorted(mine):
             base = base_topics.get(slug, "")
@@ -2163,18 +2170,28 @@ class Scheduler:
             if slug not in base_topics:
                 if known >= topics_mod.MAX_TOPICS:
                     log.warning("topic memory %s not saved: more than %d topic files", slug, topics_mod.MAX_TOPICS)
+                    rejects.append((f"{slug}.md", f"more than {topics_mod.MAX_TOPICS} topic files: merge topics"))
                     continue
                 known += 1
             edits.append((self.memory.topic_path(job.bot_id, slug), base, mine[slug]))
+        if rejects:  # shown to the bot as an error note on its next prompt, then cleared
+            with contextlib.suppress(OSError):
+                topics_mod.save_rejects(self.memory.bot_dir(job.bot_id), rejects)
         return edits
 
     def _topic_deletions(self, job: Job, workspace: Path) -> list[tuple[str, str]]:
         """(slug, base) of each topic the job deleted from its memory/ dir (a rejected file is not a deletion)."""
         directory = workspace / topics_mod.JOB_DIR
-        if safefs.lstat(directory) is None:
-            return []  # the whole dir gone: never read as 'delete every topic'
-        mine = topics_mod.read_dir(directory)
-        rejected = topics_mod.invalid_names(directory)
+        info = safefs.lstat(directory)
+        if info is None or not stat.S_ISDIR(info.st_mode):
+            return []  # gone, or a link/file in its place: never read as 'delete every topic'
+        try:
+            mine = topics_mod.read_dir(directory)
+            rejected = topics_mod.invalid_names(directory)
+            os.listdir(directory)  # a directory that cannot be listed is not 'every topic deleted'
+        except OSError:
+            log.warning("topic memory dir %s could not be listed: no topic deleted", directory, exc_info=True)
+            return []
         return [(slug, base) for slug, base in sorted(self._topic_bases.get(str(job.id), {}).items())
                 if slug not in mine and slug not in rejected]
 
@@ -2194,9 +2211,13 @@ class Scheduler:
         for slug, base in self._topic_deletions(job, workspace):
             # the bot removed it in its job dir; gone from the store too unless it changed there meanwhile
             if self.memory.delete_topic(job.bot_id, slug, base):
+                data = {"file": "memory", "topic": slug, "diff": "(topic deleted)"}
+                sink = self._sinks.get(str(job.id))
                 with contextlib.suppress(Exception):
-                    self.store.add_event(job.id, self.store.last_event_seq(job.id) + 1, "memory",
-                                         {"file": "memory", "topic": slug, "diff": "(topic deleted)"})
+                    if sink is not None:
+                        sink.emit("memory", **data)  # the sink numbers the job's events
+                    else:
+                        self.store.add_event(job.id, self.store.last_event_seq(job.id) + 1, "memory", data)
         # merged, not overwritten: other bots (shared) or the GUI may have saved meanwhile
         for target, base, ours, merge in prepared:
             is_topic = target.parent.name == topics_mod.TOPICS_DIR

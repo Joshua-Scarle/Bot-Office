@@ -217,7 +217,10 @@ class Memory:
             conflict = None
             if merge is None:
                 moment = datetime.now(UTC)
-                conflict = path.with_name(f"{path.stem}.conflict-{moment:%Y%m%dT%H%M%S%fZ}.md")
+                if dated:
+                    conflict = path.with_name(f"{path.stem}.conflict-{moment:%Y%m%dT%H%M%S%fZ}.md")
+                else:  # a topic: a valid slug, so the bot sees it in memory/ (1.1.14)
+                    conflict = path.with_name(f"{path.stem[:34]}-conflict-{moment:%Y%m%d%H%M%S}.md")
                 _atomic_write(conflict, ours)
                 merged = (current.rstrip("\n") + f"\n\n## Unmerged edit from {who} ({moment:%Y-%m-%d %H:%M} UTC)\n"
                           f"This version could not be merged safely; it is kept in `{conflict.name}` "

@@ -1,6 +1,10 @@
 """1.1.14: per-bot topic memories (memory/<slug>.md), the generated index, task-linked inlining, lint notes."""
 import asyncio
 import os
+import shutil
+from contextlib import closing
+
+import pytest
 
 from botoffice.assignments import Assignments
 from botoffice.compaction import estimate_tokens
@@ -74,7 +78,7 @@ def test_resume_prompt_shows_the_index_only_when_it_changed(settings):
 def test_no_block_without_topics(settings):
     seen = Rig(settings).turn()
     assert INDEX_HEADER not in seen["prompt"] and INDEX_HEADER not in seen["resume"]
-    assert "memory" not in seen["files"]
+    assert not (seen["ws"] / "memory").exists()
 
 
 def test_edit_add_and_delete_are_saved_back(settings):
@@ -192,3 +196,122 @@ def test_parse_frontmatter():
     assert parsed.description == "d" and parsed.tasks == ["abcd1234", "0123456789ab"]
     assert parsed.status == "confirmed" and parsed.body == "body"
     assert topics.parse("y", "no frontmatter").description == ""
+
+
+@pytest.mark.parametrize("replace", ["link", "file"])
+def test_memory_dir_replaced_by_a_link_or_file_deletes_no_topic(settings, tmp_path, replace):
+    rig = Rig(settings)
+    rig.put("keep.md", topic())
+    rig.put("other.md", topic("other"))
+
+    def edit(ws):
+        shutil.rmtree(ws / "memory")
+        if replace == "link":
+            os.symlink(tmp_path, ws / "memory")
+        else:
+            (ws / "memory").write_text("not a dir")
+
+    rig.edit = edit
+    rig.turn()
+    assert sorted(rig.memory.read_topics(rig.bot.id)) == ["keep", "other"]
+
+
+def test_rejected_topics_show_an_error_note_once(settings):
+    rig = Rig(settings)
+
+    def edit(ws):
+        (ws / "memory").mkdir(exist_ok=True)
+        (ws / "memory" / "Printer_Notes.md").write_text(topic())
+        (ws / "memory" / "big.md").write_text(topic(body="x" * (topics.MAX_TOPIC_BYTES + 1)))
+
+    rig.edit = edit
+    rig.turn()
+    assert rig.memory.read_topics(rig.bot.id) == {}
+    rig.edit = None
+    seen = rig.turn()
+    for key in ("prompt", "resume"):
+        assert "ERROR: these topic memory files were NOT saved" in seen[key]
+        assert "memory/Printer_Notes.md" in seen[key] and "memory/big.md" in seen[key]
+        assert "lowercase a-z, 0-9, -" in seen[key]
+    seen = rig.turn()
+    assert "were NOT saved" not in seen["prompt"] and "were NOT saved" not in seen["resume"]
+
+
+def assignment_turn(rig, item, turn):
+    """Queue turn *turn* of the assignment and run it."""
+    with closing(rig.store._connect()) as db:
+        bot = db.execute("SELECT * FROM bots WHERE id=?", (str(rig.bot.id),)).fetchone()
+        Assignments._insert_turn(db, bot, "step", "step", sender=None, priority=0, source="assignment",
+                                 assignment_id=str(item.id), turn=turn)
+        db.commit()
+    asyncio.run(rig.scheduler._execute(0, rig.store.claim(("desktop-1",), {"codex"})))
+    return rig.seen
+
+
+def test_resume_inlines_linked_bodies_only_on_the_first_turn_or_when_changed(settings):
+    rig = Rig(settings)
+    item = Assignments(rig.store).create(rig.bot.id, {"title": "T", "goal": "g", "done_when": "d"})
+    rig.put("linked.md", topic("for the task", "LINKED-BODY-1\n", f"tasks: [{str(item.id)[:8]}]\n"))
+    seen = assignment_turn(rig, item, 1)
+    assert "LINKED-BODY-1" in seen["resume"] and "LINKED-BODY-1" in seen["prompt"]
+    seen = assignment_turn(rig, item, 2)
+    assert "LINKED-BODY-1" in seen["prompt"] and "LINKED-BODY-1" not in seen["resume"]
+    rig.put("linked.md", topic("for the task", "LINKED-BODY-2\n", f"tasks: [{str(item.id)[:8]}]\n"))
+    seen = assignment_turn(rig, item, 3)
+    assert "LINKED-BODY-2" in seen["resume"]
+
+
+def test_oversize_store_topic_is_an_error_note(settings):
+    rig = Rig(settings)
+    rig.put("huge.md", topic(body="x" * (topics.MAX_TOPIC_BYTES + 1)))
+    seen = rig.turn()
+    assert "ERROR: memory/huge.md is" in seen["prompt"] and "over the 64 KB limit" in seen["prompt"]
+    assert "ERROR: memory/huge.md is" in seen["resume"]
+
+
+def test_deletion_event_survives_the_next_sink_event(settings):
+    rig = Rig(settings)
+    rig.put("keep.md", topic(body="a\nb\nc\n"))
+    rig.put("gone.md", topic("to delete"))
+
+    def edit(ws):
+        (ws / "memory" / "gone.md").unlink()
+        (ws / "memory" / "keep.md").write_text(topic(body="a\nb\nc\nd\n"))
+
+    rig.edit = edit
+    rig.turn()
+    assert "gone" not in rig.memory.read_topics(rig.bot.id)
+    job = rig.store.list()[0]
+    diffs = [e.get("diff", "") for e in rig.store.list_events(job.id) if e["kind"] == "memory"]
+    assert any("(topic deleted)" in d for d in diffs) and len(diffs) >= 2
+
+
+def test_retried_job_with_a_subdirectory_in_memory_does_not_crash(tmp_path):
+    ws = tmp_path
+    (ws / "memory" / "old").mkdir(parents=True)
+    (ws / "memory" / "stale.md").write_text("x")
+    topics.copy_to_job({"keep": topic()}, ws)
+    assert (ws / "memory" / "old").is_dir() and not (ws / "memory" / "stale.md").exists()
+    assert (ws / "memory" / "keep.md").exists()
+
+
+def test_full_uuid_in_tasks_is_one_id():
+    parsed = topics.parse("x", topic("d", "b\n", "tasks: [0123abcd-ab12-cd34-ef56-0123456789ab]\n"))
+    assert parsed.tasks == ["0123abcdab12cd34ef560123456789ab"]
+    assert topics.index_line(parsed).count("0123abcd") == 1
+    assert "b" in topics.linked_block([parsed], "0123abcd-ab12-cd34-ef56-0123456789ab")
+
+
+def test_conflict_file_name_is_a_valid_slug(settings):
+    rig = Rig(settings)
+    rig.put("keep.md", topic())
+    path = rig.memory.topic_path(rig.bot.id, "keep")
+    from botoffice import memory as memory_mod
+    original = memory_mod.merge_bounded
+    memory_mod.merge_bounded = lambda *a, **k: None  # no merge can be established
+    try:
+        _, conflict = rig.memory.merge_write(path, "x", "ours\n", "job", None, dated=False)
+    finally:
+        memory_mod.merge_bounded = original
+    assert conflict is not None and topics.slug_of(conflict.name)
+    assert conflict.stem in rig.memory.read_topics(rig.bot.id)

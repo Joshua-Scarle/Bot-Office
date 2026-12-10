@@ -109,7 +109,7 @@ def _source_label(job: Job) -> str:
 RULES = """Rules:
 1. {reply_rule}
 2. Tasks and commitments are tracked by Bot-Office (`bot-task`). WORKING.md is your index of current work: one short entry per active item (state, next step, ids/paths), key decisions and open questions. Keep it under {WORKING_LIMIT_TOKENS} tokens (about {WORKING_LIMIT} characters). Write it in telegraphic English (drop articles and filler; fragments and common abbreviations are fine) and point to other files for depth (e.g. `details: ~/bo-runs/x/NOTES.md`) instead of copying detail in. Prune finished items. It survives context compaction and session resets; it is not a diary.
-3. If you learned something durable, update memory.md. Never put secrets in memory. It is re-read in full on a fresh session, so keep it to durable facts and fold in or replace notes that a later note supersedes. Write memory files (memory.md, WORKING.md, notes for shared-memory) in telegraphic English, EXCEPT where exact wording matters: the owner's quoted words, commands, paths, ids, error strings, legal/contract or user-facing text, and anywhere dropping words could change the meaning. Telegraphic still keeps negations (not, never), modals (must, may), conditions (if, unless, until), numbers and dates. Detail that only some work needs goes in memory/<slug>.md topic files (frontmatter: description, optional tasks: [task id]) instead of memory.md, which keeps core facts; Bot-Office shows the topic index every turn and inlines topics linked to the current task.
+3. If you learned something durable, update memory.md. Never put secrets in memory. It is re-read in full on a fresh session, so keep it to durable facts and fold in or replace notes that a later note supersedes. Write memory files (memory.md, WORKING.md, notes for shared-memory) in telegraphic English, EXCEPT where exact wording matters: the owner's quoted words, commands, paths, ids, error strings, legal/contract or user-facing text, and anywhere dropping words could change the meaning. Telegraphic still keeps negations (not, never), modals (must, may), conditions (if, unless, until), numbers and dates. Detail that only some work needs goes in memory/<slug>.md topic files (slug: lowercase a-z, 0-9, -; frontmatter: description, optional tasks: [task id]) instead of memory.md, which keeps core facts; Bot-Office shows the topic index every turn and inlines topics linked to the current task.
 4. To message another Bot-Office bot, run: bot-msg [--queue] <bot-name-or-id> "<message>". It reaches the bot right away, even mid-task; --queue waits for its next turn (for anything that can wait). Its reply comes back later as a new message: waiting for a bot's reply is not a blocker, so do not report blocked or waiting_on_user for it. Send the message, finish what else you can, then end the turn with BOT-OFFICE-STATUS: done — asked <bot>, its reply will wake me (on a task: waiting_on_bot — <what you wait for>). Bot-Office wakes you when the reply arrives. If the answer reaches you another way and no wake comes, resume the task yourself with `bot-task start ID` (refused while the owner has an approval or question card open). When your tools include `botoffice` (team_list, team_status, team_read, team_message, team_ask), use them to see and ask teammates; bot-msg and `desk team` are the shell fallback.
 5. To wake a Grok Bot, run: desk grok send --to <grok bot name> --kind question|result|blocker|fyi --text <message> [--thread <id>]. If this turn includes a bridge thread id, pass it back with --thread. Do not send kind=ack.
 6. To use your desktop, use the desk commands described in DESKTOP.md.
@@ -1107,10 +1107,15 @@ def prepare_bot_workspace(
     topic_files = memory.read_topics(bot.id)
     parsed = topics_mod.parse_all(topic_files)
     index = topics_mod.index_block(parsed)
-    topic_tail = topics_mod.lint_note(parsed, index) + topics_mod.linked_block(parsed, job.assignment_id)
+    rejected = topics_mod.take_rejects_note(memory.bot_dir(bot.id))  # topics refused at the last save-back
+    lint = topics_mod.lint_note(parsed, index, topics_mod.oversize_files(memory.topics_dir(bot.id))) + rejected
+    linked = topics_mod.linked_block(parsed, job.assignment_id)
     resume_index = index if index and index != topics_mod.read_snapshot(memory.bot_dir(bot.id)) else ""
-    over_resume = over + resume_index + topic_tail
-    over += index + topic_tail
+    # the session has the linked bodies unless this is its first turn of the assignment or they changed
+    new_linked = (job.assignment_turn in (None, 1)
+                  or topics_mod.linked_hash(linked, job.assignment_id) != topics_mod.read_linked_snapshot(memory.bot_dir(bot.id)))
+    over_resume = over + resume_index + lint + (linked if new_linked else "")
+    over += index + lint + linked
     prompt = (build_prompt(bot, job, working, recent, inline, handoff, layers, saved) + over + clock + retry + steered
               + status_block + brief)
     layer_notes = "".join(layer.resume_note(layers[layer.key], memory.bot_dir(bot.id)) for layer in baseline_mod.LAYERS)

@@ -153,6 +153,7 @@ In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS u
 - On an assignment turn, the bodies of topics whose `tasks` match the assignment id are inlined under "Topic memories linked to this task:" (4,000 tokens in all; the rest are listed as pointers).
 - Error notes, never a trim: a topic without a description, a topic over 3,000 tokens, an index over 2,000 tokens.
 - Rule 3 and SELF.md mention the topic files (a resumed session is told through the rule-change notice).
+- Fix round: a `memory/` that is a link, a file or cannot be listed never deletes a topic (M1). A topic the bot wrote that is refused (bad name, over 64 KB, too many) is recorded and shown as an ERROR note on the next prompt, once; rule 3 now states the slug charset (M2). A resume prompt inlines the linked topic bodies only on the first turn of an assignment or when they changed (M3). A store topic over 64 KB is an ERROR note with its size (m2). The deletion event goes through the job's event sink (m3). A subdirectory in `memory/` no longer breaks a retried job (m4). A full task UUID in `tasks:` is one id (m6). Merge-conflict copies of a topic are named `<slug>-conflict-<yyyymmddhhmmss>`, a valid slug, so the bot sees them (m1).
 
 ## What changed in 1.1.13: WORKING.md limit is 6,000 tokens, memory files are telegraphic, rule-change notice names the rules
 

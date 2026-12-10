@@ -6,6 +6,7 @@ size and missing descriptions as error notes (never a silent trim).
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import stat
@@ -27,7 +28,10 @@ INDEX_TOKEN_LIMIT = 2_000
 LINKED_BUDGET_TOKENS = 4_000
 INDEX_HEADER = "Your topic memories (memory/; open one when the work needs it):"
 INDEX_SNAPSHOT = "topic-index.txt"  # controller state: the index a session last saw
-_TASK_RE = re.compile(r"[0-9a-fA-F]{8,}")
+LINKED_SNAPSHOT = "topic-linked.txt"  # controller state: hash of the linked block a session last saw
+REJECTS_FILE = "topic-rejects.txt"  # controller state: bot-written topics refused at save-back
+SLUG_RULE = "slug: lowercase a-z, 0-9, -"
+_TASK_RE = re.compile(r"[0-9a-fA-F-]{8,}")
 
 
 @dataclass
@@ -66,42 +70,53 @@ def parse(slug: str, text: str) -> Topic:
         if key == "description":
             topic.description = " ".join(value.split())
         elif key == "tasks":
-            topic.tasks = [m.lower() for m in _TASK_RE.findall(value)]
+            topic.tasks = [m.lower().replace("-", "") for m in _TASK_RE.findall(value) if len(m.replace("-", "")) >= 8]
         elif key == "status" and value.lower() in ("confirmed", "unconfirmed"):
             topic.status = value.lower()
     topic.body = "\n".join(lines[end + 1:]).strip("\n")
     return topic
 
 
-def read_dir(directory: Path) -> dict[str, str]:
+def read_dir(directory: Path, rejects: list[tuple[str, str]] | None = None) -> dict[str, str]:
     """slug -> text of the valid topic files in *directory*. Skipped with a log line, never a crash: names
     that are not valid slugs, non-.md files, links and other non-regular files, files over 64 KB, and
-    everything past the first 200 valid files. A link is never followed."""
+    everything past the first 200 valid files. A link is never followed. Each refusal is also appended to
+    *rejects* as (name, reason) when given."""
     found: dict[str, str] = {}
+
+    def reject(name: str, reason: str) -> None:
+        if rejects is not None:
+            rejects.append((name, reason))
     for name in safefs.names(directory, "*", regular=False):
         if name.startswith("."):
             continue  # a temp file of an atomic write
         slug = slug_of(name)
         if slug is None:
             log.warning("topic memory %s/%s skipped: not a valid <slug>.md name", directory, name)
+            reject(name, f"not a valid <slug>.md name ({SLUG_RULE}, up to 60 characters, then .md)")
             continue
         info = safefs.lstat(directory / name)
         if info is None or not stat.S_ISREG(info.st_mode):
             log.warning("topic memory %s/%s skipped: a link or not a regular file", directory, name)
+            reject(name, "a link or not a regular file")
             continue
         if info.st_size > MAX_TOPIC_BYTES:
             log.warning("topic memory %s/%s skipped: over %d bytes", directory, name, MAX_TOPIC_BYTES)
+            reject(name, f"over {MAX_TOPIC_BYTES // 1024} KB ({info.st_size:,} bytes): split or cut it")
             continue
         if len(found) >= MAX_TOPICS:
             log.warning("topic memory %s/%s skipped: more than %d topic files", directory, name, MAX_TOPICS)
+            reject(name, f"more than {MAX_TOPICS} topic files: merge topics")
             continue
         try:
             data = safefs.read_bytes(directory / name, MAX_TOPIC_BYTES + 1)
         except OSError:
             log.warning("topic memory %s/%s skipped: unreadable", directory, name)
+            reject(name, "unreadable")
             continue
         if len(data) > MAX_TOPIC_BYTES:
             log.warning("topic memory %s/%s skipped: over %d bytes", directory, name, MAX_TOPIC_BYTES)
+            reject(name, f"over {MAX_TOPIC_BYTES // 1024} KB: split or cut it")
             continue
         found[slug] = data.decode("utf-8", errors="replace")
     return found
@@ -125,8 +140,11 @@ def copy_to_job(topics: dict[str, str], workspace: Path) -> None:
         return
     safefs.mkdir(target, isolation.dir_mode())
     for name in safefs.names(target, "*", regular=False):
-        if slug_of(name) not in topics:
-            safefs.unlink(target / name)
+        if slug_of(name) in topics:
+            continue
+        child = safefs.lstat(target / name)
+        if child is not None and (stat.S_ISREG(child.st_mode) or stat.S_ISLNK(child.st_mode)):
+            safefs.unlink(target / name)  # a subdirectory or other non-file the bot made is left alone
     for slug, text in topics.items():
         safefs.write_text(target / f"{slug}.md", text, isolation.file_mode())
 
@@ -147,10 +165,14 @@ def index_block(parsed: list[Topic]) -> str:
     return "\n" + INDEX_HEADER + "\n" + "\n".join(index_line(t) for t in parsed) + "\n"
 
 
-def lint_note(parsed: list[Topic], block: str) -> str:
+def lint_note(parsed: list[Topic], block: str, oversize: list[tuple[str, int]] | None = None) -> str:
     """Error notes (never a trim): a topic without a description, a topic over its token limit, an index
     over its token limit."""
     notes = []
+    for name, size in oversize or []:
+        notes.append(f"ERROR: memory/{name} is {size:,} bytes, over the {MAX_TOPIC_BYTES // 1024} KB limit, so it is "
+                     "hidden from the index and not copied to you: it was probably grown by merged edits; ask the "
+                     "owner to cut it (Bot-Office does not trim it for you).")
     for topic in parsed:
         if not topic.description:
             notes.append(f"ERROR: memory/{topic.slug}.md has no description: start it with a frontmatter block "
@@ -196,3 +218,50 @@ def read_snapshot(bot_dir: Path) -> str:
 def save_snapshot(bot_dir: Path, block: str) -> None:
     safefs.write_text(isolation.state_dir(bot_dir) / INDEX_SNAPSHOT, block, isolation.file_mode(),
                       dir_mode=isolation.dir_mode())
+
+
+def oversize_files(directory: Path) -> list[tuple[str, int]]:
+    """(name, size) of valid-named topic files over MAX_TOPIC_BYTES in *directory* (read_dir hides them)."""
+    found = []
+    for name in safefs.names(directory, "*", regular=False):
+        if name.startswith(".") or slug_of(name) is None:
+            continue
+        info = safefs.lstat(directory / name)
+        if info is not None and stat.S_ISREG(info.st_mode) and info.st_size > MAX_TOPIC_BYTES:
+            found.append((name, info.st_size))
+    return sorted(found)
+
+
+def linked_hash(block: str, task_id: object) -> str:
+    return hashlib.sha256(f"{task_id}\n{block}".encode()).hexdigest() if block else ""
+
+
+def read_linked_snapshot(bot_dir: Path) -> str:
+    return safefs.read_text(isolation.state_dir(bot_dir) / LINKED_SNAPSHOT)
+
+
+def save_linked_snapshot(bot_dir: Path, digest: str) -> None:
+    safefs.write_text(isolation.state_dir(bot_dir) / LINKED_SNAPSHOT, digest, isolation.file_mode(),
+                      dir_mode=isolation.dir_mode())
+
+
+def save_rejects(bot_dir: Path, rejects: list[tuple[str, str]]) -> None:
+    """Record the topics refused at save-back (name + reason) for the next prompt's error note."""
+    if not rejects:
+        return
+    text = "".join(f"{name.replace(chr(10), ' ')}\t{reason}\n" for name, reason in rejects[:50])
+    safefs.write_text(isolation.state_dir(bot_dir) / REJECTS_FILE, text, isolation.file_mode(),
+                      dir_mode=isolation.dir_mode())
+
+
+def take_rejects_note(bot_dir: Path) -> str:
+    """The error note for topics refused at the last save-back ("" if none); the record is cleared once read."""
+    path = isolation.state_dir(bot_dir) / REJECTS_FILE
+    text = safefs.read_text(path)
+    if not text:
+        return ""
+    safefs.unlink(path)
+    lines = [line.partition("\t") for line in text.splitlines() if line.strip()]
+    items = "; ".join(f"memory/{name} ({reason})" for name, _, reason in lines)
+    return (f"\nERROR: these topic memory files were NOT saved: {items}. They are gone from your next workspace: "
+            f"write them again ({SLUG_RULE}; up to 60 characters; at most {MAX_TOPIC_BYTES // 1024} KB).\n")
