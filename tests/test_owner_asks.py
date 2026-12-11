@@ -387,7 +387,7 @@ def test_approval_line_lookup_uses_its_index(settings, monkeypatch):
     assert "messages_approval" in plan
 
 
-def test_clicking_the_red_badge_opens_the_ask():
+def test_clicking_the_red_badge_opens_the_list_of_asks():
     first = PAGE.index("function ageText(")
     code = PAGE[first:PAGE.index("function applyUnread(", first)]
     _run(r'''
@@ -397,9 +397,7 @@ function el(tag, cls, text) { const attrs = {}; const node = { className: cls, t
   setAttribute: (k, v) => { attrs[k] = v; }, getAttribute: (k) => attrs[k] }; return node; }
 const state = { bots: [], selected: "other" }; const document = { title: "" };
 const calls = [];
-async function jumpToMessage(id, mid) { calls.push(["jump", id, mid]); }
-async function selectBot(id) { calls.push(["select", id]); state.selected = id; }
-function openAssignments() { calls.push(["tasks"]); }
+async function showOwnerAsks(bot) { calls.push(["panel", bot.id]); }   // 1.1.18: the list of every open ask (needs-you tests)
 function handleError(e) { throw e; }
 ''' + code + r'''
 const event = { stopped: false, preventDefault() {}, stopPropagation() { this.stopped = true; } };
@@ -408,14 +406,10 @@ const event = { stopped: false, preventDefault() {}, stopPropagation() { this.st
   let b = unreadBadge({ id: "a", needs_owner: true, needs_owner_reason: "approval", needs_owner_target: { kind: "approval", ref: "7", mid: 41 } });
   b.onclick(event); await new Promise((r) => setTimeout(r, 0));
   assert.ok(event.stopped);                                     // the row's own click (select only) does not run
-  assert.deepStrictEqual(calls, [["jump", "a", 41]]);
+  assert.deepStrictEqual(calls, [["panel", "a"]]);
   calls.length = 0;
   b = unreadBadge({ id: "a", needs_owner: true, needs_owner_reason: "decision", needs_owner_target: { kind: "task", ref: "t", mid: null } });
   b.onclick(event); await new Promise((r) => setTimeout(r, 0));
-  assert.deepStrictEqual(calls, [["select", "a"], ["tasks"]]);
-  calls.length = 0;
-  b = unreadBadge({ id: "a", needs_owner: true, needs_owner_reason: "approval" });   // an older server: just opens the chat
-  b.onclick(event); await new Promise((r) => setTimeout(r, 0));
-  assert.deepStrictEqual(calls, []);                            // already selected: nothing else to do
+  assert.deepStrictEqual(calls, [["panel", "a"]]);
 })().catch((e) => { console.error(e); process.exit(1); });
 ''')

@@ -135,6 +135,10 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 #notify-enable { justify-self: start; margin: 2px 0 4px; }
 .needs-you:not(.open) #needs-list, .needs-you:not(.open) #needs-clear-all { display: none; }
 .needs-you.open #needs-list { margin-top: 4px; }
+.owner-asks-box { display: grid; gap: 8px; padding: 16px; max-height: calc(100vh - 48px); overflow-y: auto; }
+.owner-asks-box .needs-item { font-size: 14px; }
+.needs-options { margin: 4px 0; padding-left: 20px; }
+.needs-reply { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 14em; overflow: auto; margin: 4px 0; }
 .needs-item { padding: 4px 0; border-top: 1px solid var(--line); }
 .needs-item .tools-bar { gap: 4px; flex-wrap: wrap; }
 .needs-ask { all: unset; cursor: pointer; display: block; }
@@ -568,7 +572,7 @@ dialog textarea { min-height: 90px; resize: vertical; }
     <input id="bot-search" class="bot-search" type="search" placeholder="Search bots ( / )" aria-label="Search bots by name, description or model" autocomplete="off" spellcheck="false">
     <section id="computer-grants-banner" class="grant-banner" aria-label="Live computer access" aria-live="polite" hidden></section>
     <section id="needs-you" class="needs-you" aria-label="Needs you" hidden>
-      <div class="needs-head"><button id="needs-toggle" class="needs-toggle" type="button" aria-expanded="false" aria-controls="needs-list"><span>Needs you</span><span id="needs-count" class="needs-count" hidden>0</span></button><button id="notify-enable" class="ghost" type="button" hidden>Turn on notifications</button><button id="needs-clear-all" class="ghost" type="button" title="Hide every item that is not waiting on an approval or an answer; an item shows again if it changes" hidden>Clear all</button></div>
+      <div class="needs-head"><button id="needs-toggle" class="needs-toggle" type="button" aria-expanded="false" aria-controls="needs-list"><span>Needs you</span><span id="needs-count" class="needs-count" hidden>0</span></button><button id="notify-enable" class="ghost" type="button" hidden>Turn on notifications</button><button id="needs-clear-all" class="ghost" type="button" title="Hide every item in this list (approval cards and questions are not decided, they stay in the chat); an item shows again if it changes" hidden>Clear all</button></div>
       <div id="needs-yolo" role="status" hidden></div>
       <div id="needs-list"></div>
     </section>
@@ -925,6 +929,12 @@ dialog textarea { min-height: 90px; resize: vertical; }
     </span>
   </div>
   <div id="search-results" class="search-results" role="list" aria-live="polite"></div>
+</dialog>
+<dialog id="owner-asks-dialog" aria-labelledby="owner-asks-title">
+  <div class="owner-asks-box">
+    <div class="tools-bar"><h2 id="owner-asks-title">Needs you</h2><button type="button" id="owner-asks-close" class="ghost">Close</button></div>
+    <div id="owner-asks-list" aria-live="polite"></div>
+  </div>
 </dialog>
 <dialog id="slash-confirm" aria-labelledby="slash-confirm-title">
   <form method="dialog">
@@ -1935,12 +1945,9 @@ function unreadBadge(bot) {
   }
   return badge;
 }
-async function openOwnerAsk(bot) {
-  const target = bot.needs_owner_target;
-  if (target && target.mid) { await jumpToMessage(bot.id, target.mid); return; }
-  if (state.selected !== bot.id) await selectBot(bot.id);
-  if (target && target.kind === "task") openAssignments();
-}
+// 1.1.18 (owner): a click on the red badge lists EVERY open ask of that bot (cards with Approve/Deny, questions with
+// their options, the waiting reply, tasks), each with "Open in chat"; nothing open = a note, and no badge on the next poll
+async function openOwnerAsk(bot) { await showOwnerAsks(bot); }
 function updateTitle() {
   const total = state.bots.reduce((n, b) => n + (b.unread_count || (b.marked_unread ? 1 : 0)), 0);
   const needs = state.bots.some((b) => b.needs_owner);   // Dec 4: "!" marks the count when a bot needs the owner
@@ -6192,7 +6199,10 @@ function notificationsAllowed() { return typeof Notification !== "undefined" && 
 async function needsAction(item, action) {
   try {
     if (item.kind === "question" && action === "answer") {
-      await selectBot(item.bot_id);
+      $("owner-asks-dialog").open && $("owner-asks-dialog").close();
+      if (item.mid || item.message_id) await jumpToMessage(item.bot_id, item.mid || item.message_id);
+      else await selectBot(item.bot_id);
+      return;
     } else if (item.kind === "question" && action === "skip") {
       await api("/v1/bots/" + item.bot_id + "/questions/" + item.question_id + "/answer",
         {method: "POST", body: JSON.stringify({skip: true})});
@@ -6242,42 +6252,80 @@ async function needsAction(item, action) {
     } else {
       await api("/v1/jobs/" + item.job_id + "/dismiss", {method: "POST"});
     }
-  } catch (err) { $("needs-list").prepend(el("p", "muted", err.message)); return; }
+  } catch (err) { (ownerAsksBot && $("owner-asks-dialog").open ? $("owner-asks-list") : $("needs-list")).prepend(el("p", "muted", err.message)); return; }
   await loadNeedsYou();
+  if (ownerAsksBot && $("owner-asks-dialog").open) await showOwnerAsks(ownerAsksBot);
 }
+const NEEDS_LABELS = {reply: "Reply", start: "Continue", done: "Done", retry: "Retry", dismiss: "Dismiss",
+  approve: "Approve once", deny: "Deny", rerun: "Re-run", approve_batch: "Approve all once", deny_batch: "Deny all", resume: "Resume", allow_exchange: "Allow this exchange", dismiss_exchange: "Dismiss",
+  answer: "Answer", skip: "Skip", keep: "Keep waiting", settings: "Open Settings", clear: "Clear", allow_task: "Allow for this task"};
+// one item: its ask, the whole command / options / last reply, and its buttons. inPanel: the red badge's list
+// (no "Clear" there, and a link to the chat line or the task list)
+function needsRow(item, inPanel) {
+  const row = el("div", "needs-item");
+  const ask = el("button", "needs-ask", item.ask);
+  ask.type = "button";
+  ask.onclick = () => { if (item.bot_id) selectBot(item.bot_id); };  // a job with no bot has no chat
+  const bar = el("div", "tools-bar");
+  // #10: "switch" is one "Retry on <provider>" button per enabled, signed-in other provider
+  const actions = item.actions.flatMap((action) => action === "switch"
+    ? (item.options || []).map((option) => "switch:" + option.provider) : [action]);
+  if (!inPanel && item.clearable && !actions.includes("dismiss") && !actions.includes("clear")) actions.push("clear");  // 0.12.34: hide until it changes
+  const optionLabels = Object.fromEntries((item.options || []).map((o) => ["switch:" + o.provider, "Retry on " + o.label]));
+  for (const action of actions) {
+    const button = el("button", "ghost", optionLabels[action] || NEEDS_LABELS[action] || action);
+    button.type = "button";
+    button.onclick = () => needsAction(item, action);
+    bar.append(button);
+  }
+  if (inPanel) {
+    const open = el("button", "ghost", item.kind === "assignment" ? "Open tasks" : "Open in chat");
+    open.type = "button";
+    open.onclick = async () => {
+      $("owner-asks-dialog").close();
+      if (item.kind !== "assignment" && item.mid) await jumpToMessage(item.bot_id, item.mid);
+      else { if (state.selected !== item.bot_id) await selectBot(item.bot_id); if (item.kind === "assignment") openAssignments(); }
+    };
+    bar.append(open);
+  }
+  const parts = [ask];
+  if (item.commands) {  // 0.12.72: a batch lists each whole command (Sec 5)
+    const list = el("ol", "needs-batch");
+    for (const c of item.commands) { const li = el("li", "", "#" + c.approval_id + " (" + (c.class || "rule") + ")"); li.append(el("pre", "needs-command", c.command)); list.append(li); }
+    parts.push(list);
+  } else if (item.command) parts.push(el("pre", "needs-command", item.command));  // the whole command (Sec 5)
+  if (item.steps) {  // 1.1.18: a question with its options
+    for (const step of item.steps) {
+      parts.push(el("p", "", step.prompt));
+      const list = el("ul", "needs-options");
+      for (const option of step.options) list.append(el("li", "", option));
+      parts.push(list);
+    }
+  }
+  if (item.kind === "reply" && item.text) parts.push(el("pre", "needs-reply", item.text));
+  if (item.kind === "assignment" && item.status_note) parts.push(el("p", "muted", item.status_note));
+  row.append(...parts, bar);
+  return row;
+}
+let ownerAsksBot = null;
+async function showOwnerAsks(bot) {
+  ownerAsksBot = bot;
+  const dialog = $("owner-asks-dialog");
+  const items = await api("/v1/bots/" + bot.id + "/owner-asks");
+  $("owner-asks-title").textContent = (bot.name || "Bot") + (items.length ? " needs you" : "");
+  $("owner-asks-list").replaceChildren(...(items.length ? items.map((item) => needsRow(item, true))
+    : [el("p", "muted", "Nothing is waiting on you from " + (bot.name || "this bot") + " any more.")]));
+  if (!dialog.open) dialog.showModal();
+  if (!items.length) loadBots().catch(handleError);  // the badge was stale: drop it now
+}
+$("owner-asks-close").onclick = () => { ownerAsksBot = null; $("owner-asks-dialog").close(); };
+$("owner-asks-dialog").addEventListener("close", () => { ownerAsksBot = null; });
 async function loadNeedsYou() {
   const [items, , settings] = await Promise.all([api("/v1/needs-you"), loadTaskCounts(), api("/v1/settings")]);
   const yoloActive = state.bots.some((bot) => bot.approval_mode === "yolo" || (settings.approval_mode === "yolo" && bot.approval_mode !== "normal"));
   $("needs-yolo").hidden = !yoloActive;
   $("needs-yolo").textContent = "YOLO actions audited: " + settings.yolo_audit_count;
-  const labels = {reply: "Reply", start: "Continue", done: "Done", retry: "Retry", dismiss: "Dismiss",
-    approve: "Approve once", deny: "Deny", rerun: "Re-run", approve_batch: "Approve all once", deny_batch: "Deny all", resume: "Resume", allow_exchange: "Allow this exchange", dismiss_exchange: "Dismiss",
-    answer: "Answer", skip: "Skip", keep: "Keep waiting", settings: "Open Settings", clear: "Clear", allow_task: "Allow for this task"};
-  $("needs-list").replaceChildren(...items.map((item) => {
-    const row = el("div", "needs-item");
-    const ask = el("button", "needs-ask", item.ask);
-    ask.type = "button";
-    ask.onclick = () => { if (item.bot_id) selectBot(item.bot_id); };  // a job with no bot has no chat
-    const bar = el("div", "tools-bar");
-    // #10: "switch" is one "Retry on <provider>" button per enabled, signed-in other provider
-    const actions = item.actions.flatMap((action) => action === "switch"
-      ? (item.options || []).map((option) => "switch:" + option.provider) : [action]);
-    if (item.clearable && !actions.includes("dismiss")) actions.push("clear");  // 0.12.34: hide until it changes
-    const optionLabels = Object.fromEntries((item.options || []).map((o) => ["switch:" + o.provider, "Retry on " + o.label]));
-    for (const action of actions) {
-      const button = el("button", "ghost", optionLabels[action] || labels[action] || action);
-      button.type = "button";
-      button.onclick = () => needsAction(item, action);
-      bar.append(button);
-    }
-    if (item.commands) {  // 0.12.72: a batch lists each whole command (Sec 5)
-      const list = el("ol", "needs-batch");
-      for (const c of item.commands) { const li = el("li", "", "#" + c.approval_id + " (" + (c.class || "rule") + ")"); li.append(el("pre", "needs-command", c.command)); list.append(li); }
-      row.append(ask, list, bar);
-    } else if (item.command) row.append(ask, el("pre", "needs-command", item.command), bar);  // the whole command (Sec 5)
-    else row.append(ask, bar);
-    return row;
-  }));
+  $("needs-list").replaceChildren(...items.map((item) => needsRow(item, false)));
   $("needs-you").hidden = !items.length && !yoloActive;
   needsClearable = items.filter((item) => item.clearable).map((item) => item.id);
   $("needs-clear-all").hidden = !needsClearable.length;
@@ -6307,15 +6355,15 @@ function setNeedsOpen(open, remember) {
 try { setNeedsOpen(localStorage.getItem(NEEDS_OPEN_KEY) === "1", false); } catch (err) { setNeedsOpen(false, false); }
 $("needs-clear-all").onclick = async () => {
   if (!needsClearable.length) return;
-  const left = $("needs-count").textContent - needsClearable.length;
-  if (!confirm("Clear " + needsClearable.length + " item(s)? Each shows again if it changes." +
-    (left > 0 ? " " + left + " approval card(s) or question(s) stay until you answer them." : ""))) return;
+  if (!confirm("Clear all " + needsClearable.length + " item(s) from this list? Approval cards and questions are not approved, denied or answered: " +
+    "they stay in the bot's chat and under its red badge. Each item shows again if it changes or is asked again.")) return;
   const ids = needsClearable.slice();  // the API takes at most 500 ids per call
   try {
     for (let i = 0; i < ids.length; i += 500)
       await api("/v1/needs-you/clear", {method: "POST", body: JSON.stringify({ids: ids.slice(i, i + 500)})});
   } catch (err) { await loadNeedsYou(); $("needs-list").prepend(el("p", "muted", err.message)); return; }
   await loadNeedsYou();
+  setStatus("Cleared " + ids.length + " item(s) from Needs you. Cards and questions were not decided; they stay in the chat.");
 };
 $("needs-toggle").onclick = () => setNeedsOpen(!$("needs-you").classList.contains("open"), true);
 $("notify-enable").onclick = async () => {

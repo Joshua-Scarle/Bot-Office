@@ -12,7 +12,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
 
-from . import approval_batch, continuation, git_guard, msg_guard
+from . import approval_batch, continuation, git_guard, msg_guard, owner_asks
 from .assignments import utc_time
 from .catalog import ENGINE_LABELS
 from .cron import to_cron_time
@@ -72,20 +72,29 @@ def needs_you(store: JobStore, *, with_cleared: bool = False) -> list[dict]:
     items: list[dict] = []
     with closing(store._connect()) as db:
         bots = {row["id"]: row for row in db.execute("SELECT id, name, notify FROM bots")}
+        withdrawn = owner_asks._bot_cleared(db)  # 1.1.18: task asks a bot withdrew itself
         for row in db.execute("SELECT * FROM questions WHERE status='open'"):
             bot = bots.get(row["bot_id"])
             if bot:
-                prompt = json.loads(row["payload"])["steps"][0]["prompt"]
+                steps = json.loads(row["payload"])["steps"]
+                prompt = steps[0]["prompt"]
                 items.append({"id": f"q:{row['id']}:open", "kind": "question", "state": "open",
                               "bot_id": row["bot_id"], "bot_name": bot["name"],
                               "notify": bool(bot["notify"]), "question_id": row["id"],
                               "title": "Question", "ask": f"{bot['name']} asks: {prompt[:120]}",
+                              # 1.1.18: what the red badge panel shows: each question with its options
+                              "steps": [{"prompt": step["prompt"], "options": [o["label"] for o in step.get("options", [])]}
+                                        for step in steps],
+                              "message_id": row["message_id"],
                               "at": row["created_at"], "actions": ["answer", "skip"]})
         for row in db.execute("SELECT * FROM assignments WHERE status NOT IN ('done','dropped') "
                               "AND dismissed_at IS NULL ORDER BY updated_at DESC"):
             bot = bots.get(row["bot_id"])
             state = _assignment_state(row, stamp)
             if bot is None or state is None:
+                continue
+            if state in ("waiting_on_user", "blocked") and \
+                    withdrawn.get((str(row["bot_id"]), "task", str(row["id"]))) == row["updated_at"]:
                 continue
             # the newest evidence the bot gave (stale or too short ones too), so the owner can judge it
             given = db.execute("SELECT note FROM assignment_events WHERE assignment_id=? AND kind='evidence' "
@@ -97,7 +106,7 @@ def needs_you(store: JobStore, *, with_cleared: bool = False) -> list[dict]:
                 "id": f"a:{row['id']}:{state}:{row['stalled_at'] or row['updated_at']}",
                 "kind": "assignment", "state": state, "bot_id": row["bot_id"], "bot_name": bot["name"],
                 "notify": bool(bot["notify"]), "assignment_id": row["id"], "title": row["title"],
-                "ask": ask, "at": row["stalled_at"] or row["updated_at"],
+                "ask": ask, "at": row["stalled_at"] or row["updated_at"], "status_note": row["status_note"] or "",
                 "evidence": given["note"] if given else None, "actions": ASSIGNMENT_ACTIONS,
             })
         # 0.11.4: a task the owner created that its bot dropped, until the owner dismisses it
@@ -187,14 +196,16 @@ def needs_you(store: JobStore, *, with_cleared: bool = False) -> list[dict]:
 
 
 # 0.12.34: "Clear" hides an item until it changes (its id carries its state and time, so a new
-# failure, a new stall or a new card shows again). A pending approval card and an open question
-# keep a bot waiting, so they are never hidden: Approve/Deny or Answer/Skip settles them.
+# failure, a new stall or a new card shows again). 1.1.18: every kind can be cleared, "Clear all" clears all of
+# them. Clearing a pending approval card, an approval batch or an open question only hides it here: it is not
+# approved, denied or answered, it stays answerable in the bot's chat and in the red badge's list, and it shows
+# here again if it is asked again (new id) or changes.
 # A cleared id is kept while its item is still on the list (however long), and dropped once the
 # item has changed or gone, since that id can never show again.
 
 
 def clearable(item: dict) -> bool:
-    return not (item["kind"] in ("question", "approval_batch") or (item["kind"] == "approval" and item["state"] == "pending"))
+    return True
 
 
 def _cleared_table(db: sqlite3.Connection) -> None:
@@ -528,7 +539,8 @@ def _bad_ends(db: sqlite3.Connection, stamp: datetime) -> list[tuple[sqlite3.Row
         # a failure of no particular routine, assignment or watcher (key[1][0] == "source") is cleared by any
         # later success of the bot, as before 0.12.15
         login = row["status"] == "needs_login" or (category == "failed" and (
-            row["failure_kind"] in ACTION_KINDS or key[1][0] == "source"))
+            row["failure_kind"] in ACTION_KINDS or key[1][0] == "source")) \
+            or category in ("blocked", "waiting_on_user")  # 1.1.18: a later good turn of the bot means it no longer waits
         # a login or usage problem is fixed for the whole bot; the rest only by the same series running
         # well again (a missing status line only by a run that has one)
         newest = by_bot if login else {"no_status": by_series_stated, "no_evidence": by_series_checked}.get(category, by_series)

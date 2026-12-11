@@ -2638,6 +2638,23 @@ def create_app(
             asks = owner_asks.open_asks(db, str(job.bot_id), moment).get(str(job.bot_id), [])
         return [{**item, "age": owner_asks.age(item["since"], moment)} for item in asks]
 
+    @app.post("/v1/agent/asks/clear")
+    async def agent_asks_clear(job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        """1.1.18: the bot no longer needs the owner: hides ITS OWN reply and task asks (red badge and Needs-you).
+        Approval and question cards are never touched (only the owner settles them); they are listed in "left"."""
+        from . import owner_asks
+        with closing(store._connect()) as db:
+            return owner_asks.clear_own(db, str(job.bot_id))
+
+    @app.get("/v1/bots/{bot_id}/owner-asks", dependencies=[Depends(auth)])
+    async def bot_owner_asks(bot_id: UUID) -> list[dict]:
+        """1.1.18: the red badge's click: every open ask of this bot (empty = no badge)."""
+        from . import owner_asks
+        _bot(bot_id)
+        mine = [item for item in needs_you.needs_you(store, with_cleared=True) if item.get("bot_id") == str(bot_id)]
+        with closing(store._connect()) as db:
+            return owner_asks.panel(db, str(bot_id), mine)
+
     def _batch_call(fn, *args, **kwargs):
         try:
             return fn(*args, **kwargs)
