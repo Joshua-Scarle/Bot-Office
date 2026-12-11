@@ -487,3 +487,30 @@ def test_a_socket_swapped_during_the_connect_is_refused(vnc_tree, monkeypatch):
     monkeypatch.setattr(asyncio, "open_unix_connection", swap_then_connect)
     with pytest.raises(bd.DesktopError, match="replaced while connecting"):
         asyncio.run(bd.connect_unix(sock))
+
+
+def test_the_relay_never_tries_tcp_when_the_listing_fails(settings, monkeypatch):
+    from fastapi.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+
+    from botoffice.api import create_app
+    from botoffice.providers.fake import FakeAdapter
+    calls = []
+
+    async def no_tcp(*args, **kw):
+        calls.append(args)
+        raise AssertionError("TCP must not be tried")
+    states = iter([[{"name": "desktop-12", "port": 5912, "status": "running", "transport": "unix"}]])
+
+    async def desktops():
+        return next(states, [])           # the ticket check sees it; the relay's own listing fails
+    monkeypatch.setattr(vnc, "desktops", desktops)
+    monkeypatch.setattr(asyncio, "open_connection", no_tcp)
+    with TestClient(create_app(settings, {"codex": FakeAdapter()})) as client:
+        H = {"Authorization": "Bearer test-token"}
+        ticket = client.post("/v1/desktops/desktop-12/ticket", headers=H).json()["ticket"]
+        with pytest.raises(WebSocketDisconnect), client.websocket_connect(
+                "/v1/desktops/desktop-12/vnc", headers={"origin": "http://testserver"},
+                subprotocols=["binary", "bo-ticket." + ticket]):
+            pass
+    assert not calls

@@ -2301,7 +2301,13 @@ def create_app(
             try:
                 # per container: a desktop labelled bot-office.vnc=unix has no host port; an older one is on loopback TCP
                 listed = next((item for item in await vnc.desktops() if item["name"] == name), None)
-                if listed and listed.get("transport") == "unix":
+                if listed is None:
+                    # the listing failed (podman timeout, error, bad JSON) or the desktop is gone: never guess a
+                    # loopback port, whatever happens to listen on 127.0.0.1:59NN
+                    log.warning("VNC relay for %s refused: the desktop is not in the container listing", name)
+                    await ws.close(code=1011)
+                    return
+                if listed.get("transport") == "unix":
                     reader, writer = await bot_desktops.connect_unix(bot_desktops.vnc_socket(settings, name))
                 else:
                     reader, writer = await asyncio.open_connection("127.0.0.1", port)
