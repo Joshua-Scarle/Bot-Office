@@ -52,7 +52,14 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 2px s
 body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .bot-search { margin: 0 8px 6px; width: calc(100% - 16px); padding: 7px 10px; font-size: 13px; }
 .brand { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px 6px; font-weight: 600; font-size: 16px; }
-.new-bot { margin: 4px 12px 10px; text-align: left; }
+/* 1.2.0: the + (new bot / new group) and the hide-sidebar button sit in the corner of the brand row */
+.brand-actions { display: flex; gap: 4px; align-items: center; }
+.icon-btn { width: 30px; height: 30px; padding: 0; display: inline-grid; place-items: center; border-radius: 9px; font-size: 18px; line-height: 1; background: var(--raised); color: var(--text); }
+.icon-btn.quiet { background: transparent; border-color: transparent; color: var(--muted); }
+.icon-btn.quiet:hover:not(:disabled) { color: var(--text); background: rgba(255,255,255,.06); border-color: transparent; }
+.icon-btn svg { width: 16px; height: 16px; display: block; }
+.app.side-collapsed { grid-template-columns: minmax(0, 1fr); }
+.app.side-collapsed .sidebar { display: none; }
 .bot-list { flex: 1; overflow-y: auto; padding: 0 6px 8px; display: flex; flex-direction: column; gap: 2px; font-size: 14px; }
 /* 0.12.0: dense rows (avatar 36px, name + one muted line), the status dot sits on the avatar */
 .bot-row { position: relative; border-radius: 12px; }
@@ -111,7 +118,6 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .sidebar-menu button.danger { color: var(--danger); }
 .sidebar-menu .menu-label { padding: 6px 10px 2px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-.new-section { margin: 0 8px 6px; text-align: left; font-size: 12px; padding: 2px 6px; }
 #section-dialog { max-width: 400px; border-radius: 14px; }
 .msg.inbox .body { border: 1px solid #6385ad; }
 #desktop-screen { height: min(65vh, 650px); min-height: 260px; background: #080a0e; }
@@ -164,17 +170,36 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .avatar.lg { width: 44px; height: 44px; font-size: 24px; border-radius: 13px; }
 
 .chat { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-/* the header controls wrap onto further rows rather than pushing any off-screen */
-.chat-head .av-wrap { width: 44px; height: 44px; flex: none; }
-.chat-head .av-wrap .dot { width: 12px; height: 12px; border-color: var(--bg, #0f1115); }
-.chat-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px 20px; border-bottom: 1px solid var(--line); }
-.chat-head h2 { margin: 0; font-size: 16px; }
-.chat-head .grow { flex: 1 1 180px; min-width: 0; }
-.chat-head > button, .chat-head > .model-pill { flex: none; }
-.chat-head .head-meta { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
-.chat-head .head-meta .model-pill { font-size: 11px; padding: 0 8px; }
-#head-more { font-size: 18px; line-height: 1; padding-left: 12px; padding-right: 12px; }
-.chat-head .desc { font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 1.2.0: a compact header: the bot bar (avatar + name) opens the options panel; mode, model and effort stay beside it */
+.chat-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 9px 16px; border-bottom: 1px solid var(--line); }
+.bot-pill { display: inline-flex; align-items: center; gap: 9px; min-width: 0; max-width: min(100%, 420px); padding: 4px 14px 4px 5px; border-radius: 999px; border: 1px solid var(--line); background: #0a0b0d; color: #fff; font-weight: 600; font-size: 15px; line-height: 1.2; }
+.bot-pill:hover:not(:disabled) { background: #181b20; border-color: var(--muted); }
+.bot-pill .av-wrap { width: 28px; height: 28px; flex: none; }
+.bot-pill .av-wrap .dot { width: 9px; height: 9px; border-color: #0a0b0d; }
+.bot-pill .pill-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.bot-pill .chev { color: var(--muted); font-size: 10px; flex: none; }
+.avatar.sm { width: 28px; height: 28px; font-size: 15px; border-radius: 50%; }
+.head-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
+.head-chip { font-size: 11px; line-height: 1.5; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 0 8px; white-space: nowrap; max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
+.head-chip.mode-yolo { color: var(--warn); border-color: #5a4f2a; }
+.side-expand { position: fixed; top: 9px; left: 12px; z-index: 30; background: var(--raised); }
+.app.side-collapsed .chat-head { padding-left: 54px; }
+/* the options panel: a large modal over a dimmed, greyed-out page */
+dialog.bot-panel { width: min(900px, calc(100vw - 32px)); height: min(680px, calc(100vh - 48px)); max-height: calc(100vh - 32px); overflow: hidden; background: var(--panel); }
+dialog.bot-panel[open] { display: flex; }
+dialog.bot-panel::backdrop { background: rgba(8, 9, 12, .72); backdrop-filter: grayscale(1) blur(2px); }
+.bp-inner { display: flex; flex-direction: column; width: 100%; min-height: 0; }
+.bp-head { display: flex; align-items: flex-start; gap: 14px; padding: 20px 22px 14px; border-bottom: 1px solid var(--line); }
+.bp-head .av-wrap { width: 52px; height: 52px; flex: none; }
+.bp-head .avatar.lg { width: 52px; height: 52px; }
+.bp-head .grow { flex: 1 1 auto; min-width: 0; }
+.bp-head h2 { margin: 0 0 4px; font-size: 20px; overflow-wrap: anywhere; }
+.bp-desc { margin: 0 0 8px; color: var(--muted); font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.bp-body { flex: 1; overflow-y: auto; padding: 8px 22px 22px; display: grid; gap: 6px; align-content: start; }
+.bp-body h3 { margin: 14px 0 4px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.bp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
+.bp-tile { text-align: left; padding: 14px 16px; border-radius: 12px; background: var(--raised); font-size: 15px; }
+.bp-tile[aria-pressed="true"] { border-color: var(--accent); }
 .model-pill { font-size: 12px; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
 .priority-urgent { color: #b42318; border-color: #b42318; }
 .priority-high { color: #b54708; border-color: #b54708; }
@@ -449,23 +474,21 @@ dialog textarea { min-height: 90px; resize: vertical; }
 .version-badge[hidden] { display: none; }
 @media (max-width: 720px) { .version-badge { display: none; } }
 @media (max-width: 1100px) {
-  .chat-head { gap: 6px 8px; padding: 10px 14px; }
-  .chat-head > button { padding: 6px 9px; }
+  .chat-head { gap: 6px 8px; padding: 8px 14px; }
 }
 @media (max-width: 720px) {
   .app { grid-template-columns: 76px minmax(0, 1fr); }
   .sidebar-resize, .bot-search { display: none; }
-  .brand span, .bot-item .meta, .sidebar-foot .muted, .sec-name, .sec-count, .sec-menu, .row-menu, .new-section { display: none; }
+  .brand > span, .bot-item .meta, .sidebar-foot .muted, .sec-name, .sec-count, .sec-menu, .row-menu { display: none; }
   .bot-item .unread { grid-row: 1; grid-column: 1; justify-self: end; align-self: start; font-size: 10px; padding: 0 5px; }
   .bot-item { grid-template-columns: 36px; justify-content: center; }
   .sec-head { justify-content: center; margin-top: 4px; }
   .sec-toggle { flex: none; }
-  .new-bot { text-align: center; padding: 6px; }
-  .new-bot span { display: none; }
+  .brand { justify-content: center; padding: 14px 4px 6px; }
+  .brand-actions { flex-direction: column; }
   .msg { max-width: 100%; }
   .chat-head { flex-wrap: wrap; gap: 5px; padding: 8px; }
-  .chat-head .grow { min-width: 55%; }
-  .chat-head button { font-size: 12px; padding: 5px; }
+  .bot-pill { max-width: 100%; }
   .model-pill { display: none; }
   /* the narrow sidebar shows only "Needs you (n)"; tapping it opens the list as a bounded overlay */
   .needs-you { margin: 0 4px 6px; padding: 4px; max-height: none; overflow: visible; text-align: center; }
@@ -565,9 +588,12 @@ dialog textarea { min-height: 90px; resize: vertical; }
 <div id="version-badge" class="version-badge" hidden></div>
 
 <div id="app" class="app" hidden>
-  <aside class="sidebar" aria-label="Bots">
-    <div class="brand"><span>Bot-Office</span></div>
-    <button id="new-bot" class="new-bot" title="New bot">+ <span>New bot</span></button>
+  <button id="side-expand" class="icon-btn side-expand" type="button" aria-expanded="false" aria-controls="sidebar" aria-label="Show the sidebar" title="Show the sidebar" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2"/><path d="M6 2.75v10.5"/></svg></button>
+  <aside id="sidebar" class="sidebar" aria-label="Bots">
+    <div class="brand"><span>Bot-Office</span><div class="brand-actions">
+      <button id="add-open" class="icon-btn" type="button" aria-haspopup="menu" aria-label="New bot or new group" title="New bot or new group">+</button>
+      <button id="side-collapse" class="icon-btn quiet" type="button" aria-expanded="true" aria-controls="sidebar" aria-label="Hide the sidebar" title="Hide the sidebar"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2"/><path d="M6 2.75v10.5"/></svg></button>
+    </div></div>
     <button id="board-open" type="button">Board</button>
     <input id="bot-search" class="bot-search" type="search" placeholder="Search bots ( / )" aria-label="Search bots by name, description or model" autocomplete="off" spellcheck="false">
     <section id="computer-grants-banner" class="grant-banner" aria-label="Live computer access" aria-live="polite" hidden></section>
@@ -576,7 +602,6 @@ dialog textarea { min-height: 90px; resize: vertical; }
       <div id="needs-yolo" role="status" hidden></div>
       <div id="needs-list"></div>
     </section>
-    <button id="new-section" class="ghost new-section" type="button" title="Create a section to group bots">+ New section</button>
     <nav id="bot-list" class="bot-list"></nav>
     <div id="sidebar-live" class="sr-only" role="status" aria-live="polite"></div>
     <div class="sidebar-foot"><span class="muted" id="engine-note"></span><span class="muted" id="remote-note" hidden>Signed in through Cloudflare Access</span><button id="office-settings" class="ghost" type="button" title="Settings for all bots">⚙ Settings</button><button id="lock-btn" class="ghost" title="Forget the token in this tab">Lock</button></div>
@@ -585,25 +610,22 @@ dialog textarea { min-height: 90px; resize: vertical; }
 
   <main class="chat">
     <header class="chat-head" id="chat-head" hidden>
-      <span class="av-wrap"><span id="head-icon" class="avatar lg"></span><span id="head-dot" class="dot"></span></span>
-      <div class="grow">
-        <h2 id="head-name"></h2>
-        <div id="head-desc" class="desc"></div>
-        <div class="head-meta">
-          <span id="head-model" class="model-pill"></span>
-          <span id="head-effort" class="model-pill" title="Thinking effort" hidden></span>
-          <span id="head-tier" class="model-pill tier" title="Capability tier, derived from the model"></span>
-        </div>
+      <button id="head-pill" class="bot-pill" type="button" aria-haspopup="dialog" aria-controls="bot-panel" title="Open this bot's options">
+        <span class="av-wrap"><span id="head-icon" class="avatar sm"></span><span id="head-dot" class="dot"></span></span>
+        <span id="head-name" class="pill-name"></span><span class="chev" aria-hidden="true">▾</span>
+      </button>
+      <div class="head-meta" aria-label="Permissions, model and effort">
+        <span id="head-mode" class="head-chip"></span>
+        <span id="head-model" class="head-chip"></span>
+        <span id="head-effort" class="head-chip" title="Thinking effort" hidden></span>
       </div>
-      <button id="mark-unread" type="button" title="Mark as unread (Alt+U)">Unread</button>
-      <button id="search-open" type="button" title="Search messages (Ctrl+Shift+F)">Search</button>
-      <button id="activity-open" type="button" title="What this bot is doing, its steps, log and recent turns">Activity</button>
-      <button id="desktop-open" title="Live desktops">Desktop</button>
-      <button id="routines-open">Routines</button>
-      <button id="assignments-open" title="Goals this bot works on until done">Assignments</button>
-      <button id="head-more" type="button" aria-haspopup="menu" aria-label="More" title="More: voice, archived messages, agents, memory, watchers, settings">⋯</button>
-      <!-- 0.12.30: the rest of the header buttons live behind the ⋯ menu; kept here hidden so their handlers stay as they were -->
-      <div id="head-more-items" hidden>
+      <!-- 1.2.0: these keep their own handlers; the bot panel (click the bot bar) opens them -->
+      <div id="head-actions" hidden>
+        <button id="search-open" type="button" title="Search messages (Ctrl+Shift+F)">Search</button>
+        <button id="activity-open" type="button" title="What this bot is doing, its steps, log and recent turns">Activity</button>
+        <button id="desktop-open" title="Live desktops">Desktop</button>
+        <button id="routines-open">Routines</button>
+        <button id="assignments-open" title="Goals this bot works on until done">Assignments</button>
         <button id="read-aloud" type="button" aria-pressed="false" title="Read new replies aloud" aria-label="Read new replies aloud" hidden>🔈</button>
         <button id="voice-open" type="button" title="Voice settings">Voice</button>
         <button id="show-archived" type="button" aria-pressed="false" title="Show messages archived by edits">Show archived</button>
@@ -613,6 +635,30 @@ dialog textarea { min-height: 90px; resize: vertical; }
         <button id="edit-bot" title="Bot settings">Settings</button>
       </div>
     </header>
+    <dialog id="bot-panel" class="bot-panel" aria-labelledby="bot-panel-title">
+      <div class="bp-inner">
+        <div class="bp-head">
+          <span class="av-wrap"><span id="bp-icon" class="avatar lg"></span><span id="bp-dot" class="dot"></span></span>
+          <div class="grow">
+            <h2 id="bot-panel-title"></h2>
+            <p id="bp-desc" class="bp-desc"></p>
+            <div class="head-meta">
+              <span id="bp-mode" class="head-chip"></span>
+              <span id="bp-model" class="head-chip"></span>
+              <span id="bp-effort" class="head-chip" title="Thinking effort" hidden></span>
+              <span id="bp-tier" class="head-chip" title="Capability tier, derived from the model" hidden></span>
+            </div>
+          </div>
+          <button id="bp-close" type="button" class="icon-btn quiet" aria-label="Close" title="Close (Esc)">✕</button>
+        </div>
+        <div class="bp-body">
+          <h3>This bot</h3>
+          <div id="bp-main" class="bp-grid"></div>
+          <h3>More</h3>
+          <div id="bp-more" class="bp-grid"></div>
+        </div>
+      </div>
+    </dialog>
     <div id="messages" class="messages" role="log" aria-live="polite">
       <div id="thread" class="thread"></div>
     </div>
@@ -819,9 +865,9 @@ dialog textarea { min-height: 90px; resize: vertical; }
 
 <dialog id="section-dialog" aria-labelledby="section-dialog-title">
   <form method="dialog" id="section-delete-form">
-    <h2 id="section-dialog-title">Delete section?</h2>
+    <h2 id="section-dialog-title">Delete group?</h2>
     <p id="section-dialog-text"></p>
-    <div class="tools-bar"><button type="submit" value="cancel" id="section-delete-cancel" autofocus>Cancel</button><button type="submit" value="delete" id="section-delete-go" class="danger solid">Delete section</button></div>
+    <div class="tools-bar"><button type="submit" value="cancel" id="section-delete-cancel" autofocus>Cancel</button><button type="submit" value="delete" id="section-delete-go" class="danger solid">Delete group</button></div>
   </form>
 </dialog>
 <dialog id="bot-dialog" aria-labelledby="dialog-title">
@@ -853,8 +899,8 @@ dialog textarea { min-height: 90px; resize: vertical; }
       <span class="file-btn"><button type="button" tabindex="-1">Upload image…</button><input id="f-image" type="file" accept="image/png,image/jpeg,image/webp" aria-label="Upload icon image"></span>
       <p class="hint">PNG, JPEG or WebP, up to 2 MB; it is cropped square and resized to 256 px. It shows with a small status dot. Nothing changes until you choose a file.</p>
     </div>
-    <label class="check"><input id="f-hidden" type="checkbox"> Hide in the sidebar (moves the bot to the Hidden section)</label>
-    <p class="hint">A hidden bot works exactly as before: jobs, routines, watchers and messages are unaffected. Open the Hidden section, or search, to find it.</p>
+    <label class="check"><input id="f-hidden" type="checkbox"> Hide in the sidebar (moves the bot to the Hidden group)</label>
+    <p class="hint">A hidden bot works exactly as before: jobs, routines, watchers and messages are unaffected. Open the Hidden group, or search, to find it.</p>
     <label>Description<input id="f-desc" maxlength="500" placeholder="What this bot is for"></label>
     <div class="picker"><label for="f-model">Model</label>
       <input id="f-model" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="f-model-list" autocomplete="off" spellcheck="false" maxlength="100" placeholder="Type to search models">
@@ -1453,7 +1499,7 @@ function sectionNode(lay, sec, visible, filtering, headless) {
   if (open) {
     visible.forEach((bot, index) => body.append(botRow(lay, sec, bot, filtering)));
     if (!visible.length && !filtering) {
-      body.append(el("p", "sec-empty", sec.id === "ungrouped" ? "Drop bots here to ungroup them." : sec.id === "hidden" ? "No hidden bots. Drag a bot here, or use ⋯ then Hide." : "Empty. Drag bots here, or use ⋯ then Move to."));
+      body.append(el("p", "sec-empty", sec.id === "ungrouped" ? "Drop bots here to ungroup them." : sec.id === "hidden" ? "No hidden bots. Drag a bot here, or use ⋯ then Hide." : "Empty. Drag bots here, or use ⋯ then Move to group."));
     }
   }
   wrap.append(body);
@@ -1499,7 +1545,7 @@ function sectionHead(lay, sec, open, filtering) {
   head.append(toggle);
   if (!fixed) {
     const menu = el("button", "sec-menu", "⋯");
-    menu.type = "button"; menu.setAttribute("aria-haspopup", "menu"); menu.setAttribute("aria-label", "Options for section " + sec.name);
+    menu.type = "button"; menu.setAttribute("aria-haspopup", "menu"); menu.setAttribute("aria-label", "Options for group " + sec.name);
     menu.onclick = () => openMenu(menu, sectionMenuItems(sec.id));
     head.append(menu);
     head.draggable = !filtering;
@@ -1523,8 +1569,8 @@ function sectionHead(lay, sec, open, filtering) {
 
 function renameInput(value, id) {
   const input = el("input", "sec-rename");
-  input.value = value; input.maxLength = 60; input.setAttribute("aria-label", id ? "Section name" : "New section name");
-  input.placeholder = "Section name";
+  input.value = value; input.maxLength = 60; input.setAttribute("aria-label", id ? "Group name" : "New group name");
+  input.placeholder = "Group name";
   let done = false;
   const finish = (save) => {
     if (done) return; done = true;
@@ -1550,10 +1596,10 @@ function draftSectionNode() {
 }
 async function saveSectionName(id, name, previous) {
   try {
-    if (id === null) { await api("/v1/sections", { method: "POST", body: JSON.stringify({ name }) }); announce("Section " + name + " created"); }
-    else { await api("/v1/sections/" + id, { method: "PATCH", body: JSON.stringify({ name }) }); announce("Section renamed to " + name); }
+    if (id === null) { await api("/v1/sections", { method: "POST", body: JSON.stringify({ name }) }); announce("Group " + name + " created"); }
+    else { await api("/v1/sections/" + id, { method: "PATCH", body: JSON.stringify({ name }) }); announce("Group renamed to " + name); }
     await loadSections();
-  } catch (err) { sidebarFail(err, id === null ? "Could not create the section" : "Could not rename the section"); }
+  } catch (err) { sidebarFail(err, id === null ? "Could not create the group" : "Could not rename the group"); }
   renderSidebar();
 }
 function clearSearchForEdit() { const box = $("bot-search"); if (box && box.value) box.value = ""; }
@@ -1565,11 +1611,16 @@ function startCreateSection() {
   if (input) input.scrollIntoView({ block: "nearest" });
 }
 function startRename(sec) { clearSearchForEdit(); state.renaming = { id: sec.id }; renderSidebar(); }
-$("new-section").onclick = startCreateSection;
+// 1.2.0: one + in the sidebar corner asks whether to make a new bot or a new group
+$("add-open").onclick = () => {
+  const anchor = $("add-open");
+  if (sidebarMenu && sidebarMenuReturn === anchor) { closeMenu(true); return; }
+  openMenu(anchor, [{ text: "New bot", run: () => openDialog(null) }, { text: "New group", run: startCreateSection }]);
+};
 
 async function toggleSection(sec) {
   if (!state.sections) return;
-  if ($("bot-search").value.trim()) { setStatus("Clear the search to collapse or expand sections."); announce(""); requestAnimationFrame(() => announce("Clear the search to collapse or expand sections")); return; }   // a search shows every match
+  if ($("bot-search").value.trim()) { setStatus("Clear the search to collapse or expand groups."); announce(""); requestAnimationFrame(() => announce("Clear the search to collapse or expand groups")); return; }   // a search shows every match
   const next = !sec.collapsed;
   if (sec.id === "hidden" && !state.sections.hidden) state.sections.hidden = { id: "hidden", name: "Hidden", builtin: true, collapsed: true, bot_ids: [] };
   const target = sec.id === "ungrouped" ? state.sections.ungrouped : sec.id === "hidden" ? state.sections.hidden : state.sections.sections.find((s) => s.id === sec.id);
@@ -1577,7 +1628,7 @@ async function toggleSection(sec) {
   renderBots();
   focusSidebar('.sec-head[data-section="' + sec.id + '"] .sec-toggle');
   try { await api("/v1/sections/" + sec.id, { method: "PATCH", body: JSON.stringify({ collapsed: next }) }); }
-  catch (err) { sidebarFail(err, "Could not save the section state"); }
+  catch (err) { sidebarFail(err, "Could not save the group state"); }
 }
 function focusSidebar(selector) {
   const node = $("bot-list").querySelector(selector);
@@ -1590,9 +1641,9 @@ $("section-dialog").onclose = async () => {
   if (dialog.returnValue !== "delete" || !id) return;
   try {
     const result = await api("/v1/sections/" + id, { method: "DELETE" });
-    announce("Section deleted; " + result.moved_bot_ids.length + " bots moved to Ungrouped");
+    announce("Group deleted; " + result.moved_bot_ids.length + " bots moved to Ungrouped");
     await loadSections();
-  } catch (err) { sidebarFail(err, "Could not delete the section"); }
+  } catch (err) { sidebarFail(err, "Could not delete the group"); }
   renderBots();
 };
 function confirmDeleteSection(sec) {
@@ -1600,7 +1651,7 @@ function confirmDeleteSection(sec) {
   dialog.dataset.section = sec.id;
   dialog.returnValue = "";
   const n = sec.bots.length;
-  $("section-dialog-text").textContent = `Delete the section "${sec.name}"? ` + (n ? `Its ${n} ${n === 1 ? "bot moves" : "bots move"} to Ungrouped. ` : "") + "No bot is deleted.";
+  $("section-dialog-text").textContent = `Delete the group "${sec.name}"? ` + (n ? `Its ${n} ${n === 1 ? "bot moves" : "bots move"} to Ungrouped. ` : "") + "No bot is deleted.";
   dialog.showModal();
 }
 
@@ -1632,8 +1683,8 @@ async function placeSection(lay, id, targetId, after) {
   try {
     state.sections = await api("/v1/sections/order", { method: "PUT", body: JSON.stringify({ ids }) });
     const sec = state.sections.sections.find((s) => s.id === id);
-    announce("Section " + (sec ? sec.name : "") + " moved to position " + (ids.indexOf(id) + 1));
-  } catch (err) { sidebarFail(err, "Could not reorder the sections"); }
+    announce("Group " + (sec ? sec.name : "") + " moved to position " + (ids.indexOf(id) + 1));
+  } catch (err) { sidebarFail(err, "Could not reorder the groups"); }
   state.moving--;
   renderBots();
   focusSidebar('.sec-head[data-section="' + id + '"] .sec-toggle');
@@ -1770,43 +1821,77 @@ function openMenu(anchor, items) {
   const first = menu.querySelector('button[role="menuitem"]:not([disabled])');
   if (first) first.focus();
 }
-// 0.12.30 (the owner, 2026-11-23: "Keep unread, search, activity, desktop, routines and assignments, with
-// everything else in a menu button"): the ⋯ menu clicks the hidden buttons, so each keeps its own handler
-function headMoreItems() {
-  const pick = (id) => () => $(id).click();
-  const items = [];
-  if (!$("read-aloud").hidden) {
-    const on = $("read-aloud").getAttribute("aria-pressed") === "true";
-    items.push({ text: on ? "🔊 Read replies aloud: on" : "🔈 Read replies aloud: off", run: pick("read-aloud") });
-  }
-  const archived = $("show-archived").getAttribute("aria-pressed") === "true";
-  items.push({ text: "Voice", run: pick("voice-open") },
-    { text: archived ? "Hide archived messages" : "Show archived messages", run: pick("show-archived") },
-    { text: "Agent messages", run: pick("agent-open") },
-    { text: "Memory", run: pick("memory-open") },
-    { text: "Watchers", run: pick("watchers-open") },
-    { text: "Settings", run: pick("edit-bot") });
-  return items;
-}
-$("head-more").onclick = () => {
-  if (sidebarMenu && sidebarMenuReturn === $("head-more")) { closeMenu(true); return; }
-  openMenu($("head-more"), headMoreItems());
+// 1.2.0 (the owner, 2026-12-10): the header is a compact bot bar; clicking it opens this panel, which holds what the
+// old header buttons and its ⋯ menu held. The tiles click the original (hidden) buttons, so each keeps its own handler.
+const PANEL_MAIN = ["search-open", "activity-open", "desktop-open", "routines-open", "assignments-open"];
+const PANEL_MORE = ["read-aloud", "voice-open", "show-archived", "agent-open", "memory-open", "watchers-open", "edit-bot"];
+const PANEL_TOGGLES = {
+  "read-aloud": (on) => on ? "🔊 Read replies aloud: on" : "🔈 Read replies aloud: off",
+  "show-archived": (on) => on ? "Hide archived messages" : "Show archived messages",
 };
+const PANEL_LABELS = { "voice-open": "Voice", "agent-open": "Agent messages", "memory-open": "Memory", "watchers-open": "Watchers", "edit-bot": "Settings" };
+function fillBotPanel() {
+  const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.src : null;
+  for (const [box, ids] of [[$("bp-main"), PANEL_MAIN], [$("bp-more"), PANEL_MORE]]) {
+    const tiles = [];
+    for (const id of ids) {
+      const src = $(id);
+      if (src.hidden) continue;
+      const toggle = PANEL_TOGGLES[id];
+      const on = src.getAttribute("aria-pressed") === "true";
+      const tile = el("button", "bp-tile", toggle ? toggle(on) : PANEL_LABELS[id] || src.textContent.trim());
+      tile.type = "button"; tile.dataset.src = id;
+      if (src.title) tile.title = src.title;
+      if (toggle) tile.setAttribute("aria-pressed", String(on));
+      // a toggle stays open so its new state shows; anything else closes the panel and opens its own view
+      tile.onclick = toggle ? () => { src.click(); fillBotPanel(); setTimeout(fillBotPanel, 0); } : () => { closeBotPanel(); src.click(); };
+      tiles.push(tile);
+    }
+    box.replaceChildren(...tiles);
+  }
+  if (focused) { const again = $("bot-panel").querySelector('.bp-tile[data-src="' + focused + '"]'); if (again) again.focus(); }
+}
+function openBotPanel() {
+  if (!currentBot()) return;
+  closeMenu(false);
+  fillBotPanel();
+  if (!$("bot-panel").open) $("bot-panel").showModal();
+}
+function closeBotPanel() { if ($("bot-panel").open) $("bot-panel").close(); }
+$("head-pill").onclick = openBotPanel;
+$("bp-close").onclick = closeBotPanel;
+{
+  // a click on the dimmed backdrop closes it; a press that started inside and ended outside does not
+  const panel = $("bot-panel");
+  let pressedBackdrop = false;
+  panel.addEventListener("pointerdown", (event) => { pressedBackdrop = event.target === panel; });
+  panel.addEventListener("click", (event) => { if (event.target === panel && pressedBackdrop) closeBotPanel(); pressedBackdrop = false; });
+}
 // The menu items look the layout up when they run, so a poll that re-rendered the list meanwhile cannot make them stale
 function botMenuItems(botId) {
   const lay = sidebarLayout(), sec = sectionOfBot(lay, botId), bot = state.bots.find((b) => b.id === botId);
   if (!sec || !bot) return [];
   const at = sec.bots.findIndex((b) => b.id === botId), filtering = Boolean($("bot-search").value.trim());
-  const items = [sec.id === "hidden" ? { text: "Unhide", run: () => moveBot(botId, "ungrouped", 1e6) } : { text: "Hide", run: () => moveBot(botId, "hidden", 1e6) }, { label: "Move to" }];
-  for (const target of [...lay.sections, lay.ungrouped]) {
-    if (target.id === sec.id) continue;
-    items.push({ text: target.name, run: () => moveBot(botId, target.id, 1e6) });
-  }
-  if (items.length === 2) items.push({ text: "Create a section first (+ New section)", run: () => {}, disabled: true });
+  // 1.2.0: Mark as unread first, Move to group second
+  const items = [{ text: "Mark as unread", run: () => markUnread(botId) }, { text: "Move to group…", run: () => openMoveToGroup(botId) },
+    sec.id === "hidden" ? { text: "Unhide", run: () => moveBot(botId, "ungrouped", 1e6) } : { text: "Hide", run: () => moveBot(botId, "hidden", 1e6) }];
   items.push({ label: "Order" },
     { text: "Move up", disabled: filtering || at <= 0, run: () => moveBotStep(sidebarLayout(), bot, -1) },
     { text: "Move down", disabled: filtering || at < 0 || at >= sec.bots.length - 1, run: () => moveBotStep(sidebarLayout(), bot, 1) });
   return items;
+}
+// the second menu of "Move to group…": every group but the bot's own, then Ungrouped
+function openMoveToGroup(botId) {
+  const lay = sidebarLayout(), sec = sectionOfBot(lay, botId);
+  if (!sec) return;
+  const anchor = document.querySelector('.bot-row[data-bot="' + botId + '"] .row-menu') || sidebarMenuReturn;
+  const items = [{ label: "Move to group" }];
+  for (const target of [...lay.sections, lay.ungrouped]) {
+    if (target.id === sec.id) continue;
+    items.push({ text: target.name, run: () => moveBot(botId, target.id, 1e6) });
+  }
+  if (items.length === 1) items.push({ text: "No other group. Create one with +", run: () => {}, disabled: true });
+  openMenu(anchor, items);
 }
 function sectionMenuItems(sectionId) {
   const lay = sidebarLayout(), sec = lay.sections.find((s) => s.id === sectionId);
@@ -1842,6 +1927,19 @@ document.addEventListener("keydown", (event) => {
   if (open || $("app").hidden || getComputedStyle(searchBox).display === "none") return;
   event.preventDefault(); searchBox.focus(); searchBox.select();
 });
+
+/* ---- 1.2.0: hide / show the sidebar (remembered) ---- */
+const SIDE_COLLAPSED_KEY = "bot-office-sidebar-collapsed";
+function setSidebarCollapsed(on, remember, moveFocus) {
+  $("app").classList.toggle("side-collapsed", on);
+  $("side-expand").hidden = !on;
+  for (const id of ["side-collapse", "side-expand"]) $(id).setAttribute("aria-expanded", String(!on));
+  if (remember) { try { if (on) localStorage.setItem(SIDE_COLLAPSED_KEY, "1"); else localStorage.removeItem(SIDE_COLLAPSED_KEY); } catch (err) { /* storage blocked: not remembered */ } }
+  if (moveFocus) (on ? $("side-expand") : $("side-collapse")).focus();
+}
+$("side-collapse").onclick = () => setSidebarCollapsed(true, true, true);
+$("side-expand").onclick = () => setSidebarCollapsed(false, true, true);
+try { if (localStorage.getItem(SIDE_COLLAPSED_KEY) === "1") setSidebarCollapsed(true, false, false); } catch (err) { /* ignored */ }
 
 /* ---- resizable sidebar ---- */
 const SIDEBAR_KEY = "bot-office-sidebar-width", SIDEBAR_DEFAULT = 272, SIDEBAR_MIN = 200, SIDEBAR_MAX = 520;
@@ -2006,7 +2104,6 @@ async function markUnread(botId) {
     setStatus("Marked as unread");
   } catch (err) { handleError(err); }
 }
-$("mark-unread").onclick = () => { if (state.selected) markUnread(state.selected); };
 document.addEventListener("keydown", (event) => {
   if (event.altKey && !event.ctrlKey && !event.metaKey && (event.key === "u" || event.key === "U") && state.selected) {
     event.preventDefault(); markUnread(state.selected);
@@ -2022,23 +2119,37 @@ function renderHeader() {
   $("composer").hidden = !bot;
   if (!bot) {
     const box = el("div", "empty");
-    box.append(el("p", "", state.bots.length ? "Select a bot." : "Create your first bot with + New bot."));
+    box.append(el("p", "", state.bots.length ? "Select a bot." : "Create your first bot with the + button."));
     $("thread").replaceChildren(box);
     paintOwnerBubbles($("thread"), null);
     $("jump-latest").hidden = true;
     state.msgSig = "";
+    if ($("bot-panel").open) $("bot-panel").close();
     return;
   }
   fillAvatar($("head-icon"), bot);
+  fillAvatar($("bp-icon"), bot);
   paintOwnerBubbles($("thread"), bot);
   setDot($("head-dot"), bot);
-  $("head-name").textContent = bot.name + (botYolo(bot) ? " · YOLO" : "");
-  $("head-desc").textContent = bot.description || "";
-  $("head-model").textContent = modelLabel(bot.engine, bot.model);
-  const shownEffort = modelCarriesEffort(bot.engine, bot.model) ? "" : bot.effort;
-  $("head-effort").hidden = !shownEffort;
-  $("head-effort").textContent = shownEffort ? "effort: " + shownEffort : "";
-  $("head-tier").textContent = bot.capability_tier || "";
+  setDot($("bp-dot"), bot);
+  // 1.2.0: the compact bar always shows the permission mode, model and provider, and effort (the panel repeats them)
+  $("head-name").textContent = bot.name;
+  $("bot-panel-title").textContent = bot.name;
+  $("bp-desc").textContent = bot.description || "";
+  $("bp-desc").hidden = !bot.description;
+  const yolo = botYolo(bot), shownEffort = modelCarriesEffort(bot.engine, bot.model) ? "" : bot.effort;
+  for (const prefix of ["head", "bp"]) {
+    const mode = $(prefix + "-mode");
+    mode.textContent = yolo ? "YOLO" : "Ask first";
+    mode.className = "head-chip" + (yolo ? " mode-yolo" : "");
+    mode.title = yolo ? "Permissions: runs commands without asking you" : "Permissions: asks you to approve commands";
+    $(prefix + "-model").textContent = modelLabel(bot.engine, bot.model);
+    $(prefix + "-effort").hidden = !shownEffort;
+    $(prefix + "-effort").textContent = shownEffort ? "effort: " + shownEffort : "";
+  }
+  $("bp-tier").textContent = bot.capability_tier || "";
+  $("bp-tier").hidden = !bot.capability_tier;
+  if ($("bot-panel").open) fillBotPanel();
   const busy = bot.activity === "running" || bot.activity === "queued";
   // a running turn on an engine that cannot take input mid-run: said up front, not found out later
   const forced = bot.activity === "running" && bot.steering === "queue";
@@ -5183,7 +5294,6 @@ async function openDialog(bot) {
   if (!state.choices || !state.choices.length) { await loadChoices(); if ($("bot-dialog").open) fillModelSelect(state.editing); }
 }
 
-$("new-bot").onclick = () => openDialog(null);
 $("edit-bot").onclick = () => { const bot = currentBot(); if (bot) openDialog(bot); };
 $("dialog-cancel").onclick = () => $("bot-dialog").close();
 $("bot-dialog").addEventListener("close", () => { clearPendingImage(); releaseStash(); state.editing = null; });

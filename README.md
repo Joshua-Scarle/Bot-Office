@@ -145,6 +145,14 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.2.0: a cleaner page (compact header, one + button, hideable sidebar)
+
+- **One + in the sidebar corner** replaces the New bot and New group buttons. It asks whether to make a new bot or a new group.
+- **Hide the sidebar** with the button next to the +; a button in the top-left corner brings it back. The choice is remembered in the browser.
+- **A bot's ⋯ menu** now starts with **Mark as unread** and **Move to group…** (then Hide and the order items). The Unread button is gone from the header; Alt+U and right-click on a bot still mark it unread.
+- **Compact bot header.** A dark pill (avatar and name) with the permission mode (YOLO or Ask first), the model and provider, and the effort always shown beside it. Click the pill to open a large panel over the dimmed page with everything that used to be in the header: Search, Activity, Desktop, Routines, Assignments, Voice, read-aloud, archived messages, Agent messages, Memory, Watchers, Settings, the description and the capability tier. Esc, a click on the dimmed background or the ✕ closes it.
+- Groups were called sections in some places; the sidebar now says group throughout. No API or data changes.
+
 ## What changed in 1.1.21: laptop access by your word in chat, once per job
 
 - **A bot asks in its chat, with a reason.** `machine ask --reason "..."` posts one message from the bot: "Laptop access request: I need your laptop (NAME) for this job. Reason: ... Reply yes to allow it for this job only, or no to refuse. It ends when the job ends, or when you say stop." It shows in Needs you (Open chat), so notifications pick it up. No approval card, no Allow button.
@@ -159,7 +167,6 @@ In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS u
 - **Fix round: a failed yes/no/stop is never silent.** The check runs off the event loop and retries once on a busy database; if it still fails you get "Couldn't process your laptop yes/no/stop; use End in Settings > Computers" in the chat. Reasons may be in any alphabet. A bot can open at most 6 laptop requests a day.
 - **With 1.1.20's Needs-you work:** a laptop request also shows under the bot's red badge ("laptop access", Open in chat jumps to the request line) and on the laptop's desktop notifier; Clear hides it from Needs-you only (your yes or no in chat still answers it), and it goes away by itself once decided, expired or replaced.
 - **A yes from the wrong connection is not silent.** A yes or no from the local page, the SSH tunnel or a bearer client while a request waits posts one line: "A yes from this connection doesn't count; reply from the public page, using Reply on the laptop access request."
-
 ## What changed in 1.1.20: the red "needs you" clears itself, explains itself, and Clear all clears all
 
 - **It clears itself.** A bot's red badge and its Needs-you items now go away without a click once the owner is no longer needed: the bot's newest turn ended in another state (done, not_done, ...), the task a waiting turn was about is done, dropped or dismissed, a card was decided or timed out, or a blocked/waiting routine or wake-up turn was followed by a good turn of the same bot.
@@ -167,7 +174,6 @@ In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS u
 - **Click the red badge, see what it needs.** A click on a bot's red badge opens a list of every open ask of that bot: approval cards (whole command, Approve once / Deny), batches, question cards with their options, tasks with their note, and the waiting reply's last text, each with "Open in chat". With nothing open it says so and the badge goes away.
 - **1.1.20 fix round.** A later `not_done`/`continue` turn clears a stale "waiting on you" item (a blocked item still needs a success of the same routine). The pacing item's id no longer changes as held turns are released, so Clear all sticks; a card cleared while pending stays cleared when it times out, and a timed-out card disappears once its bot has moved on. Single-choice question options can be answered straight from the red badge list. Clear all says cleared items stay under the bot's red badge. A timed-out card that the bot asks again shows again even if you cleared the old one; a granted-but-unused or lapsed approval keeps its Re-run item; a new no-progress episode shows again. A bot's `bot-task asks clear` can also clear its own blocked routine item.
 - **Clear all clears all.** Every Needs-you item can be cleared now, approval cards, batches and questions included. For those, Clear only hides the item from Needs-you (nothing is approved, denied or answered; they stay in the chat and under the red badge) and a note says so. A cleared item stays cleared until it changes or is asked again.
-
 ## What changed in 1.1.18: desktop notifications when a bot needs something from you
 
 - **What notifies (only these):** an approval card is waiting, a bot asked a question, a task is waiting on you or blocked on you, a turn failed on a sign-in only you can fix. Progress, finished turns, usage holds, stalled tasks and digests never do. The source is the existing `notify_events` log (the same rows the email digest reads); before an event is sent it is checked against its card, question or task, so something you already answered is not announced. Several of one kind from one bot in the same pass become one notification ("3 approvals: Bot"). After the laptop was off, a backlog of more than 5 becomes one summary and anything older than 24 hours is dropped.

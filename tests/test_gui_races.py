@@ -222,7 +222,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
     _run(script)
 
 
-def test_header_controls_stay_on_screen_between_720_and_1100px():
+def test_header_controls_stay_on_screen_between_320_and_1280px():
     sync_api = pytest.importorskip("playwright.sync_api")
     page_html = CHAT_PAGE.read_text()
     from pathlib import Path
@@ -249,20 +249,19 @@ def test_header_controls_stay_on_screen_between_720_and_1100px():
             document.getElementById('lock').hidden = true;
             document.getElementById('app').hidden = false;
             document.getElementById('chat-head').hidden = false;
-            for (const id of ['read-aloud', 'head-effort']) document.getElementById(id).hidden = false;
-            document.getElementById('head-name').textContent = 'A bot with a fairly long name';
-            document.getElementById('head-desc').textContent = 'Description '.repeat(10);
+            document.getElementById('head-effort').hidden = false;
+            document.getElementById('head-name').textContent = 'A bot with a fairly long name that goes on';
+            document.getElementById('head-mode').textContent = 'YOLO';
             document.getElementById('head-model').textContent = 'claude-opus-5-5 with a long model label';
             document.getElementById('head-effort').textContent = 'effort: medium';
-            document.getElementById('head-tier').textContent = 'frontier';
         }""")
-        for width in (721, 760, 820, 900, 1000, 1100, 1280):
+        for width in (320, 390, 720, 721, 760, 820, 900, 1000, 1100, 1280):
             page.set_viewport_size({"width": width, "height": 800})
             offscreen = page.evaluate("""() => {
                 const head = document.getElementById('chat-head');
                 const out = [];
                 if (head.scrollWidth > head.clientWidth + 1) out.push('header scrolls');
-                for (const node of head.querySelectorAll('button, .model-pill')) {
+                for (const node of head.querySelectorAll('button, .head-chip')) {
                     if (node.hidden || getComputedStyle(node).display === 'none') continue;
                     const box = node.getBoundingClientRect();
                     if (box.right > window.innerWidth + 0.5 || box.left < 0) out.push(node.id || node.textContent);
@@ -273,9 +272,9 @@ def test_header_controls_stay_on_screen_between_720_and_1100px():
         browser.close()
 
 
-def test_header_keeps_six_buttons_and_the_rest_sit_in_the_more_menu():
-    # 0.12.30, the owner: "Keep unread, search, activity, desktop, routines and assignments, with everything
-    # else in a menu button"
+def test_header_is_a_compact_bot_bar_and_the_options_live_in_a_panel():
+    # 1.2.0, the owner: a compact header (bot bar + permission mode, model and effort always shown); clicking
+    # the bar opens a large dimmed panel holding the options that used to be header buttons
     sync_api = pytest.importorskip("playwright.sync_api")
     page_html = CHAT_PAGE.read_text()
     from pathlib import Path
@@ -301,20 +300,49 @@ def test_header_keeps_six_buttons_and_the_rest_sit_in_the_more_menu():
             document.getElementById('app').hidden = false;
             document.getElementById('chat-head').hidden = false;
             document.getElementById('read-aloud').hidden = false;
+            state.bots = [{id: 'b1', name: 'Chief of Staff'}]; state.selected = 'b1';   // the panel opens for the selected bot
+            document.getElementById('head-name').textContent = 'Chief of Staff';
+            document.getElementById('head-mode').textContent = 'YOLO';
+            document.getElementById('head-model').textContent = 'Claude · Opus 5.5';
         }""")
         shown = page.evaluate("""() => [...document.querySelectorAll('#chat-head button')]
-            .filter((b) => b.getClientRects().length).map((b) => b.textContent.trim())""")
-        assert shown == ["Unread", "Search", "Activity", "Desktop", "Routines", "Assignments", "⋯"]
-        page.click("#head-more")
-        items = page.evaluate("""() => [...document.querySelectorAll('.sidebar-menu [role=menuitem]')]
-            .map((b) => b.textContent)""")
-        assert items == ["🔈 Read replies aloud: off", "Voice", "Show archived messages", "Agent messages",
-                         "Memory", "Watchers", "Settings"]
-        page.click("#head-more")  # a second press closes it
-        assert page.evaluate("() => document.querySelectorAll('.sidebar-menu').length") == 0
-        page.click("#head-more")
-        page.click(".sidebar-menu >> text=Show archived messages")  # runs the hidden button's own handler
+            .filter((b) => b.getClientRects().length).map((b) => b.id)""")
+        assert shown == ["head-pill"]                  # no Unread / Search / Activity ... buttons in the header
+        assert page.evaluate("() => ['head-mode', 'head-model'].every((id) => document.getElementById(id).getClientRects().length > 0)")
+        assert page.evaluate("() => document.getElementById('bot-panel').open") is False
+        page.click("#head-pill")
+        assert page.evaluate("() => document.getElementById('bot-panel').open") is True
+        tiles = page.evaluate("() => [...document.querySelectorAll('#bot-panel .bp-tile')].map((b) => b.textContent)")
+        assert tiles == ["Search", "Activity", "Desktop", "Routines", "Assignments", "🔈 Read replies aloud: off",
+                         "Voice", "Show archived messages", "Agent messages", "Memory", "Watchers", "Settings"]
+        # the panel covers most of the screen
+        box = page.evaluate("() => { const r = document.getElementById('bot-panel').getBoundingClientRect(); return [r.width, r.height]; }")
+        assert box[0] >= 640 and box[1] >= 400
+        # a toggle keeps the panel open and shows its new state (its real handler fetches; the stub just flips it)
+        page.evaluate("""() => { const b = document.getElementById('show-archived');
+            b.onclick = () => b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true')); }""")
+        page.click("#bot-panel >> text=Show archived messages")
         assert page.get_attribute("#show-archived", "aria-pressed") == "true"
-        page.click("#head-more")
-        assert "Hide archived messages" in page.inner_text(".sidebar-menu")
+        assert page.evaluate("() => document.getElementById('bot-panel').open") is True
+        assert "Hide archived messages" in page.inner_text("#bot-panel")
+        # Esc, the close button and a click on the backdrop all close it
+        page.keyboard.press("Escape")
+        assert page.evaluate("() => document.getElementById('bot-panel').open") is False
+        page.click("#head-pill")
+        page.click("#bp-close")
+        assert page.evaluate("() => document.getElementById('bot-panel').open") is False
+        page.click("#head-pill")
+        page.mouse.click(5, 5)
+        assert page.evaluate("() => document.getElementById('bot-panel').open") is False
+        # an action tile closes the panel and runs the button's own handler
+        page.click("#head-pill")
+        page.evaluate("() => { document.getElementById('memory-open').onclick = () => { window.__memory = true; }; }")
+        page.click("#bot-panel >> text=Memory")
+        assert page.evaluate("() => window.__memory === true && !document.getElementById('bot-panel').open")
+        # hide and show the sidebar
+        assert page.is_visible("#sidebar") and not page.is_visible("#side-expand")
+        page.click("#side-collapse")
+        assert not page.is_visible("#sidebar") and page.is_visible("#side-expand")
+        page.click("#side-expand")
+        assert page.is_visible("#sidebar") and not page.is_visible("#side-expand")
         browser.close()
