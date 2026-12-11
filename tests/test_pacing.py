@@ -448,11 +448,10 @@ def test_one_chat_notice_per_bot_per_day(store):
     assert len(pacing_lines(store, ada)) == 2 and len(pacing_lines(store, bea)) == 1
 
 
-# --- Bot-Office#11: a quiet answer to a reactive wake-up is not a stuck turn ---
+# --- 1.2.4 (Bot-Office#11): quiet answers to reactive wake-ups neither count nor use up the look-back ---
 
 def reply_wake(n):  # each firing differs, as real ones do (an identical prompt again is the same wake-up repeating)
     return f"MS Worker 1 {quiet.REPLY_WAKE_HEAD}\n(no reply {n})"
-
 
 
 def test_a_quiet_answer_to_a_reply_wake_is_not_stuck(store):  # a watch wake-up answered quietly is still paced (1.0.20.4)

@@ -59,7 +59,8 @@ DEFAULTS: dict[str, object] = {
 ENV = {key: f"BOT_OFFICE_PACING_{key.upper()}" for key in DEFAULTS}
 BOUNDS = {"stuck_after": (1, 100), "base_minutes": (1, 240), "max_minutes": (1, 1440), "lookback_hours": (1, 168)}
 LOOK_BACK_TURNS = 16  # the most turns judged
-# 1.2.4: rows read so quiet (excluded) answers do not use up the look-back: up to this many finished turns
+# 1.2.4: rows read so quiet (excluded) answers do not use up the look-back: up to this many finished turns. Each
+# row read costs one judge() call (excluded ones are cheap); only pacing checks read them.
 LOOK_BACK_ROWS = 120
 RECENT = 3  # a reply is compared with this many earlier ones
 SHORT_REPLY = 20  # characters of prose: shorter is an empty reply ("ok", "Nothing new.") when it used no tool

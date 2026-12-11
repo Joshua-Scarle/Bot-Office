@@ -161,12 +161,6 @@ def is_context_only(text: str) -> bool:
     return not (_REQUEST.search(rest) or _OUTCOME.search(rest))
 
 
-def is_empty_reply(text: str) -> bool:
-    """A reply with nothing in it but the status line (the quiet "nothing new" answer) or the "(no reply)" stand-in."""
-    raw = _STATUS_LINE.sub("", (text or "").replace("’", "'")).strip()
-    return not raw or raw == "(no reply)"
-
-
 def is_ask(text: str) -> bool:
     """A question or a request (not an acknowledgement or FYI): its answer is something the asker waits for."""
     raw = _STATUS_LINE.sub("", text.replace("’", "'")).strip()

@@ -145,10 +145,9 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
-## What changed in 1.2.4: quiet answers no longer look like a stuck bot
+## What changed in 1.2.4: many quiet answers can no longer hide a stuck bot
 
-- **An empty reply from another bot does not wake the bot that sent the message.** When a bot answers another bot's message with nothing but its status line (for example "done — nothing new"), the sender is no longer woken for it; the empty answer is added to its next real turn instead. The sender is still woken when it is waiting on that answer (an open task, its own question, or a turn that ended waiting on the other bot), or when the reply failed.
-- **Many quiet answers cannot hide a real stall.** Pacing looks back over a bot's last 16 judged automatic turns; quiet answers to wake-ups were counted against that window even though they are not judged, so a burst of them could push real no-progress turns out of view. Now they are skipped without using up the window.
+- **Pacing looks past quiet answers.** Pacing judges a bot's last 16 automatic turns to see whether it is making progress. Quiet answers to wake-ups (a reply or watch wake-up answered with nothing new) are not judged, but they still took places in those 16, so a burst of them could push the real no-progress turns out of view and a stuck bot ran unpaced. Now they are skipped without using up a place, and up to 120 recent turns are read to find the 16 that count.
 
 ## What changed in 1.2.3: faster uploads, and paced bot-to-bot exchanges
 

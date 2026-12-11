@@ -2018,10 +2018,7 @@ class Assignments:
         (msg_guard.is_context_only), to a turn with no open task waiting on it, is attached to the bot's next real
         turn instead of waking it. A failed or unfinished reply, one a task waits on, or the answer to a question
         or request the bot asked (msg_guard.is_ask), or to a turn that ended waiting on the other bot, still wakes."""
-        text = reply["reply_text"] or ""
-        # an empty reply (the status line is stripped, so "done: nothing new" and "done: merged" look alike) has
-        # nothing to wake for: the guards below still wake a bot that waits on it (open task, own question, waiting_on_bot)
-        if reply["status"] != "succeeded" or not (msg_guard.is_empty_reply(text) or msg_guard.is_context_only(text)):
+        if reply["status"] != "succeeded" or not msg_guard.is_context_only(reply["reply_text"] or ""):
             return False
         task = db.execute("SELECT status FROM assignments WHERE id=?", (assignment_id,)).fetchone() if assignment_id else None
         if task is not None and task["status"] not in CLOSED_STATUSES:
@@ -2033,7 +2030,7 @@ class Assignments:
         if origin is not None and (origin["outcome"] or "").startswith("waiting_on_bot"):
             return False
         who = reply["target"] or "another bot"
-        add_queued_context(db, bot_id, f"{who} replied to the message you sent: {text.strip() or '(no reply)'}")
+        add_queued_context(db, bot_id, f"{who} replied to the message you sent: {(reply['reply_text'] or '').strip()}")
         return True
 
     def _queue_reply_wake(self, db: sqlite3.Connection, bot_id: str, reply: dict, assignment_id: str | None) -> int:
