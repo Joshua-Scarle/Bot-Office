@@ -145,6 +145,13 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.1.18: desktop notifications when a bot needs something from you
+
+- **What notifies (only these):** an approval card is waiting, a bot asked a question, a task is waiting on you or blocked on you, a turn failed on a sign-in only you can fix. Progress, finished turns, usage holds, stalled tasks and digests never do. The source is the existing `notify_events` log (the same rows the email digest reads); before an event is sent it is checked against its card, question or task, so something you already answered is not announced. Several of one kind from one bot in the same pass become one notification ("3 approvals: Bot"). After the laptop was off, a backlog of more than 5 becomes one summary and anything older than 24 hours is dropped.
+- **How it gets to the laptop:** `src/botoffice/desktop_notify.py` is a read-only feed (JSON lines). The laptop runs `scripts/bo-notifier.py` as a systemd user service that holds one SSH connection to the server. The key it uses is restricted in `authorized_keys` to the single forced command `python -m botoffice.desktop_notify serve` (`restrict`, so no shell, forwarding, agent or tty). It is not the owner token, and nothing new is exposed on the public hostname. The notifier keeps its cursor in `~/.local/state/bot-office-notifier/cursor`, reconnects with back-off, and shows each event with `notify-send`.
+- **Click to open:** the notification's action opens `https://<host>/#bot=<bot id>` (that bot's chat) or `/#needs` (the Needs-you list) in the default browser. The page reads that hash on load and when it changes. The in-tab notification of the older Needs-you panel is unchanged.
+- Test: `bo-notifier.py --test-local` (notify-send only) and `--test-remote` (the server's test event through the real path; writes nothing to the database).
+
 ## What changed in 1.1.17: upload far more files at once
 
 - Storage caps raised for bulk uploads: each bot may keep 10,000 files (20 GiB) and 10,000 images (4 GiB), 16 GiB of images across all bots; the free-disk floor (3 GB) is the real limit.

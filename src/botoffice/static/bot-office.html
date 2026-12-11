@@ -6396,16 +6396,40 @@ function lock(message) {
   $("token").focus();
 }
 
+/* 1.1.18: a desktop notification opens "#bot=<id>" (that bot's chat) or "#needs" (the Needs-you list) */
+function deepLink() {
+  const hash = location.hash || "";
+  const match = /^#bot=([0-9a-fA-F-]{1,64})$/.exec(hash);
+  if (match) return { bot: match[1] };
+  return hash === "#needs" ? { needs: true } : null;
+}
+function applyDeepLink(beforeLoad) {
+  const link = deepLink();
+  if (!link) return;
+  if (link.bot && beforeLoad) {
+    if (state.bots.some((b) => b.id === link.bot)) { state.selected = link.bot; rememberBot(link.bot); renderBots(); renderHeader(); }
+  } else if (link.needs && !beforeLoad) {
+    setNeedsOpen(true, false);
+  }
+}
+window.addEventListener("hashchange", () => {
+  const link = deepLink();
+  if (!link || $("app").hidden) return;
+  if (link.bot && state.selected !== link.bot && state.bots.some((b) => b.id === link.bot)) selectBot(link.bot).catch(handleError);
+  else if (link.needs) setNeedsOpen(true, false);
+});
 async function start() {
   $("lock").hidden = true;
   $("app").hidden = false;
   try {
     await loadBots();
+    applyDeepLink(true);
     await loadTaskSettings();
     await loadVoice();
     await loadMessages();
     poll();
     await loadNeedsYou();
+    applyDeepLink(false);
     await loadGrantBanner();
     await loadChoices();
   } catch (err) { handleError(err); }
