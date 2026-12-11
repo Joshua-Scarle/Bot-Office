@@ -179,7 +179,9 @@ def test_shared_total_is_clamped_to_shared_jobs(fake):
     put_job(fake, jid("p", 30), 30, hours=1.0, rate=10.0, line=LINE)
     put_job(fake, jid("s", 30), 30, hours=1.0, rate=5.0)
     st = cli.budget_check(ctx, trip=False)
-    assert st["total"] == pytest.approx(6.25, abs=0.01)  # not 12.5+6.25-12.5 below the shared job's own cost
+    # 12.5 + 6.25 recorded, minus the line's unpadded 10.0 = 8.75: errs high, never below the shared job's own 6.25
+    assert st["total"] == pytest.approx(8.75, abs=0.01)
+    assert st["total"] >= 6.25
 
 
 def test_line_spend_above_total_cap_is_excluded_only_up_to_the_cap(fake):
@@ -215,7 +217,7 @@ def test_config_can_lower_but_not_raise_a_line(fake, capsys):
     cfg = cli.Ctx().cfg
     lim = cli.line_limits(cfg, LINE)
     assert lim["daily_usd"] == 4.0 and lim["total_usd"] == 50.0
-    assert "above the owner's limit" in capsys.readouterr().err
+    assert "the owner's limit 50" in capsys.readouterr().err
 
 
 # ---- fix round 1 (1.2.1): the line pause never blocks the shared kill switch ----

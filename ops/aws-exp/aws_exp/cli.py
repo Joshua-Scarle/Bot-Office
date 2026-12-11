@@ -1436,7 +1436,8 @@ def recorded_spend(ctx, since, active, jobs=None, spans_out=None):
     for job in jobs:
         if job not in live and job_cannot_overlap(job, since, now):
             continue
-        if job in cache and job not in live and job in metas:  # no meta entry = line unknown: read it again
+        if job in cache and job not in live and (job in metas or cache[job]["end"] <= cache[job]["launched"]):
+            # no meta entry = line unknown: read it again, unless the span is zero (never launched: costs nothing)
             c = cache[job]
             if c["end"] > c["launched"]:  # a zero-length span (e.g. never launched) costs nothing
                 spans[job] = (c["launched"], c["end"], c["rate"], job_line(metas[job]))
@@ -1555,7 +1556,7 @@ def pause_line(ctx, name, spend, why):
                       "are still refused while its spend is at the cap")
     n = 0
     try:
-        n = terminate(ctx, line_instances(ctx, name))
+        n = terminate(ctx, line_instances(ctx, name, strict=True))  # a missed record = warn + retry, not skip
     except (AwsError, ExpError) as e:
         failed.append(f"terminate ({getattr(e, 'code', None) or e})")
     out(f"budget line {name} PAUSED ({why}); terminated {n} instance(s)" + ("" if failed else "; launches blocked"))
@@ -1581,8 +1582,11 @@ def check_line_pause(ctx, st):
     its launches check the marker themselves), the other lines are still checked."""
     for name, ls in st["lines"].items():
         try:
-            if ls["total"] >= ls["total_cap"] and not line_marker(ctx, name):
-                pause_line(ctx, name, ls["total"], f"${ls['total']:.2f} spent >= the ${ls['total_cap']:g} total cap")
+            if ls["total"] >= ls["total_cap"]:
+                if not line_marker(ctx, name):
+                    pause_line(ctx, name, ls["total"], f"${ls['total']:.2f} spent >= the ${ls['total_cap']:g} total cap")
+            else:  # under its cap (e.g. the owner raised it): the next pause alerts again
+                alerts.line_alert_clear(name)
         except Exception as e:
             warn(f"budget line {name} pause check failed: {e}")
 
