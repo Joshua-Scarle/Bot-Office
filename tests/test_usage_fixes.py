@@ -500,3 +500,26 @@ def test_requested_compaction_trigger_labels_and_slash_round_trip():
     assert slash_mod.decode_slash(encoded)["trigger"] == "idle"
     assert smart_compact.status_line("idle", 200_000, 30_000) == (
         "Conversation compacted (on a wake after an idle hour, 200k → 30k tokens)")
+
+
+def test_an_empty_reply_is_not_a_wake_up_for_the_sender():
+    from botoffice import msg_guard
+    for text in ("", "BOT-OFFICE-STATUS: done: nothing new", "(no reply)", "  \n"):
+        assert msg_guard.is_empty_reply(text)
+    for text in ("Done, merged.", "Which branch?", "ok thanks"):
+        assert not msg_guard.is_empty_reply(text)
+
+
+@pytest.mark.parametrize("outcome,as_context", [("done", True), ("waiting_on_bot: its answer", False)])
+def test_an_empty_reply_wakes_the_sender_only_when_it_waits_on_it(tmp_path, outcome, as_context):
+    store = JobStore(tmp_path / "db.sqlite3")
+    sender = store.create_bot("Lead", "", "codex", None)
+    job_id = str(uuid4())
+    with closing(store._connect()) as db:
+        db.execute("INSERT INTO jobs (id,prompt,status,provider,created_at,outcome) VALUES (?,?,'succeeded','codex',?,?)",
+                   (job_id, "p", now().isoformat(), outcome))
+        db.commit()
+    reply = {"status": "succeeded", "reply_text": "", "id": "m1", "target": "Worker", "origin_job": job_id,
+             "reply_job": job_id}
+    with closing(store._connect()) as db:
+        assert Assignments(store)._reply_as_context(db, str(sender.id), reply, None) is as_context

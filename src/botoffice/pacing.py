@@ -59,6 +59,8 @@ DEFAULTS: dict[str, object] = {
 ENV = {key: f"BOT_OFFICE_PACING_{key.upper()}" for key in DEFAULTS}
 BOUNDS = {"stuck_after": (1, 100), "base_minutes": (1, 240), "max_minutes": (1, 1440), "lookback_hours": (1, 168)}
 LOOK_BACK_TURNS = 16  # the most turns judged
+# 1.2.4: rows read so quiet (excluded) answers do not use up the look-back: up to this many finished turns
+LOOK_BACK_ROWS = 120
 RECENT = 3  # a reply is compared with this many earlier ones
 SHORT_REPLY = 20  # characters of prose: shorter is an empty reply ("ok", "Nothing new.") when it used no tool
 PREFIX = "paced: "  # jobs.error of a pacing hold is "held: paced: <why>"
@@ -288,15 +290,18 @@ def state(db: sqlite3.Connection, bot_id: str, stamp: datetime, settings: dict[s
     """How stuck *bot_id* is now: its automatic turns since the owner last wrote, at most lookback_hours back."""
     settings = settings or read(db)
     since = max((stamp - timedelta(hours=int(settings["lookback_hours"]))).isoformat(), _owner_last(db, bot_id))
-    rows = db.execute("SELECT j.id, j.prompt, j.reply_text, j.outcome, j.auto_kind, j.source, j.evidence, j.finished_at "
+    rows = db.execute("SELECT j.id, j.status, j.prompt, j.reply_text, j.outcome, j.auto_kind, j.source, j.evidence, j.finished_at "
                       f"FROM jobs j WHERE j.bot_id=? AND {_AUTOMATIC} AND j.status IN ('succeeded','incomplete') "
                       "AND j.finished_at IS NOT NULL AND j.finished_at>? ORDER BY j.finished_at DESC LIMIT ?",
-                      (str(bot_id), since, LOOK_BACK_TURNS + RECENT)).fetchall()
-    streak, why, anchor = 0, "", ""
-    for i, row in enumerate(rows[:LOOK_BACK_TURNS]):
+                      (str(bot_id), since, LOOK_BACK_ROWS)).fetchall()
+    streak, why, anchor, judged = 0, "", "", 0
+    for i, row in enumerate(rows):
+        if judged >= LOOK_BACK_TURNS:
+            break
         verdict = judge(db, row, rows[i + 1:])
         if verdict.excluded:
-            continue  # 1.0.20.3: a quiet answer neither counts nor ends the streak
+            continue  # 1.0.20.3: a quiet answer neither counts nor ends the streak, nor uses up the look-back
+        judged += 1
         if verdict.progress:
             anchor = row["finished_at"]
             break

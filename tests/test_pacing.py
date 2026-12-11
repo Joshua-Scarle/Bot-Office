@@ -446,3 +446,69 @@ def test_one_chat_notice_per_bot_per_day(store):
     continuation.release_held(store)
     assert store.claim(["desktop-1"], {"codex"}) is None
     assert len(pacing_lines(store, ada)) == 2 and len(pacing_lines(store, bea)) == 1
+
+
+# --- Bot-Office#11: a quiet answer to a reactive wake-up is not a stuck turn ---
+
+def reply_wake(n):  # each firing differs, as real ones do (an identical prompt again is the same wake-up repeating)
+    return f"MS Worker 1 {quiet.REPLY_WAKE_HEAD}\n(no reply {n})"
+
+
+
+def test_a_quiet_answer_to_a_reply_wake_is_not_stuck(store):  # a watch wake-up answered quietly is still paced (1.0.20.4)
+    bot = store.create_bot("Ada", "", "codex", None)
+    for n in range(8):
+        finished(store, bot, "", ago=timedelta(minutes=10 - n), prompt=reply_wake(n), outcome="done")
+    with closing(store._connect()) as db:
+        assert pacing.state(db, str(bot.id), now()).streak == 0
+    wake = queue_wake(store, bot)
+    assert str(store.claim(["desktop-1"], {"codex"}).id) == wake
+    assert not pacing_lines(store, bot)
+
+
+def test_a_self_driven_empty_wake_loop_is_still_paced(store):
+    bot = store.create_bot("Ada", "", "codex", None)
+    for n in range(5):
+        finished(store, bot, "ok", ago=timedelta(minutes=10 - n), prompt=f"Bot-Office wakeup: poll {n}")
+    with closing(store._connect()) as db:
+        state = pacing.state(db, str(bot.id), now())
+    assert state.streak == 5 and "empty" in state.why
+
+
+def test_a_quiet_reactive_turn_neither_breaks_nor_extends_a_real_streak(store):
+    bot = store.create_bot("Ada", "", "codex", None)
+    for n in range(3):
+        finished(store, bot, "ok", ago=timedelta(minutes=20 - n), prompt=f"Bot-Office wakeup: poll {n}")
+        finished(store, bot, "", ago=timedelta(minutes=10 - n), prompt=reply_wake(n), outcome="done")
+    with closing(store._connect()) as db:
+        assert pacing.state(db, str(bot.id), now()).streak == 3
+
+
+def test_many_quiet_reactive_turns_do_not_hide_a_real_streak(store):
+    bot = store.create_bot("Ada", "", "codex", None)
+    for n in range(5):
+        finished(store, bot, "ok", ago=timedelta(minutes=100 - n), prompt=f"Bot-Office wakeup: poll {n}")
+    for n in range(20):
+        finished(store, bot, "", ago=timedelta(minutes=50 - n), prompt=reply_wake(n), outcome="done")
+    with closing(store._connect()) as db:
+        assert pacing.state(db, str(bot.id), now()).streak == 5
+
+
+def test_a_short_real_reply_to_a_reactive_wake_is_still_judged(store):
+    bot = store.create_bot("Ada", "", "codex", None)
+    for n in range(4):
+        finished(store, bot, "ok", ago=timedelta(minutes=20 - n), prompt=f"Bot-Office wakeup: poll {n}")
+    finished(store, bot, "fixed it", ago=timedelta(minutes=5), prompt=reply_wake(0))
+    with closing(store._connect()) as db:
+        assert pacing.state(db, str(bot.id), now()).streak == 5
+
+
+def test_an_empty_reactive_turn_that_did_not_succeed_is_still_judged(store):
+    bot = store.create_bot("Ada", "", "codex", None)
+    for n in range(4):
+        job = finished(store, bot, "", ago=timedelta(minutes=20 - n), prompt=reply_wake(0))
+        with closing(store._connect()) as db:
+            db.execute("UPDATE jobs SET status='incomplete' WHERE id=?", (job,))
+            db.commit()
+    with closing(store._connect()) as db:
+        assert pacing.state(db, str(bot.id), now()).streak == 4

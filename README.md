@@ -145,6 +145,11 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.2.4: quiet answers no longer look like a stuck bot
+
+- **An empty reply from another bot does not wake the bot that sent the message.** When a bot answers another bot's message with nothing but its status line (for example "done — nothing new"), the sender is no longer woken for it; the empty answer is added to its next real turn instead. The sender is still woken when it is waiting on that answer (an open task, its own question, or a turn that ended waiting on the other bot), or when the reply failed.
+- **Many quiet answers cannot hide a real stall.** Pacing looks back over a bot's last 16 judged automatic turns; quiet answers to wake-ups were counted against that window even though they are not judged, so a burst of them could push real no-progress turns out of view. Now they are skipped without using up the window.
+
 ## What changed in 1.2.3: faster uploads, and paced bot-to-bot exchanges
 
 - **Uploads no longer sit in memory, and one bot's upload never waits for another's.** The body of an upload is written to a temporary file in the bot's folder as it arrives (in 1 MB pieces, or at least every 30 seconds for a slow connection) and renamed into place when it is complete, so a half-written file is never visible. Storing it takes only that bot's lock instead of one lock shared by all bots, and no longer reads every message in the database. Clean-up of day-old unsent uploads runs in the background (at most once a minute), and right away when a bot's storage looks full, before the upload is retried once. A temporary file left behind by a crash is removed after a day. Size limits, the disk-space guard, folder names, the idle timeout and cancelling are unchanged.
