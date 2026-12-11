@@ -226,7 +226,8 @@ def _card_key(item_id: str) -> str | None:
 
 def _card_tail(item_id: str) -> str:
     """The re-ask / re-open suffix of a card id: '' for p:7:pending, ':r1' for p:7:pending:r1, ':o1' ..."""
-    return item_id.split(":", 3)[3] if item_id.count(":") >= 3 else ""
+    parts = item_id.split(":", 3)
+    return ":" + parts[3] if len(parts) == 4 else ""
 
 
 def _covered(item_id: str, hidden: set[str], cards: set[str]) -> bool:
@@ -364,10 +365,13 @@ def _approvals(db, bots: dict, items: list[dict], store: JobStore | None = None)
         # a timed-out card whose bot has finished a turn since is stale (it moved on); Re-run stays in its chat card
         # (only a card that was never approved: an approved grant that went unused or lapsed keeps its Re-run, and
         # only turns that finished after it expired count)
+        # (a "moved on" turn is another finished turn that did not end blocked / waiting on the owner; the card's own
+        # turn parking on the owner is not moving on)
         if expired and not row["decisions"] and not row["grant_expires_at"] and db.execute(
-                "SELECT 1 FROM jobs WHERE bot_id=? AND status NOT IN ('queued','running','cancelled') "
+                "SELECT 1 FROM jobs WHERE bot_id=? AND id<>? AND status IN ('succeeded','incomplete') "
+                "AND COALESCE(outcome,'') NOT LIKE 'blocked%' AND COALESCE(outcome,'') NOT LIKE 'waiting_on_user%' "
                 "AND finished_at>COALESCE(?, ?) LIMIT 1",
-                (row["bot_id"], row["expires_at"], row["created_at"])).fetchone():
+                (row["bot_id"], row["job_id"], row["expires_at"], row["created_at"])).fetchone():
             continue
         if row["source"] == "machine":  # E6-1: one card per task asks for a scope on a computer
             items.append({
@@ -484,16 +488,16 @@ def dismiss_job(store: JobStore, job_id: str) -> bool:
     return True
 
 
-def dismiss_own_waiting(store: JobStore, bot_id: str) -> int:
+def dismiss_own_waiting(store: JobStore, bot_id: str) -> list[str]:
     """1.1.18: the bot says it no longer needs the owner: dismiss ITS OWN open unattended "blocked" / "waiting on you"
-    ends (never approval or question cards). Returns how many turns were dismissed."""
+    ends (never approval or question cards). Returns the ids of the turns dismissed."""
     stamp = now()
     with closing(store._connect()) as db:
         ids = [row["id"] for row, category, _ in _bad_ends(db, stamp)
                if str(row["bot_id"]) == str(bot_id) and category in ("blocked", "waiting_on_user")]
         if ids:
             db.execute(f"UPDATE jobs SET dismissed_at=? WHERE id IN ({','.join('?' * len(ids))})", (stamp.isoformat(), *ids))
-    return len(ids)
+    return ids
 
 
 def last_desk_job(store: JobStore, desktop: str) -> str | None:

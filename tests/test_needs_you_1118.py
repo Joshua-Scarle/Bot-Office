@@ -317,6 +317,41 @@ def test_an_expired_card_goes_once_the_bot_moved_on(settings, monkeypatch):
     assert f"p:{card}:expired" not in _ids(office)
 
 
+def test_an_expired_card_stays_when_its_own_turn_parked_on_the_owner_after_the_expiry(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    card = office.approval(status="expired", expires_at=_iso(hours=2))
+    own = "own-turn"
+    office.sql("UPDATE approvals SET job_id=? WHERE id=?", (own, card))
+    office.sql("INSERT INTO jobs (id, bot_id, status, source, prompt, provider, created_at, finished_at, outcome) "
+               "VALUES (?,?,?,?,?,?,?,?,?)", (own, str(office.bot.id), "incomplete", "chat", "p", "codex", _iso(hours=3), _iso(hours=1),
+                                             "waiting_on_user: approve it"))
+    assert f"p:{card}:expired" in _ids(office)
+
+
+def test_card_tail_keeps_its_colon():
+    assert needs_you._card_tail("p:7:pending") == ""
+    assert needs_you._card_tail("p:7:pending:r1") == ":r1"
+    assert needs_you._card_tail("p:7:expired:r1:o1") == ":r1:o1"
+    assert needs_you._covered("p:7:expired:r1", {"p:7:pending:r1"}, set())
+    assert needs_you._covered("p:7:expired:o1", {"p:7:pending:o1"}, set())
+    assert not needs_you._covered("p:7:expired:o2", {"p:7:pending:o1"}, set())
+
+
+def test_bot_clear_counts_a_waiting_turn_once(settings, monkeypatch):
+    # a waiting routine turn is both a reply ask and an unattended item: cleared is 1, not 2
+    with TestClient(create_app(settings, {"codex": FakeAdapter(enabled=False)})) as client:
+        store = client.app.state.store
+        ada = store.create_bot("Ada", "", "codex", None)
+        office = Office.__new__(Office)
+        office.store, office.bot = store, ada
+        office.sql("INSERT INTO jobs (id, bot_id, status, source, prompt, provider, created_at, finished_at, outcome) "
+                   "VALUES (?,?,?,?,?,?,?,?,?)", ("w2", str(ada.id), "incomplete", "routine", "p", "codex", _iso(hours=2), _iso(hours=1),
+                                                 "waiting_on_user: which?"))
+        job, headers = running_token(store, ada)
+        body = client.post("/v1/agent/asks/clear", headers=headers, json={}).json()
+        assert body["cleared"] == 1 and "refs" not in body
+
+
 def test_a_timed_out_card_asked_again_shows_again_after_it_was_cleared(settings, monkeypatch):
     # rules.py re-opens the same expired card (pending, reopens+1, no reask stamp): its id carries the reopen counter
     office = Office(settings, monkeypatch)

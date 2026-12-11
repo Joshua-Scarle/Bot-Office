@@ -2647,7 +2647,9 @@ def create_app(
         from . import owner_asks
         with closing(store._connect()) as db:
             done = owner_asks.clear_own(db, str(job.bot_id))
-        done["cleared"] += needs_you.dismiss_own_waiting(store, str(job.bot_id))
+        # a waiting turn can be both a reply ask (ref = job id) and an unattended item: count each turn once
+        seen = {ref for _, ref in done.pop("refs", [])}
+        done["cleared"] += len([j for j in needs_you.dismiss_own_waiting(store, str(job.bot_id)) if j not in seen])
         return done
 
     @app.get("/v1/bots/{bot_id}/owner-asks", dependencies=[Depends(auth)])

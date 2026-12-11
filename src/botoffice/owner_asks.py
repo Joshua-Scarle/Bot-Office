@@ -183,7 +183,8 @@ def clear_own(db: sqlite3.Connection, bot_id: str) -> dict:
     chosen = [item for item in mine if item["kind"] in BOT_CLEARABLE]
     db.executemany("INSERT OR REPLACE INTO owner_asks_cleared (bot_id, kind, ref, since, cleared_at) VALUES (?,?,?,?,?)",
                    [(bot, item["kind"], item["ref"], item["since"], stamp) for item in chosen])
-    return {"cleared": len(chosen), "left": [item for item in mine if item["kind"] not in BOT_CLEARABLE]}
+    return {"cleared": len(chosen), "left": [item for item in mine if item["kind"] not in BOT_CLEARABLE],
+            "refs": [(item["kind"], item["ref"]) for item in chosen]}
 
 
 def badge(asks: list[dict]) -> tuple[bool, str | None]:
