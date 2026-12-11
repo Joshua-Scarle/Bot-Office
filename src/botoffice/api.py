@@ -1691,7 +1691,13 @@ def create_app(
             grow = part.size + len(pending) - max(held, part.size)
             if grow > 0 and not attachments.reserve_disk(settings.data_dir, grow):
                 raise HTTPException(status_code=507, detail=attachments.DISK_FULL_TEXT)
-            await attachment_io(part.write, bytes(pending))
+            before = part.size
+            try:
+                await attachment_io(part.write, bytes(pending))
+            except BaseException:
+                if grow > 0 and part.size == before:  # nothing written: give back what this write reserved
+                    attachments.release_disk(grow)
+                raise
             pending.clear()
             last_write = loop.time()
 
