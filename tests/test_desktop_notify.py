@@ -192,3 +192,86 @@ def test_page_opens_the_bot_or_needs_list_named_by_the_hash():
     assert re.search(r'addEventListener\("hashchange"', html)
     # the id is whitelisted before it is used
     assert "[0-9a-fA-F-]{1,64}" in html
+
+
+# ---- one notification per event: the laptop feed and the browser tab ----
+
+def test_bots_with_notifications_off_are_announced_by_neither_channel(store):
+    ada = store.create_bot("Ada", "", "codex", None)
+    _question(store, ada)
+    with closing(store._connect()) as db:
+        db.execute("UPDATE bots SET notify=0 WHERE id=?", (str(ada.id),))
+    assert _scan(store)[1] == []
+
+
+def test_covers_matches_exactly_what_the_feed_announces():
+    assert dn.covers({"kind": "question", "state": "open"})
+    assert dn.covers({"kind": "approval", "state": "pending"})
+    assert not dn.covers({"kind": "approval", "state": "expired"})
+    assert dn.covers({"kind": "assignment", "state": "waiting_on_user"}) and dn.covers({"kind": "assignment", "state": "blocked"})
+    assert not dn.covers({"kind": "assignment", "state": "stalled"}) and not dn.covers({"kind": "assignment", "state": "overdue"})
+    assert dn.covers({"kind": "job", "state": "failed", "failure_kind": "auth"})
+    assert not dn.covers({"kind": "job", "state": "failed", "failure_kind": "timeout"})
+    for kind in ("usage_limit", "auto_cap", "watcher", "digest", "alert", "repeat", "unattended"):
+        assert not dn.covers({"kind": kind, "state": "pending"})
+
+
+def _clocked(store, data, answers, polls):
+    clock = {"t": 0.0}
+    it = iter(answers)
+
+    def listen(timeout):
+        clock["t"] += 20.0
+        return next(it, None)
+    dn.serve(store.path, None, io.StringIO(), polls=polls, data=data, monotonic=lambda: clock["t"], listen=listen)
+
+
+def test_alive_file_is_touched_while_the_client_answers(store, tmp_path):
+    data = tmp_path / "alive"; data.mkdir()
+    _clocked(store, data, [True, True, True], polls=4)
+    assert dn.feed_alive(data) is True
+
+
+def test_alive_file_goes_stale_when_the_client_stops_answering(store, tmp_path):
+    import os, time
+    data = tmp_path / "stale"; data.mkdir()
+    _clocked(store, data, [True], polls=2)           # one ping at t=20, then silence
+    assert (data / dn.ALIVE_FILE).exists()
+    os.utime(data / dn.ALIVE_FILE, (time.time() - 60, time.time() - 60))
+    _clocked(store, data, [], polls=8)               # silent: never touched again after the 45 s window
+    # a client that never pinged does not count; the stale file stays stale
+    assert dn.feed_alive(data) is False
+    assert dn.feed_alive(tmp_path / "nowhere") is False
+
+
+def test_a_client_that_never_pings_never_marks_the_feed_alive(store, tmp_path):
+    data = tmp_path / "silent"; data.mkdir()
+    _clocked(store, data, [], polls=5)
+    assert not (data / dn.ALIVE_FILE).exists()
+
+
+def test_client_closing_its_pipe_ends_the_stream(store):
+    out = io.StringIO()
+    dn.serve(store.path, None, out, polls=None, listen=lambda timeout: False)
+    assert [json.loads(l)["type"] for l in out.getvalue().splitlines()] == ["hello"]
+
+
+def test_needs_you_hides_covered_items_from_the_tab_only_while_the_feed_is_alive(settings):
+    from fastapi.testclient import TestClient
+    from botoffice.api import create_app
+    from botoffice.providers.fake import FakeAdapter
+    H = {"Authorization": "Bearer test-token"}
+    with TestClient(create_app(settings, {"codex": FakeAdapter(enabled=False)})) as client:
+        store = client.app.state.store
+        ada = store.create_bot("Ada", "", "codex", None)
+        _question(store, ada)
+        (item,) = client.get("/v1/needs-you", headers=H).json()
+        assert item["notify"] is True                       # no notifier connected: the tab announces
+        (settings.data_dir / dn.ALIVE_FILE).touch()
+        (item,) = client.get("/v1/needs-you", headers=H).json()
+        assert item["notify"] is False                      # the laptop announces it
+        import os, time
+        old = time.time() - 60
+        os.utime(settings.data_dir / dn.ALIVE_FILE, (old, old))
+        (item,) = client.get("/v1/needs-you", headers=H).json()
+        assert item["notify"] is True                       # the notifier went away: the tab announces again

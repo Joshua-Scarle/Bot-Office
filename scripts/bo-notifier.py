@@ -28,6 +28,7 @@ from pathlib import Path
 CONFIG = Path(os.environ.get("BO_NOTIFIER_CONFIG", "~/.config/bot-office-notifier/config.json")).expanduser()
 STATE = Path(os.environ.get("BO_NOTIFIER_STATE", "~/.local/state/bot-office-notifier")).expanduser()
 MAX_WAITERS = 40
+PING_SECONDS = 15
 SILENCE_SECONDS = 150  # the server sends a line at least every ~30 s; longer than this the link is dead
 
 
@@ -128,7 +129,7 @@ def run_loop(cfg: dict) -> None:
     while not stop.is_set():
         remote = f"after={read_cursor()}"
         log(f"connecting ({remote})")
-        proc = subprocess.Popen(ssh_cmd(cfg, remote), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        proc = subprocess.Popen(ssh_cmd(cfg, remote), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         last = time.monotonic()
         alive = threading.Event()
         alive.set()
@@ -141,6 +142,17 @@ def run_loop(cfg: dict) -> None:
                     proc.kill()
                     return
         threading.Thread(target=watchdog, daemon=True).start()
+
+        def ping() -> None:
+            # tells the server this notifier is alive: while it hears this, the browser tab does not announce the same items
+            while alive.is_set():
+                try:
+                    proc.stdin.write("\n")
+                    proc.stdin.flush()
+                except (OSError, ValueError):
+                    return
+                time.sleep(PING_SECONDS)
+        threading.Thread(target=ping, daemon=True).start()
         got_hello = False
         try:
             for line in proc.stdout:
