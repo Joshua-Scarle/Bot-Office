@@ -145,6 +145,11 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.2.2: assigned work from another bot is never closed quietly
+
+- **A task handed over by another bot is treated as work, not a quiet check.** A message from another bot marked as a task (`kind=task`, or a prompt that starts with TASK or HANDOFF) no longer gets the "nobody is watching, end with done — nothing new" rule. A shipping job or other assigned work can no longer close itself silently. Plain updates from other bots and true routine or wake-up checks that found nothing stay quiet as before.
+- **A turn cannot end as "done — nothing new" while a gate it started failed or is still running.** Status files named `AWS-STATUS…` or `REVIEW-STATUS…` in the turn's folder count as finished only with a line `AWS_DONE rc=0` or `REVIEW_DONE rc=0`; a missing return code, a non-zero one, or one that is not a whole number (`rc=0.1`) counts as failed. If `LIVE` and `CANDIDATE` files show the live version or commit is still behind, the turn is marked not done and its reply is shown in the chat. Two commit ids are always compared as commits, so `9abcdef` and `1abcdef` are never read as version numbers.
+
 ## What changed in 1.2.1: aws-exp budget lines
 
 - **The data pipeline v2 has its own AWS money line** (owner decision, Dec 11 2026): `aws-exp launch --line pipeline-v2` charges a job to a line with a **$10/day** cap (day = midnight America/New_York) and a **$50 total** pause, separate from the shared $55/month. At $50 the line pauses (marker `control/LINE-pipeline-v2-PAUSED`, its instances are terminated, the owners are alerted) and waits for the owner. `aws-exp line status|check|reset NAME` and `aws-exp cost` show each line; the shared kill switch no longer counts line spend. See docs/aws-experiments.md, "Budget lines".

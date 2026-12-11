@@ -129,7 +129,7 @@ def repeated_wait(store, bot_id, job_id, reason: str) -> bool:
 
 
 def decide(store, job, *, data_dir, state: str, reason: str, from_reply: bool,
-           has_card: bool, has_files: bool) -> str:
+           has_card: bool, has_files: bool, workspace_dir=None) -> str:
     """'show', 'silent', 'quiet' or 'fold' for the final chat line of a finished (or incomplete) turn.
     'silent' posts nothing to the chat; 'quiet' and 'fold' are shown and only left out of the unread count."""
     if not job.bot_id or not enabled(data_dir) or owner_started(store, job):
@@ -137,6 +137,13 @@ def decide(store, job, *, data_dir, state: str, reason: str, from_reply: bool,
     if has_card or has_files or store.pending_approval(job.id) or store.has_open_question(job.id):
         return "show"
     if state == "done" and job.source in NON_OWNER_SOURCES and job.auto_kind not in ASSIGNMENT_STEPS and nothing_new(reason):
+        from . import gate_status, unattended
+        # 1.2.2: an inbox task/handoff is work, not a quiet check; a failed or unfinished gate is news
+        if (getattr(job, "source", None) == "inbox"
+                and unattended.is_task_or_handoff_prompt(getattr(job, "prompt", None) or "")):
+            return "show"
+        if gate_status.workspace_blocks_nothing_new(workspace_dir):
+            return "show"
         return "silent"  # a routine check that found nothing: the chat gets nothing
     if state == "waiting_on_user":
         return "fold" if repeated_wait(store, job.bot_id, job.id, reason) else "show"

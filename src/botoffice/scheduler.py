@@ -1618,6 +1618,11 @@ class Scheduler:
             # a finished run is not a finished task: the bot says so on its last line
             audit, state, reason = failures.split_status(audit)
             state, reason = self._waiting_for_bot(job, audit, state, reason)
+            # 1.1.4: a quiet "nothing new" is not a finished turn when a started gate failed or is still running
+            if state == "done" and quiet.nothing_new(reason):
+                from . import gate_status
+                if gate_status.workspace_blocks_nothing_new(workspace):
+                    state, reason = "not_done", "a started release or gate failed or is still in progress"
             if state != "unverified":
                 stated = (state, reason)
             outcome = f"{state}: {reason}" if reason and state != "done" else state
@@ -2118,7 +2123,7 @@ class Scheduler:
         try:
             loudness = quiet.decide(self.store, job, data_dir=self.settings.data_dir, state=stated[0],
                                     reason=stated[1], from_reply=from_reply, has_card=bool(cards),
-                                    has_files=bool(ids))
+                                    has_files=bool(ids), workspace_dir=workspace)
         except Exception:
             log.exception("could not decide how to post job %s; posting it as usual", job.id)
             loudness = "show"

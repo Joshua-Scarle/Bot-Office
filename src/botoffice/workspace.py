@@ -13,6 +13,7 @@ from . import attachments, baseline as baseline_mod, context, continuation, fail
 from . import groups as groups_mod
 from . import memory_upkeep
 from . import topics as topics_mod
+from . import unattended
 from .assignments import BOT_BUDGET_MINUTES, BOT_BUDGET_TURNS, Assignments, drop_rule
 from .cron import _matches, parse_cron, to_cron_time
 from .catalog import ENGINE_LABELS
@@ -464,7 +465,9 @@ REPLY_FILE_PROVIDERS: set[str] = set()
 # 0.12.15: appended to every turn nobody is watching, whatever the saved prompt says: a prompt may ask to
 # stay quiet when nothing changed, never when something went wrong (Needs-you lists blocked, failed and
 # status-less ends of these turns). Dec 4: "done — nothing new" posts nothing to the chat (quiet.py)
-UNATTENDED_SOURCES = ("routine", "wakeup", "trigger", "inbox")
+# 1.2.2: inbox task/handoff prompts are excluded (unattended.unattended_rule_applies); a started
+# release/gate that failed or is still running also forbids a quiet "nothing new" ending.
+UNATTENDED_SOURCES = unattended.UNATTENDED_SOURCES
 UNATTENDED_RULE = (
     " Nobody is watching this turn (no live message started it). If nothing changed that the owner needs,"
     " your whole final message is just the line BOT-OFFICE-STATUS: done — nothing new, which is not "
@@ -473,7 +476,13 @@ UNATTENDED_RULE = (
     "website) is missing or expired, and you cannot work around it, do not end quietly, whatever the "
     "prompt says about silence (a retry or fallback that works is fine). Say what failed and end with "
     "BOT-OFFICE-STATUS: blocked — <what failed> (waiting_on_user — <what you need> if only the user can "
-    "fix it). Always end with a BOT-OFFICE-STATUS line.")
+    "fix it). Never end with done — nothing new when a release or gate you started failed or is still "
+    "in progress (AWS or review rc not 0, or the live version still behind the candidate). Always end "
+    "with a BOT-OFFICE-STATUS line.")
+# 1.2.2: also on inbox task handoffs, which do not get UNATTENDED_RULE itself
+GATE_END_RULE = (
+    " Never end with BOT-OFFICE-STATUS: done — nothing new when a release or gate you started failed or "
+    "is still in progress (AWS or review rc not 0, or the live version still behind the candidate).")
 
 
 # 0.12.18 (B11): a scheduled run starts with no approval from the turn that scheduled it (the gate
@@ -487,7 +496,12 @@ SCHEDULED_RULE = {
 
 
 def _reply_rule(job: Job) -> str:
-    return (_base_reply_rule(job) + (UNATTENDED_RULE if job.source in UNATTENDED_SOURCES else "")
+    extra = ""
+    if unattended.unattended_rule_applies(job):
+        extra = UNATTENDED_RULE
+    elif unattended.is_task_or_handoff_prompt(getattr(job, "prompt", None) or ""):
+        extra = GATE_END_RULE  # inbox task/handoff: no quiet rule, but a failed gate still cannot be "nothing new"
+    return (_base_reply_rule(job) + extra
             # a resume turn after an approval (it names its origin) does hold that one grant
             + ("" if job.origin_job_id else SCHEDULED_RULE.get(job.source or "", "")))
 
