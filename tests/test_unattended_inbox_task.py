@@ -173,3 +173,23 @@ def test_finish_rejects_nothing_new_when_rc_is_not_a_whole_integer(settings, mon
     _, job = scheduler.turns.post_message(bot, "Check the release", source="routine")
     asyncio.run(scheduler._execute(Slot.DESKTOP_1, store.claim(Slot.DESKTOP_1, {"codex"})))
     assert store.get(job.id).status == JobStatus.INCOMPLETE
+
+
+def test_the_gate_end_rule_is_only_for_inbox_tasks():
+    # 1.2.3 review fix: an owner chat or assignment turn headed "Task" keeps its usual reply rule
+    gate = "done — nothing new when a release or gate you started failed"
+    assert gate in workspace._reply_rule(_job("inbox", HANDOFF))
+    assert gate not in workspace._reply_rule(_job("chat", "TASK: ship Stage 0"))
+    assert gate not in workspace._reply_rule(_job("assignment", "HANDOFF: continue the release"))
+
+
+def test_the_not_done_reason_names_the_status_file(settings, monkeypatch):
+    from botoffice import continuation
+    monkeypatch.setattr(continuation, "get", lambda store: {**continuation.defaults(), "enabled": False})
+    settings.ensure_dirs()
+    store = JobStore(settings.data_dir / "agentdesk.sqlite3")
+    scheduler = Scheduler(store, settings, {"codex": _Engine("AWS_DONE rc=1\n")})
+    bot = store.create_bot("Ada", "", "codex", None)
+    _, job = scheduler.turns.post_message(bot, "Check the release", source="routine")
+    asyncio.run(scheduler._execute(Slot.DESKTOP_1, store.claim(Slot.DESKTOP_1, {"codex"})))
+    assert "AWS-STATUS.log shows a failed gate" in (store.get(job.id).outcome or "")

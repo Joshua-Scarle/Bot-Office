@@ -103,3 +103,51 @@ def test_workspace_with_unequal_sha_files_blocks(tmp_path):
     assert not gate_status.workspace_blocks_nothing_new(tmp_path)
     (tmp_path / "AWS-STATUS.log").write_text("AWS_DONE rc=0oops\n")
     assert gate_status.workspace_blocks_nothing_new(tmp_path)
+
+
+# ---- 1.2.3: review fixes on the 1.2.2 gate check ----
+
+def test_the_last_result_line_of_each_gate_wins():
+    assert gate_status.parse_watch_text("REVIEW_DONE rc=1\nretrying\nREVIEW_DONE rc=0\n") == "success"
+    assert gate_status.parse_watch_text("REVIEW_DONE rc=0\nREVIEW_DONE rc=2\n") == "failure"
+    # two gates: each one's last line counts, and both must be green
+    assert gate_status.parse_watch_text("AWS_DONE rc=1\nREVIEW_DONE rc=0\nAWS_DONE rc=0\n") == "success"
+    assert gate_status.parse_watch_text("REVIEW_DONE rc=1\nAWS_DONE rc=0") == "failure"
+
+
+def test_only_a_line_that_starts_with_the_marker_is_a_result():
+    assert gate_status.parse_watch_text("usage: write AWS_DONE rc=<n> when finished\n") == "in_progress"
+    assert gate_status.parse_watch_text("  AWS_DONE rc=0\n") == "success"
+    assert gate_status.parse_watch_text("[2026-12-11 15:02] AWS_DONE rc=0\n") == "success"
+
+
+def test_the_reason_names_the_file_and_the_walk_is_bounded(tmp_path, monkeypatch):
+    deep = tmp_path / "a" / "b"
+    deep.mkdir(parents=True)
+    (deep / "REVIEW-STATUS.log").write_text("REVIEW_DONE rc=1\n")
+    assert "REVIEW-STATUS.log shows a failed gate" in gate_status.blocking_reason(tmp_path)
+    monkeypatch.setattr(gate_status, "MAX_DEPTH", 1)  # two levels down is past the cap
+    assert gate_status.blocking_reason(tmp_path) is None
+    monkeypatch.setattr(gate_status, "MAX_DEPTH", 4)
+    monkeypatch.setattr(gate_status, "MAX_ENTRIES", 1)
+    assert gate_status.blocking_reason(tmp_path) is None
+
+
+def test_links_and_fifos_are_never_followed_or_opened(tmp_path):
+    import os
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "AWS-STATUS.log").write_text("AWS_DONE rc=1\n")
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "linked").symlink_to(outside, target_is_directory=True)
+    (work / "REVIEW-STATUS.log").symlink_to(outside / "AWS-STATUS.log")
+    os.mkfifo(work / "AWS-STATUS")
+    assert gate_status.blocking_reason(work) is None
+
+
+def test_only_the_tail_of_a_big_status_file_is_read(tmp_path, monkeypatch):
+    monkeypatch.setattr(gate_status, "MAX_READ_BYTES", 64)
+    path = tmp_path / "AWS-STATUS.log"
+    path.write_text("AWS_DONE rc=1\n" + "x" * 500 + "\nAWS_DONE rc=0\n")
+    assert gate_status.parse_status_file(path) == "success"

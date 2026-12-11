@@ -499,7 +499,7 @@ def _reply_rule(job: Job) -> str:
     extra = ""
     if unattended.unattended_rule_applies(job):
         extra = UNATTENDED_RULE
-    elif unattended.is_task_or_handoff_prompt(getattr(job, "prompt", None) or ""):
+    elif job.source == "inbox" and unattended.is_task_or_handoff_prompt(getattr(job, "prompt", None) or ""):
         extra = GATE_END_RULE  # inbox task/handoff: no quiet rule, but a failed gate still cannot be "nothing new"
     return (_base_reply_rule(job) + extra
             # a resume turn after an approval (it names its origin) does hold that one grant

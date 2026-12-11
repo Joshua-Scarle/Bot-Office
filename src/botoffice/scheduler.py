@@ -1618,11 +1618,12 @@ class Scheduler:
             # a finished run is not a finished task: the bot says so on its last line
             audit, state, reason = failures.split_status(audit)
             state, reason = self._waiting_for_bot(job, audit, state, reason)
-            # 1.1.4: a quiet "nothing new" is not a finished turn when a started gate failed or is still running
+            # 1.2.2: a quiet "nothing new" is not a finished turn when a started gate failed or is still running
             if state == "done" and quiet.nothing_new(reason):
                 from . import gate_status
-                if gate_status.workspace_blocks_nothing_new(workspace):
-                    state, reason = "not_done", "a started release or gate failed or is still in progress"
+                blocked = gate_status.blocking_reason(workspace)
+                if blocked:  # 1.2.3: the reason names the file (or the live/candidate pair) that refused it
+                    state, reason = "not_done", f"a started release or gate failed or is still in progress ({blocked})"
             if state != "unverified":
                 stated = (state, reason)
             outcome = f"{state}: {reason}" if reason and state != "done" else state
