@@ -317,6 +317,76 @@ def test_an_expired_card_goes_once_the_bot_moved_on(settings, monkeypatch):
     assert f"p:{card}:expired" not in _ids(office)
 
 
+def test_a_timed_out_card_asked_again_shows_again_after_it_was_cleared(settings, monkeypatch):
+    # rules.py re-opens the same expired card (pending, reopens+1, no reask stamp): its id carries the reopen counter
+    office = Office(settings, monkeypatch)
+    card = office.approval()
+    assert needs_you.clear(office.store, [f"p:{card}:pending"]) == 1
+    office.sql("UPDATE approvals SET status='expired', decided_at=?, expires_at=? WHERE id=?", (_iso(seconds=1), _iso(seconds=1), card))
+    assert f"p:{card}:expired" not in _ids(office)
+    office.sql("UPDATE approvals SET status='pending', decided_at=NULL, expires_at=NULL, reopens=reopens+1 WHERE id=?", (card,))
+    assert f"p:{card}:pending:o1" in _ids(office)
+    # cleared again, it times out again: still hidden; one more re-open shows again
+    assert needs_you.clear(office.store, [f"p:{card}:pending:o1"]) == 1
+    office.sql("UPDATE approvals SET status='expired', expires_at=? WHERE id=?", (_iso(seconds=1), card))
+    assert f"p:{card}:expired:o1" not in _ids(office)
+    office.sql("UPDATE approvals SET status='pending', expires_at=NULL, reopens=reopens+1 WHERE id=?", (card,))
+    assert f"p:{card}:pending:o2" in _ids(office)
+
+
+def test_the_rules_engine_reopen_bumps_the_counter():
+    import inspect
+
+    from botoffice import rules
+    assert "reopens=reopens+1" in inspect.getsource(rules.Rules)
+
+
+def test_an_unused_or_lapsed_grant_keeps_its_rerun_item_after_a_later_turn(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    card = office.approval(status="expired", expires_at=_iso(hours=2))
+    office.sql("UPDATE approvals SET decisions=1, decided_at=? WHERE id=?", (_iso(minutes=5), card))   # approved, then bounced back
+    office.sql("INSERT INTO jobs (id, bot_id, status, source, prompt, provider, created_at, finished_at) VALUES (?,?,?,?,?,?,?,?)",
+               ("resume1", str(office.bot.id), "failed", "api", "p", "codex", _iso(minutes=10), _iso(minutes=4)))
+    assert f"p:{card}:expired" in _ids(office)
+    lapsed = office.approval(status="expired", expires_at=_iso(hours=2), summary="git push origin dev")
+    office.sql("UPDATE approvals SET grant_expires_at=? WHERE id=?", (_iso(hours=1), lapsed))
+    assert f"p:{lapsed}:expired" in _ids(office)
+
+
+def test_a_turn_finished_before_the_expiry_does_not_drop_a_timed_out_card(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    office.sql("INSERT INTO jobs (id, bot_id, status, source, prompt, provider, created_at, finished_at) VALUES (?,?,?,?,?,?,?,?)",
+               ("old1", str(office.bot.id), "succeeded", "api", "p", "codex", _iso(hours=5), _iso(hours=4)))
+    card = office.approval(status="expired", expires_at=_iso(hours=2))
+    assert f"p:{card}:expired" in _ids(office)
+
+
+def test_a_cleared_reasked_card_stays_cleared_when_it_expires(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    card = office.approval()
+    office.sql("UPDATE approvals SET reasks=1, reasked_at=? WHERE id=?", (_iso(seconds=3), card))
+    assert needs_you.clear(office.store, [f"p:{card}:pending:r1"]) == 1
+    office.sql("UPDATE approvals SET status='expired', expires_at=? WHERE id=?", (_iso(seconds=1), card))
+    assert f"p:{card}:expired:r1" not in _ids(office)
+    office.sql("UPDATE approvals SET reasks=2 WHERE id=?", (card,))        # asked again once more: new
+    assert f"p:{card}:expired:r2" in _ids(office)
+
+
+def test_a_new_pacing_episode_gets_a_new_item_id(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    office.sql("INSERT INTO jobs (id, bot_id, status, source, prompt, provider, created_at, failure_kind, error, not_before) "
+               "VALUES (?,?,?,?,?,?,?,?,?,?)", ("held1", str(office.bot.id), "queued", "routine", "p", "codex", _iso(minutes=10),
+                                               "auto_cap", "held: paced: no progress", _iso(minutes=-30)))
+    (first,) = [i for i in needs_you.needs_you(office.store) if i["kind"] == "auto_cap"]
+    assert needs_you.clear(office.store, [first["id"]]) == 1
+    assert [i for i in needs_you.needs_you(office.store) if i["kind"] == "auto_cap"] == []
+    # the owner turns to the bot (pacing's own end of an episode), then it is paced again: a new item
+    office.sql("INSERT INTO messages (bot_id, role, source, text, created_at) VALUES (?,?,?,?,?)",
+               (str(office.bot.id), "user", "chat", "hello", _iso(minutes=1)))
+    (second,) = [i for i in needs_you.needs_you(office.store) if i["kind"] == "auto_cap"]
+    assert second["id"] != first["id"]
+
+
 def test_bot_clear_also_dismisses_its_unattended_waiting_item(settings, monkeypatch):
     with TestClient(create_app(settings, {"codex": FakeAdapter(enabled=False)})) as client:
         store = client.app.state.store

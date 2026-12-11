@@ -12,7 +12,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
 
-from . import approval_batch, continuation, git_guard, msg_guard, owner_asks
+from . import approval_batch, continuation, git_guard, msg_guard, owner_asks, pacing
 from .assignments import utc_time
 from .catalog import ENGINE_LABELS
 from .cron import to_cron_time
@@ -164,22 +164,19 @@ def needs_you(store: JobStore, *, with_cleared: bool = False) -> list[dict]:
         # automatic turns that wait: 1.0.14 pacing (the bot made no progress) or the office-wide hourly ceiling.
         # Nothing is dropped; the item is gone once they run. (kind "auto_cap" kept for older clients)
         for row in db.execute("SELECT bot_id, COUNT(*) AS held, MIN(error) AS why, MIN(not_before) AS until, "
-                              "MIN(created_at) AS at, "
-                              # the episode anchor: the bot's last turn with progress or an owner message. Held turns
-                              # being released one by one does not move it, so a cleared item stays cleared
-                              "(SELECT MAX(j2.finished_at) FROM jobs j2 WHERE j2.bot_id=jobs.bot_id "
-                              "AND j2.status IN ('succeeded','incomplete') "
-                              "AND (j2.source='chat' OR j2.outcome LIKE 'done%')) AS anchor "
-                              "FROM jobs WHERE status='queued' AND failure_kind=? GROUP BY bot_id",
-                              (continuation.HELD,)):
+                              "MIN(created_at) AS at FROM jobs WHERE status='queued' AND failure_kind=? "
+                              "GROUP BY bot_id", (continuation.HELD,)).fetchall():
             bot = bots.get(row["bot_id"])
             if bot is None:
                 continue
             until = datetime.fromisoformat(row["until"]) if row["until"] else stamp
+            # the episode anchor is pacing's own notion of progress (its newest progress turn, or the owner turning to
+            # the bot), so a new no-progress episode gets a new id and releasing held turns does not move it
+            anchor = pacing.state(db, row["bot_id"], stamp).anchor
             why = (row["why"] or "").removeprefix("held: ")
             paced = why.startswith("paced: ")
             items.append({
-                "id": f"c:{row['bot_id']}:{row['anchor'] or 'start'}", "kind": "auto_cap", "state": "paced" if paced else "held",
+                "id": f"c:{row['bot_id']}:{anchor or 'start'}", "kind": "auto_cap", "state": "paced" if paced else "held",
                 "bot_id": row["bot_id"], "bot_name": bot["name"], "notify": bool(bot["notify"]),
                 "title": "Paced: no progress" if paced else "Office pacing",
                 "ask": f"{bot['name']}'s automatic work is slowed, not stopped: {why.removeprefix('paced: ')}; "
@@ -227,11 +224,18 @@ def _card_key(item_id: str) -> str | None:
     return hit.group(0)[:-1] if hit else None
 
 
+def _card_tail(item_id: str) -> str:
+    """The re-ask / re-open suffix of a card id: '' for p:7:pending, ':r1' for p:7:pending:r1, ':o1' ..."""
+    return item_id.split(":", 3)[3] if item_id.count(":") >= 3 else ""
+
+
 def _covered(item_id: str, hidden: set[str], cards: set[str]) -> bool:
-    # a card the owner cleared while pending stays cleared when it then times out (same card, nothing new; a re-ask
-    # has an ":rN" suffix and shows again)
+    # a card the owner cleared while pending stays cleared when it then times out: the same card with the same
+    # suffix (nothing new). A re-ask (higher :rK) or a re-open of the timed-out card (:oM) has a new suffix and shows
+    if item_id in hidden:
+        return True
     key = _card_key(item_id)
-    return item_id in hidden or (key in cards and ":expired" in item_id and not re.search(r":r\d+$", item_id))
+    return key is not None and ":expired" in item_id and f"{key}:pending{_card_tail(item_id)}" in hidden
 
 
 def _without_cleared(store: JobStore, items: list[dict], with_cleared: bool = False) -> list[dict]:
@@ -358,9 +362,12 @@ def _approvals(db, bots: dict, items: list[dict], store: JobStore | None = None)
         # Re-run (approve with rerun + seen); a plain Approve would be a no-op and leave the bot parked
         expired = row["status"] == "expired"
         # a timed-out card whose bot has finished a turn since is stale (it moved on); Re-run stays in its chat card
-        if expired and db.execute("SELECT 1 FROM jobs WHERE bot_id=? AND status NOT IN ('queued','running','cancelled') "
-                                  "AND finished_at>COALESCE(?, ?) LIMIT 1",
-                                  (row["bot_id"], row["expires_at"], row["created_at"])).fetchone():
+        # (only a card that was never approved: an approved grant that went unused or lapsed keeps its Re-run, and
+        # only turns that finished after it expired count)
+        if expired and not row["decisions"] and not row["grant_expires_at"] and db.execute(
+                "SELECT 1 FROM jobs WHERE bot_id=? AND status NOT IN ('queued','running','cancelled') "
+                "AND finished_at>COALESCE(?, ?) LIMIT 1",
+                (row["bot_id"], row["expires_at"], row["created_at"])).fetchone():
             continue
         if row["source"] == "machine":  # E6-1: one card per task asks for a scope on a computer
             items.append({
@@ -375,7 +382,8 @@ def _approvals(db, bots: dict, items: list[dict], store: JobStore | None = None)
         rerun = expired or int(row["decisions"] or 0) > 0
         reasks = int(row["reasks"] or 0)
         items.append({
-            "id": f"p:{row['id']}:{row['status']}" + (f":r{reasks}" if reasks else ""), "kind": "approval",
+            "id": f"p:{row['id']}:{row['status']}" + (f":r{reasks}" if reasks else "")
+                  + (f":o{row['reopens']}" if row["reopens"] else ""), "kind": "approval",
             "state": row["status"], "reasked": bool(reasks), "note": row["reask_note"],
             "bot_id": row["bot_id"], "bot_name": bot["name"], "notify": bool(bot["notify"]),
             "approval_id": row["id"], "decisions": int(row["decisions"] or 0), "job_id": row["job_id"],
