@@ -202,6 +202,16 @@ A budget line is a workload's own money cap, separate from the shared $55/month.
   before comparing with the kill switch, but never goes below the shared jobs' own recorded spend. Line spend does not
   trip the shared kill switch, and shared spend does not count toward a line. `aws-exp cost` and `aws-exp line status`
   print today / total of cap / paused for each line.
+- **Fix round 1 (1.2.1):** the shared kill switch trips first, then lines pause, and a failed pause (marker write
+  denied, an S3 error on one line) is a warning, never an error that skips the shared switch. A line at its total cap
+  refuses launches by the number even without the marker; apply the IAM policy (`aws-exp policy`) so the marker can be
+  written. The pause alert is sent once per pause (`line-alert.json` in the state dir; `line reset` clears it). The
+  shared figure subtracts the line's *unpadded* spend (the pad is only an upper bound), and no more than what is left of
+  the line's total cap. A job's line comes from the same strict read as its launch time; a line launch is refused if a
+  live instance has no readable job record. Settled jobs on a line stay in the local caches while the line exists.
+- **One machine, one user:** the launch lock is per Unix user per machine (`launch.lock` in the state dir). Launch
+  `--line pipeline-v2` only from the VPS user: launches from another machine or user do not see each other's lock and
+  could both pass the line's cap check.
 
 ## Owner approvals and sudo
 

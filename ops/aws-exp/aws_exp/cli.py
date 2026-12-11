@@ -210,9 +210,15 @@ def line_limits(cfg, name):
     res = {"start": _ts(base["start"])}
     for k in ("daily_usd", "total_usd"):
         v = mine.get(k)
-        if v is not None and float(v) > base[k]:
-            warn(f"config lines.{name}.{k}={v} is above the owner's limit {base[k]:g}; using {base[k]:g}")
-            v = None
+        if v is not None:
+            try:
+                ok = 0 <= float(v) <= base[k]  # False for nan, inf, negative, above the owner's limit
+            except (TypeError, ValueError):
+                ok = False
+            if not ok:
+                warn(f"config lines.{name}.{k}={v!r} is not a number from 0 to the owner's limit {base[k]:g}; "
+                     f"using {base[k]:g}")
+                v = None
         res[k] = base[k] if v is None else float(v)
     return res
 
@@ -847,7 +853,8 @@ def cmd_launch(ctx, a):
                     new_worst = max(p[4] for p in use_plans)
                     if line:  # the line's own caps, from the same spend read (no second pass over S3)
                         check_line_launch(ctx, st, line, remaining_worst(
-                            ctx, line_instances(ctx, line, st["active"] + lagging)), new_worst)
+                            ctx, line_instances(ctx, line, st["active"] + lagging, strict=True), strict=True),
+                            new_worst)
                     if st["total"] + remaining + new_worst > st["threshold"]:
                         raise ExpError(
                             f"month budget: spent ~${st['total']:.2f} [{st['source']}] + running jobs' remaining "
@@ -1166,7 +1173,7 @@ MAX_LAUNCH_LAG_SECS = 48 * 3600
 SPEND_CACHE = "spend-cache.json"  # in alerts.state_dir(): settled jobs' (launched, end, rate), see recorded_spend
 SPEND_CACHE_VERSION = 1
 META_CACHE = "job-meta-cache.json"  # in alerts.state_dir(): launch-time job.json fields, see job_metas
-META_CACHE_VERSION = 1
+META_CACHE_VERSION = 2  # 2: 1.2.1 -- a 1.2.0 process drops entries with "line"; never read its cache as "no line"
 META_REQUIRED = ("launched", "deadline", "spot_price_usd_h", "worst_usd_h", "disk_gb")  # written once, at launch
 # "line" (budget line, 1.2.1) is only there for a job launched with --line: a cached entry without it (every entry
 # written before 1.2.1) stays valid and means the shared line.
@@ -1237,7 +1244,7 @@ def load_spend_cache(bucket):
 
 def _save_cache(name, loader, bucket, version, new, keep):
     """Merge *new* entries into the cache file *name*: re-read under a short flock (loader(bucket)), drop entries
-    for which keep(v) is false, then temp file + rename. Any failure only warns: a cache is a speed-up, without it
+    for which keep(job, v) is false, then temp file + rename. Any failure only warns: a cache is a speed-up, without it
     the jobs are read from S3 again."""
     try:
         d = alerts.state_dir()
@@ -1257,7 +1264,7 @@ def _save_cache(name, loader, bucket, version, new, keep):
                     warn(f"{name} not saved (another aws-exp holds its lock)")
                     return
                 time.sleep(0.1)
-        jobs = {k: v for k, v in {**loader(bucket), **new}.items() if keep(v)}
+        jobs = {k: v for k, v in {**loader(bucket), **new}.items() if keep(k, v)}
         fd2, tmp = tempfile.mkstemp(dir=d, prefix=f".{name}.", suffix=".tmp")
         try:
             with os.fdopen(fd2, "w") as f:
@@ -1274,11 +1281,13 @@ def _save_cache(name, loader, bucket, version, new, keep):
 
 def save_spend_cache(bucket, new, now=None):
     """Merge *new* settled-job entries into spend-cache.json (see _save_cache); entries that ended more than
-    SPEND_CACHE_KEEP_SECS ago are dropped."""
+    SPEND_CACHE_KEEP_SECS ago are dropped, except jobs on a budget line (job-meta-cache.json names the line)."""
     now = time.time() if now is None else now
     # the lock file name predates _save_cache: keep "spend-cache.lock" so old and new code share one lock
+    # a settled job on a budget line stays while its line exists: the line's spend counts from the line's start
+    line_jobs = {j for j, m in load_meta_cache(bucket).items() if job_line(m)}
     _save_cache(SPEND_CACHE, load_spend_cache, bucket, SPEND_CACHE_VERSION, new,
-                lambda v: v["end"] + SPEND_CACHE_KEEP_SECS > now)
+                lambda k, v: v["end"] + SPEND_CACHE_KEEP_SECS > now or k in line_jobs)
 
 
 def _valid_meta_entry(v):
@@ -1307,7 +1316,7 @@ def load_meta_cache(bucket):
 def save_meta_cache(bucket, new, now=None):
     now = time.time() if now is None else now
     _save_cache(META_CACHE, load_meta_cache, bucket, META_CACHE_VERSION, new,
-                lambda v: _ts(v["launched"]) + SPEND_CACHE_KEEP_SECS > now)
+                lambda k, v: _ts(v["launched"]) + SPEND_CACHE_KEEP_SECS > now or bool(job_line(v)))
 
 
 def meta_entry(meta):
@@ -1320,18 +1329,20 @@ def meta_entry(meta):
     return e if _valid_meta_entry(e) else None
 
 
-def job_metas(ctx, jobs):
+def job_metas(ctx, jobs, strict=False):
     """{job: job.json fields (META_KEYS)} for *jobs*: from <state dir>/job-meta-cache.json, else read from S3
     (leniently, as s3_get_json: an unreadable record is just missing) and cached. job.json is written once at
     launch (_record_launch) and never changed, so a cached copy stays right; a job with no record (or one
-    without a launch time) is read again every time."""
+    without a launch time) is read again every time. *strict*: any read failure other than "no such object"
+    raises (s3_get_json_or_absent), so a caller that assigns spend to a budget line never takes a miss for "shared"."""
     cache = load_meta_cache(ctx.bucket)
     res, new = {}, {}
     for job in dict.fromkeys(jobs):
         if job in cache:
             res[job] = cache[job]
             continue
-        meta = s3_get_json(ctx, f"jobs/{job}/job.json")
+        key = f"jobs/{job}/job.json"
+        meta = s3_get_json_or_absent(ctx, key) if strict else s3_get_json(ctx, key)
         e = meta_entry(meta)
         if e is not None:
             res[job] = new[job] = e
@@ -1377,7 +1388,7 @@ def list_job_prefixes(ctx):
 
 def span_usd(span, since, now):
     """USD (with recorded_spend's 1.25 pad) of one (launched, end, rate) span from `since` to now."""
-    launched, end, rate = span
+    launched, end, rate = span[:3]
     return rate * max(0.0, min(end, now) - max(launched, since)) / 3600 * 1.25
 
 
@@ -1401,8 +1412,9 @@ def recorded_spend(ctx, since, active, jobs=None, spans_out=None):
     status.json. Jobs whose id proves they ended
     before `since` (job_cannot_overlap) are skipped unread unless still active; ids that do not parse are always
     read. No month filter: a job made on the 30th and launched on the 1st counts. The rest are read in parallel.
-    The sum is the same as reading every job. *spans_out* (a dict) gets job -> (launched, end, rate) of every
-    counted job (rate already unpriced-filled), so a caller can price other windows and sums per budget line
+    The sum is the same as reading every job. *spans_out* (a dict) gets job -> (launched, end, rate, line) of every
+    counted job (rate already unpriced-filled; line = the budget line of its job.json, None = shared, from the same
+    strict read as the launch time: a counted job with no readable job.json is read again, never taken as shared), so a caller can price other windows and sums per budget line
     (span_usd) without a second pass over S3.
 
     Fails closed: a read of job.json or status.json that fails for any reason other than "no such object" raises
@@ -1420,14 +1432,14 @@ def recorded_spend(ctx, since, active, jobs=None, spans_out=None):
     cache = load_spend_cache(ctx.bucket)
     metas = load_meta_cache(ctx.bucket)
     unpriced = float(ctx.cfg.get("unpriced_usd_h", 1.0))
-    spans, to_read = {}, []  # job -> (launched, end, rate or None)
+    spans, to_read = {}, []  # job -> (launched, end, rate or None, line)
     for job in jobs:
         if job not in live and job_cannot_overlap(job, since, now):
             continue
-        if job in cache and job not in live:
+        if job in cache and job not in live and job in metas:  # no meta entry = line unknown: read it again
             c = cache[job]
             if c["end"] > c["launched"]:  # a zero-length span (e.g. never launched) costs nothing
-                spans[job] = (c["launched"], c["end"], c["rate"])
+                spans[job] = (c["launched"], c["end"], c["rate"], job_line(metas[job]))
         else:
             to_read.append(job)
     if to_read:
@@ -1461,17 +1473,17 @@ def recorded_spend(ctx, since, active, jobs=None, spans_out=None):
                 settled[job] = {"launched": launched, "end": deadline + UNFINISHED_PAD_SECS, "rate": rate}
         else:
             settled[job] = {"launched": launched, "end": end, "rate": rate}
-        spans[job] = (launched, end, rate)
+        spans[job] = (launched, end, rate, job_line(meta))
     total = 0.0
-    for launched, end, rate in spans.values():
+    for launched, end, rate, _line in spans.values():
         total += (rate or unpriced) * max(0.0, min(end, now) - max(launched, since)) / 3600
     if spans_out is not None:
-        spans_out.update({j: (l, e, r or unpriced) for j, (l, e, r) in spans.items()})
+        spans_out.update({j: (l, e, r or unpriced, ln) for j, (l, e, r, ln) in spans.items()})
     settled = {} if untagged else {k: v for k, v in settled.items() if _valid_cache_entry(v)}
+    if new_meta:  # first: save_spend_cache keeps a line job's entry by its meta entry
+        save_meta_cache(ctx.bucket, new_meta, now)
     if settled:
         save_spend_cache(ctx.bucket, settled, now)
-    if new_meta:
-        save_meta_cache(ctx.bucket, new_meta, now)
     return total * 1.25, set(spans)
 
 
@@ -1486,13 +1498,13 @@ def job_line(meta):
 def line_spends(ctx, spans, now):
     """({line: {"today", "total", "month"}}, shared_month) in USD from *spans* (recorded_spend's spans_out).
     today = since midnight America/New_York (not before the line's start), total = since the line's start,
-    month = since the 1st (UTC, as budget_check) -- not capped here. shared_month = the month's jobs on no line."""
-    metas = job_metas(ctx, list(spans))  # cached; a job missing from the cache is read once
+    month = since the 1st (UTC, as budget_check) -- not capped here. shared_month = the month's jobs on no line.
+    The line of a job is the one recorded_spend read with its launch time (span[3]): never a second, lenient read."""
     midnight, month = et_midnight(now), month_start().timestamp()
     res = {n: {"today": 0.0, "total": 0.0, "month": 0.0} for n in LINES}
     shared_month = 0.0
     for job, span in spans.items():
-        line = job_line(metas.get(job))
+        line = span[3]
         if line is None:
             shared_month += span_usd(span, month, now)
             continue
@@ -1515,48 +1527,64 @@ def line_marker(ctx, name):
     return s3_get_json(ctx, key) or {"reason": "marker present (unreadable)"}
 
 
-def line_instances(ctx, name, rows=None):
-    """The active instance rows (find_instances shape) whose job is on line *name*."""
+def line_instances(ctx, name, rows=None, strict=False):
+    """The active instance rows (find_instances shape) whose job is on line *name*. *strict* (the launch check):
+    a row whose job.json cannot be read raises, so its line is never guessed as "shared"."""
     rows = find_instances(ctx, states="pending,running,stopping,stopped", regions=ctx.spend_regions) \
         if rows is None else rows
-    metas = job_metas(ctx, [r["job"] for r in rows])
+    metas = job_metas(ctx, [r["job"] for r in rows], strict=strict)
+    if strict:
+        for r in rows:
+            if not (metas.get(r["job"]) or {}).get("launched"):
+                raise ExpError(f"cannot tell whether instance {r.get('id') or r.get('job')} (job {r.get('job')}) is on "
+                               f"budget line {name}: no readable job record. Nothing was launched on the line.")
     return [r for r in rows if job_line(metas.get(r["job"])) == name]
 
 
 def pause_line(ctx, name, spend, why):
     """Write the pause marker (launches on the line are refused until the owner reopens it), terminate the line's
-    instances, then alert the owners. A failed marker write or sweep is raised at the end."""
+    instances, then alert the owners once per pause. Never raises for a failed marker write, sweep or alert: those
+    are warnings (the shared kill switch must never wait on a line). Launches on the line are refused by
+    `total >= cap` whether or not the marker exists. Returns the number of instances terminated."""
     failed = []
     try:
         s3_put_text(ctx, f"control/LINE-{name}-PAUSED",
                     json.dumps({"reason": why, "spend_usd": round(spend, 2), "ts": iso(time.time())}))
-    except AwsError as e:
-        failed.append(f"marker write ({e.code}): launches on the line are NOT blocked")
+    except (AwsError, ExpError) as e:
+        failed.append(f"marker write ({getattr(e, 'code', None) or e}): the marker is missing; the line's launches "
+                      "are still refused while its spend is at the cap")
     n = 0
     try:
-        rows = line_instances(ctx, name)
-        n = terminate(ctx, rows)
-    except AwsError as e:
-        failed.append(f"terminate ({e.code})")
+        n = terminate(ctx, line_instances(ctx, name))
+    except (AwsError, ExpError) as e:
+        failed.append(f"terminate ({getattr(e, 'code', None) or e})")
     out(f"budget line {name} PAUSED ({why}); terminated {n} instance(s)" + ("" if failed else "; launches blocked"))
+    for f in failed:
+        warn(f"budget line {name} pause incomplete: {f}; `aws-exp line check` retries")
     try:
         text = (f"aws-exp budget line {name} PAUSED: {why}. Its running jobs were terminated and its launches are "
                 f"refused. Only the owner reopens it: `aws-exp line reset {name}` (approval card) or delete "
-                f"s3://{ctx.bucket}/control/LINE-{name}-PAUSED.")
-        res = alerts.line_paused(ctx.cfg, text)
-        out("line alert: " + "; ".join(f"{k}: {v}" for k, v in res.items()))
+                f"s3://{ctx.bucket}/control/LINE-{name}-PAUSED."
+                + (" The pause marker could NOT be written (check the IAM policy: `aws-exp policy`); launches are "
+                   "still refused while the line's spend is at its cap." if failed else ""))
+        res = alerts.line_paused(ctx.cfg, name, text)
+        out("line alert: " + ("already sent for this pause" if res is None else
+                              "; ".join(f"{k}: {v}" for k, v in res.items())))
     except Exception as e:  # never let the alert path hide the pause
         warn(f"line alert not sent: {e}")
-    if failed:
-        raise ExpError(f"budget line {name} pause incomplete: " + ", ".join(failed) + f"; re-run `aws-exp line check`")
     return n
 
 
 def check_line_pause(ctx, st):
-    """Pause every line whose total spend reached its cap and has no marker yet (reap / killswitch check)."""
+    """Pause every line whose total spend reached its cap and has no marker yet (reap / killswitch check). Runs
+    after the shared kill switch and never raises: one line's S3 error is a warning (that line only fails closed:
+    its launches check the marker themselves), the other lines are still checked."""
     for name, ls in st["lines"].items():
-        if ls["total"] >= ls["total_cap"] and not line_marker(ctx, name):
-            pause_line(ctx, name, ls["total"], f"${ls['total']:.2f} spent >= the ${ls['total_cap']:g} total cap")
+        try:
+            if ls["total"] >= ls["total_cap"] and not line_marker(ctx, name):
+                pause_line(ctx, name, ls["total"], f"${ls['total']:.2f} spent >= the ${ls['total_cap']:g} total cap")
+        except Exception as e:
+            warn(f"budget line {name} pause check failed: {e}")
 
 
 def check_line_launch(ctx, st, name, remaining, new_worst):
@@ -1639,9 +1667,12 @@ def budget_check(ctx, trip=True):
             rate = max(float(cfg.get("unpriced_usd_h", 1.0)), prices[key])
             unrecorded += rate * (now - max(_ts(r["launched"]), since)) / 3600
     gross = actual + recent + max(0.0, unrecorded)
-    # The shared line excludes what budget lines spent this month (each capped at its total cap): AWS Budgets and the
-    # recorded jobs both contain it. Never below the shared jobs' own recorded spend this month.
-    excluded = sum(min(lines[n]["month"], lim[n]["total_usd"]) for n in LINES)
+    # The shared line excludes what budget lines spent this month: AWS Budgets and the recorded jobs both contain it.
+    # Each line's part is capped at what is left of its total cap (spend past the cap stays shared) and taken
+    # without the 1.25 pad (a lower bound of its real cost, so the shared figure errs high). Never below the shared
+    # jobs' own recorded spend this month.
+    excluded = sum(min(lines[n]["month"], max(0.0, lim[n]["total_usd"] - (lines[n]["total"] - lines[n]["month"])))
+                   / 1.25 for n in LINES)
     total = max(gross - excluded, shared_month)
     for n in LINES:
         lines[n].update(daily_cap=lim[n]["daily_usd"], total_cap=lim[n]["total_usd"])
@@ -1650,20 +1681,22 @@ def budget_check(ctx, trip=True):
           "limit": limit_usd, "pct": pct, "threshold": limit_usd * pct / 100, "source": source,
           "tripped": total >= limit_usd * pct / 100, "active": active}
     if trip:
-        check_line_pause(ctx, st)  # a line at its total cap pauses first: it is not the shared budget's fault
-        if st["tripped"]:
-            trip_killswitch(ctx, f"budget: ${total:.2f} >= {pct:g}% of ${limit_usd:g} ({source})")
+        try:  # the shared kill switch first: a line's pause (or its failure) never blocks or skips it
+            if st["tripped"]:
+                trip_killswitch(ctx, f"budget: ${total:.2f} >= {pct:g}% of ${limit_usd:g} ({source})")
+        finally:
+            check_line_pause(ctx, st)  # never raises
     return st
 
 
-def remaining_worst(ctx, rows, now=None):
+def remaining_worst(ctx, rows, now=None, strict=False):
     """USD the active instances can still cost from now: worst $/h (MaxPrice + disk + IPv4 from the job record;
     without one, the higher of on-demand, the recorded Spot price and unpriced_usd_h, plus the default disk)
     x the time left to deadline + GRACE_PAD_HOURS. An instance with no deadline tag counts the pad only."""
     cfg = ctx.cfg
     now = time.time() if now is None else now
     total = 0.0
-    metas = job_metas(ctx, [r["job"] for r in rows])  # job.json never changes: cached after the first read
+    metas = job_metas(ctx, [r["job"] for r in rows], strict=strict)  # job.json never changes: cached after the first read
     for r in rows:
         meta = metas.get(r["job"]) or {}
         rate = meta.get("worst_usd_h")
@@ -1851,6 +1884,7 @@ def cmd_line(ctx, a):
                 raise ExpError(f"{e}; and could NOT restore {key} ({pe.code}): launches are open, run "
                                f"`aws-exp line check` now")
             raise ExpError(f"{e}; {key} restored, launches stay blocked")
+        alerts.line_alert_clear(name)
         out(f"budget line {name} reset with owner approval {a.approval}; launches allowed. If it is still at its "
             "total cap the next check pauses it again: the owner raises the cap in code first.")
     return 0

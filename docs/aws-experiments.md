@@ -76,6 +76,11 @@ not.
 - Reopening is owner-only: `aws-exp line reset pipeline-v2` prints the approval line for his card, then rerun with
   `--approval ID`; or he deletes the marker with his own AWS login. A bot never reopens a line.
 - The shared $55 line and its 85% kill switch do not count line spend, and line jobs do not count shared spend.
+- A failed pause (the marker cannot be written because the IAM policy is not re-applied, or an S3 error) never blocks
+  the shared kill switch; the line's launches are still refused while its spend is at the cap, and the owners get one
+  alert per pause.
+- The launch lock is per Unix user per machine: launch `--line pipeline-v2` only from the VPS user (a second machine or
+  user could pass the line check at the same time).
 
 ## Approval policy (Dec 3 2026)
 Runs without a card: every `aws-exp` command except the ones below, and raw `aws` reads (`describe-*`,

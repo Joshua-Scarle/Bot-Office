@@ -168,7 +168,7 @@ def test_shared_budget_check_excludes_line_spend(fake):
     put_job(fake, jid("s", 30), 30, hours=1.0, rate=5.0)               # $6.25
     st = cli.budget_check(ctx, trip=False)
     assert st["gross_total"] > st["total"]
-    assert st["lines_excluded"] == pytest.approx(12.5, abs=0.01)
+    assert st["lines_excluded"] == pytest.approx(10.0, abs=0.01)  # unpadded: the 1.25 pad is not subtracted
     assert st["lines"][LINE]["total"] == pytest.approx(12.5, abs=0.01)
     assert st["total"] >= 6.25  # clamp: never below the shared jobs' own recorded spend
 
@@ -187,7 +187,7 @@ def test_line_spend_above_total_cap_is_excluded_only_up_to_the_cap(fake):
     fake.budget_actual = 100.0
     put_job(fake, jid("p", 30), 30, hours=1.0, rate=60.0, line=LINE)  # $75 > the $50 cap
     st = cli.budget_check(ctx, trip=False)
-    assert st["lines_excluded"] == pytest.approx(50.0)
+    assert st["lines_excluded"] == pytest.approx(40.0)  # $50 cap / 1.25
     assert st["tripped"]  # the $25 above the cap is still on the shared line
 
 
@@ -216,3 +216,145 @@ def test_config_can_lower_but_not_raise_a_line(fake, capsys):
     lim = cli.line_limits(cfg, LINE)
     assert lim["daily_usd"] == 4.0 and lim["total_usd"] == 50.0
     assert "above the owner's limit" in capsys.readouterr().err
+
+
+# ---- fix round 1 (1.2.1): the line pause never blocks the shared kill switch ----
+
+def alert_spy(monkeypatch):
+    sent = []
+    monkeypatch.setattr(alerts, "send", lambda cfg, recipients, text, post=None:
+                        sent.append((list(recipients), text)) or {n: "sent" for n in recipients})
+    return sent
+
+
+def test_denied_marker_write_does_not_skip_the_shared_killswitch(fake, run_cli):
+    fake.deny_put = ["control/LINE-"]  # the IAM policy is not re-applied yet
+    fake.budget_actual = 70.0          # the shared line is over its $46.75 stop too
+    put_job(fake, jid("big", 30), 30, hours=1.0, rate=45.0, line=LINE)  # $56.25 >= $50
+    st = cli.budget_check(cli.Ctx(), trip=True)  # must not raise
+    assert st["tripped"] and "control/KILLSWITCH" in fake.objects
+    assert MARKER not in fake.objects
+
+
+def test_denied_marker_write_still_terminates_refuses_the_line_and_alerts_once(fake, run_cli, job_dir, monkeypatch):
+    sent = alert_spy(monkeypatch)
+    fake.deny_put = ["control/LINE-"]
+    put_job(fake, jid("big", 30), 30, hours=1.0, rate=45.0, line=LINE)
+    put_job(fake, jid("live", 1), 1, hours=3.0, rate=0.5, line=LINE, state=None)
+    fake.add_instance(jid("live", 1), hours_left=2.0)
+    rc, out, err = run_cli("killswitch", "check")
+    assert rc == 0, err
+    assert "control/KILLSWITCH" not in fake.objects and MARKER not in fake.objects
+    assert any(f"i-{jid('live', 1)}" in c for c in fake.ran("ec2", "terminate-instances"))
+    assert "pause incomplete" in err
+    rc, _out, err = run_cli("killswitch", "check")  # a second reap: no second alert
+    assert rc == 0, err
+    assert len(sent) == 1 and "could NOT be written" in sent[0][1]
+    # no marker, but the total cap still refuses the line; shared launches work
+    rc, _out, err = launch(run_cli, job_dir, "--line", LINE)
+    assert rc == 2 and "total cap" in err and not fake.ran("ec2", "run-instances")
+    rc, _out, err = launch(run_cli, job_dir)
+    assert rc == 0, err
+
+
+def test_marker_head_error_fails_only_that_line_closed(fake, run_cli, job_dir):
+    put_job(fake, jid("big", 30), 30, hours=1.0, rate=45.0, line=LINE)
+    fake.head_error = ["control/LINE-"]
+    st = cli.budget_check(cli.Ctx(), trip=True)  # shared check does not raise
+    assert st["lines"][LINE]["total"] >= 50
+    rc, _out, err = launch(run_cli, job_dir)  # shared launch is not affected
+    assert rc == 0, err
+    rc, _out, err = launch(run_cli, job_dir, "--line", LINE)  # the line fails closed
+    assert rc == 2 and "cannot verify budget line" in err
+
+
+def test_pause_alert_is_sent_again_only_after_a_reset(fake, run_cli, monkeypatch):
+    sent = alert_spy(monkeypatch)
+    put_job(fake, jid("big", 30), 30, hours=1.0, rate=45.0, line=LINE)
+    run_cli("killswitch", "check")
+    assert len(sent) == 1
+    del fake.objects[MARKER]  # owner deleted the marker by hand while the spend is still over the cap
+    run_cli("killswitch", "check")
+    assert len(sent) == 1
+    alerts.line_alert_clear(LINE)
+    del fake.objects[MARKER]
+    run_cli("killswitch", "check")
+    assert len(sent) == 2
+
+
+# ---- line assignment fails closed ----
+
+def test_line_comes_from_the_strict_read_after_the_meta_cache_is_lost(fake):
+    ctx = cli.Ctx()
+    put_job(fake, jid("p", 30), 30, hours=1.0, rate=10.0, line=LINE)
+    assert cli.budget_check(ctx, trip=False)["lines"][LINE]["total"] == pytest.approx(12.5, abs=0.01)  # settles + caches
+    (alerts.state_dir() / cli.META_CACHE).unlink()  # a dropped meta cache (a 1.2.0 process, a bad entry)
+    st = cli.budget_check(ctx, trip=False)
+    assert st["lines"][LINE]["total"] == pytest.approx(12.5, abs=0.01)  # not 0: the job is not "shared"
+
+
+def test_unreadable_job_record_fails_the_budget_check_not_open(fake):
+    ctx = cli.Ctx()
+    jid_ = jid("p", 30)
+    put_job(fake, jid_, 30, hours=1.0, rate=10.0, line=LINE)
+    cli.budget_check(ctx, trip=False)
+    (alerts.state_dir() / cli.META_CACHE).unlink()
+    fake.get_error = [f"jobs/{jid_}/job.json"]
+    with pytest.raises(cli.ExpError):
+        cli.budget_check(ctx, trip=False)
+
+
+def test_line_launch_refused_when_a_live_instance_has_no_readable_job_record(fake, run_cli, job_dir):
+    fake.add_instance("ghost-1209-000000-ab12", hours_left=2.0)  # no jobs/<id>/job.json
+    rc, _out, err = launch(run_cli, job_dir, "--line", LINE)
+    assert rc == 2 and "cannot tell whether instance" in err and not fake.ran("ec2", "run-instances")
+    rc, _out, err = launch(run_cli, job_dir)  # a shared launch does not need the line of the instance
+    assert rc == 0, err
+
+
+def test_meta_cache_from_1_2_0_is_never_read(fake):
+    ctx = cli.Ctx()
+    d = alerts.state_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    entry = {"launched": cli.iso(time.time() - H), "deadline": cli.iso(time.time()), "spot_price_usd_h": 1.0,
+             "worst_usd_h": 1.0, "disk_gb": 40}
+    (d / cli.META_CACHE).write_text(json.dumps({"version": 1, "bucket": ctx.bucket, "jobs": {"j-0101-000000-ab12": entry}}))
+    assert cli.META_CACHE_VERSION == 2 and cli.load_meta_cache(ctx.bucket) == {}
+
+
+# ---- the cap that is left, config validation, settled line jobs stay cached ----
+
+def test_cap_excluded_per_line_is_what_is_left_of_the_total_cap(fake, monkeypatch):
+    now = time.time()
+    import datetime as dt
+    monkeypatch.setattr(cli, "month_start", lambda: dt.datetime.fromtimestamp(now - 5 * H, dt.timezone.utc))
+    fake.budget_actual = 100.0
+    put_job(fake, jid("prev", 30), 30, hours=1.0, rate=32.0, line=LINE)  # $40 before this "month"
+    put_job(fake, jid("cur", 3), 3, hours=1.0, rate=20.0, line=LINE)     # $25 this "month"; total $65 > $50
+    st = cli.budget_check(cli.Ctx(), trip=False)
+    assert st["lines"][LINE]["month"] == pytest.approx(25.0, abs=0.01)
+    assert st["lines_excluded"] == pytest.approx((50 - 40) / 1.25, abs=0.01)  # not the whole $25 / 1.25
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -1.0, "x", 51.0])
+def test_line_limits_reject_bad_config(bad, capsys):
+    lim = cli.line_limits({"lines": {LINE: {"daily_usd": bad, "total_usd": bad}}}, LINE)
+    assert lim["daily_usd"] == 10.0 and lim["total_usd"] == 50.0  # back to the owner's limits
+    assert "using" in capsys.readouterr().err
+
+
+def test_line_limits_accept_a_lower_cap_and_zero():
+    lim = cli.line_limits({"lines": {LINE: {"daily_usd": 0, "total_usd": 20}}}, LINE)
+    assert lim["daily_usd"] == 0.0 and lim["total_usd"] == 20.0
+
+
+def test_settled_line_jobs_stay_in_the_caches_past_75_days(fake):
+    ctx = cli.Ctx()
+    old = time.time() - 100 * 86400
+    e = {"launched": cli.iso(old), "deadline": cli.iso(old + H), "spot_price_usd_h": 1.0, "worst_usd_h": 1.0,
+         "disk_gb": 40}
+    cli.save_meta_cache(ctx.bucket, {"line-job": {**e, "line": LINE}, "shared-job": e})
+    assert set(cli.load_meta_cache(ctx.bucket)) == {"line-job"}  # the shared one is past 75 days
+    cli.save_spend_cache(ctx.bucket, {"line-job": {"launched": old, "end": old + H, "rate": 1.0},
+                                      "shared-job": {"launched": old, "end": old + H, "rate": 1.0}})
+    assert set(cli.load_spend_cache(ctx.bucket)) == {"line-job"}

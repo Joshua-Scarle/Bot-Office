@@ -46,6 +46,9 @@ class FakeAws:
         self.calls = []
         self.fail = {}                    # "service op" -> stderr
         self.deny_delete = []             # key prefixes `s3 rm` is denied on (the owner-only IAM policy)
+        self.deny_put = []                # key prefixes `s3 cp - KEY` (a write) is denied on (policy not re-applied)
+        self.head_error = []              # key prefixes `s3api head-object` fails on with a 500 (not a 404)
+        self.get_error = []               # key prefixes `s3 cp KEY -` (a read) fails on with a 500
 
     def _key(self, url):
         return re.sub(r"^s3://[^/]+/", "", url)
@@ -60,15 +63,22 @@ class FakeAws:
             return Proc(0, json.dumps({"Account": "123456789012"}))
         if op == "s3api head-object":
             key = args[args.index("--key") + 1]
+            if any(key.startswith(pre) for pre in self.head_error):
+                return Proc(254, "", "An error occurred (500) when calling the HeadObject operation: InternalError")
             return Proc(0, "{}") if key in self.objects else Proc(254, "", "An error occurred (404) when calling "
                                                                          "the HeadObject operation: Not Found")
         if op == "s3 cp":
             src, dst = args[2], args[3]
             if src == "-":
+                if any(self._key(dst).startswith(pre) for pre in self.deny_put):
+                    return Proc(1, "", "upload failed: An error occurred (AccessDenied) when calling the PutObject "
+                                       "operation: Access Denied")
                 self.objects[self._key(dst)] = stdin
                 return Proc(0)
             if dst == "-":
                 k = self._key(src)
+                if any(k.startswith(pre) for pre in self.get_error):
+                    return Proc(1, "", "An error occurred (500) when calling the GetObject operation: InternalError")
                 return Proc(0, self.objects[k]) if k in self.objects else Proc(1, "", "(404) Not Found")
             self.objects[self._key(dst)] = "<upload>"
             return Proc(0)

@@ -159,11 +159,33 @@ def reap_failed(cfg, failure, extra_owners=(), post=None):
     return res
 
 
-def line_paused(cfg, text, post=None):
-    """One alert that a budget line paused (once per pause: the marker write is the trigger): the bots whose jobs
-    ran recently and the Head of DevOps bot. Returns the send result."""
+def line_paused(cfg, name, text, post=None):
+    """Alert that budget line *name* paused: the bots whose jobs ran recently and the Head of DevOps bot. Once per
+    pause, from <state dir>/line-alert.json (not per marker write, so a failed marker write does not repeat it on
+    every reap): a recipient who got the line is not sent it again until `line reset` clears it; one whose send
+    failed is retried next time. Returns the send result, or None when everyone already has it."""
+    st = _load("line-alert.json")
+    got = {str(n).lower() for n in (st.get(name) or {}).get("delivered") or []}
     hod = cfg.get("notify_hod", "Head of DevOps (Web)")
-    return send(cfg, list(dict.fromkeys([*recent_owners(), hod])), text, post=post)
+    pending = [n for n in dict.fromkeys([*recent_owners(), hod]) if n and n.lower() not in got]
+    if not pending:
+        return None
+    res = send(cfg, pending, text, post=post)
+    done = sorted({*(st.get(name) or {}).get("delivered", []),
+                   *(n for n, v in res.items() if n != "*" and (v == "sent" or v.startswith("skipped")))})
+    _save("line-alert.json", {**st, name: {"delivered": done, "ts": time.time()}})
+    return res
+
+
+def line_alert_clear(name):
+    """The owner reopened line *name*: its next pause alerts again. Never raises."""
+    try:
+        st = _load("line-alert.json")
+        if name in st:
+            st.pop(name)
+            _save("line-alert.json", st)
+    except OSError:
+        pass
 
 
 def reap_ok(now=None):
