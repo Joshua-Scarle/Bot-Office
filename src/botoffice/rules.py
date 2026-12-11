@@ -134,6 +134,7 @@ def resume_prompt(approval: int, summary: str, workspace: str | None = None) -> 
     *workspace*: the asking turn's job workspace; the card names it, but this turn runs in a new one that
     the grant matches to it, so the bot is told to run the command as written from where it is (live e2e:
     a `cd <old workspace> &&` prefix made it a different command and raised a second card)."""
+    summary = summary.split(script_files.TEXT_MARK)[0]   # the script text is for the owner's card, not the bot
     return (f"Approval #{approval} granted by the owner. Bot-Office resumed your task so the approved step runs now: "
             f"{summary}. First check it is still needed (it may have been done another way since, or the state "
             "may have changed); if it is, run exactly that command now, once (the grant "
@@ -159,6 +160,7 @@ def resume_where(workspace: str | None, summary: str) -> str:
 
 def deny_prompt(approval: int, summary: str, note: str | None) -> str:
     """The (hidden) prompt of the follow-up turn after the owner denied card #approval."""
+    summary = summary.split(script_files.TEXT_MARK)[0]
     said = f" The owner's note: {note.strip()}" if note and note.strip() else ""
     return (f"Approval #{approval} was denied by the owner: {summary}.{said} Do not run or ask for that exact command "
             f"again in this turn (it is refused without a card). {KEEP_GOING} {STOP_LINE}")
@@ -323,6 +325,8 @@ class Action:
     script_text: str = ""    # the script, bounded, for the approval card
     script_issue: str = ""   # a script that could not be checked (unreadable, too large): stated on the card
     script_marker: str = ""  # its path/size/mtime, so an unchecked script's grant is not shared with another file
+    script_text_real: str = ""   # realpath of the file script_text came from: shown only inside the workspace
+    script_missing: tuple = ()   # script paths the command runs that do not exist yet (the grant cannot cover them)
 
     @property
     def detail(self) -> str:
@@ -356,21 +360,31 @@ class Action:
                  _canonical(_map_strings(data, own))]
         if self.script_sha256:   # C3: a grant is used only while the script still has the approved bytes
             parts.append(["script", self.script_sha256])
-        elif self.script_marker:
+        if self.script_marker:
             parts.append(["script-unchecked", own(self.script_marker)])
+        if self.script_missing:  # a grant for a script that does not exist yet never matches once it does
+            parts.append(["script-missing", sorted(own(p) for p in self.script_missing)])
         return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
-    def script_card(self) -> str:
-        """What the approval card adds for a script the command runs: its hash and its text (bounded)."""
+    def script_card(self, roots: tuple | list = ()) -> str:
+        """What the approval card adds for a script the command runs: its hash and, only when the file lies inside
+        one of *roots* (the job's workspace, the bot's own directory), its text (bounded)."""
+        note = ""
+        if self.script_missing:
+            note += ("\n[script does not exist yet: " + ", ".join(self.script_missing)
+                     + "; this approval does not cover any file put there later]")
         if self.script_issue and not self.script_sha256:
-            return f"\n[script not checked: {self.script_issue}; approve only if you know what it runs]"
+            return note + f"\n[script not checked: {self.script_issue}; approve only if you know what it runs]"
         if not self.script_sha256:
-            return ""
-        note = f"\n[script sha256 {self.script_sha256}; the approval holds only while the file is unchanged]"
+            return note
+        note += f"\n[script sha256 {self.script_sha256}; the approval holds only while the file is unchanged]"
         if self.script_issue:
             note += f"\n[another script was not checked: {self.script_issue}]"
-        return note + (f"\n--- script text ---\n{self.script_text}" if self.script_text else
-                       "\n(binary or empty file: no text shown)")
+        if not self.script_text:
+            return note + "\n(binary or empty file: no text shown)"
+        if self.script_text_real and script_files.inside(self.script_text_real, list(roots)):
+            return note + script_files.TEXT_MARK + self.script_text
+        return note + "\n(script outside the workspace: contents not shown)"
 
 
 # shell tool-input fields that do not change what runs (a retry may word them differently)
@@ -524,6 +538,7 @@ def attach_script(action: Action) -> Action:
         if found is not None:
             action.script_sha256, action.script_text = found.sha256, found.text
             action.script_issue, action.script_marker = found.issue, found.marker
+            action.script_text_real, action.script_missing = found.text_real, tuple(found.missing)
     return action
 
 
@@ -1656,13 +1671,23 @@ class Rules:
 
     # --- approvals ---
 
+    def _script_roots(self, job: Job) -> list[str]:
+        """Where a script's text may be shown: the job's own workspace and the bot's own directory. Any other
+        controller-readable file gets its hash only."""
+        if self.workspaces is None:
+            return []
+        roots = [str(self.workspaces / str(job.id))]
+        if job.bot_id:
+            roots.append(str(self.workspaces.parent / "bots" / str(job.bot_id)))
+        return roots
+
     def _request_in(self, db: sqlite3.Connection, job: Job, action: Action, preset: str | None, stamp: datetime,
                     plan, unattended: bool) -> int | None:
         """The pending card for this exact action of this task (caller's transaction, from _reserve): reused
         if already asked, re-raised if it timed out within REUSE_HOURS, else new; None when the job already
         has APPROVALS_PER_JOB approvals (Sec 10). The summary is the whole command (at most APPROVAL_LIMIT
         characters), never a shortened form."""
-        summary = f"{action.tool}: {action.detail}{action.script_card()}"
+        summary = f"{action.tool}: {action.detail}{action.script_card(self._script_roots(job))}"
         bot, key = str(job.bot_id), self._task_key(db, job)
         assignment = str(job.assignment_id) if job.assignment_id else None
         plan_json = json.dumps(plan) if plan else None
@@ -1689,7 +1714,7 @@ class Rules:
                                plan_json, old["id"])).rowcount:
             db.execute("INSERT INTO messages (bot_id,role,source,text,created_at,approval_id) VALUES (?,?,?,?,?,?)",
                        (bot, "system", "chat", (f"Approval #{old['id']} asked again (it had timed out): "
-                                                f"{_short(old['summary'])}"), stamp.isoformat(), old["id"]))
+                                                f"{_short(old['summary'].split(script_files.TEXT_MARK)[0])}"), stamp.isoformat(), old["id"]))
             return int(old["id"])
         if db.execute("SELECT COUNT(*) FROM approvals WHERE job_id=?", (str(job.id),)).fetchone()[0] >= APPROVALS_PER_JOB:
             return None
@@ -1700,7 +1725,7 @@ class Rules:
              preset, self._expiry(stamp, unattended), stamp.isoformat(), plan_json, key))
         # 0.11.10: the Approve / Deny card in the bot's chat
         db.execute("INSERT INTO messages (bot_id,role,source,text,created_at,approval_id) VALUES (?,?,?,?,?,?)",
-                   (bot, "system", "chat", f"Approval #{cursor.lastrowid} requested: {_short(summary)}",
+                   (bot, "system", "chat", f"Approval #{cursor.lastrowid} requested: {_short(summary.split(script_files.TEXT_MARK)[0])}",
                     stamp.isoformat(), cursor.lastrowid))
         return int(cursor.lastrowid)
 

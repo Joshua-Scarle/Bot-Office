@@ -100,13 +100,20 @@ Every bot may use `sudo`; each sudo command is reviewed, not carded. Order: neve
 When a shell command runs a script file (`bash deploy.sh`, `python3 job.py`, `./run.sh` with a `#!` line, `source env.sh`, `awk -f x.awk`), the approval is for that file's contents, not only the command line.
 
 - The gate reads the file when it builds the action and puts its sha256 into the action's fingerprint. A grant is bound to that fingerprint, so editing the file after you approved makes the grant unusable and the next attempt asks again with a new card.
-- The card shows the sha256, the file path and size, and the first 3000 characters of the text. A command that names several scripts (up to 4) shows each and one combined hash.
-- A file that cannot be read, or is larger than 256 MiB, is not hashed. The card says so and the fingerprint falls back to path, size and modification time.
+- The script is found through wrappers and options: `timeout 30`, `nice -n 5`, `nohup`, `env X=1`, `sudo -u bob`, `time`, `python3 -W x`, `bash -o x`. A `cd <dir> &&` (or `;`) earlier in the same command moves the directory the script path is resolved against. `~` is never expanded (it is the shell's, not the controller's).
+- The card shows the sha256 and the path. It shows the script text (first 3000 characters, control characters removed) only when the file is inside the job's workspace or the bot's own directory; any other file gets the hash and "script outside the workspace: contents not shown", so an approval card can never show the owner's other files. The text is for the owner's card only: the bot's approvals listing, its chat card and its resume and deny prompts carry the hash and never the text.
+- A command that names several scripts (up to 4) shows one combined hash.
+- A script file that does not exist when the command is checked (a path that clearly names a script: an interpreter or `source` followed by it, or a `./x.sh`-style program) gets its own marker in the fingerprint and a line on the card. A grant for it never matches once the file exists, so approving a command for a script that is not there yet cannot cover whatever is put there later.
+- A file that cannot be read, or is larger than 8 MiB, is not hashed. The card says so and the fingerprint falls back to path, size and modification time.
 - Inline code (`python -c`, `bash -c`), binaries and commands that name no file are unchanged: their fingerprints are exactly what they were before.
-- Fingerprints only change for commands that ask, so nothing that was allowed outright now asks.
 - A script in a per-turn workspace that moves or is copied between turns fails closed: the resume turn sees a different path or hash and asks with a new card.
 
-Residual risk, not closed by this: only the top-level script named on the command line is hashed, not files it sources, imports or runs (a hashed `run.sh` that calls `python3 helper.py` is judged by `run.sh` alone). Between the check and the run, a process with write access to the file can still change it (the check does not hold the file). The guard that reads commands still does not read script files (see below).
+Residual risk, not closed by this:
+- Only the top-level script named on the command line is hashed, not files it sources, imports or runs (a hashed `run.sh` that calls `python3 helper.py` is judged by `run.sh` alone).
+- Nested or fed scripts are not hashed: `bash -c "bash x.sh"`, a script piped in on stdin, a script reached through `xargs`, `find -exec` or another program.
+- A saved allow rule that matches on the command pattern allows it whatever the script holds: the hash applies to grants from cards, not to allow rules.
+- The file is read when the action is checked and run later; a process with write access to it can change it in between (check-to-run window).
+- The guard that reads commands still does not read script files (see below).
 
 ## The git guard (always asks)
 

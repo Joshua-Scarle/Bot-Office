@@ -48,7 +48,7 @@ def event(command, cwd):
 
 
 @pytest.mark.parametrize("command", ["python3 run.py", "bash run.sh", "python3 -u run.py --flag x", "./run.sh",
-                                     "source run.sh", ". ./run.sh", "cd sub && true; python3 run.py",
+                                     "source run.sh", ". ./run.sh", "cd . && true; python3 run.py",
                                      "FOO=1 python3 run.py", "env X=1 python3 run.py"])
 def test_the_script_hash_is_in_the_fingerprint(tmp_path, command):
     (tmp_path / "run.py").write_text("print('one')\n")
@@ -75,7 +75,7 @@ def test_inline_code_and_missing_files_have_no_script(tmp_path):
 def test_card_shows_hash_and_bounded_text(tmp_path, monkeypatch):
     (tmp_path / "big.py").write_text("x = 1\n" * 2000)
     action = parse_event(event("python3 big.py", tmp_path))
-    card = action.script_card()
+    card = action.script_card([str(tmp_path)])
     assert action.script_sha256 in card and "x = 1" in card
     assert len(card) < script_files.SHOW_LIMIT + 400 and "cut" in card
     (tmp_path / "bin.py").write_bytes(b"\0\1\2")
@@ -118,11 +118,12 @@ def ask_gate(tmp_path):
 
 
 def test_grant_is_unusable_after_the_script_changes(tmp_path):
-    work = tmp_path / "work"
-    work.mkdir()
+    store, bot, rules = ask_gate(tmp_path)
+    rules.workspaces = tmp_path / "workspaces"      # the bot's own directory (a script there shows its text)
+    work = tmp_path / "bots" / str(bot.id)
+    work.mkdir(parents=True)
     script = work / "run.py"
     script.write_text("print('approved')\n")
-    store, bot, rules = ask_gate(tmp_path)
     origin = running(store, bot)
     asked = rules.decide(origin, event("python3 run.py", work))
     assert asked.decision == "deny" and asked.approval_id
@@ -184,3 +185,119 @@ def test_script_in_a_per_turn_workspace_fails_closed_on_resume(tmp_path):
     missing.workspace = str(ws3)
     assert first.script_sha256 and first.fingerprint == same.fingerprint
     assert missing.script_sha256 == "" and missing.fingerprint != first.fingerprint
+
+
+# ---- review fixes: where the text may be shown, the hash gaps, the limit ----
+
+def test_no_home_expansion(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "id.py").write_text("SECRET = 1\n")
+    monkeypatch.setenv("HOME", str(home))
+    action = parse_event(event("python3 ~/id.py", tmp_path))
+    assert action.script_sha256 == "" and action.script_text == "" and not action.script_missing
+
+
+def test_script_text_is_shown_only_inside_the_workspace_and_never_to_the_bot(tmp_path):
+    store, bot, rules = ask_gate(tmp_path)
+    rules.workspaces = tmp_path / "workspaces"
+    inside = tmp_path / "bots" / str(bot.id)
+    inside.mkdir(parents=True)
+    (inside / "run.py").write_text("print('INSIDE-TEXT')\n")
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "run.py").write_text("print('OUTSIDE-SECRET')\x1b[2J\n")
+    asked_in = rules.decide(running(store, bot), event("python3 run.py", inside))
+    card_in = rules.get(asked_in.approval_id)["summary"]
+    assert "INSIDE-TEXT" in card_in and script_files.TEXT_MARK in card_in
+    asked_out = rules.decide(running(store, bot), event("python3 run.py", outside))
+    card_out = rules.get(asked_out.approval_id)["summary"]
+    assert "OUTSIDE-SECRET" not in card_out and "contents not shown" in card_out and "sha256" in card_out
+    # nothing the bot sees carries the text: its chat card, the resume and deny prompts
+    with rules.store._connect() as db:
+        chat = " ".join(r[0] for r in db.execute("SELECT text FROM messages"))
+    assert "INSIDE-TEXT" not in chat and "OUTSIDE-SECRET" not in chat
+    assert "INSIDE-TEXT" not in rules_mod.resume_prompt(1, card_in)
+    assert "INSIDE-TEXT" not in rules_mod.deny_prompt(1, card_in, None)
+
+
+def test_control_characters_are_removed_from_the_shown_text(tmp_path):
+    (tmp_path / "c.py").write_text("print(1)\x1b[2J\x07\r\nprint(2)\n")
+    action = parse_event(event("python3 c.py", tmp_path))
+    assert "\x1b" not in action.script_text and "\x07" not in action.script_text and "\r" not in action.script_text
+    assert "print(2)" in action.script_text
+
+
+def test_agent_approvals_listing_has_no_script_text(tmp_path):
+    from contextlib import closing
+    from datetime import UTC, datetime, timedelta
+
+    from fastapi.testclient import TestClient
+
+    from botoffice.api import create_app
+    from botoffice.config import Settings
+    from botoffice.providers.fake import FakeAdapter
+    settings = Settings(data_dir=tmp_path / "d")
+    settings.ensure_dirs()
+    from botoffice.store import JobStore
+    store = JobStore(settings.data_dir / "agentdesk.sqlite3")
+    app = create_app(settings, store=store, providers={"codex": FakeAdapter()})
+    with TestClient(app) as client:
+        ada = store.create_bot("Ada", "", "codex", None)
+        store.create("work", "codex", bot_id=ada.id, source="chat")
+        job = store.claim(["desktop-1"], {"codex"})
+        stamp = datetime.now(UTC).isoformat()
+        summary = f"Bash: python3 run.py\n[script sha256 {'a' * 64}]{script_files.TEXT_MARK}print('LISTING-SECRET')"
+        with closing(store._connect()) as db:
+            db.execute("INSERT INTO approvals (bot_id, job_id, tool, summary, input_hash, scope, source, status, "
+                       "created_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                       (str(ada.id), str(job.id), "Bash", summary, "h", "once", "gate", "pending", stamp,
+                        (datetime.now(UTC) + timedelta(hours=1)).isoformat()))
+            db.commit()
+        headers = {"Authorization": "Bearer " + store.issue_agent_token(job)}
+        listed = client.get("/v1/agent/approvals", headers=headers).json()
+        assert listed and "LISTING-SECRET" not in str(listed) and "sha256" in listed[0]["summary"]
+
+
+def test_cd_before_the_script_is_followed(tmp_path):
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "run.py").write_text("print('sub')\n")
+    (tmp_path / "run.py").write_text("print('top')\n")
+    for command in ("cd sub && python3 run.py", "cd sub; python3 run.py", f"cd {tmp_path}/sub && python3 run.py"):
+        assert parse_event(event(command, tmp_path)).script_text.strip() == "print('sub')", command
+    assert parse_event(event("cd sub && cd .. && python3 run.py", tmp_path)).script_text.strip() == "print('top')"
+    (tmp_path / "sub" / "run.py").write_text("print('changed')\n")
+    assert parse_event(event("cd sub && python3 run.py", tmp_path)).script_sha256 != \
+        parse_event(event("python3 run.py", tmp_path)).script_sha256
+
+
+def test_a_missing_script_has_its_own_fingerprint_and_a_grant_never_matches_after(tmp_path):
+    first = parse_event(event("python3 later.py", tmp_path))
+    assert first.script_missing and not first.script_sha256 and "does not exist yet" in first.script_card()
+    (tmp_path / "later.py").write_text("print('now it exists')\n")
+    second = parse_event(event("python3 later.py", tmp_path))
+    assert second.script_sha256 and second.fingerprint != first.fingerprint
+    assert parse_event(event("python3 -c 'print(1)'", tmp_path)).script_missing == ()
+    # a directory or a plain binary that is absent is not a script
+    assert parse_event(event("/nonexistent/bin/tool --x", tmp_path)).script_missing == ()
+    assert parse_event(event("./nowhere/run.sh", tmp_path)).script_missing
+
+
+@pytest.mark.parametrize("command", [
+    "timeout 30 python3 run.py", "timeout -s KILL 30 python3 run.py", "nice -n 5 python3 run.py", "nohup python3 run.py",
+    "env -u FOO X=1 python3 run.py", "sudo -u bob python3 run.py", "time python3 run.py", "python3 -W ignore run.py",
+    "python3 -X dev -u run.py", "bash -o pipefail run.sh", "sudo -u bob nice -n 3 timeout 5 bash run.sh"])
+def test_wrappers_and_valued_options_are_skipped(tmp_path, command):
+    (tmp_path / "run.py").write_text("print('p')\n")
+    (tmp_path / "run.sh").write_text("echo s\n")
+    action = parse_event(event(command, tmp_path))
+    assert action.script_sha256 and not action.script_missing, command
+    assert action.script_text.strip() in ("print('p')", "echo s")
+
+
+def test_the_hash_limit_is_8_mb_and_over_it_asks_like_unreadable(tmp_path):
+    assert script_files.HASH_LIMIT == 8 * 1024 * 1024
+    (tmp_path / "big.py").write_bytes(b"#" * (script_files.HASH_LIMIT + 1))
+    action = parse_event(event("python3 big.py", tmp_path))
+    assert action.script_sha256 == "" and "too large" in action.script_issue and action.script_marker
+    assert "not checked" in action.script_card()

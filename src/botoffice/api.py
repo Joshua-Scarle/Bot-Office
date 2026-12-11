@@ -38,6 +38,7 @@ from . import machine_consent, machines_api
 from . import sections as sections_mod
 from . import slash as slash_mod
 from . import rules as action_rules
+from . import script_files
 from . import usage as budgets
 from . import pacing, passkey, remote_access, weekly_pacing
 from . import ask_route, groups as groups_mod, memory_upkeep, rules_sync, shared_work, smart_compact, stall_sweep
@@ -2699,7 +2700,7 @@ def create_app(
                 return {"id": item["id"], "status": status}
             out = {key: item.get(key) for key in ("id", "created_at", "decided_at", "expires_at", "batch_id",
                                                   "reasked_at")}
-            return {**out, "status": status, "mine": True, "summary": failures.clip(item.get("summary") or "", 200)}
+            return {**out, "status": status, "mine": True, "summary": failures.clip((item.get("summary") or "").split(script_files.TEXT_MARK)[0], 200)}
         with closing(store._connect()) as db:
             if ids.strip():
                 wanted = []
