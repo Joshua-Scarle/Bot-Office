@@ -511,6 +511,7 @@ def usage_parked_note(not_before: str | None, model: str | None) -> str:
 
 
 # a job parked on a usage limit (#10): queued, waiting for its retry time; *j* is the jobs row
+SCRIPT_TEXT_MARK = "\n--- script text ---\n"   # = script_files.TEXT_MARK: an approval card's owner-only script part
 PARKED_SQL = "j.status='queued' AND j.failure_kind='usage_limit' AND j.not_before IS NOT NULL"
 # 1.0.20.2 (#13): seconds between the new start times of jobs released early from a usage-limit wait
 USAGE_RELEASE_STAGGER_SECONDS = 5
@@ -4237,7 +4238,8 @@ class JobStore:
                        "job_id": row["job_id"]} for row in db.execute(
                 "SELECT * FROM assignment_events WHERE assignment_id=?", (key,))]
             items += [{"type": "approval", "at": row["created_at"], "approval_id": row["id"], "status": row["status"],
-                       "summary": row["summary"], "job_id": row["job_id"]} for row in db.execute(
+                       "summary": str(row["summary"] or "").split(SCRIPT_TEXT_MARK)[0], "job_id": row["job_id"]}
+                      for row in db.execute(
                 "SELECT * FROM approvals WHERE assignment_id=? OR job_id IN (SELECT id FROM jobs WHERE assignment_id=?)",
                 (key, key))]
         return sorted(items, key=lambda item: item["at"] or "")

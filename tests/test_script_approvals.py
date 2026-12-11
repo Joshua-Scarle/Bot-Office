@@ -297,21 +297,14 @@ def test_wrappers_and_valued_options_are_skipped(tmp_path, command):
     assert action.script_text.strip() in ("print('p')", "echo s")
 
 
-def test_the_hash_limit_is_64_mb_and_over_it_is_unchecked_and_never_reusable(tmp_path, monkeypatch):
-    assert script_files.HASH_LIMIT == 64 * 1024 * 1024
+def test_the_hash_limit_is_16_mb_and_over_it_is_unchecked_with_a_deterministic_marker(tmp_path, monkeypatch):
+    assert script_files.HASH_LIMIT == 16 * 1024 * 1024
     monkeypatch.setattr(script_files, "HASH_LIMIT", 1000)
-    big = tmp_path / "big.py"
-    big.write_bytes(b"#" * 1001)
+    (tmp_path / "big.py").write_bytes(b"#" * 1001)
     first = parse_event(event("python3 big.py", tmp_path))
     assert first.script_sha256 == "" and "not checked" in first.script_issue and first.script_marker
     assert "not checked" in first.script_card()
-    # a same-size, same-mtime rewrite must not match an earlier grant: nothing about this file can match twice
-    stamp = big.stat().st_mtime_ns
-    big.write_bytes(b"!" * 1001)
-    os.utime(big, ns=(stamp, stamp))
-    second = parse_event(event("python3 big.py", tmp_path))
-    assert second.fingerprint != first.fingerprint
-    assert parse_event(event("python3 big.py", tmp_path)).fingerprint != second.fingerprint
+    assert parse_event(event("python3 big.py", tmp_path)).fingerprint == first.fingerprint   # same request, same card
 
 
 # ---- second review: one open, no silent pass, no forged card lines ----
@@ -329,11 +322,11 @@ def test_text_hash_and_inside_decision_come_from_one_descriptor(tmp_path):
     assert "contents not shown" in outside_card and "one" not in outside_card
 
 
-def test_a_fifo_does_not_block_and_is_never_reusable(tmp_path):
+def test_a_fifo_does_not_block_and_is_unchecked(tmp_path):
     os.mkfifo(tmp_path / "pipe.sh")
     first = parse_event(event("bash pipe.sh", tmp_path))
     assert first.script_issue and first.script_marker and not first.script_sha256
-    assert parse_event(event("bash pipe.sh", tmp_path)).fingerprint != first.fingerprint
+    assert parse_event(event("bash pipe.sh", tmp_path)).fingerprint == first.fingerprint
 
 
 def test_a_growing_file_is_read_only_up_to_the_limit(tmp_path, monkeypatch):
@@ -384,3 +377,81 @@ def test_batch_prompts_never_carry_the_script_text():
     card = {"id": 7, "summary": "Bash: bash x.sh" + script_files.TEXT_MARK + "    | SECRET-BODY", "status": "pending"}
     assert "SECRET-BODY" not in approval_batch.batch_resume_prompt(1, [card], None)
     assert "SECRET-BODY" not in approval_batch.batch_deny_prompt(1, [card], None)
+
+
+# ---- third review ----
+
+def test_an_unchecked_request_has_one_card_runs_once_and_asks_again_later(tmp_path, monkeypatch):
+    monkeypatch.setattr(script_files, "HASH_LIMIT", 10)
+    store, bot, rules = ask_gate(tmp_path)
+    rules.workspaces = tmp_path / "workspaces"
+    work = tmp_path / "bots" / str(bot.id)
+    work.mkdir(parents=True)
+    (work / "run.py").write_text("print('a script over the tiny limit')\n")
+    first = rules.decide(running(store, bot), event("python3 run.py", work))
+    again = rules.decide(running(store, bot), event("python3 run.py", work))
+    assert first.decision == "deny" and first.approval_id and again.approval_id == first.approval_id
+    approved = rules.approve(first.approval_id)
+    resume = start(store, approved["resume_job_id"])
+    assert rules.decide(resume, event("python3 run.py", work)).decision == "allow"       # it runs once
+    later = rules.decide(resume, event("python3 run.py", work))
+    assert later.decision == "deny" and later.approval_id not in (None, first.approval_id)   # asks again
+    assert rules.decide(running(store, bot), event("python3 run.py", work)).decision == "deny"
+
+
+def test_a_program_path_without_a_shebang_is_hashed_and_an_elf_binary_is_not(tmp_path):
+    plain = tmp_path / "plain"
+    plain.write_text("echo run by the shell on ENOEXEC\n")
+    plain.chmod(0o755)
+    action = parse_event(event("./plain", tmp_path))
+    assert action.script_sha256 and "ENOEXEC" in action.script_text
+    plain.write_text("echo changed\n")
+    assert parse_event(event("./plain", tmp_path)).fingerprint != action.fingerprint
+    elf = tmp_path / "bin"
+    elf.write_bytes(b"\x7fELF" + bytes(64))
+    elf.chmod(0o755)
+    assert parse_event(event("./bin", tmp_path)).script_sha256 == ""
+
+
+def test_more_scripts_than_the_cap_leave_a_deterministic_unchecked_marker(tmp_path):
+    names = [f"s{i}.sh" for i in range(script_files.MAX_FILES + 1)]
+    for name in names:
+        (tmp_path / name).write_text("echo " + name + "\n")
+    command = " && ".join(f"bash {n}" for n in names)
+    first = parse_event(event(command, tmp_path))
+    assert first.script_sha256 and first.script_issue and "more than" in first.script_issue and first.script_marker
+    assert parse_event(event(command, tmp_path)).fingerprint == first.fingerprint
+    assert parse_event(event(" && ".join(f"bash {n}" for n in names[:-1]), tmp_path)).script_marker == ""
+
+
+def test_a_relative_script_after_an_unfollowable_cd_is_marked_unchecked(tmp_path):
+    (tmp_path / "run.py").write_text("print(1)\n")
+    for command in ("cd $SOMEWHERE && python3 run.py", "cd ~ && python3 run.py", "cd - && python3 run.py"):
+        action = parse_event(event(command, tmp_path))
+        assert action.script_marker and "cd" in action.script_issue, command
+        assert parse_event(event(command, tmp_path)).fingerprint == action.fingerprint
+    assert parse_event(event("cd . && python3 run.py", tmp_path)).script_sha256
+
+
+def test_the_bot_never_sees_the_digest_of_a_file_it_may_not_read(tmp_path):
+    store, bot, rules = ask_gate(tmp_path)
+    rules.workspaces = tmp_path / "workspaces"
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "run.py").write_text("print('private')\n")
+    action = parse_event(event("python3 run.py", outside))
+    digest = action.script_sha256
+    card = "Bash: python3 run.py" + action.script_card([str(tmp_path / "bots")])
+    assert digest and digest not in script_files.command_part(card) and digest in card     # owner part only
+    assert "outside the workspace" in script_files.command_part(card)
+    asked = rules.decide(running(store, bot), event("python3 run.py", outside))
+    stored = rules.get(asked.approval_id)["summary"]
+    assert digest in stored and digest not in script_files.command_part(stored)
+    # the digest still decides the fingerprint
+    (outside / "run.py").write_text("print('changed')\n")
+    assert parse_event(event("python3 run.py", outside)).fingerprint != action.fingerprint
+
+
+def test_the_copies_of_the_marker_agree_and_the_assignment_timeline_and_sheets_cut_the_text():
+    from botoffice import sheets_bridge, store
+    assert store.SCRIPT_TEXT_MARK == sheets_bridge.SCRIPT_TEXT_MARK == script_files.TEXT_MARK

@@ -16,13 +16,12 @@ import os
 import posixpath
 import re
 import stat as stat_mod
-import uuid
 from dataclasses import dataclass, field
 
 from . import git_guard
 
 MAX_FILES = 4                       # script files hashed per command
-HASH_LIMIT = 64 * 1024 * 1024       # hard cap, hashed in chunks; a larger file is "not checked" and never reusable
+HASH_LIMIT = 16 * 1024 * 1024       # hard cap, hashed in chunks; a larger file is "not checked" (see Found.marker)
 SHOW_LIMIT = 3000                   # characters of script text on the card
 TEXT_MARK = "\n--- script text ---\n"   # the card's script text starts here; bot-facing views cut it off
 _WRAPPERS = frozenset({"env", "nohup", "time", "exec", "command", "setsid", "sudo", "nice", "stdbuf", "builtin",
@@ -37,6 +36,8 @@ _INLINE = frozenset({"-c", "-e", "-m", "-p", "-E", "--eval", "--command", "--pri
 _ASSIGN = git_guard._ASSIGN
 _DURATION = re.compile(r"^[0-9]+(\.[0-9]+)?[smhd]?$")
 _SCRIPT_SUFFIX = (".sh", ".bash", ".zsh", ".py", ".pl", ".rb", ".js", ".mjs", ".php", ".lua", ".awk")
+_UNKNOWN_DIR = "\0unknown-dir"     # the directory a relative script resolves against is not known (after an odd cd)
+_ELF = b"\x7fELF"
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
@@ -72,14 +73,14 @@ def _skip_wrapper(words: list[str], i: int) -> int:
     return i
 
 
-def _candidates(command: str, cwd: str | None) -> list[tuple[str, bool, str | None]]:
+def _candidates(command: str, cwd: str | None) -> tuple[list[tuple[str, bool, str | None]], bool]:
     """(file word, only-if-it-has-a-#! line, directory it is relative to): a program path counts as a script only
     when it starts with #!, so /usr/bin/git and other binaries are never hashed (their fingerprints stay as
     before). A `cd <dir>` earlier in the command moves the directory later words are resolved against."""
     try:
         commands, _nested = git_guard.split_words(command)
     except (RecursionError, ValueError, IndexError):
-        return []
+        return [], False
     out: list[tuple[str, bool, str | None]] = []
     here = cwd
     for words in commands:
@@ -101,9 +102,10 @@ def _candidates(command: str, cwd: str | None) -> list[tuple[str, bool, str | No
                 if posixpath.isabs(target):
                     here = posixpath.normpath(target)
                 else:
-                    here = posixpath.normpath(posixpath.join(here, target)) if here else None
+                    here = (posixpath.normpath(posixpath.join(here, target))
+                            if here and here != _UNKNOWN_DIR else (_UNKNOWN_DIR if here else None))
             else:
-                here = None                      # cd somewhere unknown: later relative paths cannot be resolved
+                here = _UNKNOWN_DIR              # cd somewhere unknown: later relative paths cannot be resolved
             continue
         base = posixpath.basename(program).lower()
         found, shebang = None, False
@@ -131,7 +133,8 @@ def _candidates(command: str, cwd: str | None) -> list[tuple[str, bool, str | No
             found, shebang = program, True
         if found:
             out.append((found, shebang, here))
-    return list(dict.fromkeys(out))[:MAX_FILES]
+    unique = list(dict.fromkeys(out))
+    return unique[:MAX_FILES], len(unique) > MAX_FILES
 
 
 def command_part(summary: str) -> str:
@@ -153,7 +156,7 @@ class Opened:
     text: str = ""
     real: str = ""
     too_large: bool = False
-    not_script: bool = False         # a program path whose first bytes are not "#!"
+    not_script: bool = False         # a program path that is an ELF binary
 
 
 def _read(path: str, shebang: bool) -> Opened:
@@ -170,7 +173,9 @@ def _read(path: str, shebang: bool) -> Opened:
         if not stat_mod.S_ISREG(info.st_mode):
             raise OSError(f"not a regular file ({stat_mod.S_IFMT(info.st_mode):o})")
         out = Opened(real=os.readlink(f"/proc/self/fd/{fd}"))
-        if shebang and os.pread(fd, 2, 0) != b"#!":
+        # a program path: a binary is not a script (skipped); any other regular file is hashed, with or without a
+        # "#!" line, because the shell runs a file without one as a script itself (ENOEXEC)
+        if shebang and os.pread(fd, 4, 0).startswith(_ELF):
             out.not_script = True
             return out
         digest, head, total = hashlib.sha256(), b"", 0
@@ -196,18 +201,27 @@ def _read(path: str, shebang: bool) -> Opened:
 def scan(command: str, cwd: str | None) -> Found | None:
     """The script files *command* runs (resolved against *cwd*, or the directory of a `cd` before them), hashed;
     None when it runs none. The user's home is never expanded here: ``~`` is the shell's, not the controller's.
-    A file that cannot be opened, read or hashed never silently passes: the fingerprint gets a marker (unique per
-    request when the file is over the limit or not a regular file, so no standing grant can match it) and the card
-    says the contents were not checked."""
+    A file that cannot be opened, read or hashed never silently passes: the fingerprint gets a deterministic marker
+    (path and reason), so the same request reuses its card, and the card says the contents were not checked.
+    Approvals are one-shot grants, so an approval of such a request runs it once and a later identical command asks
+    again."""
     if not command or len(command) > 64 * 1024:
         return None
     found = Found()
     first = True
-    for raw, shebang, where in _candidates(command, cwd):
+    candidates, overflow = _candidates(command, cwd)
+    if overflow:
+        found.issue = f"the command runs more than {MAX_FILES} script files; the rest were not checked"
+        found.marker += f"overflow:{MAX_FILES};"
+    for raw, shebang, where in candidates:
         if any(ch in raw for ch in "$`*?[{~") or not raw:
             continue
         path = raw
         if not os.path.isabs(path):
+            if where == _UNKNOWN_DIR:
+                found.issue = f"the script {raw} follows a cd the check cannot follow, so it was not checked"
+                found.marker += f"{raw}:unresolved-cd;"
+                continue
             if not where:
                 continue
             path = os.path.join(where, path)
@@ -222,13 +236,13 @@ def scan(command: str, cwd: str | None) -> Found | None:
             continue
         except OSError as exc:
             found.issue = f"the script {path} could not be read ({type(exc).__name__})"
-            found.marker += f"{path}:unreadable:{uuid.uuid4().hex};"
+            found.marker += f"{os.path.realpath(path)}:unreadable;"
             continue
         if opened.not_script:
             continue
         if opened.too_large:
             found.issue = f"the script {path} is over {HASH_LIMIT} bytes and was not checked"
-            found.marker += f"{path}:too-large:{uuid.uuid4().hex};"     # unique: no standing grant can match it
+            found.marker += f"{os.path.realpath(path)}:too-large;"
             continue
         found.files.append((path, opened.sha))
         if first:

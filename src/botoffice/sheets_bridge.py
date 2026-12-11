@@ -188,6 +188,8 @@ QUEUE_PROTECTED_COLUMNS = 6
 
 Transport = Callable[[str, str, dict[str, str], bytes | None], tuple[int, dict[str, str], bytes]]
 
+SCRIPT_TEXT_MARK = "\n--- script text ---\n"   # an approval card's owner-only script part; never sent on
+
 
 class BridgeError(RuntimeError):
     """Base error for bridge configuration, policy, or transport failures."""
@@ -1217,7 +1219,7 @@ class SheetsBridge:
                     str(card.get("status") or ""),
                     str(card.get("created_at") or ""),
                     str(card.get("expires_at") or ""),
-                    truncate_text(str(card.get("summary") or ""), 1000),
+                    truncate_text(str(card.get("summary") or "").split(SCRIPT_TEXT_MARK)[0], 1000),
                 ]
             )
         rows.sort(key=lambda r: r[0], reverse=True)
@@ -1432,7 +1434,7 @@ class SheetsBridge:
         if card is None:
             raise PolicyViolationError("approval card is unknown")
         # bot-written text: kept for the audit only, never used to decide
-        self._approval_summary = str(card.get("summary") or "")[:1000]
+        self._approval_summary = str(card.get("summary") or "").split(SCRIPT_TEXT_MARK)[0][:1000]
         if card.get("status") != "pending":
             raise PolicyViolationError(f"approval card is not pending (status: {card.get('status')})")
         expiry = card.get("expires_at")

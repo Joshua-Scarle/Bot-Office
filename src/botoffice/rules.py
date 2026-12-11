@@ -367,8 +367,10 @@ class Action:
         return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
     def script_card(self, roots: tuple | list = ()) -> str:
-        """What the approval card adds for a script the command runs: its hash and, only when the file lies inside
-        one of *roots* (the job's workspace, the bot's own directory), its text (bounded)."""
+        """What the approval card adds for a script the command runs. The part before script_files.TEXT_MARK is all
+        the bot ever sees (it states that the script is checked, or that it is outside the workspace, never the
+        digest); after the mark, for the owner only: the sha256 and, when the file lies inside one of *roots* (the
+        job's workspace, the bot's own directory), the text (bounded)."""
         note = ""
         if self.script_missing:
             note += ("\n[script does not exist yet: " + ", ".join(self.script_missing)
@@ -377,14 +379,19 @@ class Action:
             return note + f"\n[script not checked: {self.script_issue}; approve only if you know what it runs]"
         if not self.script_sha256:
             return note
-        note += f"\n[script sha256 {self.script_sha256}; the approval holds only while the file is unchanged]"
+        shown = bool(self.script_text_real) and script_files.inside(self.script_text_real, list(roots))
+        note += ("\n[script checked: the approval holds only while the file is unchanged]" if shown or not self.script_text_real
+                 else "\n[script outside the workspace (contents not shown); the approval holds only while the file is unchanged]")
         if self.script_issue:
             note += f"\n[another script was not checked: {self.script_issue}]"
+        owner = [f"sha256 {self.script_sha256}"]
         if not self.script_text:
-            return note + "\n(binary or empty file: no text shown)"
-        if self.script_text_real and script_files.inside(self.script_text_real, list(roots)):
-            return note + script_files.TEXT_MARK + script_files._quote_text(self.script_text)
-        return note + "\n(script outside the workspace: contents not shown)"
+            owner.append("(binary or empty file: no text shown)")
+        elif shown:
+            owner.append(self.script_text)
+        else:
+            owner.append("(script outside the workspace: contents not shown)")
+        return note + script_files.TEXT_MARK + script_files._quote_text("\n".join(owner))
 
 
 # shell tool-input fields that do not change what runs (a retry may word them differently)
