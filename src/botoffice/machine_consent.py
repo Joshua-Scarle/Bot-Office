@@ -7,11 +7,15 @@ Flow:
 1. The bot runs ``machine ask --reason "..."`` (POST /v1/agent/machines/consent). ``ask`` records a
    pending row in ``machine_consents`` and posts ONE message from the bot in its chat (REQUEST_TEXT).
    Needs-you lists it (kind "laptop") so notifications pick it up. There is no Allow button.
-2. Only an owner chat post (api.post_message, the authenticated owner path; never a bot, an inbox post,
-   a bridge, a routine, an agent token or text inside another message) is looked at by
-   ``on_owner_message``. A clear yes (``classify``) made after the request, while it is pending (24 h),
-   opens a *lease*: a ``machine_grants`` row of kind "lease", scope shell, bound to one job. A clear no
-   denies it; the bot cannot ask again in that job.
+2. Only an owner chat post (api.post_message; never a bot, an inbox post, a bridge, a routine, an agent
+   token or text inside another message) is looked at by ``on_owner_message``, and a yes or a no counts
+   only when the route proved an *interactive* owner session (``interactive=True``: the owner's own
+   browser sign-in, Access JWT or passkey/password session). The master bearer token, service tokens,
+   remote clients and automation never answer; any owner-authenticated post may still say stop (the safe
+   direction). A clear yes (``classify``) answers only when it is the owner's FIRST message in that chat
+   after the request, or replies (reply_to) to the request message, while it is pending (2 h); it opens
+   a *lease*: a ``machine_grants`` row of kind "lease", scope shell, bound to one job. A clear no denies
+   it; the bot cannot ask again in that job.
 3. Job binding: the requesting job if it is still running (or queued); otherwise the job the owner's
    reply starts (or is steered into); that job's prompt gets LEASE_PROMPT_LINE when it has not started.
 4. The lease ends with its job (any terminal state), when the owner says stop in that chat
@@ -22,7 +26,9 @@ Word lists live here, in one place (YES_PHRASES, NEGATIONS, NO_STARTS, STOP_*).
 from __future__ import annotations
 
 import json
+import posixpath
 import re
+import shlex
 import sqlite3
 from contextlib import closing
 from datetime import timedelta
@@ -31,7 +37,8 @@ from .store import JobStore, now
 
 OWNER_NAME = "Joshua"
 REASON_MIN, REASON_MAX = 15, 500
-PENDING_TTL = timedelta(hours=24)
+PENDING_TTL = timedelta(hours=2)
+ASKS_PER_DAY = 6  # machine ask: new requests per bot per day (repeat asks in a job never re-notify)
 APPROVAL_TEXT_MAX = 500
 LEASE_KIND = "lease"
 LEASE_SCOPE = "shell"  # full access, like Grok Bot's laptop access; the hard guards still apply
@@ -39,6 +46,7 @@ LEASE_SCOPE = "shell"  # full access, like Grok Bot's laptop access; the hard gu
 REQUEST_TEXT = ("Laptop access request: I need your laptop ({machine}) for this job. Reason: {reason}\n"
                 "Reply yes to allow it for this job only, or no to refuse. It ends when the job ends, or when you say stop.")
 LEASE_PROMPT_LINE = OWNER_NAME + " approved laptop access for this job. Reason: {reason}"
+FAILED_TEXT = "Couldn't process your laptop yes/no/stop; use End in Settings > Computers"
 NO_LEASE = ('No laptop access for this job. Ask ' + OWNER_NAME + ' in chat first: machine ask --reason "..."')
 
 # --- the word lists (case- and punctuation-insensitive; matched on whole words) ---
@@ -94,6 +102,8 @@ def classify(text: str) -> str | None:
         return "no"
     if "?" in (text or ""):
         return None  # "ok, why do you need it?" is a question, not a yes
+    if words[0] == "y" and len(words) > 1:
+        return None  # a bare "y" only as the whole message ("y u need it" is not a yes)
     if _starts_with(words, YES_PHRASES) and not _has(words, NEGATIONS) and not any(w.endswith("n't") for w in words):
         return "yes"
     return None
@@ -116,7 +126,7 @@ def check_reason(raw: object) -> str:
         raise ConsentError(f"the reason must be at least {REASON_MIN} characters: say what this job needs from the laptop", 400)
     if len(reason) > REASON_MAX:
         raise ConsentError(f"the reason is at most {REASON_MAX} characters", 400)
-    letters = re.sub(r"[^a-z]", "", reason.lower())
+    letters = [c for c in reason.lower() if c.isalpha()]  # Unicode letters: a reason need not be in English
     if (reason.lower().strip(" .!") in _PLACEHOLDERS or len(set(letters)) < 5
             or len({word.lower() for word in reason.split()}) < 3):
         raise ConsentError("that reason is a placeholder: say what this job needs from the laptop and why", 400)
@@ -188,13 +198,26 @@ def ask(store: JobStore, job, machine: dict, raw_reason: object) -> dict:
         if lease is not None:
             return {"status": "active", "grant_id": lease["id"], "consent_id": lease.get("consent_id")}
         refused = _denied_in_job(db, bot_id, job_id) or _stopped_in_job(db, bot_id, job_id)
-        if refused:
+        capped = False
+        if not refused and db.execute("SELECT 1 FROM machine_consents WHERE bot_id=? AND job_id=? AND status='pending'",
+                                      (bot_id, job_id)).fetchone() is None:
+            since = (stamp - timedelta(days=1)).isoformat()
+            asked = db.execute("SELECT COUNT(*) FROM machine_consents WHERE bot_id=? AND created_at>?",
+                               (bot_id, since)).fetchone()[0]
+            if asked >= ASKS_PER_DAY:
+                capped = True
+                machines.audit(db, "consent_refused", machine_id=machine["id"], bot_id=bot_id, job_id=job_id,
+                               detail=f"over {ASKS_PER_DAY} laptop requests in 24 h")
+        if refused or capped:
             machines.audit(db, "consent_refused", machine_id=machine["id"], bot_id=bot_id, job_id=job_id,
                            detail="asked again after a no in the same job")
             out = None
         else:
             out = _ask_open(db, store, job, machine, reason, stamp)
-    if refused:  # raised after the commit, so the audit row stays
+    if capped:  # raised after the commit, so the audit row stays
+        raise ConsentError(f"this bot already asked for the laptop {ASKS_PER_DAY} times in the last 24 hours: "
+                           "carry on without it, or leave a note for " + OWNER_NAME, 429)
+    if refused:
         raise ConsentError(f"{OWNER_NAME} said no (or stop) to laptop access in this job: do not ask again in "
                            "this job; carry on without the laptop", 403)
     return out
@@ -282,12 +305,17 @@ def _open_lease(db: sqlite3.Connection, store: JobStore, consent: sqlite3.Row, j
     return int(cursor.lastrowid)
 
 
-def on_owner_message(store: JobStore, bot_id: str, message_id: int, text: str, message_job_id: str | None) -> dict | None:
-    """Called ONLY from the owner's own chat post (api.post_message, after it is stored). Decides a pending
-    request (yes / no) or ends live leases (stop). Returns what happened, or None."""
+def on_owner_message(store: JobStore, bot_id: str, message_id: int, text: str, message_job_id: str | None, *,
+                     interactive: bool = False, reply_to: int | None = None) -> dict | None:
+    """Called ONLY from the owner's chat post (api.post_message, after it is stored). Ends live leases
+    (stop: from any owner-authenticated post, the safe direction) and, only when *interactive* (the route saw
+    the owner's own signed-in browser session, never the bearer token, a service token, a remote client or
+    automation), decides a pending request (yes / no). A yes or no answers only as the owner's first message
+    in this chat after the request, or as a reply (*reply_to*) to the request message. Returns what
+    happened, or None."""
     from . import machines
     bot_id = str(bot_id)
-    verdict = classify(text)
+    verdict = classify(text) if interactive else None
     stop = is_stop(text)
     if verdict is None and not stop:
         return None
@@ -315,6 +343,8 @@ def on_owner_message(store: JobStore, bot_id: str, message_id: int, text: str, m
                              "ORDER BY id DESC LIMIT 1", (bot_id, stamp)).fetchone()
         if consent is not None and (msg["id"] <= (consent["request_message_id"] or 0) or msg["created_at"] < consent["created_at"]):
             consent = None  # written before the request: never an answer to it
+        if consent is not None and verdict is not None and not stop and not _answers(db, consent, msg, reply_to):
+            consent = None  # not his first message since the request, and not a reply to it: left pending
         if consent is not None and (stop or verdict == "no"):
             status = "stopped" if stop and verdict != "no" else "denied"
             db.execute("UPDATE machine_consents SET status=?, decided_at=?, decision_message_id=?, decision_job_id=?, "
@@ -344,8 +374,21 @@ def on_owner_message(store: JobStore, bot_id: str, message_id: int, text: str, m
             machines.audit(db, "consent_approved", machine_id=consent["machine_id"], bot_id=bot_id, job_id=job_id,
                            grant_id=grant_id, detail=json.dumps({"consent": consent["id"], "message": message_id,
                                                                  "requested_in": consent["job_id"], "text": text[:200]}))
-            out = {**(out or {}), "approved": consent["id"], "grant_id": grant_id, "job_id": job_id}
+            out = {**(out or {}), "approved": consent["id"], "grant_id": grant_id, "job_id": job_id,
+                   "reason": consent["reason"]}
     return {**out, "ended": ended} if out is not None else None
+
+
+def _answers(db: sqlite3.Connection, consent: sqlite3.Row, msg: sqlite3.Row, reply_to: int | None) -> bool:
+    """A yes/no answers the request only as an explicit reply to the request message, or as the first owner
+    message in that chat after it (any owner message in between, even one that is not a yes/no, means a
+    later bare yes is about something else)."""
+    request_id = consent["request_message_id"] or 0
+    if reply_to is not None and int(reply_to) == request_id:
+        return True
+    between = db.execute("SELECT 1 FROM messages WHERE bot_id=? AND role='user' AND id>? AND id<? LIMIT 1",
+                         (msg["bot_id"], request_id, msg["id"])).fetchone()
+    return between is None
 
 
 def needs_you_items(db: sqlite3.Connection, bots: dict) -> list[dict]:
@@ -368,14 +411,20 @@ def needs_you_items(db: sqlite3.Connection, bots: dict) -> list[dict]:
 # --- hard guards (with or without a lease, any approval mode) ---
 
 _CRED_PARTS = {".ssh", ".gnupg", "keyrings", ".aws", ".netrc", ".password-store", ".kube", ".mozilla",
-               "google-chrome", "chromium", "bravesoftware", "microsoft edge", "firefox", "keychains", ".docker"}
-_CRED_PAIRS = (("config", "gcloud"), ("docker", "config.json"))
+               "google-chrome", "chromium", "bravesoftware", "microsoft edge", "firefox", "keychains", ".docker",
+               ".azure", ".npmrc", ".pypirc", ".bash_history", ".zsh_history", ".python_history", "login data",
+               ".git-credentials", "botoffice-agent", ".bot-office", "bot-office-agent"}
+_CRED_JOINED = (".config/gcloud", ".docker/config.json", ".config/gh", ".config/rclone", ".config/bot-office",
+                ".config/botoffice", ".local/share/keyrings")
 _CRED_NAME = re.compile(r"(\.pem$|id_rsa|id_ed25519|id_ecdsa|id_dsa|\.key$|token|credential|secret|^\.env$|^\.env\.|"
-                        r"\.p12$|\.pfx$|\.keystore$|\.kdbx$|^\.git-credentials$|^\.pgpass$|cookies)")
+                        r"\.p12$|\.pfx$|\.keystore$|\.kdbx$|^\.git-credentials$|^\.pgpass$|cookies|_history$)")
+# bare words a `run` may mention without naming a file ("grep token src/"): only checked as a path when they
+# look like one
+_GENERIC_WORDS = re.compile(r"[a-z_-]*(token|tokens|secret|secrets|credential|credentials|cookies)[a-z_-]*")
 
 
 def credential_path(*paths: object) -> bool:
-    """A path that looks like it holds secrets (read and pull refuse it, on top of the laptop's deny-list)."""
+    """A path that looks like it holds secrets (read, pull and run refuse it, on top of the laptop's deny-list)."""
     for path in paths:
         if not isinstance(path, str) or not path:
             continue
@@ -384,15 +433,50 @@ def credential_path(*paths: object) -> bool:
             return True
         if "user data" in parts or ("application support" in parts and any(p in ("google", "firefox", "chrome") for p in parts)):
             return True
-        joined = "/".join(parts)
-        if ".config/gcloud" in joined or ".docker/config.json" in joined:
+        joined = "/" + "/".join(parts) + "/"
+        if any("/" + item + "/" in joined for item in _CRED_JOINED):
             return True
         if any(_CRED_NAME.search(part) for part in parts):
             return True
     return False
 
 
-_DELETE_WORDS = re.compile(r"(?<![\w.-])(rm|rmdir|unlink|shred|truncate|srm|wipe|mv|cp|tee|del|erase|rd|"
+def _command_words(argv: list[str] | None, sh: str | None) -> list[str]:
+    if sh is None:
+        words = [str(word) for word in (argv or [])]
+    else:
+        try:
+            words = shlex.split(sh, comments=False, posix=True)
+        except ValueError:
+            words = sh.split()
+    out: list[str] = []
+    for word in words:
+        # an argv word may itself be a shell string (bash -c "cat ~/.npmrc"); split on shell punctuation and =
+        for piece in re.split(r"[\s;&|<>()`=,'\"]+", word):
+            piece = piece.strip()
+            if piece:
+                out.append(piece)
+    return out
+
+
+def credential_command(argv: list[str] | None, sh: str | None, cwd: str | None = None) -> str | None:
+    """The first word of a ``run`` that names a credential-looking path (refused like read/pull), else None."""
+    if cwd and credential_path(cwd):
+        return cwd
+    text = " ".join([sh or ""] + [str(word) for word in (argv or [])]).lower()
+    spaced = re.search(r"login data|user data|application support/(google|firefox|chrome)|microsoft edge", text)
+    if spaced:
+        return spaced.group(0)  # names with a space are split apart below
+    for word in _command_words(argv, sh):
+        if _GENERIC_WORDS.fullmatch(word.lower()):
+            continue  # a bare word like "token" in `grep token src/` is not a path
+        if credential_path(word):
+            return word
+    return None
+
+
+_DELETE_WORDS = re.compile(r"(?<![\w.-])(rm|rmdir|unlink|shred|truncate|srm|wipe|mv|cp|tee|rsync|rename|"
+                           r"chmod|chown|unzip|ln|"
                            r"remove-item|move-item|copy-item|clear-content|set-content|out-file)(?![\w.-])",
                            re.IGNORECASE)
 _DESTRUCTIVE = (
@@ -400,16 +484,38 @@ _DESTRUCTIVE = (
     re.compile(r"\bgit\b[^;&|\n]*\bclean\b"),                  # git clean
     re.compile(r"\bgit\b[^;&|\n]*\breset\b[^;&|\n]*--hard"),   # git reset --hard
     re.compile(r"\bgit\b[^;&|\n]*\b(checkout|restore)\b[^;&|\n]*(\s--\s|\s-f\b|--force|\s\.(\s|$))"),
+    # git stash / pull / merge / rebase / switch, and checkout of a branch (anything but `checkout -b new`)
+    re.compile(r"\bgit\b[^;&|\n]*\b(stash|pull|merge|rebase|switch|cherry-pick|revert)\b"),
+    re.compile(r"\bgit\b[^;&|\n]*\bcheckout\b(?![^;&|\n]*\s-b\s)"),
     re.compile(r"\bsed\b[^;&|\n]*\s-[a-z]*i"),                 # sed -i
     re.compile(r"\bperl\b[^;&|\n]*\s-[a-z]*i"),                # perl -pi
     re.compile(r"\bdd\b[^;&|\n]*\bof="),
     re.compile(r"--delete"),                                   # rsync --delete*
-    re.compile(r"(?<![\w.-])ln\b[^;&|\n]*\s-[a-z]*f"),         # ln -f / -sf
-    re.compile(r"(os\.(remove|unlink|rmdir|removedirs|replace|rename)|shutil\.(rmtree|move)|\.unlink\(|\.rmdir\(|"
-               r"rmtree|fs\.(rm|unlink)|File\.Delete|write_text|write_bytes|open\([^)]*['\"]w)"),
+    re.compile(r"\bcurl\b[^;&|\n]*(\s-[a-zA-Z]*[oO]\b|\s-[a-zA-Z]*[oO]\S|--output\b|--remote-name)"),  # curl -o/-O
+    re.compile(r"\bwget\b"),                                   # wget writes a file unless -O - / -qO-
+    re.compile(r"\btar\b[^;&|\n]*(\s-[a-zA-Z]*x[a-zA-Z]*(\s|$)|--extract|--get)"),  # tar -x / -xzf
+    re.compile(r"\btar\s+[a-zA-Z]*x[a-zA-Z]*(\s|$)"),                               # tar xzf
+    re.compile(r"(^|[;&|(`]\s*|\bsudo\s+|\bxargs\s+|\bexec\s+)install\s"),        # coreutils install (not pip/npm install)
+    re.compile(r"\bsort\b[^;&|\n]*(\s-[a-zA-Z]*o|--output)"),  # sort -o
+    re.compile(r"\b(gunzip|bunzip2|unxz|7z|unrar)\b"),
+    re.compile(r"(os\.(remove|unlink|rmdir|removedirs|replace|rename)|shutil\.(rmtree|move|copy)|\.unlink\(|\.rmdir\(|"
+               r"rmtree|fs\.(rm|unlink|writeFile|rename)|File\.Delete|write_text|write_bytes|open\([^)]*['\"][wa])"),
 )
-_SAFE_REDIRECT = re.compile(r"^(/dev/(null|stdout|stderr|tty)|/tmp/|\$TMPDIR/|\$\{TMPDIR\}/|~/botoffice-scratch/|"
+_SAFE_REDIRECT = re.compile(r"^(/dev/(null|stdout|stderr|tty)$|/tmp/|\$TMPDIR/|\$\{TMPDIR\}/|~/botoffice-scratch/|"
                             r"\$HOME/botoffice-scratch/)")
+
+
+def _safe_target(target: str) -> bool:
+    """A redirect target the bot may write without a card: /dev/null and friends, /tmp, $TMPDIR or the
+    bot's scratch dir; never with .. (or // tricks) in it, whatever its prefix."""
+    if not target or ".." in target or "//" in target or "/./" in target or target.endswith("/."):
+        return False
+    normal = posixpath.normpath(target)
+    if normal != target.rstrip("/") and not (target.endswith("/") and normal == target[:-1]):
+        return False
+    return bool(_SAFE_REDIRECT.match(target))
+
+
 SCRATCH_HINT = "~/botoffice-scratch/ or /tmp/"
 
 
@@ -423,13 +529,12 @@ def destructive_command(argv: list[str] | None, sh: str | None) -> str | None:
     for pattern in _DESTRUCTIVE:
         if pattern.search(text):
             return "it can delete or overwrite files"
-    for match in re.finditer(r"(>>|>\||&>|>&|>)\s*([^\s;&|<>()]*)", text):
+    for match in re.finditer(r"(&>>|>>|>\||&>|>&|>)\s*([^\s;&|<>()]*)", text):
         op, target = match.group(1), match.group(2)
-        if op == ">>":
-            continue
         if op == ">&" and re.fullmatch(r"\d+|-", target or ""):
             continue  # 2>&1
-        if target and _SAFE_REDIRECT.match(target):
+        if _safe_target(target.strip("'\"")):
             continue
-        return "it writes over a file with >" + (f" ({target})" if target else "")
+        verb = "appends to" if ">>" in op else "writes over"
+        return f"it {verb} a file with {op}" + (f" ({target})" if target else "")
     return None

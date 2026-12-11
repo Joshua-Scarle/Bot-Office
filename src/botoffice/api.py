@@ -3384,24 +3384,52 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except TurnError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        await _laptop_consent(bot, message, job)
+        await _laptop_consent(bot, message, job, interactive=_interactive_owner())
         if message.reply_to:
             message = message.model_copy(update={"reply_preview": store.reply_preview(bot_id, message.reply_to)})
         return MessagePosted(message=message, job=job, delivery=delivery, delivery_note=note)
 
-    async def _laptop_consent(bot: Bot, message: Message, job: Job) -> None:
-        """1.1.18: the owner's own chat post (this route only: authenticated as the owner, never a relay or
-        remote client, a bot, an inbox post, a routine or an agent token) may answer the bot's laptop request
-        (yes / no) or end its laptop lease (stop). machine_consent decides from the stored message."""
+    def _interactive_owner() -> bool:
+        """1.1.18 fix round 1: the request carries the owner's own signed-in browser session (the identity
+        RemoteAccessMiddleware set after checking it: role owner, a person, via the Access JWT or a
+        passkey/password session; the public URL's UI always arrives this way). The master bearer token
+        (identity None), service tokens, remote clients, bridges and automation are not."""
+        identity = remote_access.current_remote_identity.get()
+        return (identity is not None and identity.role == remote_access.ROLE_OWNER and identity.kind == "user"
+                and identity.via in ("jwt", "passkey"))
+
+    async def _laptop_consent(bot: Bot, message: Message, job: Job, *, interactive: bool) -> None:
+        """1.1.18: the owner's chat post (this route only, never a bot, an inbox post, a routine or an agent
+        token) may end the bot's laptop lease (stop, from any owner-authenticated caller: the safe direction)
+        and, only from an interactive owner session (*interactive*, proved by the route), answer its laptop
+        request (yes / no). A failure is never silent: the owner gets a chat line and the log has it."""
         identity = remote_access.current_remote_identity.get()
         if identity is not None and identity.role != remote_access.ROLE_OWNER:
-            return
-        try:
-            outcome = machine_consent.on_owner_message(store, str(bot.id), message.id, message.text,
-                                                       str(message.job_id or job.id))
-        except Exception:  # noqa: BLE001 - the owner's message is already posted; consent must never break chat
-            log.exception("laptop consent check failed")
-            return
+            return  # a remote client / relay: never consent, never stop
+
+        def decide() -> dict | None:
+            return machine_consent.on_owner_message(store, str(bot.id), message.id, message.text,
+                                                    str(message.job_id or job.id), interactive=interactive,
+                                                    reply_to=message.reply_to)
+
+        outcome = None
+        for attempt in (1, 2):
+            try:
+                outcome = await asyncio.to_thread(decide)
+                break
+            except sqlite3.OperationalError as exc:
+                busy = any(word in str(exc).lower() for word in ("locked", "busy"))
+                if busy and attempt == 1:
+                    log.warning("laptop consent check hit a busy database; retrying once")
+                    await asyncio.sleep(0.5)
+                    continue
+                log.exception("laptop consent check failed")
+                await _laptop_consent_failed(bot, message)
+                return
+            except Exception:  # noqa: BLE001 - the owner's message is already posted; consent must never break chat
+                log.exception("laptop consent check failed")
+                await _laptop_consent_failed(bot, message)
+                return
         if not outcome:
             return
         hub = getattr(app.state, "machine_hub", None)
@@ -3409,12 +3437,22 @@ def create_app(
             if hub is not None:
                 await hub.end_grant(grant_id)
         if outcome.get("approved"):
-            store.add_message(bot.id, "system", "Laptop access approved for this job (it ends when the job ends, "
-                              "or when you say stop).", source="chat")
+            covered = str(outcome.get("job_id") or "")
+            store.add_message(bot.id, "system", f"Laptop access approved for job {covered[:8]} only (it ends when "
+                              f"that job ends, or when you say stop). Reason: {outcome.get('reason') or ''}",
+                              source="chat")
         elif outcome.get("denied"):
             store.add_message(bot.id, "system", "Laptop access refused for this job.", source="chat")
         elif outcome.get("ended"):
             store.add_message(bot.id, "system", "Laptop access ended.", source="chat")
+
+    async def _laptop_consent_failed(bot: Bot, message: Message) -> None:
+        if not (machine_consent.classify(message.text) or machine_consent.is_stop(message.text)):
+            return  # not a yes/no/stop: nothing he expected to happen
+        try:
+            await asyncio.to_thread(store.add_message, bot.id, "system", machine_consent.FAILED_TEXT, source="chat")
+        except Exception:  # noqa: BLE001
+            log.exception("could not post the laptop consent failure line")
 
     async def _check_attachments(bot_id: UUID, ids: list[str]) -> None:
         def check() -> None:  # 1.1.17: one thread hop, and only the first bytes of an image are read (never the whole file)

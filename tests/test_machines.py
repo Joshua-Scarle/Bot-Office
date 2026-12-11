@@ -154,7 +154,8 @@ def lease(store, job, machine, reason="copy the CAD exports from the laptop's Pr
     """1.1.18: the bot asks in chat, the owner's own reply opens the job's lease."""
     asked = machine_consent.ask(store, job, machine, reason)
     message = store.add_message(job.bot_id, "user", text, job_id=job.id)
-    outcome = machine_consent.on_owner_message(store, str(job.bot_id), message.id, text, str(job.id))
+    outcome = machine_consent.on_owner_message(store, str(job.bot_id), message.id, text, str(job.id),
+                                               interactive=True)
     assert outcome and outcome.get("grant_id"), outcome
     return asked, machines.get_grant(store, outcome["grant_id"])
 

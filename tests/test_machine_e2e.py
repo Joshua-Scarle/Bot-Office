@@ -175,7 +175,8 @@ def owner_says(desk, text, job=None):
     """The owner's own reply in the bot's chat (what api.post_message stores, then hands to machine_consent)."""
     job = job or desk["job"]
     message = desk["store"].add_message(job.bot_id, "user", text, job_id=job.id)
-    return machine_consent.on_owner_message(desk["store"], str(job.bot_id), message.id, text, str(job.id))
+    return machine_consent.on_owner_message(desk["store"], str(job.bot_id), message.id, text, str(job.id),
+                                           interactive=True)
 
 
 def grant_lease(desk, token=None, job=None):

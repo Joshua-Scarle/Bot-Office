@@ -123,7 +123,7 @@ def _status_words(info: dict) -> str:
     if status == "approved_other_job":
         return "Joshua approved it for the turn his reply started, not this one"
     if status == "expired":
-        return "the request got no answer in 24 hours"
+        return "the request got no answer in 2 hours"
     return "no laptop access and no request in this job"
 
 

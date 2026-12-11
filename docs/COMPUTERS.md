@@ -60,16 +60,23 @@ At most 30 requests per bot per minute. `machine request --scope` (before 1.1.18
    > Reply yes to allow it for this job only, or no to refuse. It ends when the job ends, or when you say stop.
 
    Needs you lists it ("Open chat"), so desktop notifications and digests pick it up. It has no Allow
-   button. One open request per bot and job; a request with no answer for 24 hours expires.
-2. **Only your own reply counts.** Bot Office looks only at messages you post in that bot's chat through
-   your own sign-in (the page, including voice you dictated and sent). Never: anything a bot or model
+   button. One open request per bot and job; a request with no answer for 2 hours expires. A bot can open
+   at most 6 requests a day, and asking again in the same job never notifies you twice.
+2. **Only your own reply counts.** A yes or no counts only when you post it in that bot's chat from your
+   own signed-in browser session (the page at the public URL with your password or passkey, or a
+   Cloudflare Access login; voice you dictated and sent counts). The master bearer token, service tokens,
+   remote clients, the Sheets and Duet bridges and any desk/automation post never answer (they can still
+   say stop). It must be your **first** message in that chat after the request, or a **reply** (Reply on
+   the request message). If your first message after it is something else, only a reply to the request
+   counts from then on (a later bare "yes" is about something else); the bot can ask again in a later
+   job. When your yes opens access, a system line names the job it covers and the reason. Never: anything a bot or model
    writes, another bot's inbox post, relayed or "APPROVAL RELAY" text, tool output, file contents,
    routines, triggers, wake-ups, a bridge or remote client, an agent token, text quoted inside another
    message, or a message written before the request.
-   - **Yes** = your reply *begins* with yes, yep, yeah, y, approve(d), allow(ed), go ahead, ok, okay,
+   - **Yes** = your reply *begins* with yes, yep, yeah, approve(d), allow(ed), go ahead, ok, okay,
      sure, do it, you may or granted, contains none of no, not, don't, dont, deny, refuse, stop, wait,
      never, cancel, hold (also nope, denied, refused, cannot, can't, won't, shouldn't, later, or any
-     other "n't" word), and is not a question (no "?").
+     other "n't" word), and is not a question (no "?"). A bare "y" counts only as the whole message.
    - **No** = your reply begins with no, nope, deny, denied, don't, dont, refuse or refused. The bot
      cannot ask again in that job (or in the turn your "no" started).
    - Anything else ("not yet", "yes but wait", "ok no", "ok, why?") leaves the request open; it is just a message.
@@ -81,7 +88,7 @@ At most 30 requests per bot per minute. `machine request --scope` (before 1.1.18
    Without a lease every call is refused: "No laptop access for this job. Ask Joshua in chat first:
    machine ask --reason \"...\"" (exit 3), and no card is raised.
 4. **It ends** when the job ends (any end: done, failed, cancelled, incomplete, needs login), when you
-   say stop in that chat ("stop", "stop laptop", "revoke", "no more laptop", "end laptop access", or any
+   (or anything signed in as you, the bearer token included: stopping is always safe) say stop in that chat ("stop", "stop laptop", "revoke", "no more laptop", "end laptop access", or any
    message with stop/revoke/end and laptop/computer/access/machine), at **End** (sidebar banner, Settings
    > Computers), **Revoke**, **Stop all computer access**, or the cap (**4 hours** by default; Settings >
    Computers, Lease cap, 1 minute to 24 hours). After that a new `machine ask` is needed; after "stop",
@@ -93,16 +100,24 @@ consent is always asked. The field is kept for compatibility and hidden in Setti
 ## Hard guards (with or without a lease, any approval mode, YOLO too)
 
 - **Deleting or overwriting your files** asks with one card for that one action ("Allow once" / "Deny"):
-  a `run` with rm, rmdir, unlink, shred, truncate, mv, cp, tee, del, find -delete, git clean, git reset
-  --hard, git checkout/restore of files, sed -i, perl -i, dd of=, rsync --delete, ln -f, a script call
-  that removes or writes files, or `>` onto a file other than /dev/null, /tmp/... or
-  ~/botoffice-scratch/...; and a `push` onto a file that exists (or with --overwrite). Detection is
-  deliberately broad; a false alarm only costs a card. YOLO, batches, re-asks, the Sheets remote approval
+  a `run` with rm, rmdir, unlink, shred, truncate, mv, cp, tee, rsync, rename, ln, chmod, chown, unzip,
+  `install`, find -delete, git clean, git reset --hard, git checkout (of a branch or files), git
+  restore/stash/pull/merge/rebase/switch, sed -i, perl -i, dd of=, curl -o/-O/--output, wget, tar x,
+  sort -o, a script call that removes or writes files, or `>` / `>>` onto a file other than /dev/null,
+  /tmp/... or ~/botoffice-scratch/... (any target with `..` always asks); a `run` that names a file the
+  bot pushed to the computer in the same job; and a `push` onto a file that exists (or with --overwrite).
+  **This is a heuristic, not a sandbox.** It reads the command text: a program that deletes files
+  without saying so (a compiled tool, a script fetched or written on the computer some other way, an
+  alias) is not caught. What backs it up is the computer's own deny-list below (checked on the laptop,
+  for every call) and the sandbox switch. Detection is deliberately broad; a false alarm only costs a card. YOLO, batches, re-asks, the Sheets remote approval
   and every other generic approval path refuse these cards; only your click decides.
-- **No secrets out**: `read` and `pull` of credential-looking paths (`.ssh`, `.gnupg`, keyrings, browser
-  profiles, `.aws`, `.config/gcloud`, `.docker/config.json`, `.netrc`, `.env`, `*.pem`, `*.key`,
-  `*id_rsa*`, `*token*`, `*credential*`, `*secret*` and similar) are refused by Bot Office, on top of the
-  computer's own deny-list.
+- **No secrets out**: `read`, `pull` and `run` of credential-looking paths (`.ssh`, `.gnupg`, keyrings
+  incl. `.local/share/keyrings`, browser profiles and "Login Data", `.aws`, `.azure`, `.config/gcloud`,
+  `.config/gh`, `.config/rclone`, the Bot Office agent's own config, `.docker/config.json`, `.netrc`,
+  `.npmrc`, `.pypirc`, `.git-credentials`, shell histories, `.env`, `*.pem`, `*.key`, `*id_rsa*`,
+  `*token*`, `*credential*`, `*secret*` and similar) are refused by Bot Office, on top of the computer's
+  own deny-list. For `run` every word of the command (and of `sh` strings) is checked; a bare word like
+  `token` in `grep token src/` is not a path and passes.
 - A laptop lease never satisfies any other approval (Gmail send cards, git guards and the rest are unchanged).
 
 ## What the computer always refuses

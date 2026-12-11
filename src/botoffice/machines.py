@@ -830,12 +830,38 @@ def guard(tool: str, args: dict) -> tuple[str, str] | None:
     if tool in ("read", "pull") and machine_consent.credential_path(args.get("path"), args.get("requested")):
         return "refuse", ("that path looks like credentials or keys; reading or copying secrets off the laptop "
                           "is never allowed")
+    if tool == "run" and machine_consent.credential_command(args.get("argv"), args.get("sh"), args.get("cwd")):
+        return "refuse", ("that command names a path that looks like credentials or keys; reading or copying "
+                          "secrets off the laptop is never allowed")
     if tool == "run":
         why = machine_consent.destructive_command(args.get("argv"), args.get("sh"))
         if why:
             return "card", why
     if tool == "push" and (args.get("exists") or args.get("overwrite")):
         return "card", "it replaces a file that already exists there"
+    return None
+
+
+def _runs_pushed_file(db: sqlite3.Connection, machine_id: str, bot_id: str, job_id: str,
+                     args: dict) -> tuple[str, str] | None:
+    """A ``run`` that names a file this job pushed to the computer gets the per-action card: the delete/
+    overwrite detector cannot see inside a script the bot wrote itself."""
+    from . import machine_consent
+    words = set(machine_consent._command_words(args.get("argv"), args.get("sh")))
+    if not words:
+        return None
+    for row in db.execute("SELECT args_json FROM machine_requests WHERE machine_id=? AND bot_id=? AND job_id=? "
+                          "AND tool='push'", (machine_id, bot_id, job_id)).fetchall():
+        try:
+            pushed = json.loads(row["args_json"])
+        except ValueError:
+            continue
+        for path in (pushed.get("path"), pushed.get("requested")):
+            if not isinstance(path, str) or not path:
+                continue
+            name = path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+            if path in words or (name and any(word == name or word.endswith("/" + name) for word in words)):
+                return "card", f"it runs {name}, a file pushed to the computer in this job"
     return None
 
 
@@ -912,6 +938,8 @@ def record_request(store: JobStore, job, machine: dict, tool: str, args: dict) -
         else:
             refusal = None
             checked = guard(tool, args)
+            if checked is None and tool == "run":
+                checked = _runs_pushed_file(db, machine["id"], bot_id, job_id, args)
             if checked is not None and checked[0] == "refuse":
                 audit(db, "blocked", machine_id=machine["id"], bot_id=bot_id, job_id=job_id, grant_id=lease["id"],
                       detail=json.dumps({**json.loads(detail), "error": checked[1]}, sort_keys=True))

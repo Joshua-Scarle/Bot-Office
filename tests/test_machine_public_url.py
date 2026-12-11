@@ -97,7 +97,8 @@ def _pending_card(store):
     from botoffice import machine_consent
     machine_consent.ask(store, job, machine, "tidy the build folder on the laptop for this job")
     message = store.add_message(bot.id, "user", "yes", job_id=job.id)
-    assert machine_consent.on_owner_message(store, str(bot.id), message.id, "yes", str(job.id))["grant_id"]
+    assert machine_consent.on_owner_message(store, str(bot.id), message.id, "yes", str(job.id),
+                                           interactive=True)["grant_id"]
     item = machines.record_request(store, job, machine, "run", {"argv": ["rm", "old.log"], "sh": None, "cwd": "/home/u",
                                                                 "timeout": 30})
     assert item["status"] == "pending"
