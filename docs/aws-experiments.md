@@ -54,10 +54,29 @@ download link (the instance itself may only write results).
   budget's spend plus recent job runtime with it; when it trips, aws-exp terminates every
   `project=printpilot-exp` instance and blocks launches until the owner resets it. For now the owner does that by
   deleting `control/KILLSWITCH` with the owner's own AWS login; `killswitch reset` is off (see above).
+- **Budget lines (1.2.1).** The data pipeline v2 has its own line: `aws-exp launch --line pipeline-v2` is capped at
+  $10 a day (midnight America/New_York) and pauses at $50 total, separate from the shared $55/month. See the next
+  section.
 - A failing reap, including one that cannot load its config, sends one chat line to the job's bot and the Head
   of DevOps bot. `aws-exp reap-heartbeat --max-age-min 45` exits 1 and alerts when no reap has succeeded for
   45 minutes.
 - Everything carries the tag `project=printpilot-exp`.
+## Budget lines
+
+How a bot uses a line: add `--line pipeline-v2` to `aws-exp launch` (the pipeline's launches only; everything else stays
+on the shared line). Check it with `aws-exp line status` (or `aws-exp cost`): today's $, total $ of the $50 cap, paused or
+not.
+
+- Caps (owner, Dec 11 2026): **$10/day** (the day ends at midnight America/New_York) and **$50 total**. A launch is
+  refused when spend + the line's running jobs' remaining worst case + the new job's worst case would pass either cap;
+  the message has the numbers. Daily refusals clear at the next midnight; no marker.
+- At **$50 total** the line **pauses**: marker `control/LINE-pipeline-v2-PAUSED`, the line's instances are terminated, and
+  the owners get a chat alert. The pipeline then waits for Joshua: he either optimises it or raises the cap (a code
+  change in `cli.LINES`).
+- Reopening is owner-only: `aws-exp line reset pipeline-v2` prints the approval line for his card, then rerun with
+  `--approval ID`; or he deletes the marker with his own AWS login. A bot never reopens a line.
+- The shared $55 line and its 85% kill switch do not count line spend, and line jobs do not count shared spend.
+
 ## Approval policy (Dec 3 2026)
 Runs without a card: every `aws-exp` command except the ones below, and raw `aws` reads (`describe-*`,
 `list-*`, `get-*`, `s3 ls`, S3 downloads, `sts get-caller-identity`).

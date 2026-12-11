@@ -39,6 +39,12 @@ USERDATA_LIMIT = 16 * 1024
 # Above the per-job cap needs an owner approval (approvals.py); the monthly line never moves without a code change.
 CEILINGS = {"max_job_usd": 5.0, "budget_usd": 55.0, "killswitch_pct": 85.0, "hard_max_hours": 24.0,
             "max_running": 4, "max_disk_gb": 200}
+# Budget lines (Dec 11 2026, owner): a workload with its own money line, separate from the shared monthly budget.
+# `aws-exp launch --line NAME` puts a job on a line. Daily cap = USD since midnight America/New_York; total cap =
+# USD since the line's start, at which the line PAUSES (marker control/LINE-NAME-PAUSED, only the owner reopens).
+# Config [lines.NAME] may lower daily_usd / total_usd, never raise them, and never moves "start".
+LINES = {"pipeline-v2": {"daily_usd": 10.0, "total_usd": 50.0, "start": "2026-12-11T00:00:00-05:00"}}
+LINE_TZ = "America/New_York"
 # Worst-case pricing: every launch sets Spot MaxPrice = min(on-demand, what the cap leaves per hour), so a Spot
 # price rise cannot push a job past its cap. EBS gp3 storage and the public IPv4 address are billed on top, and
 # an instance may outlive its deadline by the reaper's grace plus one cron period, so jobs are priced for
@@ -192,6 +198,31 @@ def limit(cfg, key):
         warn(f"config {key}={v} is above the owner's limit {ceiling:g}; using {ceiling:g}")
         return ceiling
     return float(v)
+
+
+def line_limits(cfg, name):
+    """{"daily_usd", "total_usd", "start" (epoch)} of budget line *name*; an unknown line is refused. Config can
+    lower the two caps, never raise them (as limit())."""
+    if name not in LINES:
+        raise ExpError(f"unknown budget line {name!r} (known: {', '.join(sorted(LINES))}); jobs without --line "
+                       "use the shared monthly budget")
+    base, mine = LINES[name], (cfg.get("lines") or {}).get(name) or {}
+    res = {"start": _ts(base["start"])}
+    for k in ("daily_usd", "total_usd"):
+        v = mine.get(k)
+        if v is not None and float(v) > base[k]:
+            warn(f"config lines.{name}.{k}={v} is above the owner's limit {base[k]:g}; using {base[k]:g}")
+            v = None
+        res[k] = base[k] if v is None else float(v)
+    return res
+
+
+def et_midnight(now=None):
+    """Epoch of the last midnight in America/New_York (the budget lines' day boundary)."""
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo(LINE_TZ)
+    n = dt.datetime.fromtimestamp(time.time() if now is None else now, tz)
+    return dt.datetime(n.year, n.month, n.day, tzinfo=tz).timestamp()
 
 
 def on_demand(cfg, itype):
@@ -693,6 +724,9 @@ def cmd_launch(ctx, a):
     if a.repo and "://" in a.repo and has_userinfo(a.repo):
         raise ExpError("refusing a --repo URL with embedded credentials; push a public repo or pass a local path")
 
+    line = a.line
+    if line:
+        line_limits(cfg, line)  # unknown line: refused before anything is priced or uploaded
     check_gpu_quota(ctx, a.type)
     cap, approval = limit(cfg, "max_job_usd"), None
     if a.approval:
@@ -729,7 +763,7 @@ def cmd_launch(ctx, a):
                        f"{approvals.owner_command(aid, body)}\nthen re-run the same launch with --approval {aid}")
     if a.dry_run:
         out(json.dumps({"job_id": job_id, "max_hours": hours, "priced_hours": hours + GRACE_PAD_HOURS,
-                        "disk_gb": disk, "cap_usd": cap, "worst_case_usd": max(p[4] for p in plans),
+                        "disk_gb": disk, "cap_usd": cap, "line": line or "shared", "worst_case_usd": max(p[4] for p in plans),
                         "candidates": [{"region": r, "type": t, "vcpus": type_vcpus(cfg, t), "spot_usd_h": s,
                                         "max_price_usd_h": m, "worst_case_usd": w} for r, t, s, m, w in plans],
                         "standard_spot_vcpus": quota_vcpus(cfg, False), "cmd": cmd}, indent=1))
@@ -738,6 +772,9 @@ def cmd_launch(ctx, a):
     ctx.account  # wrong-account credentials stop here
     if killswitch_marker(ctx):
         raise ExpError("budget kill switch is tripped; see `aws-exp killswitch status` (only the owner can reset it)")
+    if line and (mk := line_marker(ctx, line)):
+        raise ExpError(f"budget line {line} is PAUSED ({mk.get('reason', 'paused')}); only the owner reopens it "
+                       f"(`aws-exp line reset {line}`). Nothing was launched.")
     # source first, outside the launch lock (packing and uploading can be slow); removed again on any refusal
     if a.job_dir:
         src_kind, payload, repo = "url", pack_dir(a.job_dir), ""
@@ -808,6 +845,9 @@ def cmd_launch(ctx, a):
                             f"launching --type {use_type} instead")
                     remaining = remaining_worst(ctx, st["active"] + lagging)
                     new_worst = max(p[4] for p in use_plans)
+                    if line:  # the line's own caps, from the same spend read (no second pass over S3)
+                        check_line_launch(ctx, st, line, remaining_worst(
+                            ctx, line_instances(ctx, line, st["active"] + lagging)), new_worst)
                     if st["total"] + remaining + new_worst > st["threshold"]:
                         raise ExpError(
                             f"month budget: spent ~${st['total']:.2f} [{st['source']}] + running jobs' remaining "
@@ -847,7 +887,7 @@ def cmd_launch(ctx, a):
                             except ExpError as e:
                                 terminate_or_report(ctx, inst, region, job_id, str(e))
                         _record_launch(ctx, a, cfg, job_id, inst, region, itype, iprice, maxp, worst, disk,
-                                       deadline, hours, cmd, use_type)
+                                       deadline, hours, cmd, use_type, line)
             if wait_reason is None:
                 break
             now = time.monotonic()
@@ -881,7 +921,7 @@ def cmd_launch(ctx, a):
 
 
 def _record_launch(ctx, a, cfg, job_id, inst, region, itype, iprice, maxp, worst, disk, deadline, hours, cmd,
-                   type_class):
+                   type_class, line=None):
     """After run_spot, still under the launch lock: kill-switch recheck, job.json and the local launch record.
     Terminates the instance (fail closed) if either of the first two fails."""
     try:  # the kill switch may have tripped while we launched: fail closed
@@ -899,6 +939,8 @@ def _record_launch(ctx, a, cfg, job_id, inst, region, itype, iprice, maxp, worst
             "launched": iso(time.time()), "deadline": iso(deadline),
             "max_hours": hours, "cmd": cmd, "repo": a.repo or "", "ref": a.ref or "",
             "job_dir": str(Path(a.job_dir).resolve()) if a.job_dir else "", "owner": owner}
+    if line:  # no key = the shared line (every job before 1.2.1)
+        meta["line"] = line
     try:
         s3_put_text(ctx, f"jobs/{job_id}/job.json", json.dumps(meta, indent=1))
     except AwsError as e:  # without the record the job is invisible to the spend estimate: fail closed
@@ -1125,7 +1167,10 @@ SPEND_CACHE = "spend-cache.json"  # in alerts.state_dir(): settled jobs' (launch
 SPEND_CACHE_VERSION = 1
 META_CACHE = "job-meta-cache.json"  # in alerts.state_dir(): launch-time job.json fields, see job_metas
 META_CACHE_VERSION = 1
-META_KEYS = ("launched", "deadline", "spot_price_usd_h", "worst_usd_h", "disk_gb")  # written once, at launch
+META_REQUIRED = ("launched", "deadline", "spot_price_usd_h", "worst_usd_h", "disk_gb")  # written once, at launch
+# "line" (budget line, 1.2.1) is only there for a job launched with --line: a cached entry without it (every entry
+# written before 1.2.1) stays valid and means the shared line.
+META_KEYS = META_REQUIRED + ("line",)
 # A job folder with no job.json whose id time is older than this can never get one: launch refuses to start an
 # instance MAX_LAUNCH_LAG_SECS after the id time, and job.json follows run_spot at once (2 h margin, as in
 # job_cannot_overlap). recorded_spend caches such a job as zero cost.
@@ -1237,8 +1282,9 @@ def save_spend_cache(bucket, new, now=None):
 
 
 def _valid_meta_entry(v):
-    return (isinstance(v, dict) and set(v) == set(META_KEYS) and bool(_ts(v["launched"]))
+    return (isinstance(v, dict) and set(v) in (set(META_REQUIRED), set(META_KEYS)) and bool(_ts(v["launched"]))
             and all(x is None or isinstance(x, (str, int, float, bool)) for x in v.values())
+            and isinstance(v.get("line", ""), str)
             and all(math.isfinite(x) for x in v.values() if isinstance(x, float)))
 
 
@@ -1268,7 +1314,9 @@ def meta_entry(meta):
     """The META_KEYS of a parsed job.json, or None if it is not a launched job's record (no launch time)."""
     if not isinstance(meta, dict):
         return None
-    e = {k: meta.get(k) for k in META_KEYS}
+    e = {k: meta.get(k) for k in META_REQUIRED}
+    if meta.get("line"):
+        e["line"] = meta["line"]
     return e if _valid_meta_entry(e) else None
 
 
@@ -1327,7 +1375,13 @@ def list_job_prefixes(ctx):
     return [pre["Prefix"].split("/")[1] for pre in res.get("CommonPrefixes", [])]
 
 
-def recorded_spend(ctx, since, active, jobs=None):
+def span_usd(span, since, now):
+    """USD (with recorded_spend's 1.25 pad) of one (launched, end, rate) span from `since` to now."""
+    launched, end, rate = span
+    return rate * max(0.0, min(end, now) - max(launched, since)) / 3600 * 1.25
+
+
+def recorded_spend(ctx, since, active, jobs=None, spans_out=None):
     """(usd, job_ids): Spot cost of every recorded job between `since` and now, from the job records in S3.
 
     A job counts from launch to its final status; with no final status, to now while its instance is still active
@@ -1347,7 +1401,9 @@ def recorded_spend(ctx, since, active, jobs=None):
     status.json. Jobs whose id proves they ended
     before `since` (job_cannot_overlap) are skipped unread unless still active; ids that do not parse are always
     read. No month filter: a job made on the 30th and launched on the 1st counts. The rest are read in parallel.
-    The sum is the same as reading every job.
+    The sum is the same as reading every job. *spans_out* (a dict) gets job -> (launched, end, rate) of every
+    counted job (rate already unpriced-filled), so a caller can price other windows and sums per budget line
+    (span_usd) without a second pass over S3.
 
     Fails closed: a read of job.json or status.json that fails for any reason other than "no such object" raises
     (budget_check then fails), so a throttled or timed-out read never drops a job from the total. A job whose
@@ -1409,12 +1465,121 @@ def recorded_spend(ctx, since, active, jobs=None):
     total = 0.0
     for launched, end, rate in spans.values():
         total += (rate or unpriced) * max(0.0, min(end, now) - max(launched, since)) / 3600
+    if spans_out is not None:
+        spans_out.update({j: (l, e, r or unpriced) for j, (l, e, r) in spans.items()})
     settled = {} if untagged else {k: v for k, v in settled.items() if _valid_cache_entry(v)}
     if settled:
         save_spend_cache(ctx.bucket, settled, now)
     if new_meta:
         save_meta_cache(ctx.bucket, new_meta, now)
     return total * 1.25, set(spans)
+
+
+def job_line(meta):
+    """The budget line a job.json (or cached meta entry) names; None = the shared line. A name that is no longer
+    in LINES counts as shared (the cautious side for the line caps, which only ever shrink the shared figure by
+    what a known line spent)."""
+    line = (meta or {}).get("line")
+    return line if line in LINES else None
+
+
+def line_spends(ctx, spans, now):
+    """({line: {"today", "total", "month"}}, shared_month) in USD from *spans* (recorded_spend's spans_out).
+    today = since midnight America/New_York (not before the line's start), total = since the line's start,
+    month = since the 1st (UTC, as budget_check) -- not capped here. shared_month = the month's jobs on no line."""
+    metas = job_metas(ctx, list(spans))  # cached; a job missing from the cache is read once
+    midnight, month = et_midnight(now), month_start().timestamp()
+    res = {n: {"today": 0.0, "total": 0.0, "month": 0.0} for n in LINES}
+    shared_month = 0.0
+    for job, span in spans.items():
+        line = job_line(metas.get(job))
+        if line is None:
+            shared_month += span_usd(span, month, now)
+            continue
+        start = line_limits(ctx.cfg, line)["start"]
+        r = res[line]
+        r["total"] += span_usd(span, start, now)
+        r["today"] += span_usd(span, max(start, midnight), now)
+        r["month"] += span_usd(span, max(start, month), now)
+    return res, shared_month
+
+
+def line_marker(ctx, name):
+    """The pause marker dict of line *name*, None only when S3 confirms there is none; fails closed otherwise."""
+    key = f"control/LINE-{name}-PAUSED"
+    p = ctx.aws.run("s3api", "head-object", "--bucket", ctx.bucket, "--key", key, region=ctx.home)
+    if p.returncode:
+        if re.search(r"\(404\)|Not Found|NoSuchKey", p.stderr):
+            return None
+        raise ExpError(f"cannot verify budget line {name}: {redact(p.stderr.strip())}")
+    return s3_get_json(ctx, key) or {"reason": "marker present (unreadable)"}
+
+
+def line_instances(ctx, name, rows=None):
+    """The active instance rows (find_instances shape) whose job is on line *name*."""
+    rows = find_instances(ctx, states="pending,running,stopping,stopped", regions=ctx.spend_regions) \
+        if rows is None else rows
+    metas = job_metas(ctx, [r["job"] for r in rows])
+    return [r for r in rows if job_line(metas.get(r["job"])) == name]
+
+
+def pause_line(ctx, name, spend, why):
+    """Write the pause marker (launches on the line are refused until the owner reopens it), terminate the line's
+    instances, then alert the owners. A failed marker write or sweep is raised at the end."""
+    failed = []
+    try:
+        s3_put_text(ctx, f"control/LINE-{name}-PAUSED",
+                    json.dumps({"reason": why, "spend_usd": round(spend, 2), "ts": iso(time.time())}))
+    except AwsError as e:
+        failed.append(f"marker write ({e.code}): launches on the line are NOT blocked")
+    n = 0
+    try:
+        rows = line_instances(ctx, name)
+        n = terminate(ctx, rows)
+    except AwsError as e:
+        failed.append(f"terminate ({e.code})")
+    out(f"budget line {name} PAUSED ({why}); terminated {n} instance(s)" + ("" if failed else "; launches blocked"))
+    try:
+        text = (f"aws-exp budget line {name} PAUSED: {why}. Its running jobs were terminated and its launches are "
+                f"refused. Only the owner reopens it: `aws-exp line reset {name}` (approval card) or delete "
+                f"s3://{ctx.bucket}/control/LINE-{name}-PAUSED.")
+        res = alerts.line_paused(ctx.cfg, text)
+        out("line alert: " + "; ".join(f"{k}: {v}" for k, v in res.items()))
+    except Exception as e:  # never let the alert path hide the pause
+        warn(f"line alert not sent: {e}")
+    if failed:
+        raise ExpError(f"budget line {name} pause incomplete: " + ", ".join(failed) + f"; re-run `aws-exp line check`")
+    return n
+
+
+def check_line_pause(ctx, st):
+    """Pause every line whose total spend reached its cap and has no marker yet (reap / killswitch check)."""
+    for name, ls in st["lines"].items():
+        if ls["total"] >= ls["total_cap"] and not line_marker(ctx, name):
+            pause_line(ctx, name, ls["total"], f"${ls['total']:.2f} spent >= the ${ls['total_cap']:g} total cap")
+
+
+def check_line_launch(ctx, st, name, remaining, new_worst):
+    """Refuse a launch on line *name* (under the launch lock, before the instance starts): paused, total cap
+    reached (pauses the line), or daily/total cap would be passed by spend + the line's running jobs' remaining
+    worst case + this job's worst case."""
+    ls = st["lines"][name]
+    mk = line_marker(ctx, name)
+    if mk:
+        raise ExpError(f"budget line {name} is PAUSED ({mk.get('reason', 'paused')}); only the owner reopens it "
+                       f"(`aws-exp line reset {name}`). Nothing was launched.")
+    if ls["total"] >= ls["total_cap"]:
+        pause_line(ctx, name, ls["total"], f"${ls['total']:.2f} spent >= the ${ls['total_cap']:g} total cap")
+        raise ExpError(f"budget line {name} reached its ${ls['total_cap']:g} total cap (spent ~${ls['total']:.2f}) "
+                       "and is now paused; only the owner reopens it. Nothing was launched.")
+    for what, spent, cap in (("daily", ls["today"], ls["daily_cap"]), ("total", ls["total"], ls["total_cap"])):
+        if spent + remaining + new_worst > cap:
+            raise ExpError(
+                f"budget line {name} {what} cap: spent ~${spent:.2f} + the line's running jobs' remaining worst "
+                f"case ${remaining:.2f} + this job's worst case ${new_worst:.2f} = ${spent + remaining + new_worst:.2f}"
+                f", above the ${cap:g} {what} cap. Nothing was launched: wait for running jobs to finish"
+                + (" or for the next day (midnight America/New_York)" if what == "daily" else "")
+                + ", or lower --max-hours, --disk or --type.")
 
 
 def budget_check(ctx, trip=True):
@@ -1458,7 +1623,13 @@ def budget_check(ctx, trip=True):
     except AwsError as e:
         actual, forecast, since = 0.0, 0.0, month_start().timestamp()
         source = f"local estimate (budget unreadable: {e.code or 'error'})"
-    recent, seen = recorded_spend(ctx, since, active, jobs)
+    spans = {}
+    lim = {n: line_limits(cfg, n) for n in LINES}
+    # one pass over the jobs for every window: the budget lag window, the month and each line's total
+    read_since = min([since, month_start().timestamp()] + [v["start"] for v in lim.values()])
+    _, seen = recorded_spend(ctx, read_since, active, jobs, spans_out=spans)
+    recent = sum(span_usd(sp, since, now) for sp in spans.values())
+    lines, shared_month = line_spends(ctx, spans, now)
     unrecorded, prices = 0.0, {}
     for r in active:  # e.g. job.json never written: count from launch (or `since`) at the higher of the type's
         if r["job"] not in seen and (_ts(r["launched"]) or now) < now:  # current Spot price and unpriced_usd_h
@@ -1467,12 +1638,21 @@ def budget_check(ctx, trip=True):
                 prices[key] = spot_prices(ctx, r["region"], [r["type"]]).get(r["type"]) or 0.0
             rate = max(float(cfg.get("unpriced_usd_h", 1.0)), prices[key])
             unrecorded += rate * (now - max(_ts(r["launched"]), since)) / 3600
-    total = actual + recent + max(0.0, unrecorded)
-    st = {"actual": actual, "running": recent + unrecorded, "total": total, "forecast": forecast,
+    gross = actual + recent + max(0.0, unrecorded)
+    # The shared line excludes what budget lines spent this month (each capped at its total cap): AWS Budgets and the
+    # recorded jobs both contain it. Never below the shared jobs' own recorded spend this month.
+    excluded = sum(min(lines[n]["month"], lim[n]["total_usd"]) for n in LINES)
+    total = max(gross - excluded, shared_month)
+    for n in LINES:
+        lines[n].update(daily_cap=lim[n]["daily_usd"], total_cap=lim[n]["total_usd"])
+    st = {"actual": actual, "running": recent + unrecorded, "total": total, "gross_total": gross,
+          "lines_excluded": excluded, "lines": lines, "forecast": forecast,
           "limit": limit_usd, "pct": pct, "threshold": limit_usd * pct / 100, "source": source,
           "tripped": total >= limit_usd * pct / 100, "active": active}
-    if st["tripped"] and trip:
-        trip_killswitch(ctx, f"budget: ${total:.2f} >= {pct:g}% of ${limit_usd:g} ({source})")
+    if trip:
+        check_line_pause(ctx, st)  # a line at its total cap pauses first: it is not the shared budget's fault
+        if st["tripped"]:
+            trip_killswitch(ctx, f"budget: ${total:.2f} >= {pct:g}% of ${limit_usd:g} ({source})")
     return st
 
 
@@ -1588,6 +1768,10 @@ def cmd_cost(ctx, a):
         out(f"  running {r['job']}: {r['type']} {hrs:.1f} h x ${rate:.3f}/h = ${rate * hrs:.2f}")
     out(f"running instances so far: ~${total:.2f} (not yet in the budget figure)")
     out(f"kill switch trips at ${st['threshold']:.2f}" + ("  <- REACHED" if st["tripped"] else ""))
+    if st["lines_excluded"]:
+        out(f"shared line: ${st['total']:.2f} (all spend ${st['gross_total']:.2f} minus ${st['lines_excluded']:.2f} "
+            "on budget lines)")
+    print_lines(ctx, st, None)
     if a.by_service:
         today = dt.date.today()
         start = today.replace(day=1)
@@ -1603,6 +1787,72 @@ def cmd_cost(ctx, a):
             amt = float(g["Metrics"]["UnblendedCost"]["Amount"])
             if amt >= 0.005:
                 out(f"  {g['Keys'][0]:45} ${amt:.2f}")
+    return 0
+
+
+def print_lines(ctx, st, only):
+    """One line per budget line: today $, total $ of cap, paused or not (reads the pause markers)."""
+    for name, ls in st["lines"].items():
+        if only and name != only:
+            continue
+        mk = line_marker(ctx, name)
+        out(f"budget line {name}: today ${ls['today']:.2f} of ${ls['daily_cap']:g}/day, total ${ls['total']:.2f} of "
+            f"${ls['total_cap']:g}; " + (f"PAUSED {json.dumps(mk)}" if mk else "not paused"))
+
+
+def cmd_line(ctx, a):
+    ctx.account  # every action reads or changes this account's markers and instances only
+    if a.name:
+        line_limits(ctx.cfg, a.name)
+    if a.action == "status":
+        print_lines(ctx, budget_check(ctx, trip=False), a.name)
+    elif a.action == "check":
+        st = budget_check(ctx)  # pauses any line at its total cap
+        print_lines(ctx, st, a.name)
+    elif a.action == "reset":
+        if not a.name:
+            raise ExpError("line reset needs the line name: aws-exp line reset NAME")
+        name, key = a.name, f"control/LINE-{a.name}-PAUSED"
+        if not approvals.enabled():
+            raise ExpError("refusing line reset: " + approvals.DISABLED_MSG + ". The owner can delete "
+                           f"s3://{ctx.bucket}/{key} with the owner's own AWS login.")
+        if not a.approval:
+            aid = approvals.new_id(f"line-{name}")
+            body = approvals.request_body("line-reset", line=name)
+            raise ExpError(f"only the owner can reopen budget line {name} after its pause. Ask him with this exact "
+                           "line (it raises his approval card; never ask anyone else to approve it):\n  "
+                           f"{approvals.owner_command(aid, body)}\nthen run: aws-exp line reset {name} "
+                           f"--approval {aid}")
+        try:
+            approvals.read(a.approval, "line-reset", line=name)
+        except approvals.ApprovalError as e:
+            raise ExpError(f"--approval {a.approval}: {e}")
+        if w := approvals.trust_warning():
+            warn(w)
+        marker = line_marker(ctx, name)
+        if not marker:
+            out(f"budget line {name} is not paused; nothing to reset (the approval was not used)")
+            return 0
+        if approval_used(ctx, a.approval):
+            raise ExpError(f"approval {a.approval} was already used; each owner approval is good for one action")
+        p = ctx.aws.run("s3", "rm", ctx.s3(key), "--only-show-errors", region=ctx.home)
+        if p.returncode:
+            if re.search(r"AccessDenied|\(403\)|Forbidden", p.stderr or ""):
+                raise ExpError(f"this key may not delete {key} (the owner-only reference policy: `aws-exp policy`). "
+                               f"The owner deletes it with the owner's own AWS login (`aws s3 rm s3://{ctx.bucket}/"
+                               f"{key}`); approval {a.approval} was not used")
+            raise ExpError(f"could not delete {key}: {redact((p.stderr or '').strip())}")
+        try:
+            claim_approval(ctx, a.approval)
+        except ExpError as e:  # lost the claim: put the pause back
+            try:
+                s3_put_text(ctx, key, json.dumps(marker))
+            except AwsError as pe:
+                raise ExpError(f"{e}; and could NOT restore {key} ({pe.code}): launches are open, run "
+                               f"`aws-exp line check` now")
+            raise ExpError(f"{e}; {key} restored, launches stay blocked")
+        out(f"budget line {name} reset with owner approval {a.approval}; launches allowed. If it is still at its "
+            "total cap the next check pauses it again: the owner raises the cap in code first.")
     return 0
 
 
@@ -1709,6 +1959,9 @@ def _reap(ctx, a):
             st = budget_check(ctx)
             out(f"budget: ${st['total']:.2f} of ${st['limit']:.2f} [{st['source']}]"
                 + ("; KILL SWITCH TRIPPED" if st["tripped"] else ""))
+            for n, ls in st["lines"].items():
+                out(f"line {n}: today ${ls['today']:.2f}/{ls['daily_cap']:g}, total ${ls['total']:.2f}/"
+                    f"{ls['total_cap']:g}")
         except ExpError as e:
             failed.append(f"budget check ({e})")
     if failed:
@@ -2010,6 +2263,8 @@ def build_parser():
     s.add_argument("--wait", action="store_true", help="stream the log, wait, then fetch results")
     s.add_argument("--out", help="with --wait: results dir (default JOB_DIR/_aws_out or ./JOB_ID)")
     s.add_argument("--dry-run", action="store_true", help="price the job and print the plan only")
+    s.add_argument("--line", metavar="NAME", help="budget line the job is charged to (known: "
+                   + ", ".join(sorted(LINES)) + "); default = the shared monthly budget")
     s.set_defaults(fn=cmd_launch)
 
     s = sub.add_parser("logs", help="print a job's log (-f to follow)")
@@ -2057,6 +2312,12 @@ def build_parser():
     s.add_argument("--reason")
     s.add_argument("--approval", metavar="ID", help="reset: the owner's approval (only the owner may reset)")
     s.set_defaults(fn=cmd_killswitch)
+
+    s = sub.add_parser("line", help="budget lines: status | check | reset NAME (owner approval)")
+    s.add_argument("action", choices=["status", "check", "reset"])
+    s.add_argument("name", nargs="?", help="line name (all lines for status/check)")
+    s.add_argument("--approval", metavar="ID", help="reset: the owner's approval (only the owner may reopen a line)")
+    s.set_defaults(fn=cmd_line)
 
     sub.add_parser("setup", help="verify only (creates nothing): same as doctor").set_defaults(fn=cmd_setup)
     sub.add_parser("doctor", help="verify credentials, bucket, budget, launch permission, quotas"

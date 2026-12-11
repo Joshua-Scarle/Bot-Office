@@ -145,6 +145,10 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.2.1: aws-exp budget lines
+
+- **The data pipeline v2 has its own AWS money line** (owner decision, Dec 11 2026): `aws-exp launch --line pipeline-v2` charges a job to a line with a **$10/day** cap (day = midnight America/New_York) and a **$50 total** pause, separate from the shared $55/month. At $50 the line pauses (marker `control/LINE-pipeline-v2-PAUSED`, its instances are terminated, the owners are alerted) and waits for the owner. `aws-exp line status|check|reset NAME` and `aws-exp cost` show each line; the shared kill switch no longer counts line spend. See docs/aws-experiments.md, "Budget lines".
+
 ## What changed in 1.2.0: a cleaner page (compact header, one + button, hideable sidebar)
 
 - **One + in the sidebar corner** replaces the New bot and New group buttons. It asks whether to make a new bot or a new group.

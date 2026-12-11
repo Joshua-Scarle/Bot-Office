@@ -240,6 +240,7 @@
       "Action": "s3:PutObject",
       "Resource": [
         "arn:aws:s3:::printpilot-exp-*/control/KILLSWITCH",
+        "arn:aws:s3:::printpilot-exp-*/control/LINE-*-PAUSED",
         "arn:aws:s3:::printpilot-exp-*/control/approvals-used/*"
       ]
     },

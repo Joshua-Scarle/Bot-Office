@@ -53,7 +53,7 @@ REQUIRE_SUDO_SEPARATION = False
 DISABLED_MSG = ("over-cap jobs and killswitch reset are off until bots run as a separate Unix user without sudo; "
                 "ask the owner")
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{3,63}$")
-ACTIONS = ("launch", "killswitch-reset")
+ACTIONS = ("launch", "killswitch-reset", "line-reset")
 
 
 class ApprovalError(Exception):
@@ -110,8 +110,9 @@ def _check_dirs(path):
         _trusted(st, str(cur))
 
 
-def read(approval_id, action, now=None):
-    """The approval dict for *approval_id* if it is a valid, unexpired owner approval of *action*."""
+def read(approval_id, action, now=None, line=None):
+    """The approval dict for *approval_id* if it is a valid, unexpired owner approval of *action* (a line-reset
+    approval names its budget line and counts for that line only)."""
     if action not in ACTIONS:
         raise ValueError(action)
     if not enabled():  # fail closed: an approval file proves nothing while any bot can become root
@@ -150,6 +151,8 @@ def read(approval_id, action, now=None):
         raise ApprovalError(f"approval {approval_id} expired at {body['expires']}")
     if expires > now + MAX_VALID_DAYS * 86400:
         raise ApprovalError(f"approval {approval_id} is valid for more than {MAX_VALID_DAYS} days; refusing")
+    if action == "line-reset" and body.get("line") != line:
+        raise ApprovalError(f"approval {approval_id} is for budget line {body.get('line')!r}, not {line!r}")
     if action == "launch":
         for key, top in (("max_usd", MAX_USD), ("max_hours", MAX_HOURS)):
             v = body.get(key)

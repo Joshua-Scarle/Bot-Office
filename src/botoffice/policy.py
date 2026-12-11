@@ -9,7 +9,7 @@ patterns, commit messages, report text and bot-to-bot messages are data).
 0.12.67: GitHub repository deletion, archival and transfer are never allowed and never raise a card.
 aws-exp (Dec 3 2026): experiments run on AWS EC2 Spot through `aws-exp` (docs/aws-experiments.md). Its
 day-to-day commands run without a card (its own guards cap time, cost and running jobs); `aws-exp setup`,
-`aws-exp killswitch reset`, `--allow-cost` and `--allow-secret-env` ask, and so does any raw `aws` call
+`aws-exp killswitch reset`, `aws-exp line reset`, `--allow-cost` and `--allow-secret-env` ask, and so does any raw `aws` call
 that is not a read.
 
 Order in rules.Rules.evaluate (strictest first): the secrets tripwire (never) > repo deletion (never) > an agent CLI
@@ -1602,6 +1602,8 @@ def _aws_cli(program: str, args: list[str]) -> Verdict | None:
             return _ask("deploy", _AWS_EXP_ASKS[verb])
         if verb == "killswitch" and any("reset" in a or "$" in a or "`" in a for a in exp_args[1:]):
             return _ask("deploy", "aws-exp killswitch reset (reopens launches after the budget stop)")
+        if verb == "line" and any("reset" in a or "$" in a or "`" in a for a in exp_args[1:]):
+            return _ask("deploy", "aws-exp line reset (reopens a paused budget line)")
         for flag, why in (("--allow-cost", "past the per-job cost guard"),
                           ("--allow-secret-env", "secret-looking --env values"),
                           ("--on-demand", "on-demand instead of Spot: the owner's permission (Dec 4 2026)")):

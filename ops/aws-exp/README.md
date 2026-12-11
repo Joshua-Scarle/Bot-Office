@@ -47,6 +47,8 @@ aws-exp kill JOB... | --all
 aws-exp reap              # terminate anything past its deadline, then the budget check (cron, every 15 min)
 aws-exp reap-heartbeat --max-age-min 45   # exit 1 and alert if no reap succeeded recently (HoD routine)
 aws-exp killswitch status|check|trip      # reset: OFF for now (see "Owner approvals and sudo")
+aws-exp launch ... --line pipeline-v2     # charge the job to a budget line (see "Budget lines" below)
+aws-exp line status [NAME] | check | reset NAME [--approval ID]   # budget lines (reset: owner approval)
 ```
 
 `--cmd` alone (no `--job-dir`/`--repo`) runs a command in an empty directory. `--type` takes a class from
@@ -171,6 +173,35 @@ would end up in the URL. Results still upload with the instance role.
 - Spend without Cost Explorer: `aws-exp cost` and the kill switch use the budget figure (budgets:ViewBudget)
   plus recent job runtime x Spot price; if the budget is unreadable, the whole month's job runtime x Spot
   price (x1.25). `--by-service` needs ce:GetCostAndUsage and is skipped with a warning without it.
+
+## Budget lines
+
+A budget line is a workload's own money cap, separate from the shared $55/month. Owner limits live in code
+(`cli.LINES`, like `CEILINGS`); config `[lines.NAME]` may lower `daily_usd` / `total_usd`, never raise them.
+
+| line | daily cap | total (pause) | start |
+|---|---|---|---|
+| `pipeline-v2` | $10 (midnight America/New_York) | $50 | 2026-12-11 |
+
+- `aws-exp launch --line pipeline-v2 ...` writes `"line"` into `job.json`. An unknown name is refused. A job without
+  `--line` is on the shared line, as before.
+- Line spend = the recorded Spot cost (same method and 1.25 pad as the shared figure) of the line's jobs.
+- Before the instance starts, under the launch lock, a launch is refused if the line's spend today + the line's running
+  jobs' remaining worst case + this job's worst case passes the daily cap, or the same with the total passes the total
+  cap. The message names the numbers. If spend cannot be read the launch fails closed. A daily refusal ends at the next
+  midnight ET; nothing is written.
+- **Pause:** when the line's total spend reaches its cap (checked at launch, in `reap` and in `killswitch check` /
+  `line check`), aws-exp writes `control/LINE-NAME-PAUSED` (reason, spend, time), terminates the line's instances and
+  alerts the owners (the same Bot-Office alert path as a failed reap). While the marker exists every launch on the line
+  is refused. The shared kill switch is untouched.
+- **Reset is owner-only,** like `killswitch reset`: `aws-exp line reset NAME` prints the approval line for the owner's
+  card (`{"action": "line-reset", "line": NAME}`), then `aws-exp line reset NAME --approval ID`; or the owner deletes the
+  marker with the owner's own AWS login. The cap itself only moves with a code change, so after a reset at the cap the
+  next check pauses again; the owner optimises the pipeline or raises `LINES` first.
+- **Shared line:** `budget_check` subtracts each line's spend this month (capped at its total) from the shared figure
+  before comparing with the kill switch, but never goes below the shared jobs' own recorded spend. Line spend does not
+  trip the shared kill switch, and shared spend does not count toward a line. `aws-exp cost` and `aws-exp line status`
+  print today / total of cap / paused for each line.
 
 ## Owner approvals and sudo
 

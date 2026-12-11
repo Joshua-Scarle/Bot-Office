@@ -159,6 +159,13 @@ def reap_failed(cfg, failure, extra_owners=(), post=None):
     return res
 
 
+def line_paused(cfg, text, post=None):
+    """One alert that a budget line paused (once per pause: the marker write is the trigger): the bots whose jobs
+    ran recently and the Head of DevOps bot. Returns the send result."""
+    hod = cfg.get("notify_hod", "Head of DevOps (Web)")
+    return send(cfg, list(dict.fromkeys([*recent_owners(), hod])), text, post=post)
+
+
 def reap_ok(now=None):
     """A good reap: end the failure streak and write the heartbeat."""
     if _load("reap-alert.json"):
