@@ -13,7 +13,9 @@ import contextlib
 import json
 import logging
 import os
+import pwd
 import shutil
+import stat as stat_mod
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
@@ -295,12 +297,75 @@ def labels_unix(labels: object) -> bool:
             and labels.get(LABEL_VNC) == VNC_UNIX)
 
 
+def _controller_uid() -> int:
+    return os.geteuid()
+
+
+def _child_uid() -> int:
+    """Who must own a desktop's socket directory and socket: the user podman (and so x11vnc's root) runs as: the
+    bots user in the isolated layout, else the controller itself."""
+    launcher = isolation.active()
+    if launcher is None:
+        return os.geteuid()
+    try:
+        return pwd.getpwnam(launcher.user).pw_uid
+    except KeyError as exc:
+        raise DesktopError(f"the bots user {launcher.user} is not known: the VNC socket cannot be trusted") from exc
+
+
+def open_vnc_dir(sock: Path) -> tuple[int, str]:
+    """Validate the VNC socket of a desktop without following a link, and return (an open fd of its directory, the
+    path to connect to through that fd). The bots user owns ``desktop-N`` under a group-writable parent, so a bot
+    could swap the directory or the socket for a link or another socket; before EVERY connect the parent must be a
+    real directory owned by the controller, the child a real directory owned by the expected user, and rfb.sock a
+    socket owned by that user, and the connection goes through the directory fd that was checked. Any other state
+    raises DesktopError (never a fallback to TCP). A directory or socket that is simply not there yet raises
+    FileNotFoundError (the desktop is still starting)."""
+    child, parent = sock.parent, sock.parent.parent
+    controller, owner = _controller_uid(), _child_uid()
+    top = os.lstat(parent)
+    if not stat_mod.S_ISDIR(top.st_mode) or top.st_uid != controller:
+        raise DesktopError(f"{parent} is not a directory the controller owns: the VNC socket is refused")
+    seen = os.lstat(child)
+    if not stat_mod.S_ISDIR(seen.st_mode):
+        raise DesktopError(f"{child} is not a real directory (a link or a file): the VNC socket is refused")
+    if seen.st_uid != owner:
+        raise DesktopError(f"{child} has an unexpected owner (uid {seen.st_uid}): the VNC socket is refused")
+    fd = os.open(child, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        now = os.fstat(fd)
+        if (now.st_dev, now.st_ino) != (seen.st_dev, seen.st_ino) or now.st_uid != owner:
+            raise DesktopError(f"{child} changed while it was checked: the VNC socket is refused")
+        found = os.stat(sock.name, dir_fd=fd, follow_symlinks=False)
+        if not stat_mod.S_ISSOCK(found.st_mode):
+            raise DesktopError(f"{sock} is not a socket: the VNC socket is refused")
+        if found.st_uid != owner:
+            raise DesktopError(f"{sock} has an unexpected owner (uid {found.st_uid}): the VNC socket is refused")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, f"/proc/self/fd/{fd}/{sock.name}"
+
+
+async def connect_unix(sock: Path):
+    """open_unix_connection to a desktop's VNC socket, after open_vnc_dir's checks and through the checked fd."""
+    fd, target = open_vnc_dir(sock)
+    try:
+        return await asyncio.open_unix_connection(target)
+    finally:
+        os.close(fd)
+
+
 def run_argv(name: str, bot_id: str, settings: Settings) -> list[str]:
     """``podman run`` for a new per-bot desktop: locked down, limited, no published port (VNC on a unix socket)."""
     number = number_of(name)
     if number is None:
         raise ValueError("not a per-bot desktop name")
     bot = str(uuid.UUID(str(bot_id)))
+    mount = str(vnc_dir(settings, name))
+    if ":" in mount or "," in mount:   # --volume is src:dst[:options]; a colon or comma would split it
+        raise DesktopError(f"the data directory path {mount} contains ':' or ',', which podman's bind-mount syntax "
+                           "cannot carry: use a data directory without them")
     return [
         "run", "-d", "--name", name, "--hostname", name,
         "--init", "--restart", "no",
@@ -308,7 +373,7 @@ def run_argv(name: str, bot_id: str, settings: Settings) -> list[str]:
         "--memory", settings.desktop_memory, "--cpus", f"{settings.desktop_cpus:g}",
         "--pids-limit", "1024", "--shm-size", SHM_SIZE,  # Dec 4: Chrome crashed heavy pages (AP Classroom) at 256m
         "--volume", f"{volume_name(bot)}:/root",
-        "--volume", f"{vnc_dir(settings, name)}:{VNC_MOUNT}",
+        "--volume", f"{mount}:{VNC_MOUNT}",
         "--label", f"{LABEL_BOT}={bot}", "--label", f"{LABEL_KIND}={KIND}", "--label", f"{LABEL_VNC}={VNC_UNIX}",
         "--env", f"BO_DESKTOP_GEOMETRY={settings.desktop_geometry}",
         settings.desktop_image, "sh", "-c", START_SCRIPT,
@@ -460,7 +525,7 @@ def evict_candidate(running: Iterable[str], keep: str, last_used: dict[str, floa
 async def _rfb_ready(target: Endpoint) -> bool:
     try:
         if target.kind == "unix":
-            reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(target.path)), 2)
+            reader, writer = await asyncio.wait_for(connect_unix(target.path), 2)
         else:
             reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", target.port), 2)
     except (OSError, TimeoutError):
@@ -795,6 +860,7 @@ class DesktopManager:
                 child.chmod(0o700)
                 return
             isolation.share(parent)
+            parent.chmod(isolation.shared_dir_mode())   # sticky: a bot cannot rename or delete the controller's dirs
         except OSError as exc:
             raise DesktopError(f"cannot make the VNC socket directory for {name}: {type(exc).__name__}") from exc
         install = launcher.which("install")

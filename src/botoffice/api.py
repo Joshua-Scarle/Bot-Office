@@ -2302,10 +2302,12 @@ def create_app(
                 # per container: a desktop labelled bot-office.vnc=unix has no host port; an older one is on loopback TCP
                 listed = next((item for item in await vnc.desktops() if item["name"] == name), None)
                 if listed and listed.get("transport") == "unix":
-                    reader, writer = await asyncio.open_unix_connection(str(bot_desktops.vnc_socket(settings, name)))
+                    reader, writer = await bot_desktops.connect_unix(bot_desktops.vnc_socket(settings, name))
                 else:
                     reader, writer = await asyncio.open_connection("127.0.0.1", port)
-            except OSError:
+            except (OSError, bot_desktops.DesktopError) as exc:   # incl. a socket that failed the link/owner checks
+                if isinstance(exc, bot_desktops.DesktopError):
+                    log.warning("VNC relay for %s refused: %s", name, exc)
                 await ws.close(code=1011)
                 return
             await ws.accept(subprotocol="binary")

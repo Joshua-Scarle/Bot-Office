@@ -130,7 +130,7 @@ def test_socket_path_too_long_is_refused(tmp_path):
 # ---- layouts
 
 def test_single_user_dir_is_private(tmp_path):
-    manager, podman, *_ = make(tmp_path)
+    manager, _podman, *_ = make(tmp_path)
     run(manager.ensure(BOT_A))
     parent = manager.settings.data_dir / "desktop-vnc"
     child = parent / "desktop-10"
@@ -263,3 +263,185 @@ def test_rfb_ready_reads_the_banner_over_a_unix_socket(tmp_path):
     threading.Thread(target=serve, daemon=True).start()
     assert asyncio.run(bd._rfb_ready(bd.Endpoint("unix", path=path))) is True
     assert asyncio.run(bd._rfb_ready(bd.Endpoint("unix", path=tmp_path / "missing"))) is False
+
+
+# ---- review fixes: the socket is validated (no link following) before EVERY connect ----
+
+import socket as _socket
+import tempfile
+import threading
+
+
+@pytest.fixture
+def vnc_tree():
+    """<short>/desktop-vnc/desktop-12/rfb.sock served by a thread that says RFB; yields (sock path, tmp root)."""
+    with tempfile.TemporaryDirectory(prefix="bo") as root:
+        parent = Path(root) / "desktop-vnc"
+        parent.mkdir(mode=0o700)
+        child = parent / "desktop-12"
+        child.mkdir(mode=0o700)
+        sock = child / "rfb.sock"
+        server = _socket.socket(_socket.AF_UNIX)
+        server.bind(str(sock))
+        server.listen(5)
+        server.settimeout(0.3)
+        stop = threading.Event()
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    conn, _ = server.accept()
+                except OSError:
+                    continue
+                with conn:
+                    conn.sendall(b"RFB 003.008\n")
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        yield sock, Path(root)
+        stop.set()
+        thread.join(2)
+        server.close()
+
+
+def banner(sock):
+    return asyncio.run(bd._rfb_ready(bd.Endpoint("unix", path=sock)))
+
+
+def test_the_normal_case_connects_through_the_checked_directory(vnc_tree):
+    sock, _ = vnc_tree
+    assert banner(sock) is True
+
+    async def go():
+        reader, writer = await bd.connect_unix(sock)
+        data = await reader.readexactly(12)
+        writer.close()
+        return data
+    assert asyncio.run(go()) == b"RFB 003.008\n"
+
+
+def test_a_symlinked_child_is_refused(vnc_tree):
+    sock, root = vnc_tree
+    other = root / "other"
+    other.mkdir()
+    (other / "rfb.sock").symlink_to(sock)
+    link = root / "desktop-vnc" / "desktop-13"
+    link.symlink_to(other)
+    with pytest.raises(bd.DesktopError, match="not a real directory"):
+        asyncio.run(bd._rfb_ready(bd.Endpoint("unix", path=link / "rfb.sock")))
+
+
+def test_a_symlinked_socket_is_refused(vnc_tree):
+    sock, root = vnc_tree
+    child = root / "desktop-vnc" / "desktop-14"
+    child.mkdir(mode=0o700)
+    (child / "rfb.sock").symlink_to(sock)
+    with pytest.raises(bd.DesktopError, match="not a socket"):
+        asyncio.run(bd._rfb_ready(bd.Endpoint("unix", path=child / "rfb.sock")))
+
+
+def test_a_regular_file_instead_of_a_socket_is_refused(vnc_tree):
+    _, root = vnc_tree
+    child = root / "desktop-vnc" / "desktop-15"
+    child.mkdir(mode=0o700)
+    (child / "rfb.sock").write_text("x")
+    with pytest.raises(bd.DesktopError, match="not a socket"):
+        asyncio.run(bd._rfb_ready(bd.Endpoint("unix", path=child / "rfb.sock")))
+
+
+def test_a_wrong_owner_is_refused(vnc_tree, monkeypatch):
+    sock, _ = vnc_tree
+    monkeypatch.setattr(bd, "_child_uid", lambda: os.geteuid() + 1)
+    with pytest.raises(bd.DesktopError, match="unexpected owner"):
+        banner(sock)
+    monkeypatch.undo()
+    monkeypatch.setattr(bd, "_controller_uid", lambda: os.geteuid() + 1)
+    with pytest.raises(bd.DesktopError, match="controller owns"):
+        banner(sock)
+
+
+def test_a_socket_owned_by_someone_else_is_refused(vnc_tree, monkeypatch):
+    sock, _ = vnc_tree
+    real = os.stat
+
+    def fake(path, *a, **kw):
+        info = real(path, *a, **kw)
+        if path == "rfb.sock":
+            return os.stat_result((info.st_mode, info.st_ino, info.st_dev, info.st_nlink, info.st_uid + 1,
+                                   *tuple(info)[5:]))
+        return info
+    monkeypatch.setattr(os, "stat", fake)
+    with pytest.raises(bd.DesktopError, match="unexpected owner"):
+        banner(sock)
+
+
+def test_a_missing_socket_is_just_not_ready_and_a_refusal_never_falls_back_to_tcp(vnc_tree, monkeypatch):
+    sock, root = vnc_tree
+    assert banner(root / "desktop-vnc" / "desktop-12" / "nothing.sock") is False
+    called = []
+
+    async def no_tcp(*args, **kw):
+        called.append(args)
+        raise AssertionError("TCP must not be tried")
+    monkeypatch.setattr(asyncio, "open_connection", no_tcp)
+    link = root / "desktop-vnc" / "desktop-16"
+    link.symlink_to(sock.parent)
+    with pytest.raises(bd.DesktopError):
+        banner(link / "rfb.sock")
+    assert not called
+
+
+def test_the_relay_refuses_a_swapped_socket(settings, monkeypatch, vnc_tree):
+    """the relay closes the websocket (1011) when the directory is a link; it never connects elsewhere"""
+    from fastapi.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+
+    from botoffice.api import create_app
+    from botoffice.providers.fake import FakeAdapter
+    _, root = vnc_tree
+    real_dir = root / "desktop-vnc" / "desktop-12"
+    settings.ensure_dirs()
+    (settings.data_dir / bd.VNC_PARENT).symlink_to(root / "desktop-vnc")      # the parent is a link to a real tree
+
+    async def desktops():
+        return [{"name": "desktop-12", "port": 5912, "status": "running", "transport": "unix"}]
+    monkeypatch.setattr(vnc, "desktops", desktops)
+    # the checked path's parent is a link: lstat of it says symlink, not a directory the controller owns
+    with TestClient(create_app(settings, {"codex": FakeAdapter()})) as client:
+        H = {"Authorization": "Bearer test-token"}
+        ticket = client.post("/v1/desktops/desktop-12/ticket", headers=H).json()["ticket"]
+        with pytest.raises(WebSocketDisconnect), client.websocket_connect(
+                "/v1/desktops/desktop-12/vnc", headers={"origin": "http://testserver"},
+                subprotocols=["binary", "bo-ticket." + ticket]):
+            pass
+    assert real_dir.exists()
+
+
+def test_a_data_dir_with_a_colon_or_comma_is_refused_in_run_argv(tmp_path):
+    for bad in ("a:b", "a,b"):
+        settings = Settings(data_dir=tmp_path / bad)
+        with pytest.raises(bd.DesktopError, match="bind-mount"):
+            bd.run_argv("desktop-12", BOT_A, settings)
+
+
+def test_run_argv_never_publishes_or_uses_host_networking(tmp_path):
+    argv = bd.run_argv("desktop-12", BOT_A, Settings(data_dir=tmp_path / "d"))
+    joined = " ".join(argv)
+    assert "--publish" not in argv and "-p" not in argv and "--net=host" not in argv
+    assert "--network host" not in joined and "--network=host" not in joined and "--net host" not in joined
+    assert "--publish-all" not in argv and "-P" not in argv
+
+
+def test_the_isolated_parent_is_sticky_shared(tmp_path, monkeypatch):
+    manager, _, *_ = make(tmp_path)
+    isolate(monkeypatch)
+    monkeypatch.setattr(isolation, "share", lambda path: path.chmod(0o2770))
+    seen = []
+
+    async def fake_exec(argv, timeout):
+        seen.append(argv)
+        return 0, b"", b""
+    manager.exec = fake_exec
+    monkeypatch.setattr(isolation, "wrap", lambda argv, **kw: argv)
+    asyncio.run(manager._prepare_vnc_dir("desktop-12"))
+    parent = manager.settings.data_dir / bd.VNC_PARENT
+    assert stat.S_IMODE(parent.stat().st_mode) == isolation.shared_dir_mode() & 0o7777

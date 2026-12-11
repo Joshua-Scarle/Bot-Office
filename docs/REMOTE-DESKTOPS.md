@@ -138,14 +138,23 @@ allowlist) or any websocket.
   socket sits in a bind-mounted directory `<data dir>/desktop-vnc/desktop-N/` (container label
   `bot-office.vnc=unix`). A web page in the owner's browser can therefore not reach it by connecting to
   `127.0.0.1:59NN`, which it could before (x11vnc has no password and accepts WebSocket connections).
-  x11vnc still opens a TCP listener *inside* the container's own network namespace; nothing on the host maps
-  to it. Check with `ss -ltnp`: no `127.0.0.1:59NN` for a new desktop.
+  x11vnc still opens a TCP listener *inside* the container's own network namespace (seen in a probe even
+  with `-rfbport 0`); that is harmless because nothing is published and the container never uses host networking
+  (a test asserts `run_argv` has no `--publish`, `--network host` or `--net=host`). Check with `ss -ltnp`: no `127.0.0.1:59NN` for a new desktop.
 - Who can connect to the socket: single-user layout, only the controller's own user (directory `desktop-vnc`
   and `desktop-N` mode 0700). Isolated layout, the controller (group `bo-share`) and the bots user: the
   parent is group `bo-share` 2770, each `desktop-N` is made as the bots user through the launcher
   (`install -d -m 2750 -g bo-share`), and the start script sets the socket to 0660. No other local user. The
   bots user can already `podman exec` into its desktops. The socket path must stay under 100 bytes; a longer
-  data dir refuses to start a desktop and says so.
+  data dir refuses to start a desktop and says so. A data dir whose path contains `:` or `,` is refused too
+  (podman's `--volume` syntax cannot carry it).
+- The socket is checked before **every** connect (the proxy and the readiness probe), without following links:
+  `desktop-vnc` must be a real directory owned by the controller (in the isolated layout it is created sticky,
+  mode 3770, so the bots user cannot rename or delete it); `desktop-N` a real directory (not a link) owned by the
+  expected user (the bots user when isolated, else the controller); `rfb.sock` a socket owned by that same user.
+  The connection then goes through the directory that was opened and checked (`/proc/self/fd/<fd>/rfb.sock`),
+  so a swap after the check cannot redirect it. Any failed check refuses the connection with a clear error and
+  never falls back to TCP. (The child stays bots-owned because rootless podman drops supplementary groups.)
 - VNC password: none. The browser never reaches x11vnc directly: only through the authenticated, ticketed
   websocket proxy (ticket, origin, owner/remote-identity checks and the view-only filter are unchanged). The
   proxy and the readiness probe pick the transport **per container** from the label.
