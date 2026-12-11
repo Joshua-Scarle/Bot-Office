@@ -8,7 +8,7 @@ on) through Cloudflare Tunnel + Access.
 
 | Piece | State |
 | --- | --- |
-| Containers | `desktop-1`, `desktop-2` (the configured lease pool), `desktop-3` (another project's container, label `bot-office.owner`), `desktop-4`, `desktop-5` (unused by the app), two exited `*-old-ncache` containers. Image `localhost/light-desktop:v1` (Debian 12: Xvfb, openbox, x11vnc, xdotool, ImageMagick, Epiphany, Chromium, Firefox ESR). Each publishes `127.0.0.1:590N -> 5900`, x11vnc runs with `-nopw`. No caps dropped, no CPU limit, 3 GiB memory, `--restart always`. |
+| Containers | `desktop-1`, `desktop-2` (the configured lease pool), `desktop-3` (another project's container, label `bot-office.owner`), `desktop-4`, `desktop-5` (unused by the app), two exited `*-old-ncache` containers. Image `localhost/light-desktop:v1` (Debian 12: Xvfb, openbox, x11vnc, xdotool, ImageMagick, Epiphany, Chromium, Firefox ESR). Each publishes `127.0.0.1:590N -> 5900`, x11vnc runs with `-nopw` (these hand-made desktops and per-bot ones made before the socket layout stay like this; see section 6). No caps dropped, no CPU limit, 3 GiB memory, `--restart always`. |
 | Mapping bot -> desktop | None. `store.claim` leases the first free pool desktop to whichever job starts; with none free the job runs without one. In one day 25+ bots used `desktop-1`/`desktop-2`. A screenshot of `desktop-1` showed tabs left behind by other bots (a third-party login page among them): no isolation of browser state between bots. |
 | `desk` | `screenshot`, `click`, `type`, `key`, `open URL` (Epiphany) through `podman exec` on the leased slot. Works: a screenshot of `desktop-1` taken during the audit. |
 | Viewer | `GET /v1/desktops`, `POST /v1/desktops/{name}/ticket` (single use, 30 s, `view` or `control`), websocket `/v1/desktops/{name}/vnc` (same-origin, ticket in a subprotocol, view mode filters client input with `ViewFilter`), vendored noVNC, "Desktop" button in the page with "Take over" / "Hand back". Scripted check on localhost: ticket -> websocket -> `RFB 003.008` greeting, a replayed ticket is refused. |
@@ -27,7 +27,7 @@ on how many run at once.** The old lease pool stays as it is (jobs still get `BO
 `desk --slot desktop-1` still works for bots that rely on what is logged in there).
 
 - A bot gets a desktop the first time it (or the owner) needs one: `desktop-N` with N from 10 to 99,
-  so every existing piece keyed on the `desktop-N` name (port 5900+N, tickets, viewer) works as is.
+  so every existing piece keyed on the `desktop-N` name (tickets, viewer; the legacy TCP port 5900+N) works as is.
   Numbers 1-9 stay reserved for hand-made/pool desktops and are never touched.
 - The mapping bot -> N is stored in `<data dir>/desktops.json` and also as container labels
   (`bot-office.bot-id`, `bot-office.kind=per-bot`). A number whose container exists without our label
@@ -133,14 +133,47 @@ allowlist) or any websocket.
 
 ## 6. Security posture
 
-- Listeners: Bot-Office on 127.0.0.1:8787 only (unchanged). Per-bot desktops publish
-  `127.0.0.1:59NN -> 5900` only; nothing on `0.0.0.0`/`::`. Checked with `ss -ltnp`.
-- VNC password: none, as for the existing desktops. Reason: the only clients that can reach
-  `127.0.0.1:59NN` are local processes running as the same user as podman, and those can already
-  `podman exec` into the container, so a VNC password adds no protection on this host. The browser
-  never reaches x11vnc directly: only through the authenticated, ticketed websocket proxy. If the
-  host ever gains other local users, move to a random per-desktop password (stored in the data dir,
-  0600, never logged) with the proxy doing VNC auth.
+- Listeners: Bot-Office on 127.0.0.1:8787 only (unchanged). **New per-bot desktops publish no host port at
+  all** (security audit 2026-12-10, C1). x11vnc runs `-rfbport 0 -unixsock /run/bo-vnc/rfb.sock` and the
+  socket sits in a bind-mounted directory `<data dir>/desktop-vnc/desktop-N/` (container label
+  `bot-office.vnc=unix`). A web page in the owner's browser can therefore not reach it by connecting to
+  `127.0.0.1:59NN`, which it could before (x11vnc has no password and accepts WebSocket connections).
+  x11vnc still opens a TCP listener *inside* the container's own network namespace (seen in a probe even
+  with `-rfbport 0`); that is harmless because nothing is published and the container never uses host networking
+  (a test asserts `run_argv` has no `--publish`, `--network host` or `--net=host`). Check with `ss -ltnp`: no `127.0.0.1:59NN` for a new desktop.
+- Who can connect to the socket: single-user layout, only the controller's own user (directory `desktop-vnc`
+  and `desktop-N` mode 0700). Isolated layout, the controller (group `bo-share`) and the bots user: the
+  parent is group `bo-share` 2770, each `desktop-N` is made as the bots user through the launcher
+  (`install -d -m 2750 -g bo-share`), and the start script sets the socket to 0660. No other local user. The
+  bots user can already `podman exec` into its desktops. The socket path must stay under 100 bytes; a longer
+  data dir refuses to start a desktop and says so. A data dir whose path contains `:` or `,` is refused too
+  (podman's `--volume` syntax cannot carry it).
+- The socket is checked before **every** connect (the proxy and the readiness probe), without following links:
+  `desktop-vnc` must be a real directory owned by the controller (in the isolated layout it is created sticky,
+  mode 3770, so the bots user cannot rename or delete it); `desktop-N` a real directory (not a link) owned by the
+  expected user (the bots user when isolated, else the controller); `rfb.sock` a socket owned by that same user.
+  The connection then goes through the directory that was opened and checked (`/proc/self/fd/<fd>/rfb.sock`),
+  so a swap after the check cannot redirect it. Any failed check refuses the connection with a clear error and
+  never falls back to TCP (the readiness poll treats a refused socket as not ready and logs why). `connect()` resolves the
+  name again, so after connecting the socket must still be the same inode and its peer must run as the expected
+  user (`SO_PEERCRED`: the controller in the single-user layout, the bots user in the isolated one); otherwise the
+  connection is closed and refused. (The child stays bots-owned because rootless podman drops supplementary groups.)
+- **Residual, isolated layout (open).** Every bot's desktop runs as the one bots user, so the owner and peer-uid
+  checks cannot tell one bot's desktop socket from another's. What stops a bot reaching another bot's desktop:
+  only the controller's own gate, since the sockets are in a directory the bots user can traverse; a bot with a
+  shell as the bots user (full CLI access) can connect to any desktop socket, or `podman exec` into any desktop,
+  exactly as before this change. The checks above stop a bot from redirecting the *controller* to another socket
+  or another user's process; they do not separate bots from each other. Per-bot Unix users would be needed for that.
+- VNC password: none. The browser never reaches x11vnc directly: only through the authenticated, ticketed
+  websocket proxy (ticket, origin, owner/remote-identity checks and the view-only filter are unchanged). The
+  proxy and the readiness probe pick the transport **per container** from the label.
+- **Residual exposure (open).** (1) A desktop created before this change has no `bot-office.vnc` label and
+  keeps publishing `127.0.0.1:59NN` with no password until it is recreated. Bot-Office recreates an
+  app-created, labelled desktop when it next *starts* it from stopped (the idle reaper stops them), keeping the
+  bot's home volume (`/root`) and resetting anything installed elsewhere in the container to the image. A
+  desktop that is running keeps the old exposure until it stops. (2) Desktops the app did not create
+  (hand-made `desktop-1`..`desktop-9`, other projects' containers) are never touched and stay open,
+  unauthenticated, on loopback TCP. Close them yourself or recreate them without a published port.
 - Containers created by Bot-Office: not privileged, `--cap-drop ALL`,
   `--security-opt no-new-privileges`, private network namespace (rootless `slirp4netns`, never host
   network), memory/CPU/pids/shm limits, `--init` (clean stop), labels for ownership. Xvfb runs with
@@ -198,5 +231,5 @@ a website is marked by the bot with `--sends "<what>"` and asks like any send or
 pytest (`PYTHONPATH=src`): ticket identity binding, remote websocket allowed only for owner + closed at
 expiry/revocation/max age, remote-client and shared-key websockets still refused, other remote
 websocket paths refused, bot -> desktop mapping (stable, skips foreign containers, range), the
-podman command line (limits, caps, loopback publish), idle shutdown decisions and LRU at the cap,
+podman command line (limits, caps, no published port, the socket mount), idle shutdown decisions and LRU at the cap,
 `desk` resolving the bot's own desktop through the agent API, `desk open`.

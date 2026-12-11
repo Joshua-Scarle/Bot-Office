@@ -8,7 +8,7 @@ import secrets
 import time
 from urllib.parse import urlsplit
 
-from . import isolation
+from . import bot_desktops, isolation
 
 DESKTOP_RE = re.compile(r"^desktop-([0-9]{1,2})$")
 TICKET_TTL = 30
@@ -59,7 +59,8 @@ async def desktops() -> list[dict]:
                 port = desktop_port(name)
             except (ValueError, TypeError):
                 continue
-            found.append({"name": name, "port": port, "status": "running" if str(item.get("State", "")).lower() == "running" else "stopped"})
+            ours = bot_desktops.labels_unix(item.get("Labels")) and bot_desktops.number_of(name) is not None
+            found.append({"name": name, "port": port, "transport": "unix" if ours else "tcp", "status": "running" if str(item.get("State", "")).lower() == "running" else "stopped"})
     return found
 
 

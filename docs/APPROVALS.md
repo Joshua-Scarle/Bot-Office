@@ -23,6 +23,8 @@ Order of decisions: protected secrets are always refused; then the git guard and
 
 Which rules apply (0.12.18): a chat or API run uses the `attended` and `all` rules. A run nobody is watching (routine, wake-up, assignment, bot-to-bot inbox, watcher trigger) uses its own profile's rules (`unattended` under the strict profile, else `attended`) plus `all`, **and also the other scope's `never` and `ask` rules**: the strictest wins, and only its own scope's `allow` rules open anything. So an `unattended` rule set to ask applies to a default bot's wake-ups and routines too.
 
+Strict routines (1.0.20.3): a routine created or edited by a strict run (trigger or webhook) is stored strict, and every run of it, with its resume and auto-continue turns, uses the strict rules. Known limitation: wake-ups, assignments and bot-to-bot messages (`bot-task`, `bot-msg`) that a strict run creates are not themselves strict unless the target bot is gated (`scheduled_runs`); they are judged by the target bot's own profile.
+
 ## Scheduled runs start with no approval (0.12.18)
 
 A wake-up, routine or other scheduled run is judged by the bot's rules when it fires, never by what was approved when it was scheduled:
@@ -94,6 +96,30 @@ Your own classes match a command pattern or a tool-name pattern (regular express
 ## Sudo auto-review (0.12.28)
 
 Every bot may use `sudo`; each sudo command is reviewed, not carded. Order: never rules and the secrets tripwire, the git guard, the send class, ask rules, then the sudo step: the hard-stop list (users and sudo rights, SSH, firewall, secrets, deleting data, deploys, push/merge/mail, reboot, networking, Bot-Office itself, over 2000 characters) asks for the owner's card; anything else goes to the reviewer (`claude -p`, no tools), which allows or blocks it against the bot's task. No answer in time: the card. Trigger runs, outbound or nested-agent hits, other enabled classes and bots with `sudo_review` off keep the card. Every sudo command and its outcome is logged in `sudo-review.jsonl` next to the DB. Code: `src/botoffice/sudo_review.py`, `Rules._sudo_route`.
+
+## Script files in an approval (1.0.20.3)
+
+When a shell command runs a script file (`bash deploy.sh`, `python3 job.py`, `./run.sh` with a `#!` line, `source env.sh`, `awk -f x.awk`), the approval is for that file's contents, not only the command line.
+
+- The gate reads the file when it builds the action and puts its sha256 into the action's fingerprint. A grant is bound to that fingerprint, so editing the file after you approved makes the grant unusable and the next attempt asks again with a new card.
+- The script is found through wrappers and options: `timeout 30`, `nice -n 5`, `nohup`, `env X=1`, `sudo -u bob`, `time`, `python3 -W x`, `bash -o x`. A `cd <dir> &&` (or `;`) earlier in the same command moves the directory the script path is resolved against. `~` is never expanded (it is the shell's, not the controller's).
+- The card shows the sha256 and the path. It shows the script text (first 3000 characters, control characters removed) only when the file is inside the job's workspace or the bot's own directory; any other file gets the hash and "script outside the workspace: contents not shown", so an approval card can never show the owner's other files. The text is for the owner's card only: the bot's approvals listing, its chat card and its resume and deny prompts carry the hash and never the text.
+- A command that names several scripts (up to 4) shows one combined hash.
+- A script file that does not exist when the command is checked (a path that clearly names a script: an interpreter or `source` followed by it, or a `./x.sh`-style program) gets its own marker in the fingerprint and a line on the card. A grant for it never matches once the file exists, so approving a command for a script that is not there yet cannot cover whatever is put there later.
+- The file is opened once (the directory part resolved first, the last component with no link following and without blocking), and the hash, the shown text and the real path that decides whether the text may be shown all come from that one descriptor. At most 16 MiB are read, whatever the size says. A file that cannot be opened or read, is not a regular file (a FIFO), or is over 16 MiB is not checked: the card says so and its fingerprint holds a deterministic marker (path and reason), so the same request reuses its open card. Approvals are one-shot grants (one resume turn, consumed on use), so an approved unchecked request runs once and the next identical command asks again; a grant is never a standing allow. The same marker is used when a command names more than 4 scripts (the rest are unchecked) and for a relative script after a `cd` the check cannot follow (`cd $VAR`, `cd ~`, `cd -`).
+- A program path (`./tool`, `/opt/x/run`) that does not exist when checked also gets the missing marker, so a file created there later does not run under the old grant. A program path that is a regular file is hashed whether or not it starts with `#!` (the shell runs it as a script when it is not a binary); an ELF binary is skipped.
+- The digest is owner-only. The bot sees "script checked" or "script outside the workspace (contents not shown)", never the sha256, so it cannot use the card to learn the hash of a controller-readable file it cannot read; the owner part of the card (after the text marker) has the digest and, inside the workspace, the text. Sheets rows, the assignment timeline and Needs-you pushes use the part before the marker.
+- The script text on the card is indented line by line and the marker inside it is neutralised, so it cannot forge a card line. Everything that reads a card as a command (Needs-you push detection, the Sheets remote-approval check, the bot's chat and prompts, machine notices) uses the part before the text.
+- Inline code (`python -c`, `bash -c`), binaries and commands that name no file are unchanged: their fingerprints are exactly what they were before.
+- A script in a per-turn workspace that moves or is copied between turns fails closed: the resume turn sees a different path or hash and asks with a new card.
+
+Residual risk, not closed by this:
+- Only the top-level script named on the command line is hashed, not files it sources, imports or runs (a hashed `run.sh` that calls `python3 helper.py` is judged by `run.sh` alone).
+- Nested or fed scripts are not hashed: `bash -c "bash x.sh"`, a script piped in on stdin, a script reached through `xargs`, `find -exec` or another program.
+- A saved allow rule that matches on the command pattern allows it whatever the script holds: the hash applies to grants from cards, not to allow rules.
+- The file is read when the action is checked and run later; a process with write access to it can change it in between (check-to-run window).
+- The guard that reads commands still does not read script files (see below).
+- The scan reads the file in the gate's thread (at most 16 MiB), not off the event loop; a slow disk delays that one decision.
 
 ## The git guard (always asks)
 

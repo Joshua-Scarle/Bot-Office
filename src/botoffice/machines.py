@@ -39,6 +39,7 @@ from collections import deque
 from contextlib import closing
 from datetime import datetime, timedelta
 
+from . import script_files
 from .store import JobStore, add_columns, now
 
 CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -1007,7 +1008,7 @@ def expire(store: JobStore) -> int:
         for row in cards:
             if db.execute("UPDATE approvals SET status='expired', decided_at=? WHERE id=? AND status='pending'",
                           (stamp, row["id"])).rowcount:
-                notes.append((row["bot_id"], row["id"], row["summary"]))
+                notes.append((row["bot_id"], row["id"], script_files.command_part(row["summary"])))
         rows = db.execute(
             "SELECT r.* FROM machine_requests r LEFT JOIN jobs j ON j.id=r.job_id LEFT JOIN approvals a "
             "ON a.id=r.approval_id WHERE r.status IN ('pending','approved') AND (r.expires_at<=? OR j.status IS NULL "

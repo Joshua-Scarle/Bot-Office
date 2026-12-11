@@ -38,6 +38,7 @@ from . import machine_consent, machines_api
 from . import sections as sections_mod
 from . import slash as slash_mod
 from . import rules as action_rules
+from . import script_files
 from . import usage as budgets
 from . import pacing, passkey, remote_access, weekly_pacing
 from . import ask_route, groups as groups_mod, memory_upkeep, rules_sync, shared_work, smart_compact, stall_sweep
@@ -2298,8 +2299,21 @@ def create_app(
         writer = None
         try:
             try:
-                reader, writer = await asyncio.open_connection("127.0.0.1", port)
-            except OSError:
+                # per container: a desktop labelled bot-office.vnc=unix has no host port; an older one is on loopback TCP
+                listed = next((item for item in await vnc.desktops() if item["name"] == name), None)
+                if listed is None:
+                    # the listing failed (podman timeout, error, bad JSON) or the desktop is gone: never guess a
+                    # loopback port, whatever happens to listen on 127.0.0.1:59NN
+                    log.warning("VNC relay for %s refused: the desktop is not in the container listing", name)
+                    await ws.close(code=1011)
+                    return
+                if listed.get("transport") == "unix":
+                    reader, writer = await bot_desktops.connect_unix(bot_desktops.vnc_socket(settings, name))
+                else:
+                    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            except (OSError, bot_desktops.DesktopError) as exc:   # incl. a socket that failed the link/owner checks
+                if isinstance(exc, bot_desktops.DesktopError):
+                    log.warning("VNC relay for %s refused: %s", name, exc)
                 await ws.close(code=1011)
                 return
             await ws.accept(subprotocol="binary")
@@ -2694,7 +2708,7 @@ def create_app(
                 return {"id": item["id"], "status": status}
             out = {key: item.get(key) for key in ("id", "created_at", "decided_at", "expires_at", "batch_id",
                                                   "reasked_at")}
-            return {**out, "status": status, "mine": True, "summary": failures.clip(item.get("summary") or "", 200)}
+            return {**out, "status": status, "mine": True, "summary": failures.clip(script_files.command_part(item.get("summary") or ""), 200)}
         with closing(store._connect()) as db:
             if ids.strip():
                 wanted = []
@@ -3045,7 +3059,9 @@ def create_app(
                 owner = target.id
         try:
             return store.create_routine(owner, body.cron, body.prompt, body.enabled, name=body.name,
-                                        created_by="bot", max_bot_routines=MAX_BOT_ROUTINES, precheck=body.precheck)
+                                        created_by="bot", max_bot_routines=MAX_BOT_ROUTINES, precheck=body.precheck,
+                                        # C2: a routine a strict job makes runs strict (owner-only to lift)
+                                        strict=scheduler.rules.strict(job))
         except OverflowError as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
 
@@ -3055,6 +3071,8 @@ def create_app(
         fields = {k: v for k, v in body.model_dump(exclude_unset=True).items() if v is not None}
         if "cron" in fields:
             _routine_gap(fields["cron"])
+        if scheduler.rules.strict(job):
+            fields["strict"] = True   # C2: an edit from a strict job makes it strict; an edit never clears it
         return store.update_routine(routine_id, **fields)
 
     @app.delete("/v1/agent/routines/{routine_id}", status_code=204)

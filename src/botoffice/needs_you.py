@@ -12,7 +12,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
 
-from . import approval_batch, continuation, git_guard, machine_consent, msg_guard, owner_asks, pacing
+from . import approval_batch, continuation, git_guard, machine_consent, msg_guard, owner_asks, pacing, script_files
 from .assignments import utc_time
 from .catalog import ENGINE_LABELS
 from .cron import to_cron_time
@@ -329,7 +329,7 @@ def _preview(text: str, limit: int = 160) -> str:
 
 def _push_update(row) -> str:
     """fix3 #3: the exact update a push card covers (approving passes only that one)."""
-    pushes = row["tool"] == git_guard.PUSH_TOOL or git_guard.push_commands(row["summary"].partition(": ")[2])
+    pushes = row["tool"] == git_guard.PUSH_TOOL or git_guard.push_commands(script_files.command_part(row["summary"]).partition(": ")[2])
     if row["preset"] != git_guard.PRESET or not pushes:
         return ""
     try:

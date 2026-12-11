@@ -28,6 +28,7 @@ import json
 import sqlite3
 from datetime import UTC, datetime
 
+from . import script_files
 from .quiet import OWNER_MESSAGE_SQL
 
 # badge wording, in the order the badge names them (the first open kind is the reason shown)
@@ -88,7 +89,7 @@ def open_asks(db: sqlite3.Connection, bot_id: str | None = None,
                           "WHERE m.approval_id=approvals.id AND m.archived_at IS NULL) AS mid FROM approvals "
                           f"WHERE status='pending' AND (expires_at IS NULL OR expires_at>?){where} ORDER BY id",
                           (stamp, *args)):
-        add(row["bot_id"], "approval", row["id"], f"approval card #{row['id']}: {_flat(row['summary'], 90)}",
+        add(row["bot_id"], "approval", row["id"], f"approval card #{row['id']}: {_flat(script_files.command_part(row['summary']), 90)}",
             row["reasked_at"] or row["created_at"], row["mid"])
     # 1.1.21: a laptop access request waits on the owner's yes/no in the bot's chat (its request line is the mid)
     for row in db.execute("SELECT id, bot_id, reason, created_at, request_message_id FROM machine_consents "

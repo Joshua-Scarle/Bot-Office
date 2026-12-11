@@ -511,6 +511,7 @@ def usage_parked_note(not_before: str | None, model: str | None) -> str:
 
 
 # a job parked on a usage limit (#10): queued, waiting for its retry time; *j* is the jobs row
+SCRIPT_TEXT_MARK = "\n--- script text ---\n"   # = script_files.TEXT_MARK: an approval card's owner-only script part
 PARKED_SQL = "j.status='queued' AND j.failure_kind='usage_limit' AND j.not_before IS NOT NULL"
 # 1.0.20.2 (#13): seconds between the new start times of jobs released early from a usage-limit wait
 USAGE_RELEASE_STAGGER_SECONDS = 5
@@ -1175,6 +1176,8 @@ class JobStore:
                 ("precheck", "INTEGER NOT NULL DEFAULT 0"),
                 ("precheck_skips", "INTEGER NOT NULL DEFAULT 0"),
                 ("last_skip_at", "TEXT"),
+                # security audit 2026-12-10 (C2): runs of this routine use the strict (trigger) profile
+                ("strict", "INTEGER NOT NULL DEFAULT 0"),
             ))
             # Audit trail of every stream event, kept after a bot is deleted.
             db.execute(
@@ -4036,7 +4039,8 @@ class JobStore:
     @staticmethod
     def _routine(row: sqlite3.Row | None) -> Routine | None:
         if row is not None:
-            row = dict(row) | {"enabled": bool(row["enabled"]), "precheck": bool(row["precheck"])}
+            row = dict(row) | {"enabled": bool(row["enabled"]), "precheck": bool(row["precheck"]),
+                               "strict": bool(row["strict"])}
         return _model(Routine, row, ("created_at", "last_run_at", "scan_cursor", "pending_run", "last_skip_at"))
 
     def create_routine(
@@ -4050,6 +4054,7 @@ class JobStore:
         created_by: str = "user",
         max_bot_routines: int | None = None,
         precheck: bool = False,
+        strict: bool = False,
     ) -> Routine:
         """*max_bot_routines* (bot-made routines) is checked in the insert's transaction."""
         routine_id = str(uuid4())
@@ -4062,9 +4067,9 @@ class JobStore:
                     raise OverflowError(f"limit of {max_bot_routines} bot-made routines reached")
                 db.execute(
                     "INSERT INTO routines (id,bot_id,cron,prompt,enabled,created_at,name,catch_up,scan_cursor,created_by,"
-                    "precheck) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    "precheck,strict) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                     (routine_id, str(bot_id), cron, prompt, int(enabled), now().isoformat(), name, catch_up,
-                     _minute(now()).isoformat(), created_by, int(precheck)),
+                     _minute(now()).isoformat(), created_by, int(precheck), int(strict)),
                 )
                 db.commit()
             except BaseException:
@@ -4089,7 +4094,7 @@ class JobStore:
         if not fields:
             return self.get_routine(routine_id)
         if not fields.keys() <= {"cron", "prompt", "enabled", "last_run_at", "name", "bot_id", "catch_up", "scan_cursor",
-                                 "precheck"}:
+                                 "precheck", "strict"}:
             raise ValueError("unknown routine field")
         if ("cron" in fields or fields.get("enabled")) and "scan_cursor" not in fields:
             # a new schedule or a re-enabled routine starts now; time spent disabled is not "missed"
@@ -4101,7 +4106,7 @@ class JobStore:
             fields["bot_id"] = str(bot_id if isinstance(bot_id, UUID) else UUID(str(bot_id)))
         values = [
             int(v)
-            if k in ("enabled", "precheck")
+            if k in ("enabled", "precheck", "strict")
             else v.isoformat()
             if isinstance(v, datetime)
             else v
@@ -4113,6 +4118,24 @@ class JobStore:
                 (*values, str(routine_id)),
             )
         return self.get_routine(routine_id)
+
+    def job_routine_id(self, job: Job) -> UUID | str | None:
+        """The routine a job belongs to: its own routine_id, else the root of its resume chain's."""
+        if job.routine_id:
+            return job.routine_id
+        with closing(self._connect()) as db:
+            return (task_root(db, job.id) or {}).get("routine_id")
+
+    def job_in_strict_routine(self, job: Job) -> bool:
+        """Whether *job* is a run of a routine stored strict: its own routine_id, or, for a resume turn of an
+        approval (origin_job_id set, no routine_id of its own), the routine of the turn the chain started from.
+        A run whose routine row is gone counts as strict (fail closed: deleting the routine mid-run must not relax it)."""
+        with closing(self._connect()) as db:
+            routine_id = job.routine_id or (task_root(db, job.id) or {}).get("routine_id")
+            if not routine_id:
+                return False
+            row = db.execute("SELECT strict FROM routines WHERE id=?", (str(routine_id),)).fetchone()
+        return True if row is None else bool(row["strict"])
 
     @staticmethod
     def _routine_unchanged(db: sqlite3.Connection, scanned: Routine) -> bool:
@@ -4215,7 +4238,8 @@ class JobStore:
                        "job_id": row["job_id"]} for row in db.execute(
                 "SELECT * FROM assignment_events WHERE assignment_id=?", (key,))]
             items += [{"type": "approval", "at": row["created_at"], "approval_id": row["id"], "status": row["status"],
-                       "summary": row["summary"], "job_id": row["job_id"]} for row in db.execute(
+                       "summary": str(row["summary"] or "").split(SCRIPT_TEXT_MARK)[0], "job_id": row["job_id"]}
+                      for row in db.execute(
                 "SELECT * FROM approvals WHERE assignment_id=? OR job_id IN (SELECT id FROM jobs WHERE assignment_id=?)",
                 (key, key))]
         return sorted(items, key=lambda item: item["at"] or "")

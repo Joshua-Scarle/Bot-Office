@@ -36,7 +36,7 @@ from .domain import Bot, Job, JobStatus, Routine
 from .memory import MAX_MEMORY_BYTES, Memory, Merge
 from .providers.base import ProviderAdapter, RunResult
 from .providers.cli import REPO_BIN, SESSION_ENGINES, CliAdapter, archive_session
-from .rules import Rules, gate_state, github_token, github_token_path, helpers_reachable, is_unattended
+from .rules import Rules, gate_state, github_token, github_token_path, helpers_reachable
 from .store import SOURCE_PRIORITY, VIEW_QUEUED_LIMIT, JobStore, RoutineChanged, cache_hold, last_model_call, now
 from .streaming import EventSink
 from .turns import InboxLimitError, MessageHeldError, TurnError, Turns
@@ -561,7 +561,7 @@ class Scheduler:
         provider's action gate is not proven on this host (scripts/probe_gate.sh). Fake and test
         adapters run no tools and are exempt."""
         adapter = self.providers.get(job.provider)
-        if not job.bot_id or not is_unattended(job, bot.scheduled_runs) or not isinstance(adapter, CliAdapter):
+        if not job.bot_id or not self.rules.unattended(job, bot.scheduled_runs) or not isinstance(adapter, CliAdapter):
             return None
         if gate_state(self.settings.control_dir, job.provider) != "enforced":
             return (f"not run: unattended {job.source} turns need a proven action gate for {job.provider} "
@@ -583,7 +583,7 @@ class Scheduler:
     def gate_fields(self, job: Job, bot: Bot, workspace: Path) -> dict:
         """Per-run gate settings, decided here (never from the job's text) and also written to
         the job workspace for the gate script (.bot-office-gate.json)."""
-        unattended = is_unattended(job, bot.scheduled_runs)
+        unattended = self.rules.unattended(job, bot.scheduled_runs)
         fields = {
             "unattended": unattended,
             "gate_command": f"{REPO_BIN / 'bot-office-gate'} {job.provider} --mode "
@@ -2094,7 +2094,9 @@ class Scheduler:
                 db.execute("UPDATE jobs SET origin_job_id=? WHERE id=?", (str(job.origin_job_id), str(new_job.id)))
 
         try:
+            # routine_id: a continuation of a routine run is still that routine's run (a strict routine stays strict)
             self.turns.post_message(bot, text, source=job.source, sender="Bot-Office",
+                                    routine_id=self.store.job_routine_id(job),
                                     prompt=(AUTO_CONTINUE_INBOX_PROMPT if job.source == "inbox"
                                             else AUTO_CONTINUE_PROMPT).format(n=number), hook=mark,
                                     continuation=True)  # paced by pacing.py, not by the inbox caps

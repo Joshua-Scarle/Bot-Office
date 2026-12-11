@@ -49,7 +49,17 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from . import auto_merge, git_guard, github_access, nested_agents, policy, sudo_review, team, yolo
+from . import (
+    auto_merge,
+    git_guard,
+    github_access,
+    nested_agents,
+    policy,
+    script_files,
+    sudo_review,
+    team,
+    yolo,
+)
 from .domain import Job
 from .store import JobStore, now, task_root
 
@@ -124,6 +134,7 @@ def resume_prompt(approval: int, summary: str, workspace: str | None = None) -> 
     *workspace*: the asking turn's job workspace; the card names it, but this turn runs in a new one that
     the grant matches to it, so the bot is told to run the command as written from where it is (live e2e:
     a `cd <old workspace> &&` prefix made it a different command and raised a second card)."""
+    summary = script_files.command_part(summary)   # the script text is for the owner's card, not the bot
     return (f"Approval #{approval} granted by the owner. Bot-Office resumed your task so the approved step runs now: "
             f"{summary}. First check it is still needed (it may have been done another way since, or the state "
             "may have changed); if it is, run exactly that command now, once (the grant "
@@ -149,6 +160,7 @@ def resume_where(workspace: str | None, summary: str) -> str:
 
 def deny_prompt(approval: int, summary: str, note: str | None) -> str:
     """The (hidden) prompt of the follow-up turn after the owner denied card #approval."""
+    summary = script_files.command_part(summary)
     said = f" The owner's note: {note.strip()}" if note and note.strip() else ""
     return (f"Approval #{approval} was denied by the owner: {summary}.{said} Do not run or ask for that exact command "
             f"again in this turn (it is refused without a card). {KEEP_GOING} {STOP_LINE}")
@@ -307,6 +319,14 @@ class Action:
     data: dict = field(default_factory=dict)  # the tool's input, for the git guard (connector tools)
     cwd: str | None = None  # the CLI's working directory (the bot's workspace), when the hook says
     workspace: str = ""  # the job's own workspace, <data_dir>/workspaces/<job id> (decide sets it)
+    # C3: the script file a shell command runs (script_files.scan), read when the action is built. The hash is part
+    # of the fingerprint only when set, so every other action keeps its fingerprint (and its grants)
+    script_sha256: str = ""
+    script_text: str = ""    # the script, bounded, for the approval card
+    script_issue: str = ""   # a script that could not be checked (unreadable, too large): stated on the card
+    script_marker: str = ""  # its path/size/mtime, so an unchecked script's grant is not shared with another file
+    script_text_real: str = ""   # realpath of the file script_text came from: shown only inside the workspace
+    script_missing: tuple = ()   # script paths the command runs that do not exist yet (the grant cannot cover them)
 
     @property
     def detail(self) -> str:
@@ -335,10 +355,43 @@ class Action:
         if _is_shell(self):
             data = {key: value for key, value in data.items() if key not in _SHELL_COSMETIC}
         own, own_command = _own_workspace(self.workspace)
-        body = json.dumps([self.tool.lower(), own_command(self.command.strip()), sorted(own(p) for p in self.paths),
-                           sorted(own(u) for u in self.urls), own(_norm_dir(self.cwd)),
-                           _canonical(_map_strings(data, own))])
-        return hashlib.sha256(body.encode()).hexdigest()
+        parts = [self.tool.lower(), own_command(self.command.strip()), sorted(own(p) for p in self.paths),
+                 sorted(own(u) for u in self.urls), own(_norm_dir(self.cwd)),
+                 _canonical(_map_strings(data, own))]
+        if self.script_sha256:   # C3: a grant is used only while the script still has the approved bytes
+            parts.append(["script", self.script_sha256])
+        if self.script_marker:
+            parts.append(["script-unchecked", own(self.script_marker)])
+        if self.script_missing:  # a grant for a script that does not exist yet never matches once it does
+            parts.append(["script-missing", sorted(own(p) for p in self.script_missing)])
+        return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+    def script_card(self, roots: tuple | list = ()) -> str:
+        """What the approval card adds for a script the command runs. The part before script_files.TEXT_MARK is all
+        the bot ever sees (it states that the script is checked, or that it is outside the workspace, never the
+        digest); after the mark, for the owner only: the sha256 and, when the file lies inside one of *roots* (the
+        job's workspace, the bot's own directory), the text (bounded)."""
+        note = ""
+        if self.script_missing:
+            note += ("\n[script does not exist yet: " + ", ".join(self.script_missing)
+                     + "; this approval does not cover any file put there later]")
+        if self.script_issue and not self.script_sha256:
+            return note + f"\n[script not checked: {self.script_issue}; approve only if you know what it runs]"
+        if not self.script_sha256:
+            return note
+        shown = bool(self.script_text_real) and script_files.inside(self.script_text_real, list(roots))
+        note += ("\n[script checked: the approval holds only while the file is unchanged]" if shown or not self.script_text_real
+                 else "\n[script outside the workspace (contents not shown); the approval holds only while the file is unchanged]")
+        if self.script_issue:
+            note += f"\n[another script was not checked: {self.script_issue}]"
+        owner = [f"sha256 {self.script_sha256}"]
+        if not self.script_text:
+            owner.append("(binary or empty file: no text shown)")
+        elif shown:
+            owner.append(self.script_text)
+        else:
+            owner.append("(script outside the workspace: contents not shown)")
+        return note + script_files.TEXT_MARK + script_files._quote_text("\n".join(owner))
 
 
 # shell tool-input fields that do not change what runs (a retry may word them differently)
@@ -475,12 +528,25 @@ def parse_event(event: dict) -> Action:
     if not isinstance(cwd, str):
         roots = event.get("workspace_roots") or event.get("workspacePaths")
         cwd = roots[0] if isinstance(roots, list) and roots and isinstance(roots[0], str) else None
-    return Action(tool=tool, command=command, paths=paths, urls=urls, text="\n".join(strings)[:200_000],
-                  data=data, cwd=cwd)
+    return attach_script(Action(tool=tool, command=command, paths=paths, urls=urls,
+                                text="\n".join(strings)[:200_000], data=data, cwd=cwd))
 
 
 def _is_shell(action: Action) -> bool:
     return bool(action.command) or action.tool.lower() in ("bash", "shell", "exec_command", "run_shell_command", "run_command")
+
+
+def attach_script(action: Action) -> Action:
+    """C3: hash the script file a shell action runs (once, here; Action.fingerprint stays pure). Used by EVERY builder
+    of a shell Action: parse_event, the compound-command parts, the GitHub-ticket check and the remote-approval
+    re-check. A command that runs no script file is left exactly as it was."""
+    if action.command and _is_shell(action):
+        found = script_files.scan(action.command, action.cwd or action.workspace or None)
+        if found is not None:
+            action.script_sha256, action.script_text = found.sha256, found.text
+            action.script_issue, action.script_marker = found.issue, found.marker
+            action.script_text_real, action.script_missing = found.text_real, tuple(found.missing)
+    return action
 
 
 def readable(event: Any) -> bool:
@@ -709,7 +775,7 @@ def _covered(action: Action, hits: list[str], allows: list[sqlite3.Row]) -> bool
         if spaced and any(_runs_code(word) for word in words):
             return False  # `bash <<< 'claude ...'`, `sh -c '...'`, `ssh h '...'`: code in one word
         part = " ".join(words)
-        part_action = Action(tool=action.tool, command=part, cwd=action.cwd, workspace=action.workspace)
+        part_action = attach_script(Action(tool=action.tool, command=part, cwd=action.cwd, workspace=action.workspace))
         part_hits = presets_hit(part_action)
         matched = not spaced and any(_full_match(rule["pattern"], part) for rule in rules)
         if not matched:
@@ -756,15 +822,17 @@ class Decision:
 
 
 def _short(text: str, limit: int = 160) -> str:
-    line = " ".join(text.split())
+    line = " ".join(script_files.command_part(text).split())
     return line if len(line) <= limit else line[:limit] + "…"
 
 
-def is_unattended(job: Job, scheduled_runs: str | None = "full") -> bool:
-    """Whether *job* runs under the strict unattended profile: a trigger always; a routine,
-    wake-up, assignment or inbox turn only when its bot's ``scheduled_runs`` is ``gated``."""
+def is_unattended(job: Job, scheduled_runs: str | None = "full", strict_routine: bool = False) -> bool:
+    """Whether *job* runs under the strict unattended profile: a trigger always; a run of a routine stored strict
+    (*strict_routine*, from Rules.trigger_like: a routine a strict job made or edited) always; a routine,
+    wake-up, assignment or inbox turn otherwise only when its bot's ``scheduled_runs`` is ``gated``."""
     source = job.source or "api"
-    return source in STRICT_SOURCES or (source in SCHEDULED_SOURCES and scheduled_runs == "gated")
+    return (source in STRICT_SOURCES or strict_routine
+            or (source in SCHEDULED_SOURCES and scheduled_runs == "gated"))
 
 
 def _related(one: str, other: str) -> bool:
@@ -875,10 +943,19 @@ class Rules:
         return db.execute("SELECT * FROM action_rules WHERE (bot_id IS NULL OR bot_id=?) AND scope IN (?, 'all')",
                           (bot_id, scope)).fetchall()
 
+    def trigger_like(self, job: Job) -> bool:
+        """THE predicate for "treat this run exactly like a trigger run": its source is in STRICT_SOURCES, or it is a
+        run (or a resume or continuation turn) of a routine stored strict. Every strict-only decision uses it."""
+        return job.source in STRICT_SOURCES or self.store.job_in_strict_routine(job)
+
+    def unattended(self, job: Job, scheduled_runs: str | None = "full") -> bool:
+        """is_unattended for *job*, with the routine's stored profile (the scheduler's consumers use this)."""
+        return is_unattended(job, scheduled_runs, self.trigger_like(job))
+
     def strict(self, job: Job) -> bool:
         """is_unattended with the bot's current scheduled_runs setting."""
         bot = self.store.get_bot(job.bot_id) if job.bot_id else None
-        return is_unattended(job, getattr(bot, "scheduled_runs", "full"))
+        return self.unattended(job, getattr(bot, "scheduled_runs", "full"))
 
     def network_allowed(self, bot_id: UUID | str | None, unattended: bool) -> bool:
         """Unattended runs get no network where the CLI can enforce it (Codex sandbox) unless a
@@ -896,6 +973,7 @@ class Rules:
         """(effect, preset, why) for *action* in *job*, without side effects."""
         bot_id = str(job.bot_id) if job.bot_id else None
         unattended = self.strict(job)
+        trigger_like = self.trigger_like(job)
         marker = secret_hit(action, bot_id, self.extra_secrets)
         if marker:
             return "never", "secrets", f"protected path ({marker})"
@@ -915,7 +993,7 @@ class Rules:
             action = dataclasses.replace(action, command=stripped)
         first_party = team.is_first_party_tool(action.tool, job)  # the controller's own bot-to-bot tools: not outbound
         hits = presets_hit(action, first_party)
-        if job.source in STRICT_SOURCES and "outbound" not in hits and _GROK_SEND.search(action.command or ""):
+        if trigger_like and "outbound" not in hits and _GROK_SEND.search(action.command or ""):
             hits.append("outbound")  # a watcher run keeps every Grok send outbound (0.12.24 exemption off)
         scope = "unattended" if unattended else "attended"
         with closing(self.store._connect()) as db:
@@ -947,7 +1025,7 @@ class Rules:
             # does any ask rule of the owner's own (not a generic preset) or from the other scope
             own_asks = any(rule["effect"] == "ask" and (rule["kind"] != "preset" or rule in foreign)
                            for rule in rules)
-            if (not own_asks and _is_shell(action) and job.source not in STRICT_SOURCES and job.bot_id
+            if (not own_asks and _is_shell(action) and not trigger_like and job.bot_id
                     and auto_merge.parse(action.command) and auto_merge.enabled(self.store)):
                 return "auto-merge", git_guard.PRESET, f"{guarded} goes to the auto-merge check"
             return "ask", git_guard.PRESET, f"{guarded} always waits for your approval"
@@ -961,7 +1039,7 @@ class Rules:
         if verdict.effect == "ask" and verdict.all_keys <= policy.SUDO_ROUTED and _is_shell(action) and \
                 policy.runs_sudo(action.command):
             pass  # sudo goes to the sudo auto-review below (its own hard-stop list), as since 0.12.28
-        elif verdict.effect == "ask" and not (verdict.overridable and job.source not in STRICT_SOURCES
+        elif verdict.effect == "ask" and not (verdict.overridable and not trigger_like
                                                and self._saved_allow(own, action, hits)):
             from . import approval_classes
             chosen = approval_classes.match(self.store, action.tool, action.command)
@@ -1000,7 +1078,7 @@ class Rules:
         review = self._sudo_route(job, action, hits)
         if review is not None:
             return review
-        if ("allow" in effects or overridable) and not (job.source in STRICT_SOURCES and hits):
+        if ("allow" in effects or overridable) and not (trigger_like and hits):
             return "allow", preset, "a specific rule allows it" if overridable else "a rule allows it"
         if first_party:
             return "allow", None, "first-party teammate tool"
@@ -1015,7 +1093,7 @@ class Rules:
     def _sudo_route(self, job: Job, action: Action, hits: list[str]) -> tuple[str, str | None, str] | None:
         if not _is_shell(action) or not sudo_review.is_sudo(action.command) or not policy.runs_sudo(action.command):
             return None  # 0.12.45: the word "sudo" in prose (a here-document, a grep) is not sudo
-        if job.source in STRICT_SOURCES or set(hits) - {"destructive"} or not job.bot_id:
+        if self.trigger_like(job) or set(hits) - {"destructive"} or not job.bot_id:
             return None
         bot = self.store.get_bot(job.bot_id)
         if bot is None or not getattr(bot, "sudo_review", True):
@@ -1535,7 +1613,7 @@ class Rules:
             return [], "not a GitHub operation"
         command = git_guard.shlex_join(argv)
         guarded = git_guard.judge("Bash", command, None, cwd)
-        action = Action(tool="Bash", command=command, data={"command": command}, cwd=cwd)
+        action = attach_script(Action(tool="Bash", command=command, data={"command": command}, cwd=cwd))
         effect, preset, why = self.evaluate(job, action)
         forbidden = self._github_merge_refused(action)
         if effect == "never" or forbidden:
@@ -1600,13 +1678,23 @@ class Rules:
 
     # --- approvals ---
 
+    def _script_roots(self, job: Job) -> list[str]:
+        """Where a script's text may be shown: the job's own workspace and the bot's own directory. Any other
+        controller-readable file gets its hash only."""
+        if self.workspaces is None:
+            return []
+        roots = [str(self.workspaces / str(job.id))]
+        if job.bot_id:
+            roots.append(str(self.workspaces.parent / "bots" / str(job.bot_id)))
+        return roots
+
     def _request_in(self, db: sqlite3.Connection, job: Job, action: Action, preset: str | None, stamp: datetime,
                     plan, unattended: bool) -> int | None:
         """The pending card for this exact action of this task (caller's transaction, from _reserve): reused
         if already asked, re-raised if it timed out within REUSE_HOURS, else new; None when the job already
         has APPROVALS_PER_JOB approvals (Sec 10). The summary is the whole command (at most APPROVAL_LIMIT
         characters), never a shortened form."""
-        summary = f"{action.tool}: {action.detail}"
+        summary = f"{action.tool}: {action.detail}{action.script_card(self._script_roots(job))}"
         bot, key = str(job.bot_id), self._task_key(db, job)
         assignment = str(job.assignment_id) if job.assignment_id else None
         plan_json = json.dumps(plan) if plan else None
@@ -1929,7 +2017,7 @@ class Rules:
         """The (command, cwd) readings of a card's recorded action (summary = "<tool>: <detail>", detail =
         the whole command plus " (in <cwd>)" when the CLI named one). Both the split and the unsplit text
         are returned, so a command that itself ends in "(in ...)" cannot hide its tail from the check."""
-        tool, summary = str(item.get("tool") or ""), str(item.get("summary") or "")
+        tool, summary = str(item.get("tool") or ""), script_files.command_part(item.get("summary") or "")
         prefix = f"{tool}: "
         if not tool or not summary.startswith(prefix):
             return []
@@ -1955,7 +2043,7 @@ class Rules:
             tool = str(item.get("tool") or "")
             if tool.lower() not in REMOTE_SHELL_TOOLS or item.get("push_plan"):
                 return f"{tool or 'this'} tool calls are approved in Bot-Office only"
-            if len(str(item.get("summary") or "")) > APPROVAL_LIMIT:
+            if len(script_files.command_part(item.get("summary") or "")) > APPROVAL_LIMIT:
                 return "the recorded action is too long to check"
             readings = self._remote_commands(item)
             if not readings:
@@ -1971,7 +2059,7 @@ class Rules:
                 guarded = git_guard.classify("Bash", command, None, cwd)
                 if guarded:
                     return f"a protected action ({guarded}) is approved in Bot-Office only"
-                action = Action(tool=tool, command=command, cwd=cwd, data={"command": command})
+                action = attach_script(Action(tool=tool, command=command, cwd=cwd, data={"command": command}))
                 if self.workspaces is not None:
                     action.workspace = str(self.workspaces / str(job.id))
                 scope = self.scope(job, action)
