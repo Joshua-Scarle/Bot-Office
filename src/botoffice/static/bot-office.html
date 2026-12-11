@@ -1945,7 +1945,7 @@ function unreadBadge(bot) {
   }
   return badge;
 }
-// 1.1.18 (owner): a click on the red badge lists EVERY open ask of that bot (cards with Approve/Deny, questions with
+// 1.1.20 (owner): a click on the red badge lists EVERY open ask of that bot (cards with Approve/Deny, questions with
 // their options, the waiting reply, tasks), each with "Open in chat"; nothing open = a note, and no badge on the next poll
 async function openOwnerAsk(bot) { await showOwnerAsks(bot); }
 function updateTitle() {
@@ -6294,7 +6294,7 @@ function needsRow(item, inPanel) {
     for (const c of item.commands) { const li = el("li", "", "#" + c.approval_id + " (" + (c.class || "rule") + ")"); li.append(el("pre", "needs-command", c.command)); list.append(li); }
     parts.push(list);
   } else if (item.command) parts.push(el("pre", "needs-command", item.command));  // the whole command (Sec 5)
-  if (item.steps) {  // 1.1.18: a question with its options
+  if (item.steps) {  // 1.1.20: a question with its options
     for (const step of item.steps) {
       parts.push(el("p", "", step.prompt));
       const list = el("ul", "needs-options");

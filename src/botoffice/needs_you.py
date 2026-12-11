@@ -72,7 +72,7 @@ def needs_you(store: JobStore, *, with_cleared: bool = False) -> list[dict]:
     items: list[dict] = []
     with closing(store._connect()) as db:
         bots = {row["id"]: row for row in db.execute("SELECT id, name, notify FROM bots")}
-        withdrawn = owner_asks._bot_cleared(db)  # 1.1.18: task asks a bot withdrew itself
+        withdrawn = owner_asks._bot_cleared(db)  # 1.1.20: task asks a bot withdrew itself
         for row in db.execute("SELECT * FROM questions WHERE status='open'"):
             bot = bots.get(row["bot_id"])
             if bot:
@@ -82,7 +82,7 @@ def needs_you(store: JobStore, *, with_cleared: bool = False) -> list[dict]:
                               "bot_id": row["bot_id"], "bot_name": bot["name"],
                               "notify": bool(bot["notify"]), "question_id": row["id"],
                               "title": "Question", "ask": f"{bot['name']} asks: {prompt[:120]}",
-                              # 1.1.18: what the red badge panel shows: each question with its options
+                              # 1.1.20: what the red badge panel shows: each question with its options
                               "steps": [{"prompt": step["prompt"], "options": [o["label"] for o in step.get("options", [])]}
                                         for step in steps],
                               "message_id": row["message_id"],
@@ -202,7 +202,7 @@ def needs_you(store: JobStore, *, with_cleared: bool = False) -> list[dict]:
 
 
 # 0.12.34: "Clear" hides an item until it changes (its id carries its state and time, so a new
-# failure, a new stall or a new card shows again). 1.1.18: every kind can be cleared, "Clear all" clears all of
+# failure, a new stall or a new card shows again). 1.1.20: every kind can be cleared, "Clear all" clears all of
 # them. Clearing a pending approval card, an approval batch or an open question only hides it here: it is not
 # approved, denied or answered, it stays answerable in the bot's chat and in the red badge's list, and it shows
 # here again if it is asked again (new id) or changes.
@@ -489,7 +489,7 @@ def dismiss_job(store: JobStore, job_id: str) -> bool:
 
 
 def dismiss_own_waiting(store: JobStore, bot_id: str) -> list[str]:
-    """1.1.18: the bot says it no longer needs the owner: dismiss ITS OWN open unattended "blocked" / "waiting on you"
+    """1.1.20: the bot says it no longer needs the owner: dismiss ITS OWN open unattended "blocked" / "waiting on you"
     ends (never approval or question cards). Returns the ids of the turns dismissed."""
     stamp = now()
     with closing(store._connect()) as db:
@@ -575,7 +575,7 @@ def _bad_ends(db: sqlite3.Connection, stamp: datetime) -> list[tuple[sqlite3.Row
         "SELECT bot_id, source, routine_id, assignment_id, watcher_id, outcome, verified, finished_at FROM jobs "
         "WHERE status='succeeded' AND finished_at>=? AND bot_id IS NOT NULL ORDER BY finished_at",
         (min(row["finished_at"] for row, _, _ in bad),)).fetchall()
-    # 1.1.18: the newest turn per bot that ended in any state but blocked / waiting_on_user (done, not_done, continue ...):
+    # 1.1.20: the newest turn per bot that ended in any state but blocked / waiting_on_user (done, not_done, continue ...):
     # the bot moved on, so a "waiting on you" end before it is stale
     moved = db.execute(
         "SELECT bot_id, MAX(finished_at) AS at FROM jobs WHERE status IN ('succeeded','incomplete') AND finished_at>=? "
@@ -602,7 +602,7 @@ def _bad_ends(db: sqlite3.Connection, stamp: datetime) -> list[tuple[sqlite3.Row
         login = row["status"] == "needs_login" or (category == "failed" and (
             row["failure_kind"] in ACTION_KINDS or key[1][0] == "source"))
         # a login or usage problem is fixed for the whole bot; the rest only by the same series running
-        # well again (a missing status line only by a run that has one). 1.1.18: "waiting on you" also ends when
+        # well again (a missing status line only by a run that has one). 1.1.20: "waiting on you" also ends when
         # the bot's next turn (done, not_done ...) is not waiting any more; "blocked" stays per series
         newest = by_bot if login else {"no_status": by_series_stated, "no_evidence": by_series_checked}.get(category, by_series)
         if category == "waiting_on_user":

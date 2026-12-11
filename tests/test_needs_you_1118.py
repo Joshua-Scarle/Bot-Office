@@ -1,4 +1,4 @@
-"""1.1.18 (owner, Dec 10): the red "needs you" clears itself when the owner is not needed, a click on it lists every
+"""1.1.20 (owner, Dec 10): the red "needs you" clears itself when the owner is not needed, a click on it lists every
 open ask of that bot, and "Clear all" in Needs-you clears all (cards and questions included, hide-only)."""
 import re
 import shutil

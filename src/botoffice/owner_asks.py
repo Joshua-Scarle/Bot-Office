@@ -19,7 +19,7 @@ An ask is open while any of these is (the same sources as needs_you.py, only the
 
 Each ask clears by itself once resolved (the owner answers, approves/denies, replies; the bot finishes or changes
 the task, or a later turn of the bot ends in another state). Opening or reading the chat never clears it. The only
-stored thing is 1.1.18's ``owner_asks_cleared`` (a bot withdrawing its own reply/task asks). Model-free, read-only
+stored thing is 1.1.20's ``owner_asks_cleared`` (a bot withdrawing its own reply/task asks). Model-free, read-only
 (clear_own writes), a fixed number of queries for any number of bots.
 """
 from __future__ import annotations
@@ -128,7 +128,7 @@ def open_asks(db: sqlite3.Connection, bot_id: str | None = None,
     for row in rows:
         if row["assignment_id"] and row["assignment_id"] in tasks:
             continue
-        # 1.1.18: the task that turn was about is finished or dropped (or dismissed): nobody waits on the owner
+        # 1.1.20: the task that turn was about is finished or dropped (or dismissed): nobody waits on the owner
         if row["assignment_id"] and (row["task_status"] in ("done", "dropped") or row["task_dismissed"]):
             continue
         reason = (row["outcome"] or "").partition(":")[2]
@@ -138,7 +138,7 @@ def open_asks(db: sqlite3.Connection, bot_id: str | None = None,
     order = list(REASONS)
     hidden = {} if with_hidden else _bot_cleared(db, bot)
     for owner, items in list(asks.items()):
-        # 1.1.18: asks the bot itself withdrew (`bot-task asks clear`); a new state of the same task or a new
+        # 1.1.20: asks the bot itself withdrew (`bot-task asks clear`); a new state of the same task or a new
         # waiting turn has another "since"/ref, so it shows again
         items[:] = [item for item in items if hidden.get((owner, item["kind"], item["ref"])) != item["since"]]
         if not items:
@@ -148,7 +148,7 @@ def open_asks(db: sqlite3.Connection, bot_id: str | None = None,
     return asks
 
 
-# 1.1.18: what a bot may withdraw itself: its own "reply" (last turn ended waiting_on_user) and "task" asks. Approval
+# 1.1.20: what a bot may withdraw itself: its own "reply" (last turn ended waiting_on_user) and "task" asks. Approval
 # and question cards stay the owner's to settle. The row keeps the ask's "since", so a changed task or a new waiting
 # turn is a new ask and shows again.
 BOT_CLEARABLE = ("reply", "task")
@@ -228,7 +228,7 @@ def prompt_block(asks: list[dict], moment: datetime | None = None) -> str:
 
 
 def panel(db: sqlite3.Connection, bot_id: str, items: list[dict]) -> list[dict]:
-    """1.1.18: what the red badge's click shows for one bot: every open ask in the badge's own order, each as a
+    """1.1.20: what the red badge's click shows for one bot: every open ask in the badge's own order, each as a
     Needs-you-style item (the whole command and Approve/Deny of a card, the options of a question, the task's
     note, the waiting turn's last reply) plus ``mid`` (the chat line, for "Open in chat"). *items* are the bot's
     Needs-you items (needs_you.needs_you, cleared ones included: clearing there never hides the badge's list)."""

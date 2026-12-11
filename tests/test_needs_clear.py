@@ -1,4 +1,4 @@
-"""0.12.34: Clear hides a Needs-you notice until it changes. 1.1.18: pending cards and questions are hidden too (hide only,
+"""0.12.34: Clear hides a Needs-you notice until it changes. 1.1.20: pending cards and questions are hidden too (hide only,
 nothing is decided), so Clear all clears all."""
 from botoffice import needs_you
 

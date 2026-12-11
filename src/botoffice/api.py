@@ -2641,7 +2641,7 @@ def create_app(
 
     @app.post("/v1/agent/asks/clear")
     async def agent_asks_clear(job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
-        """1.1.18: the bot no longer needs the owner: hides ITS OWN reply and task asks (red badge and Needs-you) and
+        """1.1.20: the bot no longer needs the owner: hides ITS OWN reply and task asks (red badge and Needs-you) and
         dismisses its own unattended "blocked" / "waiting on you" turns. Approval and question cards are never touched
         (only the owner settles them); they are listed in "left"."""
         from . import owner_asks
@@ -2654,7 +2654,7 @@ def create_app(
 
     @app.get("/v1/bots/{bot_id}/owner-asks", dependencies=[Depends(auth)])
     async def bot_owner_asks(bot_id: UUID) -> list[dict]:
-        """1.1.18: the red badge's click: every open ask of this bot (empty = no badge)."""
+        """1.1.20: the red badge's click: every open ask of this bot (empty = no badge)."""
         from . import owner_asks
         _bot(bot_id)
         mine = [item for item in needs_you.needs_you(store, with_cleared=True) if item.get("bot_id") == str(bot_id)]
@@ -4290,7 +4290,7 @@ def create_app(
 
     @app.post("/v1/needs-you/clear", dependencies=[Depends(auth)])
     async def clear_needs_you(body: NeedsYouClear) -> dict:
-        """0.12.34: hide these items until they change. 1.1.18: every kind (a card or question is only hidden here, not decided)."""
+        """0.12.34: hide these items until they change. 1.1.20: every kind (a card or question is only hidden here, not decided)."""
         return {"cleared": needs_you.clear(store, body.ids)}
 
     @app.post("/v1/needs-you/dismiss", response_model=Assignment, dependencies=[Depends(auth)])

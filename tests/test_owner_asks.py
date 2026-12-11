@@ -397,7 +397,7 @@ function el(tag, cls, text) { const attrs = {}; const node = { className: cls, t
   setAttribute: (k, v) => { attrs[k] = v; }, getAttribute: (k) => attrs[k] }; return node; }
 const state = { bots: [], selected: "other" }; const document = { title: "" };
 const calls = [];
-async function showOwnerAsks(bot) { calls.push(["panel", bot.id]); }   // 1.1.18: the list of every open ask (needs-you tests)
+async function showOwnerAsks(bot) { calls.push(["panel", bot.id]); }   // 1.1.20: the list of every open ask (needs-you tests)
 function handleError(e) { throw e; }
 ''' + code + r'''
 const event = { stopped: false, preventDefault() {}, stopPropagation() { this.stopped = true; } };
