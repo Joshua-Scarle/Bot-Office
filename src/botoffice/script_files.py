@@ -16,12 +16,13 @@ import os
 import posixpath
 import re
 import stat as stat_mod
+import uuid
 from dataclasses import dataclass, field
 
 from . import git_guard
 
 MAX_FILES = 4                       # script files hashed per command
-HASH_LIMIT = 8 * 1024 * 1024        # a larger file is not hashed (treated like an unreadable one): the card says so
+HASH_LIMIT = 64 * 1024 * 1024       # hard cap, hashed in chunks; a larger file is "not checked" and never reusable
 SHOW_LIMIT = 3000                   # characters of script text on the card
 TEXT_MARK = "\n--- script text ---\n"   # the card's script text starts here; bot-facing views cut it off
 _WRAPPERS = frozenset({"env", "nohup", "time", "exec", "command", "setsid", "sudo", "nice", "stdbuf", "builtin",
@@ -133,20 +134,71 @@ def _candidates(command: str, cwd: str | None) -> list[tuple[str, bool, str | No
     return list(dict.fromkeys(out))[:MAX_FILES]
 
 
-def _hash(path: str, size: int) -> tuple[str, str]:
-    digest, head = hashlib.sha256(), b""
-    with open(path, "rb") as stream:
-        while chunk := stream.read(1 << 20):
+def command_part(summary: str) -> str:
+    """The card's summary without the script text (everything from TEXT_MARK): the command, and the hash lines.
+    Every consumer that parses a summary as a command, or shows it to the bot, uses this."""
+    return str(summary or "").split(TEXT_MARK)[0]
+
+
+def _quote_text(text: str) -> str:
+    """The script text as it goes on the card: the marker neutralised and every line indented, so the text cannot
+    forge a card line or the marker."""
+    text = text.replace("--- script text ---", "--- script text (quoted) ---")
+    return "\n".join("    | " + line for line in text.split("\n"))
+
+
+@dataclass
+class Opened:
+    sha: str = ""
+    text: str = ""
+    real: str = ""
+    too_large: bool = False
+    not_script: bool = False         # a program path whose first bytes are not "#!"
+
+
+def _read(path: str, shebang: bool) -> Opened:
+    """Open *path* ONCE and take the hash, the shown text and the real path from that one descriptor. The directory
+    part is resolved first; the last component is opened with O_NOFOLLOW|O_NONBLOCK (a FIFO cannot block), must be a
+    regular file, and at most HASH_LIMIT+1 bytes are read whatever stat says (a growing file cannot balloon).
+    OSError: could not be opened or read; IsADirectoryError: not a regular file (skipped by the caller)."""
+    resolved = os.path.realpath(path)
+    fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if stat_mod.S_ISDIR(info.st_mode):
+            raise IsADirectoryError(resolved)
+        if not stat_mod.S_ISREG(info.st_mode):
+            raise OSError(f"not a regular file ({stat_mod.S_IFMT(info.st_mode):o})")
+        out = Opened(real=os.readlink(f"/proc/self/fd/{fd}"))
+        if shebang and os.pread(fd, 2, 0) != b"#!":
+            out.not_script = True
+            return out
+        digest, head, total = hashlib.sha256(), b"", 0
+        while total <= HASH_LIMIT:
+            chunk = os.read(fd, min(1 << 20, HASH_LIMIT + 1 - total))
+            if not chunk:
+                break
             if not head:
                 head = chunk[:SHOW_LIMIT * 4]
             digest.update(chunk)
-    text = head.decode("utf-8", errors="replace") if b"\0" not in head else ""
-    return digest.hexdigest(), _CONTROL.sub("", text.replace("\r", ""))
+            total += len(chunk)
+        if total > HASH_LIMIT:
+            out.too_large = True
+            return out
+        out.sha = digest.hexdigest()
+        text = head.decode("utf-8", errors="replace") if b"\0" not in head else ""
+        out.text = _CONTROL.sub("", text.replace("\r", ""))
+        return out
+    finally:
+        os.close(fd)
 
 
 def scan(command: str, cwd: str | None) -> Found | None:
     """The script files *command* runs (resolved against *cwd*, or the directory of a `cd` before them), hashed;
-    None when it runs none. The user's home is never expanded here: ``~`` is the shell's, not the controller's."""
+    None when it runs none. The user's home is never expanded here: ``~`` is the shell's, not the controller's.
+    A file that cannot be opened, read or hashed never silently passes: the fingerprint gets a marker (unique per
+    request when the file is over the limit or not a regular file, so no standing grant can match it) and the card
+    says the contents were not checked."""
     if not command or len(command) > 64 * 1024:
         return None
     found = Found()
@@ -161,39 +213,28 @@ def scan(command: str, cwd: str | None) -> Found | None:
             path = os.path.join(where, path)
         path = os.path.normpath(path)
         try:
-            info = os.stat(path)
+            opened = _read(path, shebang)
+        except IsADirectoryError:
+            continue
         except (FileNotFoundError, NotADirectoryError):
             # a script path that does not exist yet: the grant must not cover whatever is put there later
-            if not shebang or path.lower().endswith(_SCRIPT_SUFFIX):
-                found.missing.append(path)
+            found.missing.append(path)
             continue
         except OSError as exc:
             found.issue = f"the script {path} could not be read ({type(exc).__name__})"
-            found.marker += f"{path}:unreadable;"
+            found.marker += f"{path}:unreadable:{uuid.uuid4().hex};"
             continue
-        if not stat_mod.S_ISREG(info.st_mode):
+        if opened.not_script:
             continue
-        if shebang:
-            try:
-                with open(path, "rb") as stream:
-                    if stream.read(2) != b"#!":
-                        continue
-            except OSError:
-                continue
-        if info.st_size > HASH_LIMIT:
-            found.issue = f"the script {path} is too large to check ({info.st_size} bytes)"
-            found.marker += f"{path}:{info.st_size}:{info.st_mtime_ns};"
+        if opened.too_large:
+            found.issue = f"the script {path} is over {HASH_LIMIT} bytes and was not checked"
+            found.marker += f"{path}:too-large:{uuid.uuid4().hex};"     # unique: no standing grant can match it
             continue
-        try:
-            sha, text = _hash(path, info.st_size)
-        except OSError as exc:
-            found.issue = f"the script {path} could not be read ({type(exc).__name__})"
-            found.marker += f"{path}:{info.st_size}:{info.st_mtime_ns};"
-            continue
-        found.files.append((path, sha))
+        found.files.append((path, opened.sha))
         if first:
-            found.text = text[:SHOW_LIMIT] + ("\n... (cut: the card shows the first part only)" if len(text) > SHOW_LIMIT else "")
-            found.text_real = os.path.realpath(path)
+            shown = opened.text
+            found.text = shown[:SHOW_LIMIT] + ("\n... (cut: the card shows the first part only)" if len(shown) > SHOW_LIMIT else "")
+            found.text_real = opened.real
             first = False
     if not found.files and not found.issue and not found.missing:
         return None

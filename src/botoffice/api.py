@@ -2702,7 +2702,7 @@ def create_app(
                 return {"id": item["id"], "status": status}
             out = {key: item.get(key) for key in ("id", "created_at", "decided_at", "expires_at", "batch_id",
                                                   "reasked_at")}
-            return {**out, "status": status, "mine": True, "summary": failures.clip((item.get("summary") or "").split(script_files.TEXT_MARK)[0], 200)}
+            return {**out, "status": status, "mine": True, "summary": failures.clip(script_files.command_part(item.get("summary") or ""), 200)}
         with closing(store._connect()) as db:
             if ids.strip():
                 wanted = []

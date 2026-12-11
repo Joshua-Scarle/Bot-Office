@@ -134,7 +134,7 @@ def resume_prompt(approval: int, summary: str, workspace: str | None = None) -> 
     *workspace*: the asking turn's job workspace; the card names it, but this turn runs in a new one that
     the grant matches to it, so the bot is told to run the command as written from where it is (live e2e:
     a `cd <old workspace> &&` prefix made it a different command and raised a second card)."""
-    summary = summary.split(script_files.TEXT_MARK)[0]   # the script text is for the owner's card, not the bot
+    summary = script_files.command_part(summary)   # the script text is for the owner's card, not the bot
     return (f"Approval #{approval} granted by the owner. Bot-Office resumed your task so the approved step runs now: "
             f"{summary}. First check it is still needed (it may have been done another way since, or the state "
             "may have changed); if it is, run exactly that command now, once (the grant "
@@ -160,7 +160,7 @@ def resume_where(workspace: str | None, summary: str) -> str:
 
 def deny_prompt(approval: int, summary: str, note: str | None) -> str:
     """The (hidden) prompt of the follow-up turn after the owner denied card #approval."""
-    summary = summary.split(script_files.TEXT_MARK)[0]
+    summary = script_files.command_part(summary)
     said = f" The owner's note: {note.strip()}" if note and note.strip() else ""
     return (f"Approval #{approval} was denied by the owner: {summary}.{said} Do not run or ask for that exact command "
             f"again in this turn (it is refused without a card). {KEEP_GOING} {STOP_LINE}")
@@ -383,7 +383,7 @@ class Action:
         if not self.script_text:
             return note + "\n(binary or empty file: no text shown)"
         if self.script_text_real and script_files.inside(self.script_text_real, list(roots)):
-            return note + script_files.TEXT_MARK + self.script_text
+            return note + script_files.TEXT_MARK + script_files._quote_text(self.script_text)
         return note + "\n(script outside the workspace: contents not shown)"
 
 
@@ -815,7 +815,7 @@ class Decision:
 
 
 def _short(text: str, limit: int = 160) -> str:
-    line = " ".join(text.split())
+    line = " ".join(script_files.command_part(text).split())
     return line if len(line) <= limit else line[:limit] + "…"
 
 
@@ -1714,7 +1714,7 @@ class Rules:
                                plan_json, old["id"])).rowcount:
             db.execute("INSERT INTO messages (bot_id,role,source,text,created_at,approval_id) VALUES (?,?,?,?,?,?)",
                        (bot, "system", "chat", (f"Approval #{old['id']} asked again (it had timed out): "
-                                                f"{_short(old['summary'].split(script_files.TEXT_MARK)[0])}"), stamp.isoformat(), old["id"]))
+                                                f"{_short(old['summary'])}"), stamp.isoformat(), old["id"]))
             return int(old["id"])
         if db.execute("SELECT COUNT(*) FROM approvals WHERE job_id=?", (str(job.id),)).fetchone()[0] >= APPROVALS_PER_JOB:
             return None
@@ -1725,7 +1725,7 @@ class Rules:
              preset, self._expiry(stamp, unattended), stamp.isoformat(), plan_json, key))
         # 0.11.10: the Approve / Deny card in the bot's chat
         db.execute("INSERT INTO messages (bot_id,role,source,text,created_at,approval_id) VALUES (?,?,?,?,?,?)",
-                   (bot, "system", "chat", f"Approval #{cursor.lastrowid} requested: {_short(summary.split(script_files.TEXT_MARK)[0])}",
+                   (bot, "system", "chat", f"Approval #{cursor.lastrowid} requested: {_short(summary)}",
                     stamp.isoformat(), cursor.lastrowid))
         return int(cursor.lastrowid)
 
@@ -2010,7 +2010,7 @@ class Rules:
         """The (command, cwd) readings of a card's recorded action (summary = "<tool>: <detail>", detail =
         the whole command plus " (in <cwd>)" when the CLI named one). Both the split and the unsplit text
         are returned, so a command that itself ends in "(in ...)" cannot hide its tail from the check."""
-        tool, summary = str(item.get("tool") or ""), str(item.get("summary") or "")
+        tool, summary = str(item.get("tool") or ""), script_files.command_part(item.get("summary") or "")
         prefix = f"{tool}: "
         if not tool or not summary.startswith(prefix):
             return []
@@ -2036,7 +2036,7 @@ class Rules:
             tool = str(item.get("tool") or "")
             if tool.lower() not in REMOTE_SHELL_TOOLS or item.get("push_plan"):
                 return f"{tool or 'this'} tool calls are approved in Bot-Office only"
-            if len(str(item.get("summary") or "")) > APPROVAL_LIMIT:
+            if len(script_files.command_part(item.get("summary") or "")) > APPROVAL_LIMIT:
                 return "the recorded action is too long to check"
             readings = self._remote_commands(item)
             if not readings:
