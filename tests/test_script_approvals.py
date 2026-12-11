@@ -245,8 +245,8 @@ def test_agent_approvals_listing_has_no_script_text(tmp_path):
     app = create_app(settings, store=store, providers={"codex": FakeAdapter()})
     with TestClient(app) as client:
         ada = store.create_bot("Ada", "", "codex", None)
-        store.create("work", "codex", bot_id=ada.id, source="chat")
-        job = store.claim(["desktop-1"], {"codex"})
+        made = store.create("work", "codex", bot_id=ada.id, source="chat")
+        job = store.claim(["desktop-1"], {"codex"}) or store.get(made.id)   # the lifespan scheduler may claim first
         stamp = datetime.now(UTC).isoformat()
         summary = f"Bash: python3 run.py\n[script sha256 {'a' * 64}]{script_files.TEXT_MARK}print('LISTING-SECRET')"
         with closing(store._connect()) as db:
