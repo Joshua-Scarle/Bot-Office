@@ -3050,7 +3050,9 @@ def create_app(
                 owner = target.id
         try:
             return store.create_routine(owner, body.cron, body.prompt, body.enabled, name=body.name,
-                                        created_by="bot", max_bot_routines=MAX_BOT_ROUTINES, precheck=body.precheck)
+                                        created_by="bot", max_bot_routines=MAX_BOT_ROUTINES, precheck=body.precheck,
+                                        # C2: a routine a strict job makes runs strict (owner-only to lift)
+                                        strict=scheduler.rules.strict(job))
         except OverflowError as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
 
@@ -3060,6 +3062,8 @@ def create_app(
         fields = {k: v for k, v in body.model_dump(exclude_unset=True).items() if v is not None}
         if "cron" in fields:
             _routine_gap(fields["cron"])
+        if scheduler.rules.strict(job):
+            fields["strict"] = True   # C2: an edit from a strict job makes it strict; an edit never clears it
         return store.update_routine(routine_id, **fields)
 
     @app.delete("/v1/agent/routines/{routine_id}", status_code=204)

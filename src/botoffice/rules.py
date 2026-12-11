@@ -760,11 +760,13 @@ def _short(text: str, limit: int = 160) -> str:
     return line if len(line) <= limit else line[:limit] + "…"
 
 
-def is_unattended(job: Job, scheduled_runs: str | None = "full") -> bool:
-    """Whether *job* runs under the strict unattended profile: a trigger always; a routine,
-    wake-up, assignment or inbox turn only when its bot's ``scheduled_runs`` is ``gated``."""
+def is_unattended(job: Job, scheduled_runs: str | None = "full", strict_routine: bool = False) -> bool:
+    """Whether *job* runs under the strict unattended profile: a trigger always; a run of a routine stored strict
+    (*strict_routine*, from Rules.trigger_like: a routine a strict job made or edited) always; a routine,
+    wake-up, assignment or inbox turn otherwise only when its bot's ``scheduled_runs`` is ``gated``."""
     source = job.source or "api"
-    return source in STRICT_SOURCES or (source in SCHEDULED_SOURCES and scheduled_runs == "gated")
+    return (source in STRICT_SOURCES or strict_routine
+            or (source in SCHEDULED_SOURCES and scheduled_runs == "gated"))
 
 
 def _related(one: str, other: str) -> bool:
@@ -875,10 +877,19 @@ class Rules:
         return db.execute("SELECT * FROM action_rules WHERE (bot_id IS NULL OR bot_id=?) AND scope IN (?, 'all')",
                           (bot_id, scope)).fetchall()
 
+    def trigger_like(self, job: Job) -> bool:
+        """THE predicate for "treat this run exactly like a trigger run": its source is in STRICT_SOURCES, or it is a
+        run (or a resume or continuation turn) of a routine stored strict. Every strict-only decision uses it."""
+        return job.source in STRICT_SOURCES or self.store.job_in_strict_routine(job)
+
+    def unattended(self, job: Job, scheduled_runs: str | None = "full") -> bool:
+        """is_unattended for *job*, with the routine's stored profile (the scheduler's consumers use this)."""
+        return is_unattended(job, scheduled_runs, self.trigger_like(job))
+
     def strict(self, job: Job) -> bool:
         """is_unattended with the bot's current scheduled_runs setting."""
         bot = self.store.get_bot(job.bot_id) if job.bot_id else None
-        return is_unattended(job, getattr(bot, "scheduled_runs", "full"))
+        return self.unattended(job, getattr(bot, "scheduled_runs", "full"))
 
     def network_allowed(self, bot_id: UUID | str | None, unattended: bool) -> bool:
         """Unattended runs get no network where the CLI can enforce it (Codex sandbox) unless a
@@ -896,6 +907,7 @@ class Rules:
         """(effect, preset, why) for *action* in *job*, without side effects."""
         bot_id = str(job.bot_id) if job.bot_id else None
         unattended = self.strict(job)
+        trigger_like = self.trigger_like(job)
         marker = secret_hit(action, bot_id, self.extra_secrets)
         if marker:
             return "never", "secrets", f"protected path ({marker})"
@@ -915,7 +927,7 @@ class Rules:
             action = dataclasses.replace(action, command=stripped)
         first_party = team.is_first_party_tool(action.tool, job)  # the controller's own bot-to-bot tools: not outbound
         hits = presets_hit(action, first_party)
-        if job.source in STRICT_SOURCES and "outbound" not in hits and _GROK_SEND.search(action.command or ""):
+        if trigger_like and "outbound" not in hits and _GROK_SEND.search(action.command or ""):
             hits.append("outbound")  # a watcher run keeps every Grok send outbound (0.12.24 exemption off)
         scope = "unattended" if unattended else "attended"
         with closing(self.store._connect()) as db:
@@ -947,7 +959,7 @@ class Rules:
             # does any ask rule of the owner's own (not a generic preset) or from the other scope
             own_asks = any(rule["effect"] == "ask" and (rule["kind"] != "preset" or rule in foreign)
                            for rule in rules)
-            if (not own_asks and _is_shell(action) and job.source not in STRICT_SOURCES and job.bot_id
+            if (not own_asks and _is_shell(action) and not trigger_like and job.bot_id
                     and auto_merge.parse(action.command) and auto_merge.enabled(self.store)):
                 return "auto-merge", git_guard.PRESET, f"{guarded} goes to the auto-merge check"
             return "ask", git_guard.PRESET, f"{guarded} always waits for your approval"
@@ -961,7 +973,7 @@ class Rules:
         if verdict.effect == "ask" and verdict.all_keys <= policy.SUDO_ROUTED and _is_shell(action) and \
                 policy.runs_sudo(action.command):
             pass  # sudo goes to the sudo auto-review below (its own hard-stop list), as since 0.12.28
-        elif verdict.effect == "ask" and not (verdict.overridable and job.source not in STRICT_SOURCES
+        elif verdict.effect == "ask" and not (verdict.overridable and not trigger_like
                                                and self._saved_allow(own, action, hits)):
             from . import approval_classes
             chosen = approval_classes.match(self.store, action.tool, action.command)
@@ -1000,7 +1012,7 @@ class Rules:
         review = self._sudo_route(job, action, hits)
         if review is not None:
             return review
-        if ("allow" in effects or overridable) and not (job.source in STRICT_SOURCES and hits):
+        if ("allow" in effects or overridable) and not (trigger_like and hits):
             return "allow", preset, "a specific rule allows it" if overridable else "a rule allows it"
         if first_party:
             return "allow", None, "first-party teammate tool"
@@ -1015,7 +1027,7 @@ class Rules:
     def _sudo_route(self, job: Job, action: Action, hits: list[str]) -> tuple[str, str | None, str] | None:
         if not _is_shell(action) or not sudo_review.is_sudo(action.command) or not policy.runs_sudo(action.command):
             return None  # 0.12.45: the word "sudo" in prose (a here-document, a grep) is not sudo
-        if job.source in STRICT_SOURCES or set(hits) - {"destructive"} or not job.bot_id:
+        if self.trigger_like(job) or set(hits) - {"destructive"} or not job.bot_id:
             return None
         bot = self.store.get_bot(job.bot_id)
         if bot is None or not getattr(bot, "sudo_review", True):

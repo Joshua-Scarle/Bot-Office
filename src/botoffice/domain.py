@@ -508,6 +508,9 @@ class Routine(BaseModel):
     precheck: bool = False
     precheck_skips: int = 0
     last_skip_at: datetime | None = None
+    # security audit 2026-12-10 (C2): made or edited by a job under the strict profile. Every run of it is judged
+    # like a trigger run (rules.trigger_like); only the owner API can clear it (RoutineUpdate.strict)
+    strict: bool = False
     scan_cursor: datetime | None = Field(default=None, exclude=True)
     version: int = Field(default=0, exclude=True)
     pending_run: datetime | None = Field(default=None, exclude=True)
@@ -532,6 +535,7 @@ class RoutineUpdate(BaseModel):
     bot_id: UUID | None = None
     catch_up: CatchUp | None = None
     precheck: bool | None = None
+    strict: bool | None = None  # owner only: the only way to lift (or set) a routine's strict profile
 
     @field_validator("cron")
     @classmethod
