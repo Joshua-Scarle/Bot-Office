@@ -7,7 +7,7 @@ the scheduler retries the same job row later (see ``retry_at``).
 from __future__ import annotations
 
 import re
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 USAGE_LIMIT = "usage_limit"
@@ -18,7 +18,7 @@ TOOL_DENIED = "tool_denied"
 INTERRUPTED = "interrupted"
 LAUNCH = "launch"
 INCOMPLETE = "incomplete"
-# 0.11.0: an unattended run refused before launch (no proven action gate, or over the daily budget)
+# 0.11.0: an unattended run refused before launch (no proven action gate; before 1.0.14 also the daily budget)
 GATE = "gate"
 BUDGET = "budget"
 KINDS = (USAGE_LIMIT, AUTH, TIMEOUT, PROVIDER_ERROR, TOOL_DENIED, INTERRUPTED, LAUNCH, GATE, BUDGET)
@@ -46,8 +46,15 @@ TRANSIENT_TERMS = (
 # Retry policy: kind -> delays before each automatic retry (len = max retries).
 PROVIDER_DELAYS = (timedelta(minutes=2), timedelta(minutes=10))
 TIMEOUT_DELAYS = (timedelta(seconds=0),)
-USAGE_MAX_RETRIES = 2
-USAGE_FALLBACK = timedelta(minutes=30)
+USAGE_MAX_RETRIES = 2  # retries of a usage-limit park whose reset time the provider stated
+USAGE_FALLBACK = timedelta(minutes=30)  # kept for callers; the no-reset schedule is USAGE_FALLBACK_DELAYS
+# 1.1.2: a usage limit with no stated reset retries on a longer schedule (7 retries over 5h45m) that
+# outlasts a 5-hour subscription window instead of giving up after 1 hour
+USAGE_FALLBACK_DELAYS = (timedelta(minutes=15), timedelta(minutes=30), timedelta(minutes=60), timedelta(minutes=60),
+                         timedelta(minutes=60), timedelta(minutes=60), timedelta(minutes=60))
+# 1.1.2: usage-limit parks have their own rolling-hour bucket (store.requeue), so a provider-wide quota
+# outage that parks every bot at once never exhausts max_retries_per_hour for the other retry kinds
+USAGE_PARK_MAX_PER_HOUR = 500  # all jobs together
 USAGE_GRACE = timedelta(minutes=2)
 USAGE_MAX_WAIT = timedelta(days=7)
 # 1.0.2: a job whose login-status probe got no answer (a busy host) is re-queued on its own budget:
@@ -90,7 +97,7 @@ def judge_evidence(state: str, reason: str) -> tuple[int | None, str]:
     if state != "done":
         return None, ""
     reason = reason.strip()
-    if len(reason.split()) >= MIN_EVIDENCE_WORDS or NO_OP_DONE.match(reason):
+    if len(reason.split()) >= MIN_EVIDENCE_WORDS or NO_OP_DONE.match(re.sub(r"^[\W_]+", "", reason)):
         return 1, reason
     return 0, ""
 
@@ -159,6 +166,13 @@ _MONTHS = {name[:3]: number for number, name in enumerate(
     ("january february march april may june july august september october november december").split(), 1)}
 _DATE = r"(?:(\d{4})-(\d{2})-(\d{2})|([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?)"
 RE_IN = re.compile(r"(?:try again|retry|resets?)\s+in\s+(\d+(?:\.\d+)?)\s*(second|sec|minute|min|hour|hr|day)s?", re.I)
+# 1.1.2: compact and compound durations ("Resets in 2h37m9s.", "1d 2h 3m", "2 hours and 15 minutes",
+# "available in about 2h 5m"); RE_IN stays exported for older callers
+_RE_IN_START = re.compile(r"(?:try again|retry|resets?|available)\s+in\s+(?:about\s+)?", re.I)
+_DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-zA-Z])",
+                            re.I)
+_DURATION_SEP = re.compile(r"\s*,?\s*(?:and\b\s*)?", re.I)
+_UNIT_SECONDS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
 RE_AFTER = re.compile(r"retry[-_ ]after[\"']?\s*[:=]\s*(\d+)", re.I)
 RE_DATE_AT = re.compile(r"(?:resets?|try again|available)\s+(?:on\s+|at\s+)?" + _DATE + r"(?:,|\s+at)?\s+" + _TIME + _ZONE, re.I)
 RE_AT = re.compile(r"(?:resets?|try again)\s+(?:at\s+)?" + _TIME + _ZONE, re.I)
@@ -186,6 +200,22 @@ def _hour(hour: str, minute: str | None, meridiem: str | None) -> tuple[int, int
     return h, m
 
 
+def _duration_after(text: str, pos: int) -> float | None:
+    """Seconds of the chained duration tokens starting at *pos* ("2h37m9s", "2 hours and 15 minutes");
+    None when there is none or it adds up to zero."""
+    total, found = 0.0, False
+    while True:
+        part = _DURATION_PART.match(text, pos)
+        if not part:
+            break
+        found = True
+        total += float(part.group(1)) * _UNIT_SECONDS[part.group(2)[0].lower()]
+        pos = part.end()
+        sep = _DURATION_SEP.match(text, pos)
+        pos = sep.end() if sep else pos
+    return total if found and total > 0 else None
+
+
 def parse_reset(text: str | None, now: datetime) -> datetime | None:
     """When a usage limit lifts, from the provider's own message; None if not stated.
 
@@ -196,10 +226,10 @@ def parse_reset(text: str | None, now: datetime) -> datetime | None:
         return None
     if match := RE_AFTER.search(text):
         return now + timedelta(seconds=int(match.group(1)))
-    if match := RE_IN.search(text):
-        amount, unit = float(match.group(1)), match.group(2).lower()
-        seconds = {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit[0]]
-        return now + timedelta(seconds=amount * seconds)
+    for match in _RE_IN_START.finditer(text):
+        seconds = _duration_after(text, match.end())
+        if seconds is not None:
+            return now + timedelta(seconds=seconds)
     if match := RE_DATE_AT.search(text):
         y, mo, d, month_name, day, year2, hour, minute, meridiem, zone_name = match.groups()
         clock = _hour(hour, minute, meridiem)
@@ -242,20 +272,32 @@ def show_time(moment: datetime, now: datetime | None = None) -> str:
 
 
 def retry_at(kind: str, retries_done: int, reset: datetime | None, now: datetime) -> datetime | None:
-    """When to retry automatically after a failure of *kind*; None means do not retry."""
+    """When to retry automatically after a failure of *kind*; None means do not retry.
+
+    1.1.2: the answer is always in UTC (not_before is compared as UTC text in places); a usage limit
+    without a stated reset follows USAGE_FALLBACK_DELAYS, one with a reset keeps USAGE_MAX_RETRIES."""
+    now = _aware(now)
     if kind == USAGE_LIMIT:
+        if reset is None:
+            if retries_done < len(USAGE_FALLBACK_DELAYS):
+                return now + USAGE_FALLBACK_DELAYS[retries_done]
+            return None
         if retries_done >= USAGE_MAX_RETRIES:
             return None
-        if reset is None:
-            return now + USAGE_FALLBACK
+        reset = _aware(reset)
         if reset - now > USAGE_MAX_WAIT:
             return None
-        return max(reset, now) + USAGE_GRACE
+        return (max(reset, now) + USAGE_GRACE).astimezone(UTC)
     if kind == PROVIDER_ERROR and retries_done < len(PROVIDER_DELAYS):
         return now + PROVIDER_DELAYS[retries_done]
     if kind == TIMEOUT and retries_done < len(TIMEOUT_DELAYS):
         return now + TIMEOUT_DELAYS[retries_done]
     return None
+
+
+def _aware(moment: datetime) -> datetime:
+    """*moment* in UTC; a naive one is taken as UTC."""
+    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
 
 
 def login_probe_retry_at(probes_done: int, now: datetime) -> datetime | None:
@@ -279,7 +321,7 @@ KIND_LABELS = {
     INTERRUPTED: "interrupted",
     LAUNCH: "could not start",
     GATE: "action gate not proven",
-    BUDGET: "daily budget used",
+    BUDGET: "daily budget hold (before 1.0.14)",
 }
 
 

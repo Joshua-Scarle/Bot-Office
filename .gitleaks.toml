@@ -34,6 +34,17 @@ commits = [
 ]
 paths = ['''^tests/test_yolo_mode\.py$''']
 
+# Reviewed 2026-12-11: one commit (1.2.0 line, tests/test_gmail_guard.py) uses the placeholder address owner@gmail.com
+# as a fake owner in Gmail-guard tests. Not a real address. Narrow: this commit AND this file AND this rule only.
+[[allowlists]]
+description = "test_gmail_guard placeholder owner address reviewed as non-personal"
+condition = "AND"
+targetRules = ["personal-webmail-address"]
+commits = [
+    '''cc552c0de0db54a4841504e3d826671655f4128c''',
+]
+paths = ['''^tests/test_gmail_guard\.py$''']
+
 # ---- Custom rules (added 2026-11-22 after the history rewrite) ----
 # Generic shapes only: the concrete personal values are in an out-of-repo denylist checked by
 # scripts/check_denylist.sh, so this public file never names them.

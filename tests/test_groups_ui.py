@@ -25,14 +25,14 @@ def _run(script: str) -> None:
 
 
 def test_markup_has_the_section_and_avatar_controls():
-    assert 'id="new-section"' in PAGE and 'id="sidebar-live"' in PAGE and 'aria-live="polite"' in PAGE
+    assert 'id="add-open"' in PAGE and 'text: "New group"' in PAGE and 'text: "New bot"' in PAGE and 'id="new-section"' not in PAGE and 'id="new-bot"' not in PAGE and 'id="sidebar-live"' in PAGE and 'aria-live="polite"' in PAGE
     assert '<dialog id="section-dialog"' in PAGE and 'id="section-delete-cancel" autofocus' in PAGE
     assert 'id="f-presets"' not in PAGE and 'data-kind="pattern"' not in PAGE          # 0.12.11: the Pattern tab is gone
     assert 'id="f-hidden"' in PAGE and '"Hide"' in PAGE and '"Unhide"' in PAGE
     assert 'accept="image/png,image/jpeg,image/webp"' in PAGE and "image/svg" not in PAGE.split('id="f-image"')[1][:200]
     for aria in ('aria-expanded', 'aria-haspopup", "menu"', 'role", "menuitem"'):
         assert aria in PAGE
-    assert '"Move to"' in PAGE and "Delete…" in PAGE and 'event.altKey' in PAGE
+    assert 'Move to group…' in PAGE and "Delete…" in PAGE and 'event.altKey' in PAGE
 
 
 def test_layout_orders_bots_by_section_and_never_loses_one():

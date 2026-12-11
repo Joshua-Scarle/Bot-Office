@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import shutil
 import stat
@@ -21,6 +22,8 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+
+log = logging.getLogger(__name__)
 
 BACKUP_STATUS_ENV = "BOT_OFFICE_BACKUP_STATUS"
 DEFAULT_BACKUP_STATUS = "~/contabo-backup/status.json"
@@ -195,13 +198,24 @@ def build(app_state: Any, backup_path: Path | None = None) -> dict[str, Any]:
     # the acknowledgement is read BEFORE the running count: once the loop has acknowledged the pause nothing
     # new starts, so a count taken after it is final
     acked = scheduler.pause_acknowledged()
-    try:
-        running = len(store.running_job_ids())
-        from . import notify  # late: notify imports this module
+    from . import notify  # late: notify imports this module
 
-        queued = notify.backlog(store)
-    except Exception:  # noqa: BLE001 - any DB failure is the answer here, never a 500
-        db_ok = False
+    for attempt in range(2):  # Bot-Office#9: one retry, so a single transient error does not page the watchdog
+        try:
+            running = len(store.running_job_ids())
+            queued = notify.backlog(store)
+            db_ok = True
+            break
+        except Exception as exc:  # noqa: BLE001 - any DB failure is the answer here, never a 500
+            db_ok = False
+            log.warning("healthz database probe failed (attempt %d): %s: %s", attempt + 1, type(exc).__name__,
+                        str(exc)[:200])
+            if attempt == 0:
+                time.sleep(0.2)
+    try:  # 1.1.0: lane occupancy as this process sees it (general + owner lanes); running_jobs counts them all
+        lanes = scheduler.lane_occupancy()
+    except Exception:  # noqa: BLE001 - never a 500
+        lanes = None
     free = disk_free_pct(settings.data_dir)
     disk_ok = free is None or free >= DISK_LOW_PCT
     return {
@@ -211,6 +225,7 @@ def build(app_state: Any, backup_path: Path | None = None) -> dict[str, Any]:
         "scheduler": {"alive": scheduler_ok, "last_tick_age_seconds": live["last_tick_age_seconds"]},
         "db_reachable": db_ok,
         "running_jobs": running,
+        "lanes": lanes,
         "pause_requested": scheduler.paused(),
         "paused": acked,
         "notify_backlog": queued,

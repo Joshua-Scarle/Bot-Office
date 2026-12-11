@@ -8,6 +8,7 @@ from starlette.websockets import WebSocketDisconnect
 from botoffice import vnc
 from botoffice.api import create_app
 from botoffice.providers.fake import FakeAdapter
+from botoffice.store import JobStore
 
 H = {"Authorization": "Bearer test-token"}
 

@@ -81,7 +81,7 @@ def test_never_waits_with_a_single_lane_but_still_sends(settings):
 
 
 def test_wait_slots_are_lanes_minus_one_and_a_waiting_bot_is_not_asked_to_wait(settings):
-    with Desk(settings) as d:  # 3 lanes
+    with Desk(replace(settings, run_lanes=3)) as d:  # 3 lanes (1.1.0: the default became 4)
         a1, a2, a3, t = d.bot("A1"), d.bot("A2"), d.bot("A3"), d.bot("T")
         j1, h1 = run_job(d.store, a1)
         j2, h2 = run_job(d.store, a2)
@@ -102,7 +102,7 @@ def test_wait_slots_are_lanes_minus_one_and_a_waiting_bot_is_not_asked_to_wait(s
 def test_no_lane_deadlock_with_many_askers(settings):
     """Five askers, 3 lanes, nobody answers: at most lanes-1 = 2 ever wait at once, the rest return at once,
     every wait ends at its timeout, and the table is empty afterwards."""
-    with Desk(settings) as d:
+    with Desk(replace(settings, run_lanes=3)) as d:
         askers, targets, threads = [], [], []
         for i in range(3):
             askers.append(run_job(d.store, d.bot(f"A{i}"))[1])
@@ -134,7 +134,7 @@ class Replier(FakeAdapter):
 
 
 def test_queued_turn_ask_is_answered_in_turn_with_the_fake_provider(settings):
-    with Desk(settings, Replier(), lifespan=True) as d:
+    with Desk(replace(settings, run_lanes=3), Replier(), lifespan=True) as d:
         a1, a2, a3 = d.bot("A1"), d.bot("A2"), d.bot("A3")
         for name in ("T1", "T2", "T3"):
             d.bot(name)

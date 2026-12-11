@@ -818,7 +818,7 @@ def decode_slash(value: str | None) -> dict[str, str] | None:
         out = {"name": data["name"], "args": str(data.get("args") or ""), "mode": data["mode"]}
         if data["name"] == "compact" and data["mode"] == "raw":
             trigger = data.get("trigger")
-            out["trigger"] = trigger if trigger in ("smart", "bot", "manual") else "manual"
+            out["trigger"] = trigger if trigger in ("smart", "bot", "manual", "idle", "cache") else "manual"
         return out
     return None
 

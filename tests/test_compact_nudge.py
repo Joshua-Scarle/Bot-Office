@@ -40,7 +40,7 @@ def test_reminder_only_above_the_threshold_and_silence_counts_as_compact(setting
     scheduler.turns.post_message(bot, "one")
     _run_one(store, scheduler)
     scheduler.turns.post_message(bot, "two")
-    _run_one(store, scheduler)  # 100k before it: below the 240k threshold
+    _run_one(store, scheduler)  # 100k before it: below the 152k threshold (usage fixes: 38%)
     first, second = _user_turns(adapter)
     assert MARK not in first.prompt and MARK not in (first.resume_prompt or "")
     assert MARK not in second.prompt and MARK not in second.resume_prompt
@@ -49,12 +49,12 @@ def test_reminder_only_above_the_threshold_and_silence_counts_as_compact(setting
     _run_one(store, scheduler)  # 250k before it: asked, in the resumed and the fresh prompt
     third = _user_turns(adapter)[-1]
     assert MARK in third.resume_prompt and MARK in third.prompt
-    assert "250k of 400k tokens, past the 240k" in third.resume_prompt
+    assert "250k of 400k tokens, past the 150k" in third.resume_prompt
     assert '`desk compact --defer "<one-line reason>"`' in third.resume_prompt
     # it said nothing: compact by default, and the task in progress does not hold it back
     [entry] = _decisions(settings, bot)
     assert (entry["decision"], entry["by"], entry["outcome"]) == ("compact", "default", "queued")
-    assert entry["tokens"] == 250_000 and entry["soft"] == 240_000 and entry["hard"] == 400_000
+    assert entry["tokens"] == 250_000 and entry["soft"] == 150_000 and entry["hard"] == 400_000
     [queued] = _queued(store, bot)
     assert json.loads(queued["slash"])["trigger"] == "smart"
     _run_one(store, scheduler)  # the compaction turn is not asked
@@ -75,29 +75,33 @@ def test_a_deferral_is_logged_holds_back_compaction_and_is_asked_again(settings,
             smart_compact.request(scheduler.memory.bot_dir(bot_box["bot"].id), str(job.id),
                                   "mid-refactor of 14 files; the diff context is needed", defer=True)
 
-    adapter = ContextAdapter(reports=[{"tokens": 300_000}, {"tokens": 310_000}, {"tokens": 320_000}], during=defer)
+    adapter = ContextAdapter(reports=[{"tokens": 300_000}, {"tokens": 310_000}, {"tokens": 360_000}, {"tokens": 370_000}], during=defer)
     store, scheduler, bot = _setup(settings, adapter)
     bot_box["bot"] = bot
     _task(store, bot)
     for text in ("one", "two", "three"):
         scheduler.turns.post_message(bot, text)
         _run_one(store, scheduler)
+    # Turn 1 -> 300k; Turn 2 nudged at 150k -> defer pushes to 350k; Turn 3 at 310k is below 350k so not nudged
     entries = _decisions(settings, bot)
-    assert [(e["decision"], e["by"]) for e in entries] == [("defer", "bot"), ("defer", "bot")]
+    assert [(e["decision"], e["by"]) for e in entries] == [("defer", "bot")]
     assert entries[-1]["reason"] == "mid-refactor of 14 files; the diff context is needed"
     assert entries[-1]["outcome"].startswith("deferred")
+    assert smart_compact.read_state(scheduler.memory.bot_dir(bot.id))["defer_until_tokens"] == 350_000
     assert _queued(store, bot) == []  # not even the smart compaction at a break
     with closing(store._connect()) as db:
         db.execute("DELETE FROM assignments")
         db.commit()
+    # Turn 3 reported 360k (>= 350k), so Turn 4 ("four") is nudged again and defers to 400k
     scheduler.turns.post_message(bot, "four")
     _run_one(store, scheduler)  # at a natural break now, but the bot deferred again
-    assert _queued(store, bot) == [] and len(_decisions(settings, bot)) == 3
+    assert _queued(store, bot) == [] and len(_decisions(settings, bot)) == 2
     state = smart_compact.read_state(scheduler.memory.bot_dir(bot.id))
+    assert state["defer_until_tokens"] == 400_000
     assert state["decision"]["decision"] == "defer" and "nudge" not in state and "request" not in state
 
 
-def test_an_explicit_compact_decision_is_logged_and_a_refusal_adds_no_chat_line(settings):
+def test_an_explicit_compact_decision_is_logged_and_runs_ahead_of_queued_work(settings):
     bot_box = {}
 
     def ask(job):
@@ -115,8 +119,9 @@ def test_an_explicit_compact_decision_is_logged_and_a_refusal_adds_no_chat_line(
     _run_one(store, scheduler)
     [entry] = _decisions(settings, bot)
     assert (entry["decision"], entry["by"], entry["reason"]) == ("compact", "bot", "finished the step")
-    assert entry["outcome"] == "not at a natural break: another turn is queued or running"
+    assert entry["outcome"] == "queued"  # usage fixes: queued work no longer holds a requested compaction back
     assert not [t for t in _system(store, bot) if "Compaction asked by the bot" in t]
+    assert json.loads(store.claim(("desktop-1",), {"claude"}).slash)["trigger"] == "bot"
 
 
 def test_no_reminder_at_the_hard_limit_or_when_turned_off(settings, monkeypatch):
@@ -212,7 +217,7 @@ def test_compact_decision_runs_ahead_of_the_turns_automatic_continuation(setting
     assert third.auto_kind == "chat" and MARK not in adapter.jobs[-1].resume_prompt
 
 
-def test_owner_turn_queued_still_blocks_a_compact_decision(settings):
+def test_owner_turn_queued_no_longer_blocks_a_compact_decision(settings):
     adapter = ContextAdapter(reports=[{"tokens": 300_000}, {"tokens": 300_000}])
     store, scheduler, bot = _setup(settings, adapter)
     scheduler.turns.post_message(bot, "one")
@@ -221,8 +226,10 @@ def test_owner_turn_queued_still_blocks_a_compact_decision(settings):
     scheduler.turns.post_message(bot, "three")
     _run_one(store, scheduler)  # asked, silent; the owner's "three" is queued
     [entry] = _decisions(settings, bot)
-    assert entry["outcome"] == "not at a natural break: another turn is queued or running"
-    assert [q["slash"] for q in _queued(store, bot)] == [None]
+    assert entry["outcome"] == "queued"  # usage fixes: the compaction runs before the owner's queued turn
+    assert sorted(q["slash"] is None for q in _queued(store, bot)) == [False, True]
+    _run_one(store, scheduler)
+    assert adapter.jobs[-1].prompt == "/compact"
 
 
 def test_a_silent_answer_compacts_even_when_the_last_compaction_left_it_high(settings, monkeypatch):

@@ -46,7 +46,7 @@ def _prepare(store, scheduler, bot, job):
 
 def test_default_layers_are_short_and_split_cleanly():
     rules, system = RULES.default_text(), SYSTEM.default_text()
-    assert len(rules.split()) < 560 and len(rules.split()) + len(system.split()) < 1500  # 0.12.72: +13 words for batch/re-ask cards, total 1499 by trimming wording; 0.12.67 integration: 0.12.61 watch line + 0.12.66 bot-new line, total kept at 1498 by trimming wording; 0.12.66: +18 words for bot-task bot-new; 0.12.47: +13 words for "a refused step never ends your work" (total 1494); 0.12.29: +40 words for the results-folder rule, total kept at 1481 by trimming wording; 0.12.27: +90 words for memory-is-a-snapshot; 0.12.17: +30 words for the done-needs-evidence rule; S5: +75 for the ask-when-ambiguous rule
+    assert len(rules.split()) < 580 and len(rules.split()) + len(system.split()) < 1600  # 1.1.20: +19 words for the `bot-task asks clear` line (limits raised 20/100); 0.12.72: +13 words for batch/re-ask cards, total 1499 by trimming wording; 0.12.67 integration: 0.12.61 watch line + 0.12.66 bot-new line, total kept at 1498 by trimming wording; 0.12.66: +18 words for bot-task bot-new; 0.12.47: +13 words for "a refused step never ends your work" (total 1494); 0.12.29: +40 words for the results-folder rule, total kept at 1481 by trimming wording; 0.12.27: +90 words for memory-is-a-snapshot; 0.12.17: +30 words for the done-needs-evidence rule; S5: +75 for the ask-when-ambiguous rule
     # the owner's own words, in substance
     for needed in ("Keep working on your task until", "the goal is met", "stuck and need the user's help",
                    "another rule or instruction tells you to stop", "not an endless goal",
@@ -178,13 +178,17 @@ def test_layer_api_is_owner_only(settings, path, layer):
 def test_settings_api_auto_continue(settings):
     app = create_app(settings, {"codex": FakeAdapter()})
     with TestClient(app) as client:
-        assert client.get("/v1/settings", headers=OWNER).json()["auto_continue"].items() >= {"enabled": True, "max": 10}.items()
+        got = client.get("/v1/settings", headers=OWNER).json()
+        assert got["auto_continue"].items() >= {"enabled": True, "per_hour": 240}.items()
+        assert "max" not in got["auto_continue"]  # 1.0.14: the chat limit is retired
         saved = client.put("/v1/settings", headers=OWNER, json={"auto_continue": {"enabled": False, "max": 4}}).json()
-        assert saved["auto_continue"].items() >= {"enabled": False, "max": 4}.items()
-        assert client.put("/v1/settings", headers=OWNER, json={"auto_continue": {"max": 0}}).status_code == 422
-        assert client.put("/v1/settings", headers=OWNER, json={"auto_continue": {"max": 999}}).status_code == 422
+        assert saved["auto_continue"]["enabled"] is False and "max" not in saved["auto_continue"]
+        assert client.put("/v1/settings", headers=OWNER, json={"auto_continue": {"per_hour": 0}}).status_code == 422
+        assert client.put("/v1/settings", headers=OWNER, json={"pacing": {"stuck_after": 0}}).status_code == 422
+        paced = client.put("/v1/settings", headers=OWNER, json={"pacing": {"max_minutes": 60}}).json()
+        assert paced["pacing"].items() >= {"enabled": True, "stuck_after": 3, "base_minutes": 5, "max_minutes": 60}.items()
         partial = client.put("/v1/settings", headers=OWNER, json={"auto_continue": {"enabled": True}}).json()
-        assert partial["auto_continue"].items() >= {"enabled": True, "max": 4}.items()
+        assert partial["auto_continue"]["enabled"] is True and partial["pacing"]["max_minutes"] == 60
         assert client.put("/v1/settings", json={"auto_continue": {"enabled": False}}).status_code == 401
         assert client.get("/v1/settings").status_code == 401
 
@@ -193,7 +197,7 @@ def test_settings_page_markup():
     from importlib.resources import files
     html = files("botoffice").joinpath("static/bot-office.html").read_text()
     for needed in ('id="office-settings"', 'id="settings-dialog"', "Rules for all bots", 'id="rules-reset"',
-                   'id="auto-continue"', 'id="auto-continue-max"', 'id="engines-list"', 'id="set-advanced"',
+                   'id="auto-continue"', 'id="pace-stuck-after"', 'id="engines-list"', 'id="set-advanced"',
                    "<summary>Advanced</summary>", 'id="system-reset"', '"/v1/rules-for-all-bots"',
                    '"/v1/system-prompt"', '"/v1/settings"'):
         assert needed in html

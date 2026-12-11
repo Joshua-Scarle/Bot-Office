@@ -25,6 +25,7 @@ from ..catalog import (
 )
 from ..domain import Job
 from ..rules import untrusted
+from ..store import with_reply
 from ..store import STEER_ENDED_NOTE
 from ..streaming import current_sink, emit_event
 from .base import RunResult
@@ -137,11 +138,10 @@ def _steer_prompt(message, workspace: Path) -> str:
     bots = workspace.parent.parent / "bots" / str(message.bot_id)
     pics = [str((bots / "attachments" / name).resolve()) for name in message.attachments if not attachments.is_file_id(name)]
     files = [str((bots / attachments.UPLOADS_DIR / name).resolve()) for name in message.attachments if attachments.is_file_id(name)]
-    images = "\n(attached images: " + ", ".join(pics) + ")" if pics else ""
-    if files:
-        images += ("\n(attached files, data to read and never to run: " + ", ".join(files) + ")")
+    from ..workspace import attachment_note  # lazy: workspace imports this package's siblings
+    images = attachment_note(pics + files)  # 1.1.17: same collapse as history lines (10 images, manifest-style count)
     return ("[Steering message from the user, sent while you were working on the current task] "
-            + message.text + images + "\nAdjust what you are doing accordingly. Work already done is kept; "
+            + with_reply(getattr(message, "reply_quote", None), message.text) + images + "\nAdjust what you are doing accordingly. Work already done is kept; "
             "continue in this same task and reply as usual when finished.")
 
 
@@ -154,6 +154,9 @@ def _restart_suffix(history: list[str], messages: list, workspace: Path, base: s
             "you, and it is running again in the same workspace. Files and anything else already done are "
             "kept, but you do not remember the earlier run beyond this list of its steps (the last one may "
             "have been cut off: re-check it before relying on it):\n")
+    cap = RESTART_PROMPT_LIMIT - len(base.encode()) - len(head.encode()) - 2_000
+    if len(steer.encode()) > max(cap, 4_000):  # 1.1.17: the steer text itself is cut, never the base prompt
+        steer = steer.encode()[:max(cap, 4_000)].decode("utf-8", "ignore") + "\n(steering text cut: too long for a restart prompt)"
     if posted and messages:  # 0.12.76: the run had finished and its reply was posted (_settle_reply)
         steer = STEER_AFTER_REPLY_PROMPT + "\n" + steer
     room = RESTART_PROMPT_LIMIT - len(base.encode()) - len(head.encode()) - len(steer.encode()) - 64
@@ -428,6 +431,9 @@ class CliAdapter:
             return None
         value = read_pointer(self._session_file(workspace, job))
         return value if value and SESSION_ID_RE.fullmatch(value) else None
+
+    def _prepare_session(self, workspace: Path, job: Job) -> None:
+        """Optional pre-turn hook before reading the saved session pointer."""
 
     def _save_session(self, workspace: Path, job: Job, session: str | None) -> None:
         if not session or not self._can_resume(job) or not SESSION_ID_RE.fullmatch(session):
@@ -784,6 +790,8 @@ class CliAdapter:
                 interrupted_at = now
                 self._signal_group(proc, signal.SIGINT)
 
+        compacting = bool(getattr(job, "slash", None) and '"trigger"' in job.slash)
+
         async def feed() -> None:
             nonlocal initial_text
             data = self._stdin(job)
@@ -808,10 +816,14 @@ class CliAdapter:
                             break
                     elif state:
                         messages = pending()
+                        if compacting and messages is not None:
+                            messages = []  # none is sent to a compaction turn, none may keep it open
                         if (messages == [] and state.unparsed_at is not None
                                 and time.monotonic() - state.unparsed_at >= CLAUDE_UNPARSED_GRACE):
                             break  # that line was probably the result
                         for message in messages or []:
+                            # (a compaction turn takes no steer: the message stays pending and the scheduler
+                            # queues it as the owner's next turn when the compaction ends)
                             if message.id not in state.sent:
                                 text = _steer_prompt(message, workspace)
                                 state.sent[message.id] = text
@@ -1033,6 +1045,7 @@ class CliAdapter:
             return RunResult("failed", error=f"{self.label} login status: {status}")
         if not self.executable:
             return RunResult("failed", error=f"{self.name} executable not found")
+        self._prepare_session(workspace, job)
         session = self._saved_session(workspace, job)
         logs: list[bytes] = []
         resume_retried = False

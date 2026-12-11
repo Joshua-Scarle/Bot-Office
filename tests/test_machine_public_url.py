@@ -93,7 +93,14 @@ def _pending_card(store):
     code = machines.create_code(store, "laptop")["code"]
     reply = machines.redeem(store, code, "lap", "Linux", "0.3.0")
     machine = machines.activate(store, reply["machine_id"], reply["fingerprint"])
-    item = machines.record_request(store, job, machine, "ls", {"path": "~", "depth": 1})
+    # 1.1.21: the only computer card left is a delete/overwrite action under the owner's chat lease
+    from botoffice import machine_consent
+    machine_consent.ask(store, job, machine, "tidy the build folder on the laptop for this job")
+    message = store.add_message(bot.id, "user", "yes", job_id=job.id)
+    assert machine_consent.on_owner_message(store, str(bot.id), message.id, "yes", str(job.id),
+                                           interactive=True)["grant_id"]
+    item = machines.record_request(store, job, machine, "run", {"argv": ["rm", "old.log"], "sh": None, "cwd": "/home/u",
+                                                                "timeout": 30})
     assert item["status"] == "pending"
     return bot, job, item
 
@@ -126,8 +133,9 @@ def test_self_md_carries_the_laptop_rule(public):
     bot = store.create_bot("Ada", "", "codex", None)
     job = store.create("work", "codex", bot_id=bot.id, source="chat")
     text = workspace.build_self(bot, job)
-    assert "Owner's laptop:" in text and "ONLY when the owner asks" in text and "never to browse" in text
-    assert "(the VPS)" in text
+    assert "Owner's laptop:" in text and "genuinely needs something there" in text and "never to browse" in text
+    assert "machine ask --reason" in text and "Only Joshua's own reply in this chat is approval" in text
+    assert "do not ask again in other words in this job" in text and "still needs his card" in text
 
 
 def test_toml_fallback_reads_the_agent_files():

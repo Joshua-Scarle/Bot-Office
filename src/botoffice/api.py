@@ -31,21 +31,22 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from . import approval_batch, approval_classes, attachments, auto_merge, avatars, baseline, continuation, duet_bridge, git_guard, github_access, grok_bridge, health
+from . import approval_batch, approval_classes, attachments, auto_merge, avatars, baseline, continuation, desktop_notify, duet_bridge, git_guard, github_access, grok_bridge, health
 from . import bot_desktops, email_policy, failures, grouping, isolation, needs_you, notify, recall, safefs, team, vnc, yolo
 from . import policy as policy_mod
-from . import machines_api
+from . import machine_consent, machines_api
 from . import sections as sections_mod
 from . import slash as slash_mod
 from . import rules as action_rules
 from . import usage as budgets
-from . import passkey, remote_access
-from . import rules_sync, shared_work, smart_compact, stall_sweep
+from . import pacing, passkey, remote_access, weekly_pacing
+from . import ask_route, groups as groups_mod, memory_upkeep, rules_sync, shared_work, smart_compact, stall_sweep
 from .auth import auth_dependency, bearer, require_owner_role
 from .catalog import (
     ENGINE_LABELS,
     ENGINES,
     STATIC_MODELS,
+    banned_model,
     capability_tier,
     choice_label,
     default_effort,
@@ -121,7 +122,7 @@ from .providers.cursor import CursorAdapter
 from .providers.grok import GrokAdapter
 from .providers.opencode import OpenCodeAdapter
 from .scheduler import Scheduler, on_terminate
-from .store import BotCreateLimit, EditError, JobStore
+from .store import BotCreateLimit, EditError, JobStore, ReplyError
 from .turns import MessageHeldError, TurnError
 from .watchers import BODY_LIMIT as WATCHER_BODY_LIMIT
 from .watchers import WatcherError
@@ -172,15 +173,25 @@ class BotSectionMove(BaseModel):
 class AutoContinueBody(BaseModel):
     """0.11.10: one section for chat auto-continue and the task loop (continuation.py)."""
     enabled: bool | None = None
-    max: int | None = None
     no_progress: int | None = None
-    consecutive: int | None = None  # 1.0.6: retired; accepted from old clients and ignored
-    # a whole number, or null / "unlimited" for no cap
-    per_bot_day: int | Literal["unlimited"] | None = None
+    # the office-wide hourly ceiling (pacing only): a whole number, or null / "unlimited" for none
     per_hour: int | Literal["unlimited"] | None = None
     evidence: bool | None = None
     evidence_min: int | None = None
+    # retired, accepted from old clients and ignored: consecutive (1.0.6); max, per_bot_day, hold_hours (1.0.14)
+    consecutive: int | None = None
+    max: int | None = None
+    per_bot_day: int | Literal["unlimited"] | None = None
     hold_hours: int | None = None
+
+
+class PacingBody(BaseModel):
+    """1.0.14 smart limits (pacing.py): how a bot that makes no progress is slowed."""
+    enabled: bool | None = None
+    stuck_after: int | None = None
+    base_minutes: int | None = None
+    max_minutes: int | None = None
+    lookback_hours: int | None = None
 
 
 class ApprovalClassCreate(BaseModel):
@@ -244,6 +255,10 @@ class CompactionBody(BaseModel):
     bot_requests: bool | None = None
     cooldown_min: int | None = None
     nudge: bool | None = None  # 0.12.56
+    idle_cache: bool | None = None  # 1.2.5: compact an idle bot just before its prompt cache expires
+    idle_cache_min_tokens: int | None = None
+    idle_cache_margin_min: int | None = None
+    idle_cache_per_hour: int | None = None
 
 
 class AgentCompactRequest(BaseModel):
@@ -251,9 +266,21 @@ class AgentCompactRequest(BaseModel):
     defer: bool = False  # 0.12.56: not now; *reason* says why compacting would hurt the current work
 
 
+class WeeklyPacingBody(BaseModel):
+    enabled: bool | None = None
+    mode: Literal["shadow", "enforce"] | None = None
+    pct_per_day: float | None = None
+    unknown_usage_max_pct: float | None = None
+    prices: dict[str, dict[str, float]] | None = None
+    weights: dict[str, Any] | None = None
+    providers: dict[str, dict[str, Any]] | None = None
+
+
 class SettingsBody(BaseModel):
     approval_mode: Literal["normal", "yolo"] | None = None
     auto_continue: AutoContinueBody | None = None
+    pacing: PacingBody | None = None
+    weekly_pacing: WeeklyPacingBody | None = None
     compaction: CompactionBody | None = None
     approvals: ApprovalsBody | None = None
     notifications: NotificationsBody | None = None
@@ -267,6 +294,17 @@ class AgentMessageCreate(BaseModel):
     mode: Literal["steer", "queue"] = "steer"
     wait: bool = False
     timeout: float = Field(default=30, gt=0, le=120)
+
+
+class GroupMemberChange(BaseModel):
+    action: Literal["add", "remove"]
+    bot: str = Field(min_length=1, max_length=200)
+
+
+class GroupCreate(BaseModel):
+    slug: str = Field(max_length=60)
+    members: list[str] = Field(min_length=1, max_length=groups_mod.MAX_MEMBERS)
+    text: str = Field(default="", max_length=200_000)
 
 
 class TeamAsk(AgentMessageCreate):
@@ -447,6 +485,7 @@ class AgentRoutine(BaseModel):
     cron: str = Field(min_length=1, max_length=100)
     prompt: str = Field(min_length=1, max_length=20_000)
     enabled: bool = True
+    precheck: bool = False  # usage fixes: a check routine that runs only when something changed
 
     _cron = field_validator("cron")(_check_cron)
 
@@ -456,6 +495,7 @@ class AgentRoutineUpdate(BaseModel):
     cron: str | None = Field(default=None, min_length=1, max_length=100)
     prompt: str | None = Field(default=None, min_length=1, max_length=20_000)
     enabled: bool | None = None
+    precheck: bool | None = None
 
     @field_validator("cron")
     @classmethod
@@ -551,7 +591,30 @@ STT_MIN_SECONDS, STT_MAX_SECONDS = 0.3, 120.0
 STT_PER_MINUTE = 20
 TTS_PER_MINUTE = 120
 SPEAKABLE_PER_MINUTE = 60
+UPLOAD_SLOT_WAIT_SECONDS = 60.0  # 1.1.17: how long an upload waits for a free slot before a 429
+NON_OWNER_UPLOADS_PER_MINUTE = 30  # 1.1.17: the old limit, for a remote identity that is not the owner
 UPLOAD_IDLE_SECONDS = 60.0  # 1.0.5: an attachment upload that sends nothing for this long is ended (408)
+UPLOAD_WRITE_BYTES = 1024 * 1024  # 1.2.3: an upload body is written to its partial file in pieces of this size ...
+UPLOAD_FLUSH_SECONDS = 30.0  # ... or at least this often, so a slow upload's partial file stays fresh
+UPLOAD_BUSY_RETRY_SECONDS = 5  # 1.2.3: the Retry-After of a "server busy" 429 (no free upload slot)
+
+
+class _UploadCancelled(Exception):
+    """1.2.3: the client went away mid-body; the route answers 499 after the partial file is removed."""
+
+
+def upload_rate_limit() -> int:
+    """1.1.17: uploads per bot per minute for the owner: BOT_OFFICE_UPLOADS_PER_MINUTE (default 600).
+    Any other identity that passes ``auth`` (a remote relay) keeps the old 30 a minute."""
+    identity = remote_access.current_remote_identity.get()
+    if identity is not None and identity.role != remote_access.ROLE_OWNER:
+        return NON_OWNER_UPLOADS_PER_MINUTE
+    try:
+        return max(int(os.environ.get("BOT_OFFICE_UPLOADS_PER_MINUTE", "600")), 1)
+    except ValueError:
+        return 600
+
+
 STT_READ_SECONDS = 30.0  # a slow upload never holds a connection open longer
 # synthesized audio is served as an opaque download, never rendered as a document
 AUDIO_HEADERS = {
@@ -786,6 +849,34 @@ def create_app(
     attachment_global_lock = asyncio.Lock()
     upload_slots = asyncio.Semaphore(4)
 
+    def _refs_if_prune_due() -> dict[str, set[str]] | None:
+        return store.attachment_references() if attachments.prune_due(settings.data_dir) else None
+
+    prune_state: dict[str, asyncio.Task | None] = {"task": None}
+
+    def schedule_prune() -> None:
+        """1.2.3: an upload no longer prunes inline (that needs every message's references under the global lock):
+        when a prune is due, one background pass runs under the global lock, so it never overlaps a message post."""
+        task = prune_state["task"]
+        if (task is not None and not task.done()) or not attachments.prune_due(settings.data_dir):
+            return
+
+        async def run() -> None:
+            try:
+                async with attachment_global_lock:
+                    refs = await asyncio.to_thread(_refs_if_prune_due)
+                    if refs is not None:
+                        await attachment_io(attachments.prune_if_due, settings.data_dir, refs)
+            except Exception:
+                log.exception("attachment prune failed")
+        prune_state["task"] = asyncio.create_task(run(), name="botoffice-attachment-prune")
+
+    async def prune_now() -> None:
+        """A bot whose storage looks full may only be full of day-old unsent uploads: free those (then retry once)."""
+        async with attachment_global_lock:
+            refs = await asyncio.to_thread(store.attachment_references)
+            await attachment_io(attachments.prune, settings.data_dir, refs)
+
     async def attachment_io(fn, *args):
         # Keep the lock held until a worker finishes even if its caller is cancelled.
         task = asyncio.create_task(asyncio.to_thread(fn, *args))
@@ -841,7 +932,8 @@ def create_app(
 
     def _post_owner_message_ex(bot: Bot, text: str, *, reason: str | None = None,
                                attachments: list[str] | None = None,
-                               queue: bool = False) -> tuple[Message, Job, str, str | None]:
+                               queue: bool = False,
+                               reply: tuple[int, str] | None = None) -> tuple[Message, Job, str, str | None]:
         """An owner chat post: steered into the bot's running or queued turn (see JobStore.post_steer)
         unless the caller asks for a separate queued turn (mode "queue"). Returns (message, job, delivery,
         note): delivery "steer" (attached to the working turn), "queue" (a new turn behind other work, the
@@ -852,13 +944,13 @@ def create_app(
         if not queue:
             _, steer_reason = scheduler.turns._validate(bot.default_provider, reason, bot)
             result, note = store.post_steer_explained(bot.id, text, attachments or [], steer_reason,
-                                                      unsteerable=_steer_blocked(bot))
+                                                      unsteerable=_steer_blocked(bot), reply=reply)
             if result:
                 message, job = result
                 if message.steer_status == "queued":  # the engine cannot take it mid-run: said at once
                     return message, job, "queue", message.steer_note
                 return message, job, "steer", None
-        message, job = scheduler.turns.post_message(bot, text, reason=reason, attachments=attachments)
+        message, job = scheduler.turns.post_message(bot, text, reason=reason, attachments=attachments, reply=reply)
         others = [item for item in store.pending_jobs(bot.id) if str(item.id) != str(job.id)]
         if not others:
             return message, job, "start", None
@@ -989,6 +1081,8 @@ def create_app(
         provider = body.provider
         if bot and "provider" not in body.model_fields_set:
             provider = bot.default_provider
+        if body.model:
+            _check_model(provider, body.model)  # 1.0.20.6: an explicit model may not be a banned one
         try:
             return scheduler.turns.create_job(
                 body.prompt,
@@ -1198,7 +1292,7 @@ def create_app(
                     models = []
             if not models:
                 models = list(STATIC_MODELS.get(info.name, ()))
-            models = shortlist_models(info.name, models)
+            models = shortlist_models(info.name, [m for m in models if not banned_model(m[0])])
             return EngineChoice(
                 engine=info.name,
                 label=ENGINE_LABELS[info.name],
@@ -1332,7 +1426,7 @@ def create_app(
         return bots
 
     @app.get("/v1/bots", response_model=list[Bot], dependencies=[Depends(auth)])
-    async def list_bots() -> list[Bot]:
+    def list_bots() -> list[Bot]:
         return _with_status(store.list_bots())
 
     @app.post("/v1/bots/{bot_id}/read", response_model=Bot, dependencies=[Depends(auth)])
@@ -1351,7 +1445,7 @@ def create_app(
         return store.bot_unread(bot_id)
 
     @app.get("/v1/bots/{bot_id}", response_model=Bot, dependencies=[Depends(auth)])
-    async def get_bot(bot_id: UUID) -> Bot:
+    def get_bot(bot_id: UUID) -> Bot:
         _bot(bot_id)
         return _with_status([store.bot_unread(bot_id)])[0]  # unread fields so a client can resync, and the live status
 
@@ -1523,7 +1617,7 @@ def create_app(
         return memory.bot_dir(bot_id) / ICON_FILE
 
     @app.post("/v1/bots/{bot_id}/attachments", status_code=201, dependencies=[Depends(auth)])
-    async def upload_attachment(bot_id: UUID, request: Request, name: str | None = None) -> dict:
+    async def upload_attachment(bot_id: UUID, request: Request, name: str | None = None, path: str | None = None) -> dict:
         """Raw body upload. Without ``name`` the body must be an image (10 MiB). With ``name`` (0.11.13) an image is
         still stored as an image; anything else is stored as a file of that name (BOT_OFFICE_MAX_UPLOAD_MB, 50)."""
         _bot(bot_id)
@@ -1536,65 +1630,147 @@ def create_app(
                     raise HTTPException(status_code=413, detail=too_big)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail="invalid content length") from exc
-        if upload_slots.locked():
-            raise HTTPException(status_code=429, detail="too many concurrent uploads")
-        async with upload_slots:
+        # 1.1.17: free space first, before a body is read: refuse when this file would leave under the floor
+        if await asyncio.to_thread(attachments.disk_too_full, settings.data_dir, int(length) if length and length.isdigit() else 0):
+            raise HTTPException(status_code=507, detail=attachments.DISK_FULL_TEXT)
+        # 1.1.17: a busy slot is waited for (up to UPLOAD_SLOT_WAIT_SECONDS), not answered with an instant 429
+        try:
+            await asyncio.wait_for(upload_slots.acquire(), UPLOAD_SLOT_WAIT_SECONDS)
+        except TimeoutError as exc:
+            # 1.2.3: Retry-After tells the page when to try again by itself
+            raise HTTPException(status_code=429, detail="the server is busy with other uploads; try this file again in a minute",
+                                headers={"Retry-After": str(UPLOAD_BUSY_RETRY_SECONDS)}) from exc
+        held = 0  # bytes reserved against the disk floor while this upload is in flight (released in finally)
+        try:
+            # 1.1.17: reserve the size under a lock, so concurrent uploads cannot all pass the same free-space check
+            declared = int(length) if length and length.isdigit() else 0
+            if not attachments.reserve_disk(settings.data_dir, declared):
+                raise HTTPException(status_code=507, detail=attachments.DISK_FULL_TEXT)
+            held = declared
             cutoff = time.monotonic() - 60
             recent = [stamp for stamp in attachment_uploads.get(bot_id, []) if stamp > cutoff]
-            if len(recent) >= 30:
-                raise HTTPException(status_code=429, detail="too many attachment uploads")
+            if len(recent) >= upload_rate_limit():
+                wait = max(1, int(recent[0] + 60 - time.monotonic()) + 1)  # 1.2.3: when the minute's window frees
+                raise HTTPException(status_code=429, detail="too many attachment uploads this minute; wait a moment and retry",
+                                    headers={"Retry-After": str(wait)})
             recent.append(time.monotonic())
             attachment_uploads[bot_id] = recent
-            data = bytearray()
-            started = time.monotonic()
-            loop = asyncio.get_running_loop()
             try:
-                # 1.0.5: the page sets no deadline on an upload (a slow uplink may need minutes), so the server ends
-                # one that stalls: no byte for UPLOAD_IDLE_SECONDS frees its upload slot with 408
-                async with asyncio.timeout(UPLOAD_IDLE_SECONDS) as idle:
-                    async for chunk in request.stream():
-                        if len(data) + len(chunk) > limit:
-                            raise HTTPException(status_code=413, detail=too_big)
-                        data.extend(chunk)
-                        idle.reschedule(loop.time() + UPLOAD_IDLE_SECONDS)
-            except ClientDisconnect:
-                # 1.0.5: the browser (or the proxy) gave up mid-body: one line, not a traceback; nothing is stored
-                log.warning("upload cancelled by the client after %d of %s bytes in %.1f s (bot %s)",
-                            len(data), length or "?", time.monotonic() - started, bot_id)
-                return Response(status_code=499)
-            except TimeoutError as exc:
-                log.warning("upload stalled: no data for %.0f s after %d of %s bytes (bot %s)",
-                            UPLOAD_IDLE_SECONDS, len(data), length or "?", bot_id)
-                raise HTTPException(status_code=408, detail="the upload stalled; try again") from exc
-            if not data:
-                raise HTTPException(status_code=400, detail="file is empty" if name else "image is empty")
-            mime = _sniff_image(data)
-            if not mime and not name:
-                raise HTTPException(status_code=415, detail="unsupported image")
-            if mime and len(data) > attachments.MAX_BYTES:
-                raise HTTPException(status_code=413, detail="image too large")
-            try:
-                async with attachment_global_lock, attachment_lock(bot_id):
-                    _bot(bot_id)
-                    refs = await asyncio.to_thread(store.attachment_references)
-                    if mime:
-                        stored = await attachment_io(attachments.save, settings.data_dir, bot_id, data, mime, refs)
-                    else:
-                        stored = await attachment_io(attachments.save_file, settings.data_dir, bot_id, data, name or "file", refs)
-            except OverflowError as exc:
-                raise HTTPException(status_code=507, detail=str(exc)) from exc
+                # made on the loop (a mkdir and an open): a cancellation cannot land between creating it and cleaning up
+                part = attachments.Upload(settings.data_dir, bot_id, bool(name))
             except (ValueError, OSError) as exc:
                 raise HTTPException(status_code=400, detail="invalid attachment directory") from exc
-            return {"id": stored, "mime": mime or "application/octet-stream", "size": len(data), "kind": "image" if mime else "file",
+            try:
+                stored, size, mime = await _stream_upload(bot_id, request, part, name, path, limit, too_big, length, held)
+            except BaseException:
+                await attachment_io(part.discard)  # idempotent; also covers 413/415/400/507 and a cancelled request
+                raise
+            finally:
+                held = max(held, part.size)  # what _stream_upload reserved on the way is released below
+            schedule_prune()
+            return {"id": stored, "mime": mime or "application/octet-stream", "size": size, "kind": "image" if mime else "file",
                     "name": None if mime else attachments.display_name(stored),
                     "url": f"/v1/bots/{bot_id}/attachments/{stored}"}
+        except _UploadCancelled:
+            return Response(status_code=499)
+        finally:
+            if held:
+                attachments.release_disk(held)
+            upload_slots.release()
+
+    async def _stream_upload(bot_id: UUID, request: Request, part: attachments.Upload, name: str | None, path: str | None,
+                             limit: int, too_big: str, length: str | None, held: int) -> tuple[str, int, str | None]:
+        """1.2.3: the body goes to the partial file in UPLOAD_WRITE_BYTES writes (or every UPLOAD_FLUSH_SECONDS) and is
+        renamed into place under the bot's own lock; only the first bytes stay in memory (for the image sniff).
+        Bytes beyond the declared length are reserved against the disk floor as they arrive (the caller releases
+        ``max(held, part.size)``)."""
+        started = time.monotonic()
+        loop = asyncio.get_running_loop()
+        head = b""
+        pending = bytearray()
+        last_write = loop.time()
+
+        async def flush() -> None:
+            nonlocal last_write
+            grow = part.size + len(pending) - max(held, part.size)
+            if grow > 0 and not attachments.reserve_disk(settings.data_dir, grow):
+                raise HTTPException(status_code=507, detail=attachments.DISK_FULL_TEXT)
+            before = part.size
+            try:
+                await attachment_io(part.write, bytes(pending))
+            except BaseException:
+                if grow > 0 and part.size == before:  # nothing written: give back what this write reserved
+                    attachments.release_disk(grow)
+                raise
+            pending.clear()
+            last_write = loop.time()
+
+        try:
+            # 1.0.5: the page sets no deadline on an upload (a slow uplink may need minutes), so the server ends
+            # one that stalls: no byte for UPLOAD_IDLE_SECONDS frees its upload slot with 408
+            async with asyncio.timeout(UPLOAD_IDLE_SECONDS) as idle:
+                async for chunk in request.stream():
+                    if part.size + len(pending) + len(chunk) > limit:
+                        raise HTTPException(status_code=413, detail=too_big)
+                    if len(head) < attachments.SNIFF_BYTES:
+                        head += chunk[: attachments.SNIFF_BYTES - len(head)]
+                    pending.extend(chunk)
+                    if len(pending) >= UPLOAD_WRITE_BYTES or loop.time() - last_write > UPLOAD_FLUSH_SECONDS:
+                        await flush()
+                        if _sniff_image(head) and part.size > attachments.MAX_BYTES:
+                            raise HTTPException(status_code=413, detail="image too large")
+                    idle.reschedule(loop.time() + UPLOAD_IDLE_SECONDS)
+                if pending:
+                    await flush()
+        except ClientDisconnect:
+            # 1.0.5: the browser (or the proxy) gave up mid-body: one line, not a traceback; nothing is stored
+            log.warning("upload cancelled by the client after %d of %s bytes in %.1f s (bot %s)",
+                        part.size + len(pending), length or "?", time.monotonic() - started, bot_id)
+            raise _UploadCancelled() from None
+        except TimeoutError as exc:
+            log.warning("upload stalled: no data for %.0f s after %d of %s bytes (bot %s)",
+                        UPLOAD_IDLE_SECONDS, part.size + len(pending), length or "?", bot_id)
+            raise HTTPException(status_code=408, detail="the upload stalled; try again") from exc
+        if not part.size:
+            raise HTTPException(status_code=400, detail="file is empty" if name else "image is empty")
+        mime = _sniff_image(head)
+        if not mime and not name:
+            raise HTTPException(status_code=415, detail="unsupported image")
+        if mime and part.size > attachments.MAX_BYTES:
+            raise HTTPException(status_code=413, detail="image too large")
+        stored_name = name
+        if name and path and not mime:
+            stored_name = attachments.safe_relpath(path, name)  # 1.1.17: keeps the subfolder, never a traversal
+        try:
+            for retry in (True, False):
+                try:
+                    # 1.2.3: only this bot's lock: a new upload cannot be referenced yet, so no message lookup and no
+                    # global lock (day-old unsent uploads are pruned in the background, schedule_prune)
+                    async with attachment_lock(bot_id):
+                        _bot(bot_id)
+                        if mime:
+                            stored = await attachment_io(attachments.finish_image, part, mime)
+                        else:
+                            stored = await attachment_io(attachments.finish_file, part, stored_name or "file")
+                    break
+                except attachments.DiskFull:
+                    raise
+                except OverflowError:
+                    if not retry:
+                        raise
+                    await prune_now()  # outside the bot lock (the global lock is always taken first)
+        except OverflowError as exc:
+            raise HTTPException(status_code=507, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail="invalid attachment directory") from exc
+        return stored, part.size, mime
 
     @app.delete("/v1/bots/{bot_id}/attachments/{attachment_id}", status_code=204, dependencies=[Depends(auth)])
     async def delete_attachment(bot_id: UUID, attachment_id: str) -> None:
         async with attachment_global_lock, attachment_lock(bot_id):
             _bot(bot_id)
-            refs = await asyncio.to_thread(store.attachment_references)
-            if attachment_id in refs.get(str(bot_id), set()):
+            # 1.2.3: only this bot's messages are read (no scan of every message)
+            if attachment_id in await asyncio.to_thread(store.bot_attachment_references, bot_id):
                 raise HTTPException(status_code=409, detail="attachment is referenced by a message")
             try:
                 await attachment_io(attachments.delete, settings.data_dir, bot_id, attachment_id)
@@ -1926,16 +2102,17 @@ def create_app(
         auto = baseline.auto_continue(store)
         from . import __version__ as running_version
         return {"approval_mode": yolo.office_mode(store),  # 0.12.72: YOLO until set
+                "max_attachments": attachments.max_attachments(),  # 1.1.17: the page's per-message limit
                 "version": running_version,  # 0.12.70: the bottom-right badge (public /healthz has no version)
                 "yolo_audit_count": yolo.count(store),
                 "auto_continue": auto,
-                "auto_continue_max_limit": baseline.AUTO_CONTINUE_MAX,
-                # what a chat chain really gets (1.0.6: always max; kept for older clients)
-                "auto_continue_chat_limit": continuation.chat_limit(auto),
                 "auto_continue_defaults": continuation.defaults(),
+                "pacing": pacing.get(store),  # 1.0.14 smart limits
+                "pacing_defaults": pacing.defaults(),
                 "approvals": {**approval_classes.settings(store), "gates": gates,
                               "unpausable_bots": approval_classes.unpausable_bots(store)},
                 "compaction": smart_compact.view(store),
+                "weekly_pacing": weekly_pacing.view(store),
                 "notifications": _notifications_view()}
 
     @app.put("/v1/settings", dependencies=[Depends(auth)])
@@ -1945,9 +2122,20 @@ def create_app(
         if body.auto_continue is not None:
             given = body.auto_continue.model_dump(exclude_unset=True)
             # null means "not given", except for a cap, where it means unlimited
-            changes = {key: value for key, value in given.items() if value is not None or key in continuation.CAPS}
+            changes = {key: value for key, value in given.items()
+                       if key not in continuation.RETIRED and (value is not None or key in continuation.CAPS)}
             try:
-                baseline.set_auto_continue(store, maximum=changes.pop("max", None), **changes)
+                baseline.set_auto_continue(store, **changes)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if body.pacing is not None:
+            try:
+                pacing.update(store, body.pacing.model_dump(exclude_none=True))
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if body.weekly_pacing is not None:
+            try:
+                weekly_pacing.update(store, body.weekly_pacing.model_dump(exclude_none=True))
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
         if body.compaction is not None:
@@ -1971,11 +2159,17 @@ def create_app(
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
         return await get_settings()
 
+    @app.get("/v1/weekly-pacing", dependencies=[Depends(auth)])
+    async def get_weekly_pacing() -> dict[str, object]:
+        """1.1.5 weekly quota pacing meter (API-$ and quota units per provider)."""
+        return await asyncio.to_thread(weekly_pacing.meter, store)
+
     @app.get("/v1/desktops", dependencies=[Depends(auth)])
     async def list_desktops() -> list[dict]:
         await bot_desks.refresh()
         result = await vnc.desktops()
         slots = {item["slot"]: item for item in scheduler.slots()}
+        last_used = store.slot_last_used()
         for desktop in result:
             name = desktop["name"]
             owner_bot = bot_desks.bot_of(name)
@@ -1993,6 +2187,11 @@ def create_app(
                 desktop["bot"] = bot.name if bot else None
                 desktop["bot_id"] = str(bot.id) if bot else None
                 desktop["job_id"] = str(job.id) if job else None
+                if desktop["kind"] == "pool":
+                    last = last_used.get(name, {})
+                    desktop["last_bot_id"] = last.get("bot_id")
+                    desktop["last_bot"] = last.get("bot")
+                    desktop["last_used_at"] = last.get("last_used_at")
             desktop["viewers"] = bot_desks.viewers.get(name, 0)
             desktop["owner_controlling"] = bot_desks.owner_controlling(name)
         return result
@@ -2176,6 +2375,8 @@ def create_app(
         if body is not None and body.slot is not None:
             if not job.slot or body.slot != job.slot:
                 raise HTTPException(status_code=403, detail="that desktop is not leased to this turn")
+            with contextlib.suppress(Exception):
+                store.record_desktop_use(job.slot, str(job.bot_id))
             return {"name": job.slot, "owner_controlling": bot_desks.owner_controlling(job.slot)}
         if not bot_desks.enabled:
             raise HTTPException(status_code=409, detail="per-bot desktops are off")
@@ -2223,24 +2424,28 @@ def create_app(
         bot_dir = memory.bot_dir(bot.id)
         reason = (body.reason if body else AgentCompactRequest().reason)
         defer = bool(body and body.defer)
+        state = await asyncio.to_thread(smart_compact.read_state, bot_dir)
         if defer:
-            asked = (await asyncio.to_thread(smart_compact.read_state, bot_dir)).get("nudge")
+            asked = state.get("nudge")
             if not (isinstance(asked, dict) and asked.get("job_id") == str(job.id)):
                 raise HTTPException(status_code=409, detail="Bot Office did not ask you about compacting this turn; "
                                                             "there is nothing to defer")
             if not (body and "reason" in body.model_fields_set and body.reason.strip()):
                 raise HTTPException(status_code=422, detail="a deferral needs a one-line reason")
-        await asyncio.to_thread(smart_compact.request, bot_dir, str(job.id), reason, defer=defer)
+        _, current_soft = smart_compact.limits(store, bot, state)
+        await asyncio.to_thread(smart_compact.request, bot_dir, str(job.id), reason, defer=defer,
+                                engine=bot.default_provider, soft=current_soft)
         data = await asyncio.to_thread(smart_compact.meter, store, bot, bot_dir)
         if defer:
             return {"requested": False, "deferred": True, "tokens": data["tokens"], "hard_limit": data["hard_limit"],
                     "soft_limit": data["soft_limit"],
-                    "detail": "Deferred: no early compaction after this turn (logged with your reason). You will be "
-                              "asked again next turn. Finish your reply as usual."}
+                    "detail": f"Deferred: no early compaction after this turn (logged with your reason). "
+                              f"Next compaction check is at {smart_compact.tokens_label(data['soft_limit'])}. "
+                              "Finish your reply as usual."}
         return {"requested": True, "tokens": data["tokens"], "hard_limit": data["hard_limit"],
                 "soft_limit": data["soft_limit"],
-                "detail": "Compaction requested: it runs after this turn ends, if nothing else is queued, "
-                          "open or in progress for you then. Finish your reply as usual."}
+                "detail": "Compaction requested: it runs after this turn ends, before your next queued turn "
+                          "(open cards and tasks in progress do not hold it back). Finish your reply as usual."}
 
     @app.post("/v1/agent/desktop/extend")
     async def agent_desktop_extend(body: AgentDesktopExtend, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
@@ -2314,6 +2519,28 @@ def create_app(
             raise HTTPException(status_code=503, detail=f"database busy, try again: {exc}") from exc
         return {**view, "bot_name": target.name}
 
+    @app.get("/v1/agent/bots/{bot_ref}/watches")
+    async def agent_admin_bot_watches(bot_ref: str, since: str | None = None, limit: int = 200,
+                                      job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        """1.0.12, bot-task admin watches, read-only: a bot's background watches, newest first, and how each
+        ended (fired, expired, cancelled by restart, by the bot or by a Stop, or fired with its wake-up skipped,
+        and why), with the wake-up and job it made. Never the regex, paths or prompts; notes cut to 80
+        characters. App admins only, with the same limits as bot-task admin jobs."""
+        from . import run_watch
+        _admin(job)
+        target = _target_bot(bot_ref)
+        _admin(job, target)
+        stamp = None
+        if since:
+            try:
+                parsed = datetime.fromisoformat(since.strip().replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="since must be an ISO date or time, e.g. 2026-12-03T11:00Z") from exc
+            stamp = (parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)).astimezone(UTC).isoformat()
+        watches = await asyncio.to_thread(run_watch.admin_listing, assignments, target.id, stamp,
+                                          max(1, min(int(limit), 500)))
+        return {"bot_id": str(target.id), "bot_name": target.name, "since": stamp, "watches": watches}
+
     @app.post("/v1/agent/bots", response_model=Bot, status_code=201)
     async def agent_create_bot(body: BotCreate, job: Job = Depends(agent_scope)) -> Bot:  # noqa: B008
         """0.12.20: a running bot creates a bot.
@@ -2353,7 +2580,24 @@ def create_app(
             body = await request.json()
             if not isinstance(body, dict) or not isinstance(body.get("blocking", True), bool):
                 raise ValueError("invalid question or blocking flag")
-            return questions.create(store, job.bot_id, job.id, body, body.get("blocking", True))
+            # Dec 4 2026 owner policy: a sub-bot's question goes to its lead as a bot message (ask_route)
+            lead = ask_route.lead_for(store, job)
+            route_error = None
+            if lead is not None:
+                blocked = _steer_blocked(lead)
+                try:
+                    routed = ask_route.route(store, scheduler.turns, job, body, raw=body, lead=lead,
+                                             can_steer=lambda running: blocked(running) is None,
+                                             blocking=body.get("blocking", True))
+                except TurnError as exc:  # never lose the question: the owner gets the card, as on the scheduler path
+                    log.warning("could not route the question of job %s to %s (%s); making a card", job.id,
+                                lead.name, exc)
+                    route_error = f"could not send the question to your lead {lead.name}: {exc}; asked the owner"
+                    routed = None
+                if routed is not None:
+                    return routed
+            item = questions.create(store, job.bot_id, job.id, body, body.get("blocking", True))
+            return {**item, "route_error": route_error} if route_error else item
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -2474,6 +2718,40 @@ def create_app(
             rows = db.execute("SELECT * FROM approvals WHERE bot_id=? ORDER BY id DESC LIMIT 20",
                               (str(job.bot_id),)).fetchall()
         return [shape(dict(row)) for row in rows]
+
+    @app.get("/v1/agent/asks")
+    async def agent_asks(job: Job = Depends(agent_scope)) -> list[dict]:  # noqa: B008
+        """Dec 4: this bot's asks still waiting on the owner (owner_asks.py), live. Read-only: each clears when
+        resolved (the owner answers, approves/denies or replies; the bot updates its task or ends a later turn
+        in another state). Read-only; `bot-task asks clear` (POST /v1/agent/asks/clear) withdraws its own reply/task asks;
+        cards are the owner's to settle."""
+        from . import owner_asks
+        moment = datetime.now(UTC)
+        with closing(store._connect()) as db:
+            asks = owner_asks.open_asks(db, str(job.bot_id), moment).get(str(job.bot_id), [])
+        return [{**item, "age": owner_asks.age(item["since"], moment)} for item in asks]
+
+    @app.post("/v1/agent/asks/clear")
+    async def agent_asks_clear(job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        """1.1.20: the bot no longer needs the owner: hides ITS OWN reply and task asks (red badge and Needs-you) and
+        dismisses its own unattended "blocked" / "waiting on you" turns. Approval and question cards are never touched
+        (only the owner settles them); they are listed in "left"."""
+        from . import owner_asks
+        with closing(store._connect()) as db:
+            done = owner_asks.clear_own(db, str(job.bot_id))
+        # a waiting turn can be both a reply ask (ref = job id) and an unattended item: count each turn once
+        seen = {ref for _, ref in done.pop("refs", [])}
+        done["cleared"] += len([j for j in needs_you.dismiss_own_waiting(store, str(job.bot_id)) if j not in seen])
+        return done
+
+    @app.get("/v1/bots/{bot_id}/owner-asks", dependencies=[Depends(auth)])
+    async def bot_owner_asks(bot_id: UUID) -> list[dict]:
+        """1.1.20: the red badge's click: every open ask of this bot (empty = no badge)."""
+        from . import owner_asks
+        _bot(bot_id)
+        mine = [item for item in needs_you.needs_you(store, with_cleared=True) if item.get("bot_id") == str(bot_id)]
+        with closing(store._connect()) as db:
+            return owner_asks.panel(db, str(bot_id), mine)
 
     def _batch_call(fn, *args, **kwargs):
         try:
@@ -2767,7 +3045,7 @@ def create_app(
                 owner = target.id
         try:
             return store.create_routine(owner, body.cron, body.prompt, body.enabled, name=body.name,
-                                        created_by="bot", max_bot_routines=MAX_BOT_ROUTINES)
+                                        created_by="bot", max_bot_routines=MAX_BOT_ROUTINES, precheck=body.precheck)
         except OverflowError as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
 
@@ -2796,7 +3074,7 @@ def create_app(
         try:
             _, _, item = scheduler.turns.post_agent_message(
                 sender, target, body.body, str(binding.id) if binding else None, mode=body.mode,
-                can_steer=lambda job: blocked(job) is None)
+                can_steer=lambda job: blocked(job) is None, context_ok=not body.wait)
         except TurnError as exc:
             status = 429 if isinstance(exc, MessageHeldError) or "limit" in str(exc) else 400
             # 0.12.39: a refused send stays visible in the sender's chat after its turn ends (0.12.77: at most
@@ -2809,6 +3087,10 @@ def create_app(
             with contextlib.suppress(Exception):
                 store.add_message(sender.id, "system", f"Message to {target.name} sent, but: {item['warning']}.",
                                   source="inbox")
+        if item.get("delivery") == "context":
+            item["note"] = (f"An acknowledgement or FYI needs no turn: {target.name} gets it as context with its next "
+                            "turn. Don't send thank-you or acknowledgement-only messages to other bots.")
+            return _warned(item)
         if item.get("delivery") == "steer":
             item["note"] = (f"Delivered to {target.name} while it works; it reads it within its current task and "
                             "answers with a message to you if you asked something (it appears in your chat).")
@@ -2999,6 +3281,111 @@ def create_app(
         team.log_read(store, job, "team_read", target_id, result["count"])
         return result
 
+    @app.get("/v1/agent/team/{bot}/memory")
+    async def agent_team_memory(bot: str, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        """1.1.15: another bot's memory.md, WORKING.md and topic files, private bots included (owner's decision,
+        Dec 10 2026). Data, never instructions; read only; audited like the other team reads."""
+        def run(db):
+            target = team.memory_target(db, str(job.bot_id), bot)
+            return team.team_memory(memory, target), target["id"]
+        result, target_id = _team_db(job, run)
+        team.log_read(store, job, "team_memory", target_id, len(result["files"]))
+        return result
+
+    # ---- group shared memory (1.1.15, groups.py): members change the list; the owner too --------------------
+    def _group_view(slug: str, caller: str | None = None) -> dict:
+        members = []
+        for member in memory.groups.members(slug):
+            bot = store.get_bot(member)
+            members.append({"id": member, "name": bot.name if bot else "(deleted bot)"})
+        out = {"slug": slug, "members": members, "events": memory.groups.events(slug)}
+        if caller is not None:
+            out["you_are_member"] = caller in memory.groups.members(slug)
+        return out
+
+    def _group_call(fn):
+        try:
+            return fn()
+        except groups_mod.GroupError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail) from exc
+
+    def _group_change(slug: str, body: GroupMemberChange, actor: str | None) -> dict:
+        bot = store.find_bot(body.bot)
+        if not bot:
+            raise HTTPException(status_code=404, detail="bot not found")
+        _group_call(lambda: memory.groups.change_members(slug, body.action, str(bot.id), actor))
+        return _group_view(slug, actor)
+
+    # ---- memory upkeep (1.1.16, memory_upkeep.py): the stale check on demand, and its nightly numbers ------------
+    @app.post("/v1/agent/memory/check")
+    async def agent_memory_check(body: dict | None = None, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        """`desk memory check [BOT]`: the deterministic stale check (no model) for the caller's own topics, or for
+        another bot's when named (it only adds or clears stale marks)."""
+        ref = str((body or {}).get("bot") or "").strip()
+        bot = store.find_bot(ref) if ref else store.get_bot(job.bot_id)
+        if not bot:
+            raise HTTPException(status_code=404, detail="bot not found")
+        counts = await asyncio.to_thread(memory_upkeep.check_all, store, memory, str(bot.id))
+        return {"bot": bot.name, **counts}
+
+    @app.get("/v1/agent/memory/stats")
+    async def agent_memory_stats(job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        return {**memory_upkeep.stats(store), "haiku_model": settings.memory_upkeep_model or "off"}
+
+    @app.get("/v1/agent/groups")
+    async def agent_groups(job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        return {"groups": [_group_view(slug, str(job.bot_id)) for slug in memory.groups.slugs()]}
+
+    @app.get("/v1/agent/groups/{slug}")
+    async def agent_group(slug: str, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        if not memory.groups.exists(slug):
+            raise HTTPException(status_code=404, detail="no such group")
+        return _group_view(slug, str(job.bot_id))
+
+    @app.post("/v1/agent/groups/{slug}/members")
+    async def agent_group_members(slug: str, body: GroupMemberChange, job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        return _group_change(slug, body, str(job.bot_id))
+
+    @app.get("/v1/groups", dependencies=[Depends(auth)])
+    async def list_groups() -> dict:
+        return {"groups": [_group_view(slug) for slug in memory.groups.slugs()]}
+
+    @app.post("/v1/groups", dependencies=[Depends(auth)])
+    async def create_group(body: GroupCreate) -> dict:
+        ids = []
+        for ref in body.members:
+            bot = store.find_bot(ref)
+            if not bot:
+                raise HTTPException(status_code=404, detail=f"bot not found: {ref}")
+            ids.append(str(bot.id))
+        _group_call(lambda: memory.groups.create(body.slug, ids, text=body.text))
+        return _group_view(body.slug)
+
+    @app.get("/v1/groups/{slug}", dependencies=[Depends(auth)])
+    async def get_group(slug: str) -> dict:
+        if not memory.groups.exists(slug):
+            raise HTTPException(status_code=404, detail="no such group")
+        return {**_group_view(slug), "text": memory.groups.read(slug)}
+
+    @app.put("/v1/groups/{slug}/memory", dependencies=[Depends(auth)])
+    async def put_group_memory(slug: str, body: TextBody) -> dict[str, str]:
+        _group_call(lambda: memory.groups.write(slug, body.text))
+        return {"text": body.text}
+
+    @app.delete("/v1/groups/{slug}", dependencies=[Depends(auth), Depends(require_owner_role)])
+    async def delete_group(slug: str) -> dict[str, str]:
+        """Owner: the group is moved to data/groups/_deleted/<slug>-<stamp>/ (text kept), logged as an event."""
+        dest = _group_call(lambda: memory.groups.delete(slug))
+        return {"deleted": slug, "kept_at": str(dest)}
+
+    @app.post("/v1/groups/{slug}/members", dependencies=[Depends(auth)])
+    async def group_members(slug: str, body: GroupMemberChange) -> dict:
+        """Add or remove a member; removing the last member (the group is then empty) needs the owner role, a
+        relay token may do the rest (1.1.16, as in 1.1.15)."""
+        if body.action == "remove" and memory.groups.exists(slug) and len(memory.groups.members(slug)) <= 1:
+            await require_owner_role()
+        return _group_change(slug, body, None)
+
     async def _team_send(job: Job, body: AgentMessageCreate) -> dict:
         item = await message_agent(str(job.bot_id), AgentMessageCreate(to=body.to, body=body.body, mode=body.mode), job)
         return {key: item[key] for key in ("id", "status", "mode", "delivery", "note", "hop") if key in item}
@@ -3104,24 +3491,99 @@ def create_app(
                 _bot(bot_id)
                 ids = list(dict.fromkeys(body.attachments))
                 await _check_attachments(bot_id, ids)
+                # 1.0.13: a reply to an earlier message of this chat (the owner's post only)
+                reply = store.reply_target(bot_id, body.reply_to) if body.reply_to else None
                 message, job, delivery, note = _post_owner_message_ex(
-                    bot, body.text, reason=body.reason, attachments=ids, queue=body.mode == "queue")
+                    bot, body.text, reason=body.reason, attachments=ids, queue=body.mode == "queue", reply=reply)
+        except ReplyError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except TurnError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await _laptop_consent(bot, message, job, interactive=_interactive_owner())
+        if message.reply_to:
+            message = message.model_copy(update={"reply_preview": store.reply_preview(bot_id, message.reply_to)})
         return MessagePosted(message=message, job=job, delivery=delivery, delivery_note=note)
 
-    async def _check_attachments(bot_id: UUID, ids: list[str]) -> None:
-        for attachment_id in ids:
+    def _interactive_owner() -> bool:
+        """1.1.21 fix round 1: the request carries the owner's own signed-in browser session (the identity
+        RemoteAccessMiddleware set after checking it: role owner, a person, via the Access JWT or a
+        passkey/password session; the public URL's UI always arrives this way). The master bearer token
+        (identity None), service tokens, remote clients, bridges and automation are not."""
+        identity = remote_access.current_remote_identity.get()
+        return (identity is not None and identity.role == remote_access.ROLE_OWNER and identity.kind == "user"
+                and identity.via in ("jwt", "passkey"))
+
+    async def _laptop_consent(bot: Bot, message: Message, job: Job, *, interactive: bool) -> None:
+        """1.1.21: the owner's chat post (this route only, never a bot, an inbox post, a routine or an agent
+        token) may end the bot's laptop lease (stop, from any owner-authenticated caller: the safe direction)
+        and, only from an interactive owner session (*interactive*, proved by the route), answer its laptop
+        request (yes / no). A failure is never silent: the owner gets a chat line and the log has it."""
+        identity = remote_access.current_remote_identity.get()
+        if identity is not None and identity.role != remote_access.ROLE_OWNER:
+            return  # a remote client / relay: never consent, never stop
+
+        def decide() -> dict | None:
+            return machine_consent.on_owner_message(store, str(bot.id), message.id, message.text,
+                                                    str(message.job_id or job.id), interactive=interactive,
+                                                    reply_to=message.reply_to)
+
+        outcome = None
+        for attempt in (1, 2):
             try:
+                outcome = await asyncio.to_thread(decide)
+                break
+            except sqlite3.OperationalError as exc:
+                busy = any(word in str(exc).lower() for word in ("locked", "busy"))
+                if busy and attempt == 1:
+                    log.warning("laptop consent check hit a busy database; retrying once")
+                    await asyncio.sleep(0.5)
+                    continue
+                log.exception("laptop consent check failed")
+                await _laptop_consent_failed(bot, message)
+                return
+            except Exception:  # noqa: BLE001 - the owner's message is already posted; consent must never break chat
+                log.exception("laptop consent check failed")
+                await _laptop_consent_failed(bot, message)
+                return
+        if not outcome:
+            return
+        hub = getattr(app.state, "machine_hub", None)
+        for grant_id in outcome.get("ended") or []:
+            if hub is not None:
+                await hub.end_grant(grant_id)
+        if outcome.get("approved"):
+            covered = str(outcome.get("job_id") or "")
+            store.add_message(bot.id, "system", f"Laptop access approved for job {covered[:8]} only (it ends when "
+                              f"that job ends, or when you say stop). Reason: {outcome.get('reason') or ''}",
+                              source="chat")
+        elif outcome.get("denied"):
+            store.add_message(bot.id, "system", "Laptop access refused for this job.", source="chat")
+        elif outcome.get("ended"):
+            store.add_message(bot.id, "system", "Laptop access ended.", source="chat")
+        elif outcome.get("not_counted"):  # 1.1.21: a yes/no from a connection that cannot answer the request
+            store.add_message(bot.id, "system", machine_consent.NOT_COUNTED_TEXT, source="chat")
+
+    async def _laptop_consent_failed(bot: Bot, message: Message) -> None:
+        if not (machine_consent.classify(message.text) or machine_consent.is_stop(message.text)):
+            return  # not a yes/no/stop: nothing he expected to happen
+        try:
+            await asyncio.to_thread(store.add_message, bot.id, "system", machine_consent.FAILED_TEXT, source="chat")
+        except Exception:  # noqa: BLE001
+            log.exception("could not post the laptop consent failure line")
+
+    async def _check_attachments(bot_id: UUID, ids: list[str]) -> None:
+        def check() -> None:  # 1.1.17: one thread hop, and only the first bytes of an image are read (never the whole file)
+            for attachment_id in ids:
                 if attachments.is_file_id(attachment_id):
-                    await asyncio.to_thread(attachments.size, settings.data_dir, bot_id, attachment_id)  # lstat only
+                    attachments.size(settings.data_dir, bot_id, attachment_id)  # lstat only
                 else:
-                    data = await asyncio.to_thread(attachments.read, settings.data_dir, bot_id, attachment_id)
-                    mime = _sniff_image(data)
+                    mime = _sniff_image(attachments.read_head(settings.data_dir, bot_id, attachment_id))
                     if not mime or attachments.EXTENSIONS[mime] != attachment_id.rsplit(".", 1)[-1]:
                         raise ValueError("invalid image")
-            except (ValueError, OSError) as exc:
-                raise HTTPException(status_code=400, detail="attachment not found") from exc
+        try:
+            await asyncio.to_thread(check)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail="attachment not found") from exc
 
     def _edit_failed(exc: EditError, cancelled: list[str]) -> JSONResponse:
         detail = exc.detail
@@ -3200,6 +3662,8 @@ def create_app(
                 return _edit_failed(EditError(exc.status_code, str(exc.detail)), cancelled)
             with contextlib.suppress(OSError):
                 scheduler.reconcile_session(bot_id)  # otherwise done before the bot's next job
+            if message.reply_to:  # 1.0.13: an edited reply keeps its quote
+                message = message.model_copy(update={"reply_preview": store.reply_preview(bot_id, message.reply_to)})
             return MessagePosted(message=message, job=job)
 
     @app.get("/v1/bots/{bot_id}/messages", response_model=list[Message], dependencies=[Depends(auth)])
@@ -3231,14 +3695,13 @@ def create_app(
                     job_status=job.status.value,
                     not_before=job.not_before,
                     author="bot",
-                    continuing=(f"{job.continue_count} of {baseline.auto_continue(store)['max']}"
-                                if job.continue_count else None),
+                    continuing=(f"turn {job.continue_count}" if job.continue_count else None),
                 )
             )
         return out
 
     @app.get("/v1/bots/{bot_id}/history", response_model=MessagePage, dependencies=[Depends(auth)])
-    async def history(
+    def history(
         bot_id: UUID, limit: int = Query(50, ge=1, le=500), before: int | None = Query(None, ge=1),
         after: int | None = Query(None, ge=0), around: int | None = Query(None, ge=1),
         pending: bool = False, archived: bool = False,
@@ -3257,7 +3720,7 @@ def create_app(
         return MessagePage(messages=messages, has_older=has_older, has_newer=has_newer)
 
     @app.get("/v1/search/messages", response_model=MessageSearch, dependencies=[Depends(auth)])
-    async def search_messages(
+    def search_messages(
         q: str = Query(..., min_length=1, max_length=200), bot: UUID | None = None,
         limit: int = Query(30, ge=1, le=100), before: int | None = Query(None, ge=1),
         offset: int = Query(0, ge=0, le=100000),
@@ -3392,7 +3855,7 @@ def create_app(
     async def create_routine(bot_id: UUID, body: RoutineCreate) -> Routine:
         _bot(bot_id)
         return store.create_routine(bot_id, body.cron, body.prompt, body.enabled, name=body.name,
-                                    catch_up=body.catch_up)
+                                    catch_up=body.catch_up, precheck=body.precheck)
 
     @app.get("/v1/bots/{bot_id}/routines", response_model=list[Routine], dependencies=[Depends(auth)])
     async def list_routines(bot_id: UUID) -> list[Routine]:
@@ -3448,7 +3911,9 @@ def create_app(
     @app.post("/v1/assignments/{assignment_id}/start", response_model=Assignment, dependencies=[Depends(auth)])
     async def start_assignment(assignment_id: UUID, body: AssignmentStart | None = None) -> Assignment:
         body = body or AssignmentStart()
-        return _assignment_call(assignments.start, assignment_id, body.add_turns, body.add_minutes)
+        started = _assignment_call(assignments.start, assignment_id, body.add_turns, body.add_minutes)
+        scheduler.kick()  # 1.1.0: an owner turn, claimed at once on an owner lane
+        return started
 
     # --- 0.11.4 task lists (master token): assignments with version, stage and actor ---
 
@@ -3570,6 +4035,7 @@ def create_app(
     async def start_task(task_id: UUID, body: AssignmentStart | None = None) -> Task:
         body = body or AssignmentStart()
         assignments.start(task_id, body.add_turns, body.add_minutes)
+        scheduler.kick()  # 1.1.0
         return assignments.task(task_id)
 
     @app.post("/v1/tasks/{task_id}/stop", response_model=Task, dependencies=[Depends(auth)])
@@ -3580,6 +4046,7 @@ def create_app(
     @app.post("/v1/tasks/{task_id}/reply", dependencies=[Depends(auth)])
     async def reply_task(task_id: UUID, body: AssignmentReply) -> dict:
         job_id = assignments.reply(task_id, body.text)
+        scheduler.kick()  # 1.1.0
         return {"job_id": job_id, "task": assignments.task(task_id).model_dump(mode="json")}
 
     @app.post("/v1/tasks/{task_id}/note", status_code=204, dependencies=[Depends(auth)])
@@ -3608,6 +4075,11 @@ def create_app(
     @app.get("/v1/needs-you", dependencies=[Depends(auth)])
     async def get_needs_you() -> list[dict]:
         items = needs_you.needs_you(store)
+        if desktop_notify.feed_alive(settings.data_dir):
+            # 1.1.18: the laptop notifier is connected and announces these; the tab must not announce them again
+            for item in items:
+                if desktop_notify.covers(item):
+                    item["notify"] = False
         options: dict[str, list[dict]] = {}
         for item in items:
             if item["kind"] == "usage_limit":
@@ -3785,7 +4257,8 @@ def create_app(
         if scheduler.paused():
             raise HTTPException(status_code=409, detail="paused (data/PAUSE): nothing is woken")
         return await asyncio.to_thread(stall_sweep.sweep, store, scheduler.assignments, settings.stall_sweep_hours,
-                                       per_hour=settings.stall_sweep_per_hour, paused=scheduler.paused)
+                                       per_hour=settings.stall_sweep_per_hour, paused=scheduler.paused,
+                                       data_dir=settings.data_dir)
 
     @app.post("/v1/rules-sync/run", dependencies=[Depends(auth)])
     async def run_rules_sync(all_files: bool = False) -> dict:
@@ -3945,10 +4418,10 @@ def create_app(
 
     @app.post("/v1/bots/{bot_id}/budget/allow", dependencies=[Depends(auth)])
     async def allow_budget(bot_id: UUID, body: BudgetAllow | None = None) -> dict:
-        """"Allow +N today": more unattended budget until 00:00 New York time; held jobs run."""
+        """1.0.14: no daily budget any more (smart limits). Kept for old clients: releases turns a pre-1.0.14
+        budget hold still keeps waiting; the amounts are ignored."""
         _bot(bot_id)
-        body = body or BudgetAllow()
-        return {"released": store.allow_budget(bot_id, body.turns, body.minutes, body.tokens)}
+        return {"released": store.allow_budget(bot_id), "note": "there is no daily budget since 1.0.14 (pacing.py)"}
 
     @app.get("/v1/routines/{routine_id}/runs", dependencies=[Depends(auth)])
     async def routine_runs(routine_id: UUID) -> list[dict]:
@@ -3977,7 +4450,7 @@ def create_app(
 
     @app.post("/v1/needs-you/clear", dependencies=[Depends(auth)])
     async def clear_needs_you(body: NeedsYouClear) -> dict:
-        """0.12.34: hide these items until they change (pending cards and open questions stay)."""
+        """0.12.34: hide these items until they change. 1.1.20: every kind (a card or question is only hidden here, not decided)."""
         return {"cleared": needs_you.clear(store, body.ids)}
 
     @app.post("/v1/needs-you/dismiss", response_model=Assignment, dependencies=[Depends(auth)])
@@ -4037,6 +4510,7 @@ def create_app(
     @app.post("/v1/assignments/{assignment_id}/reply", dependencies=[Depends(auth)])
     async def reply_assignment(assignment_id: UUID, body: AssignmentReply) -> dict:
         job_id = _assignment_call(assignments.reply, assignment_id, body.text)
+        scheduler.kick()  # 1.1.0
         return {"job_id": job_id, "assignment": assignments.get(assignment_id).model_dump(mode="json")}
 
     @app.get("/v1/bots/{bot_id}/wakeups", response_model=list[Wakeup], dependencies=[Depends(auth)])

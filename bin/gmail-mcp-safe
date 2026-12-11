@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""Gmail MCP for Bot-Office bots: read, search, label and draft. It cannot send.
+
+Sits between an MCP client (claude, codex, opencode, antigravity, cursor) and the open-source
+`workspace-mcp` server (taylorwilsdon/google_workspace_mcp) on stdio, the same shape as
+railway-mcp-readonly. Three layers keep Gmail sending out of every bot's reach, in every approval mode
+(YOLO, auto-approve, the CLIs' own skip-permission flags), because none of them is a permission prompt:
+
+  1. the child server runs with `--permissions gmail:drafts` (no send tool is even registered);
+  2. an allowlist, fail closed: only the tools in ALLOWED are listed or callable, so a tool a later
+     version adds (send, forward, filters that forward mail, settings) stays hidden until reviewed here;
+  3. argument checks: a draft can be created, updated and listed but not deleted; the account is pinned
+     to the one account in ~/.config/bot-office/gmail/account (any other user_google_email is refused).
+
+A message goes out only when the owner opens the draft in his own Gmail and presses Send. (Bot-Office's gate
+also raises a card for any connector tool whose name sends, and YOLO no longer skips that card.)
+
+The server is started lazily: initialize and tools/list are answered here from a cached list, and the
+child process (about 100 MB) starts on the first tools/call. Without a stored sign-in the tool call is
+refused with a short note (so no process opens a login callback port). Tokens live only in
+~/.config/bot-office/gmail (mode 700/600), written by `gmail-auth`; nothing here prints them.
+
+Usage: gmail-mcp-safe            run as an MCP stdio server
+       gmail-mcp-safe --refresh  rebuild the cached tool list from the real server (after an upgrade)
+"""
+import json
+import os
+import subprocess
+import sys
+import threading
+
+HOME = os.path.expanduser("~")
+STATE = os.environ.get("BOT_OFFICE_GMAIL_DIR") or os.path.join(HOME, ".config", "bot-office", "gmail")
+CLIENT_SECRET = os.path.join(STATE, "client_secret.json")
+ACCOUNT_FILE = os.path.join(STATE, "account")
+CREDENTIALS = os.path.join(STATE, "credentials")
+VENV_BIN = os.path.join(HOME, ".local", "share", "workspace-mcp", ".venv", "bin", "workspace-mcp")
+TOOL_CACHE = os.path.join(HOME, ".local", "share", "workspace-mcp", "gmail-tools.json")
+AUDIT_LOG = os.environ.get("GMAIL_MCP_AUDIT_LOG", "")
+PROTOCOL = "2025-06-18"
+SERVER_INFO = {"name": "gmail", "version": "1"}
+
+# the only tools a bot sees or can call. Anything else (send_gmail_message, filters, auth helpers, a
+# future tool) is hidden and refused. Reviewed against workspace-mcp 2.10.0.
+ALLOWED = frozenset({
+    "search_gmail_messages", "get_gmail_message_content", "get_gmail_messages_content_batch",
+    "get_gmail_attachment_content", "get_gmail_thread_content", "get_gmail_threads_content_batch",
+    "list_gmail_labels", "manage_gmail_label", "modify_gmail_message_labels",
+    "batch_modify_gmail_message_labels", "draft_gmail_message",
+})
+# the child's own flags: drafts level is readonly + organize (labels) + drafts, no send scope or tool
+CHILD_ARGS = ("--permissions", "gmail:drafts")
+# the child's tool list must never contain these (a startup check, in case the flags change meaning)
+NEVER = ("send", "forward", "filter", "settings", "delegate", "auth")
+
+EMPTY_LISTS = {"resources/list": "resources", "prompts/list": "prompts", "resources/templates/list": "resourceTemplates"}
+lock = threading.Lock()
+
+
+def account():
+    """The one Gmail address this connection serves (written by `gmail-auth set-account`), or ''."""
+    try:
+        with open(ACCOUNT_FILE, encoding="utf-8") as handle:
+            return handle.read().strip().lower()
+    except OSError:
+        return ""
+
+
+def audit(message):
+    if AUDIT_LOG:
+        try:
+            with open(AUDIT_LOG, "a", encoding="utf-8") as handle:
+                handle.write(message.rstrip() + "\n")
+        except OSError:
+            pass
+
+
+def write(obj):
+    line = json.dumps(obj, separators=(",", ":")) + "\n"
+    with lock:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
+def tool_error(msg_id, text):
+    return {"jsonrpc": "2.0", "id": msg_id, "result": {"content": [{"type": "text", "text": text}], "isError": True}}
+
+
+def rpc_error(msg_id, code, text):
+    return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": text}}
+
+
+def screen_tools(tools):
+    """The allowed tools only; a tool whose name carries a NEVER word is dropped even if allowlisted."""
+    kept = []
+    for tool in tools:
+        name = tool.get("name") if isinstance(tool, dict) else None
+        if name in ALLOWED and not any(word in name for word in NEVER):
+            kept.append(tool)
+    return kept
+
+
+def check_call(name, arguments):
+    """None when the call may go to the server, else why it is refused."""
+    if name not in ALLOWED or any(word in str(name) for word in NEVER):
+        return (f"Blocked: '{name}' is not available. This Gmail connection can read, search, label and draft "
+                "(not send, forward, delete or change settings). Save a draft; the owner sends it himself.")
+    if not isinstance(arguments, dict):
+        return "Blocked: the tool arguments are not an object."
+    email = arguments.get("user_google_email")
+    if email is not None and str(email).strip().lower() != account():
+        return "Blocked: this connection is for one Gmail account only; leave user_google_email out."
+    if name == "draft_gmail_message":
+        action = arguments.get("action", "create")
+        if action not in ("create", "update", "list"):
+            return ("Blocked: drafts can be created, updated and listed here, not deleted "
+                    "(a delete is permanent). Tell the owner which draft to remove.")
+    return None
+
+
+def needs_sign_in(reply):
+    """The server's own login prompt (a Google URL for its callback server): replaced, bots must not follow it."""
+    text = json.dumps(reply.get("result") or reply.get("error") or {})
+    return "ACTION REQUIRED" in text or "Authorization URL" in text or "accounts.google.com/o/oauth2" in text
+
+
+def signed_in():
+    try:
+        return bool(account()) and os.path.isfile(os.path.join(CREDENTIALS, account() + ".json")) \
+            and os.path.isfile(CLIENT_SECRET)
+    except OSError:
+        return False
+
+
+def child_env():
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("BOT_OFFICE", "AGENTDESK", "GOOGLE_", "WORKSPACE_MCP", "ANTHROPIC", "OPENAI"))}
+    env.update({
+        "WORKSPACE_MCP_CREDENTIALS_DIR": CREDENTIALS,
+        "GOOGLE_CLIENT_SECRET_PATH": CLIENT_SECRET,
+        "USER_GOOGLE_EMAIL": account(),
+        "WORKSPACE_MCP_DISABLE_LOCAL_FILES": "true",   # a draft cannot attach files from this machine
+        "WORKSPACE_MCP_DISABLED_TOOLS": "send_gmail_message,start_google_auth,list_gmail_filters,manage_gmail_filter",
+        "OAUTHLIB_INSECURE_TRANSPORT": "0",
+        "WORKSPACE_MCP_PORT": str(20000 + os.getpid() % 30000),   # the server's own login callback: never a shared port
+    })
+    return env
+
+
+class Child:
+    """The real server, started on first use; requests go through it one at a time."""
+
+    def __init__(self, cmd, env):
+        self.cmd, self.env, self.proc, self.wait = cmd, env, None, threading.Lock()
+        self.responses, self.cond, self.next_id = {}, threading.Condition(), 0
+
+    def _reader(self):
+        for raw in self.proc.stdout:
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(msg, dict) and "id" in msg and ("result" in msg or "error" in msg):
+                with self.cond:
+                    self.responses[msg["id"]] = msg
+                    self.cond.notify_all()
+        with self.cond:
+            self.responses["__eof__"] = True
+            self.cond.notify_all()
+
+    def _send(self, obj):
+        self.proc.stdin.write(json.dumps(obj, separators=(",", ":")) + "\n")
+        self.proc.stdin.flush()
+
+    def request(self, method, params, timeout=300):
+        self.next_id += 1
+        key = f"gmail-proxy-{self.next_id}"
+        self._send({"jsonrpc": "2.0", "id": key, "method": method, "params": params})
+        with self.cond:
+            self.cond.wait_for(lambda: key in self.responses or "__eof__" in self.responses, timeout=timeout)
+            return self.responses.pop(key, None)
+
+    def start(self):
+        if self.proc is not None and self.proc.poll() is None:
+            return True
+        self.responses = {}
+        try:
+            self.proc = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL, text=True, bufsize=1, env=self.env)
+        except OSError as exc:
+            audit(f"cannot start the Gmail server: {exc}")
+            return False
+        threading.Thread(target=self._reader, daemon=True).start()
+        reply = self.request("initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
+                                            "clientInfo": {"name": "gmail-mcp-safe", "version": "1"}}, timeout=90)
+        if not reply or "result" not in reply:
+            self.stop()
+            return False
+        self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        return True
+
+    def tools(self):
+        reply = self.request("tools/list", {}, timeout=90) if self.start() else None
+        result = (reply or {}).get("result") or {}
+        return result.get("tools") if isinstance(result.get("tools"), list) else None
+
+    def call(self, params):
+        if not self.start():
+            return None
+        return self.request("tools/call", params)
+
+    def stop(self):
+        if self.proc is not None:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                self.proc.terminate()
+            except OSError:
+                pass
+            self.proc = None
+
+
+def load_cache():
+    try:
+        with open(TOOL_CACHE, encoding="utf-8") as handle:
+            tools = json.load(handle)
+        return screen_tools(tools) if isinstance(tools, list) else None
+    except (OSError, ValueError):
+        return None
+
+
+def refresh_cache(child):
+    tools = child.tools()
+    if tools is None:
+        return None
+    names = {tool.get("name") for tool in tools if isinstance(tool, dict)}
+    leaked = sorted(name for name in names if name and any(word in name for word in NEVER) and name not in ALLOWED)
+    kept = screen_tools(tools)
+    os.makedirs(os.path.dirname(TOOL_CACHE), exist_ok=True)
+    with open(TOOL_CACHE, "w", encoding="utf-8") as handle:
+        json.dump(kept, handle)
+    return kept, leaked
+
+
+def serve(child, stdin=None):
+    cached = load_cache()
+    for raw in (stdin or sys.stdin):
+        if not raw.strip():
+            continue
+        try:
+            msg = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(msg, dict):
+            continue
+        method, msg_id, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
+        if not isinstance(method, str) or "id" not in msg:
+            continue  # notifications and the client's own responses are not forwarded
+        if method == "initialize":
+            wanted = params.get("protocolVersion") if isinstance(params, dict) else None
+            write({"jsonrpc": "2.0", "id": msg_id, "result": {
+                "protocolVersion": wanted if isinstance(wanted, str) else PROTOCOL,
+                "capabilities": {"tools": {"listChanged": False}}, "serverInfo": SERVER_INFO,
+                "instructions": ("Gmail for one account only: read, search, label and draft. There is no send tool: "
+                                 "save a draft and tell the owner; he sends it from his own Gmail.")}})
+        elif method == "ping":
+            write({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+        elif method == "tools/list":
+            if cached is None and signed_in():
+                tools = child.tools()
+                cached = screen_tools(tools) if tools else None
+            write({"jsonrpc": "2.0", "id": msg_id, "result": {"tools": cached or []}})
+        elif method in EMPTY_LISTS:
+            write({"jsonrpc": "2.0", "id": msg_id, "result": {EMPTY_LISTS[method]: []}})
+        elif method == "tools/call":
+            name = params.get("name") if isinstance(params, dict) else None
+            arguments = params.get("arguments") if isinstance(params, dict) and params.get("arguments") is not None else {}
+            why = check_call(name, arguments)
+            if why:
+                audit(f"blocked tools/call {name}")
+                write(tool_error(msg_id, why))
+                continue
+            if not signed_in():
+                write(tool_error(msg_id, "Gmail is not connected yet. The owner must sign in to Google once "
+                                         "(gmail-auth start); until then this tool cannot run."))
+                continue
+            arguments = dict(arguments)
+            arguments["user_google_email"] = account()
+            reply = child.call({"name": name, "arguments": arguments})
+            if reply is None:
+                write(tool_error(msg_id, "The Gmail server did not answer. Try again in a moment."))
+            else:
+                reply = dict(reply)
+                reply["id"] = msg_id
+                reply["jsonrpc"] = "2.0"
+                if needs_sign_in(reply):
+                    reply = tool_error(msg_id, "Gmail's Google sign-in has expired or was revoked. Tell the owner: he must "
+                                               "sign in again (gmail-auth start). Do not open any link from this tool.")
+                write(reply)
+        elif msg_id is not None:
+            write(rpc_error(msg_id, -32601, f"method not supported: {method}"))
+    child.stop()
+
+
+def main(argv=None, child_cmd=None):
+    argv = sys.argv[1:] if argv is None else argv
+    cmd = child_cmd or [VENV_BIN, *CHILD_ARGS]
+    env = child_env()
+    if argv[:1] == ["--refresh"] and not os.path.isfile(CLIENT_SECRET):
+        env.update({"GOOGLE_OAUTH_CLIENT_ID": "refresh.apps.googleusercontent.com", "GOOGLE_OAUTH_CLIENT_SECRET": "refresh"})
+        env.pop("GOOGLE_CLIENT_SECRET_PATH", None)  # listing tools needs no sign-in; the placeholder is never used
+    child = Child(cmd, env)
+    if argv[:1] == ["--refresh"]:
+        result = refresh_cache(child)
+        child.stop()
+        if result is None:
+            sys.stderr.write("gmail-mcp-safe: the Gmail server did not list its tools\n")
+            return 1
+        kept, leaked = result
+        print(f"cached {len(kept)} tools: {', '.join(sorted(t['name'] for t in kept))}")
+        if leaked:
+            print(f"hidden (not on the allowlist): {', '.join(leaked)}")
+        return 0
+    serve(child)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

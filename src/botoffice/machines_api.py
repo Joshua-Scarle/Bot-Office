@@ -1,8 +1,9 @@
-"""HTTP and WebSocket routes for paired computers (see machines.py and machine_hub.py).
+"""HTTP and WebSocket routes for paired computers (see machines.py, machine_consent.py and machine_hub.py).
 
-Owner (master token): /v1/machines... (list, pairing codes, activate, revoke, rotate, flags and the
-prompt setting, live grants with End grant, Stop all computer access, the grant cap, audit). The
-grant card itself is answered through /v1/approvals/{id}/approve|deny. Unauthenticated: POST /v1/machines/pair
+Owner (master token): /v1/machines... (list, pairing codes, activate, revoke, rotate, flags, live leases
+with End, open laptop requests, Stop all computer access, the grant cap, audit). 1.1.21: a lease opens only
+from the owner's own chat reply (api.post_message -> machine_consent.on_owner_message); the only card left
+is the per-action delete/overwrite card, answered through /v1/approvals/{id}/approve|deny. Unauthenticated: POST /v1/machines/pair
 (rate-limited; it only turns a live code into a computer that still waits for Activate). Device
 token: the WebSocket /v1/machines/ws. Job agent token (bin/machine): /v1/agent/machines/*.
 """
@@ -19,7 +20,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import machines
+from . import machine_consent, machines
 from .machine_hub import Hub, HubError
 from .rules import untrusted
 from .store import JobStore
@@ -111,6 +112,7 @@ def register(app: FastAPI, *, store: JobStore, settings, auth: Callable, agent_s
 
     def overview() -> dict:
         return {"machines": machines.list_machines(store, hub.online()), "grants": machines.list_grants(store),
+                "consents": machine_consent.pending(store),
                 "computer_access": machines.class_enabled(store), "grant_cap_min": machines.grant_cap_minutes(store),
                 "defaults": {**machines.DEVICE_FLAG_DEFAULTS, "prompt_mode": machines.PROMPT_MODE_DEFAULT,
                              "grant_cap_min": machines.GRANT_CAP_DEFAULT_MIN,
@@ -186,10 +188,14 @@ def register(app: FastAPI, *, store: JobStore, settings, auth: Callable, agent_s
         await sweep()
         return machines.list_grants(store, machine_id)
 
+    @app.get("/v1/machine-consents", dependencies=[Depends(auth)])
+    async def consents() -> list[dict]:
+        """Open laptop requests (answered only by the owner's reply in the bot's chat)."""
+        return machine_consent.pending(store)
+
     @app.post("/v1/machine-grants/{grant_id}/end", dependencies=[Depends(auth)])
     async def end_grant(grant_id: int) -> dict:
-        """End grant (a task grant: its calls in flight are cancelled, their processes killed on the
-        computer) or Forget (a remembered grant)."""
+        """End a laptop lease: its calls in flight are cancelled, their processes killed on the computer."""
         grant = call(machines.end_grant, store, grant_id)
         await hub.end_grant(grant_id, grant["machine_id"])
         return machines.grant_view(grant)
@@ -226,6 +232,35 @@ def register(app: FastAPI, *, store: JobStore, settings, auth: Callable, agent_s
                  "online": item["online"], "last_seen_at": item["last_seen_at"]}
                 for item in machines.list_machines(store, online) if item["status"] == "active"]
 
+    def _consent_call(fn, *args):
+        try:
+            return fn(*args)
+        except machine_consent.ConsentError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail) from exc
+
+    @app.post("/v1/agent/machines/consent", status_code=201)
+    async def agent_consent(request: Request, job=Depends(agent_scope)) -> dict:  # noqa: B008
+        """``machine ask --reason``: one chat message from the bot asking the owner; his reply decides."""
+        try:
+            body = json.loads(await _body(request, PAIR_BODY_LIMIT) or b"{}")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="expected JSON") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="expected an object")
+        if not machines.class_enabled(store):
+            raise HTTPException(status_code=403, detail="Controlling a computer is switched off in Settings > Approvals")
+        machine = call(machines.find_for_bot, store, body.get("machine"))
+        if not machines.request_allowed(str(job.bot_id)):
+            raise HTTPException(status_code=429, detail="too many computer requests this minute")
+        await sweep()
+        return _consent_call(machine_consent.ask, store, job, machine, body.get("reason"))
+
+    @app.get("/v1/agent/machines/consent")
+    async def agent_consent_state(machine: str | None = None, job=Depends(agent_scope)) -> dict:  # noqa: B008
+        await sweep()
+        machine_id = call(machines.find_for_bot, store, machine)["id"] if machine else None
+        return machine_consent.state(store, job, machine_id)
+
     @app.post("/v1/agent/machines/requests", status_code=201)
     async def agent_request(request: Request, job=Depends(agent_scope)) -> dict:  # noqa: B008
         try:
@@ -241,13 +276,11 @@ def register(app: FastAPI, *, store: JobStore, settings, auth: Callable, agent_s
         if not machines.request_allowed(str(job.bot_id)):
             raise HTTPException(status_code=429, detail="too many computer requests this minute")
         await sweep()
-        if tool == "grant":  # machine request --scope X: ask for the task's grant before the first call
-            scope = call(machines.check_scope, body.get("scope"))
-            if not hub.is_online(machine["id"]):
-                raise HTTPException(status_code=409, detail="the computer is offline")
-            return machines.request_view(call(machines.record_request, store, job, machine, "grant", {"scope": scope},
-                                              scope))
+        if tool == "grant":  # 1.1.21: no card asks for access any more
+            raise HTTPException(status_code=400, detail="machine request is gone: " + machine_consent.NO_LEASE)
         args = call(machines.validate_args, tool, body.get("args"))
+        # no lease, no call: refused before the computer is even asked to resolve a path
+        call(machines.require_lease, store, job, machine, tool)
         resolved = None
         kind = machines.RESOLVE_KIND.get(tool)
         if kind is not None:
@@ -424,7 +457,7 @@ def _wire(tool: str, args: dict) -> dict:
 
 
 class MachineRoutes:
-    """What api.py needs from this module: Allow for this task / Deny on a computer grant card."""
+    """What api.py needs from this module: Allow / Deny on a per-action (delete/overwrite) computer card."""
 
     def __init__(self, store: JobStore, hub: Hub):
         self.store = store

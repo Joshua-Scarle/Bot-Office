@@ -1639,11 +1639,21 @@ _READ_VERBS = frozenset({"get", "list", "read", "search", "fetch", "query", "fin
                          "compose", "save", "validate", "render", "parse"})
 
 
+_ALWAYS_SEND_WORDS = frozenset({"send", "forward", "reply"})
+_LABEL_WORDS = frozenset({"label", "labels"})
+_STRONG_SEND_VERBS = frozenset({"send", "reply", "forward", "post", "publish", "tweet", "retweet", "broadcast", "dm",
+                                "sms", "email", "mail", "notify", "announce", "invite", "toot", "skeet", "respond"})
+
+
 def _send_tool(tool: str) -> bool:
     action = tool.split("__")[-1] if "__" in tool else re.sub(r"^mcp[_\-.:/]*", "", tool, flags=re.IGNORECASE)
     words = [w.lower() for w in re.split(r"[^A-Za-z0-9]+", _CAMEL.sub("_", action)) if w]
+    if words and set(words) & _ALWAYS_SEND_WORDS:
+        return True  # draftsSend, get_and_send: a read-sounding first word does not make a send harmless
     if not words or words[0] in _READ_VERBS:
         return False
+    if set(words) & _LABEL_WORDS and not set(words) & _STRONG_SEND_VERBS:
+        return False  # modify_gmail_message_labels: it files mail under labels, it sends nothing
     return bool(set(words) & _SEND_VERBS) or bool(set(words) & _CREATE_VERBS and set(words) & _SEND_OBJECTS)
 
 
@@ -2173,6 +2183,9 @@ def readable_event(event) -> bool:
     if not isinstance(event, dict) or "unparsed" in event:
         return False
     if any(isinstance(event.get(key), str) and event.get(key) for key in ("tool_name", "tool", "toolName")):
+        return True
+    tool_call = event.get("toolCall")
+    if isinstance(tool_call, dict) and isinstance(tool_call.get("name"), str) and tool_call.get("name"):
         return True
     data = event.get("tool_input") or event.get("input") or event.get("toolInput")
     if isinstance(event.get("command"), (str, list)) or (isinstance(data, dict) and "command" in data):

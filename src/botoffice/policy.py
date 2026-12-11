@@ -7,8 +7,13 @@ blocked". Bots keep full CLI access; this module judges what they do, by the com
 patterns, commit messages, report text and bot-to-bot messages are data).
 
 0.12.67: GitHub repository deletion, archival and transfer are never allowed and never raise a card.
+aws-exp (Dec 3 2026): experiments run on AWS EC2 Spot through `aws-exp` (docs/aws-experiments.md). Its
+day-to-day commands run without a card (its own guards cap time, cost and running jobs); `aws-exp setup`,
+`aws-exp killswitch reset`, `aws-exp line reset`, `--allow-cost` and `--allow-secret-env` ask, and so does any raw `aws` call
+that is not a read.
 
-Order in rules.Rules.evaluate (strictest first): the secrets tripwire (never) > repo deletion (never) > never rules > the git
+Order in rules.Rules.evaluate (strictest first): the secrets tripwire (never) > repo deletion (never) > an agent CLI
+on a banned model (never, 1.0.20.5: ``banned_model_launch``) > never rules > the git
 guard (git_guard.py: default-branch pushes, merges, force-push, deletes outside the bot's scope, repo
 settings, and since 0.12.45 any push to a public or unverified GitHub repo) > the send class (email,
 texts, DMs) > THIS POLICY (``judge``) > the owner's own ask rules > the sudo auto-review > allow rules
@@ -57,7 +62,8 @@ ASK_CLASSES: dict[str, tuple[str, str]] = {
     "remote": ("Other computers", "ssh, scp, sftp and rsync to another machine"),
     "publish": ("Publishing", "npm/pypi/cargo/gem publish, docker/podman push, GitHub releases and gists"),
     "deploy": ("Deploys and services", "deploy scripts, railway up, kubectl apply, terraform apply, gh workflow run, "
-                                       "systemctl start/stop/restart, systemd-run, crontab edits (a saved allow rule "
+                                       "systemctl start/stop/restart, systemd-run, crontab edits, aws-exp setup, "
+                                       "killswitch reset and --allow-*, raw aws writes (a saved allow rule "
                                        "for the exact command lets a routine deploy run)"),
     "devices": ("Desktop and printers", ("typing what may be a secret or password with desk type, desk input on a "
                                          "shared pool desktop (--slot), and 3D printer control")),
@@ -688,7 +694,7 @@ def _command(cmd: Cmd, scope: Scope, notes: list[str]) -> Verdict | None:
     if allowed:
         notes.append(allowed)
         return None
-    found = _publish(program, args) or _deploy(program, args) or _system(program, args)
+    found = _publish(program, args) or _deploy(program, args) or _aws_cli(program, args) or _system(program, args)
     if found:
         return found
     if deploy_dry_run(program, args):
@@ -1559,6 +1565,95 @@ def grok_allow(cmd: Cmd, scope: Scope) -> str | None:
     return _deploy_live_allow(call[0] or cmd.words[0], call[1], cmd, scope)
 
 
+# --- aws-exp (Dec 3 2026): AWS experiments ---------------------------------------------------------
+# aws-exp launches, watches, fetches and kills Spot jobs under its own limits (max-hours, $/job, running jobs,
+# the $55/month budget kill switch), so those run without a card. What can raise spend or change the account
+# asks: one-time setup, reopening launches after the budget stop, --allow-cost, --allow-secret-env and --on-demand
+# (owner, Dec 4 2026: on-demand only for cheap jobs, expensive ones need his permission; aws-exp's own cheap-job
+# fallback and --on-demand-ok need no card) (argparse also takes an abbreviation such as --allow-c; `--all` on
+# ls/kill is its own option). Raw `aws` calls run when
+# they only read; anything else asks (launch with aws-exp, not `aws ec2 run-instances`).
+_AWS_EXP_ASKS = {"setup": "aws-exp setup (one-time AWS account setup)"}
+_AWS_GLOBAL_VALUE_OPTS = frozenset({"--region", "--profile", "--output", "--query", "--endpoint-url", "--color",
+                                    "--cli-read-timeout", "--cli-connect-timeout", "--ca-bundle", "--cli-binary-format"})
+_AWS_READ_OP = re.compile(r"^(?:describe|list|get|head|lookup|search|filter|batch-get|validate|estimate)-[a-z0-9-]+$"
+                          r"|^(?:wait|help)$")
+_AWS_S3_READS = frozenset({"ls", "presign", "help"})
+
+
+def _aws_exp_args(program: str, args: list[str]) -> list[str] | None:
+    """The aws-exp arguments when this runs aws-exp directly or by python/bash/sh, else None."""
+    if program == "aws-exp":
+        return args
+    if _PYTHON.match(program) or program in ("bash", "sh"):
+        rest = [a for a in args if a not in _PYTHON_FLAGS]
+        if rest and git_guard._base(rest[0]) == "aws-exp":
+            return rest[1:]
+    return None
+
+
+def _aws_cli(program: str, args: list[str]) -> Verdict | None:
+    exp_args = _aws_exp_args(program, args)
+    if exp_args is not None:
+        verb = exp_args[0] if exp_args else ""
+        if "$" in verb or "`" in verb:
+            return _ask("deploy", "aws-exp with a command word filled in at run time")
+        if verb in _AWS_EXP_ASKS:
+            return _ask("deploy", _AWS_EXP_ASKS[verb])
+        if verb == "killswitch" and any("reset" in a or "$" in a or "`" in a for a in exp_args[1:]):
+            return _ask("deploy", "aws-exp killswitch reset (reopens launches after the budget stop)")
+        if verb == "line" and any("reset" in a or "$" in a or "`" in a for a in exp_args[1:]):
+            return _ask("deploy", "aws-exp line reset (reopens a paused budget line)")
+        for flag, why in (("--allow-cost", "past the per-job cost guard"),
+                          ("--allow-secret-env", "secret-looking --env values"),
+                          ("--on-demand", "on-demand instead of Spot: the owner's permission (Dec 4 2026)")):
+            if any(len(w) >= 6 and flag.startswith(w) for w in (a.split("=", 1)[0] for a in exp_args)):
+                return _ask("deploy", f"aws-exp {flag} ({why})")
+        if any("$" in a or "`" in a for a in exp_args):  # also FOO=x$FLAGS: it could add --allow-secret-env
+            return _ask("deploy", "aws-exp with an argument filled in at run time")
+        return None
+    if program != "aws":
+        return None
+    if any(a.startswith("--") and "=" in a and ("$" in a or "`" in a) for a in args):
+        return _ask("deploy", "aws with a global option value filled in at run time")
+    words: list[str] = []
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if word.startswith("--") and "=" not in word and word in _AWS_GLOBAL_VALUE_OPTS:
+            if index + 1 < len(args) and ("$" in args[index + 1] or "`" in args[index + 1]):
+                return _ask("deploy", "aws with a global option value filled in at run time")
+            index += 2
+            continue
+        if not word.startswith("-"):
+            words.append(word)
+        index += 1
+    if any("$" in w or "`" in w for w in words[:2]):
+        return _ask("deploy", "aws with a command word filled in at run time")
+    if words and words[0].lower() == "configure" and len(words) == 1:
+        return _ask("credentials", "aws configure (an interactive wizard that writes the AWS credentials)")
+    if len(words) < 2:
+        return None  # aws --version, aws help
+    service, op = words[0].lower(), words[1].lower()
+    if "$" in service + op or "`" in service + op:
+        return _ask("deploy", "aws with a command word filled in at run time")
+    if service == "configure":
+        if op in ("list", "get", "list-profiles", "help"):
+            return None
+        return _ask("credentials", f"aws configure {op} (writes the AWS credentials)")
+    if service == "s3":
+        if op in _AWS_S3_READS:
+            return None
+        # a download: the source is in S3 and no later word is (option values such as --exclude PATTERN follow)
+        if op in ("cp", "sync") and len(words) >= 4 and words[2].lower().startswith("s3://") \
+                and not any(w.lower().startswith("s3://") or "$" in w or "`" in w for w in words[3:]):
+            return None
+        return _ask("deploy", f"aws s3 {op} (an S3 write)")
+    if _AWS_READ_OP.match(op):
+        return None
+    return _ask("deploy", f"aws {service} {op} (an AWS change; run experiments with aws-exp)")
+
+
 def _system(program: str, args: list[str]) -> Verdict | None:
     if program in ("shutdown", "reboot", "poweroff", "halt", "visudo", "useradd", "userdel", "usermod", "groupadd",
                    "groupdel", "passwd", "chsh", "chpasswd", "fdisk", "parted", "wipefs") \
@@ -1735,6 +1830,176 @@ def _nested_agent(command: str, parsed: Parsed, scope: Scope) -> Verdict | None:
             return _ask("nested-agent", f"{found}, in a directory not known here")
         if _guarded(place, scope) or not any(_within(place, root) for root in scope.roots):
             return _ask("nested-agent", f"{found}, run in {place} (outside the workspace and the work roots)")
+    return None
+
+
+# --- 1.0.20.5: banned / outdated models (a never rule, like repository deletion) -------------------
+
+# agent CLIs whose --model / -m is checked against catalog.banned_model (Antigravity's CLI is `agy`)
+BANNED_MODEL_CLIS = frozenset({"claude", "opencode", "agy", "antigravity", "gemini"})
+_MODEL_FLAGS = ("--model", "-m")
+_BANNED_MODEL_TEXT = re.compile(r"\b(?:claude-fable-5-1(?![0-9])|gemini-4-carbon\b|gemini-pro-orchestrator(?:-carbon)?(?![\w-]))",
+                                re.I)
+_AGENT_WORD = re.compile(r"\b(?:claude|opencode|agy|antigravity|gemini)\b(?!-)")
+# 1.0.20.6 review: inline code only launches a CLI through a process call (as in repo_delete.py)
+_EXEC_CALL = re.compile(r"\b(?:system|popen|run|call|check_call|check_output|Popen|exec[lv]?p?e?|execSync|spawn|spawnSync|"
+                        r"execFile|execFileSync|create_subprocess_exec|create_subprocess_shell)[\s(]|`")
+# `NAME=value`, also after export / local / readonly / declare / typeset (shell scripts set models this way)
+_SHELL_ASSIGN = re.compile(r"(?:^|[\s;&|(])(?:(?:export|local|readonly|declare|typeset)(?:\s+-\w+)*\s+)?"
+                           r"([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|[^\s;&|)]*)")
+_SHELL_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)[^}]*\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+# shell options that take a value (`bash -o pipefail run.sh`): the value is not the script
+_SHELL_VALUE_OPTS = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
+SCRIPT_READ_LIMIT = 4 * 1024 * 1024  # a script read for the banned-model check (parse() judges SCAN_LIMIT)
+_BANNED_REFUSAL = "; launching an agent CLI on it is never allowed"
+
+
+def _model_values(args: list[str]) -> list[str]:
+    values = []
+    for index, arg in enumerate(args):
+        if arg in _MODEL_FLAGS and index + 1 < len(args):
+            values.append(args[index + 1])
+        elif arg.startswith("--model="):
+            values.append(arg.split("=", 1)[1])
+        elif arg.startswith("-m") and not arg.startswith("--") and len(arg) > 2:
+            values.append(arg[2:].lstrip("="))
+    return values
+
+
+# programs that start the command after their own options (not unwrapped by parse)
+_LAUNCHERS = frozenset({"systemd-run", "tmux", "screen", "dtach", "unbuffer", "script", "npx", "bunx", "uvx"})
+
+
+def _launch(words: list[str]) -> list[list[str]]:
+    """The commands *words* may start: itself, or for a launcher (`systemd-run --user -u x bash r.sh`) every
+    slice from an agent CLI, shell or .sh script after its options, so an option value that happens to be
+    `claude` (`--unit claude`, `tmux new -s claude`) does not shadow the real command; a launcher word with
+    spaces (`tmux new 'bash r.sh'`) is a shell command of its own. Never a word inside echo/cat/grep text."""
+    if not words or git_guard._base(words[0]) not in _LAUNCHERS:
+        return [words] if words else []
+    found: list[list[str]] = []
+    for index, word in enumerate(words[1:], 1):
+        base = git_guard._base(word)
+        if any(c.isspace() for c in word):
+            found.append(["sh", "-c", word])
+        elif base in BANNED_MODEL_CLIS:
+            found.append(words[index:])
+        elif base in git_guard.SHELLS or word.endswith(".sh"):
+            found.append(words[index:])
+            break  # the rest are that shell's / script's own arguments
+    return found
+
+
+def _read_script(cmd: Cmd, scope: Scope, value: str) -> str | None:
+    """A script a command runs, read whole up to SCRIPT_READ_LIMIT (None when it cannot be read here)."""
+    path = _path(cmd.cwd, value, scope) if value not in ("", "-") and "$" not in value else None
+    if not path or not os.path.isfile(path):  # a FIFO or /dev/stdin would block the gate
+        return None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return handle.read(SCRIPT_READ_LIMIT)
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _assignments(text: str) -> dict[str, set[str]]:
+    found: dict[str, set[str]] = {}
+    for name, value in _SHELL_ASSIGN.findall(text):
+        found.setdefault(name, set()).add(value.strip("\"'"))
+    return found
+
+
+def _banned_value(value: str, variables: dict[str, set[str]], text: str) -> str | None:
+    """Why a --model *value* is banned. `$NAME` / `${NAME}` anywhere in it is filled in with every value
+    the script (or a caller) assigns NAME; a name assigned nowhere fails closed when the text names a
+    banned model."""
+    from .catalog import banned_model
+    candidates = {value}
+    for _ in range(3):  # nested references (A=$B)
+        expanded: set[str] = set()
+        for candidate in candidates:
+            refs = list(_SHELL_REF.finditer(candidate))
+            if not refs:
+                expanded.add(candidate)
+                continue
+            options = [""]
+            last = 0
+            for ref in refs:
+                name = ref.group(1) or ref.group(2)
+                values = variables.get(name) or {ref.group(0)}
+                options = [o + candidate[last:ref.start()] + v for o in options for v in values][:64]
+                last = ref.end()
+            expanded.update(o + candidate[last:] for o in options)
+        candidates = expanded
+    for candidate in candidates:
+        if why := banned_model(candidate.strip("\"'")):
+            return why
+        if found := _BANNED_MODEL_TEXT.search(candidate):  # ${MODEL:-claude-fable-5-1}, quoted pieces
+            return banned_model(found.group(0)) or f"{found.group(0)} is banned"
+    if any(("$" in c or "`" in c) for c in candidates) and (found := _BANNED_MODEL_TEXT.search(text)):
+        return f"{banned_model(found.group(0)) or found.group(0)} (named in the script; --model {value} is set at run time)"
+    return None
+
+
+def banned_model_launch(command: str, scope: Scope, depth: int = 0,
+                        variables: dict[str, set[str]] | None = None) -> str | None:
+    """Why *command* is refused because it starts an agent CLI on a banned model (None if it does not).
+
+    Checks every simple command (runners, `sh -c`, launchers such as `systemd-run`/`tmux` and shell
+    variables, also `export X=` and `--model=$X`) and the shell scripts it runs (read from disk, two levels
+    deep, whether or not the outer script names the model), so a delegated script such as run-r9.sh cannot
+    launch `claude --model claude-fable-5-1`. Fails closed: text that names a banned model but cannot be
+    read part by part (too long, unbalanced here-document) is refused. Prose (echo text, commit messages,
+    here-documents written to files, `cat run-r9.sh`, print() in inline code) is data and is never matched."""
+    from .catalog import banned_model
+    if not command or depth > 2:
+        return None
+    variables = {k: set(v) for k, v in (variables or {}).items()}
+    for name, values in _assignments(command).items():
+        variables.setdefault(name, set()).update(values)
+    parsed = parse(command, scope)
+    if parsed.unreadable and _AGENT_WORD.search(command) and (found := _BANNED_MODEL_TEXT.search(command)):
+        return (f"{banned_model(found.group(0)) or found.group(0)}; a command or script that names it could not be "
+                f"read part by part, and launching an agent CLI on it is never allowed")
+    for cmd in parsed.commands:
+        for words in _launch(cmd.words):
+            program = git_guard._base(words[0])
+            nested: str | None = None  # a command string or script text to judge in turn
+            where = ""
+            if program in BANNED_MODEL_CLIS:
+                for value in _model_values(words[1:]):
+                    if why := _banned_value(value, variables, command):
+                        return f"{why}{_BANNED_REFUSAL}"
+                continue
+            if words[0].endswith(".sh"):
+                where = words[0]
+            elif program in git_guard.SHELLS or program in ("source", "."):
+                skip = False
+                for position, word in enumerate(words[1:], 1):
+                    if skip:
+                        skip = False
+                        continue
+                    if word in _SHELL_VALUE_OPTS:
+                        skip = True
+                        continue
+                    if word.startswith("-") and not word.startswith("--") and "c" in word[1:]:
+                        nested = words[position + 1] if position + 1 < len(words) else None
+                        break
+                    if not word.startswith(("-", "+")):
+                        where = word
+                        break
+            if where:
+                nested = _read_script(cmd, scope, where)
+            if nested:
+                inner = banned_model_launch(nested, Scope(**{**scope.__dict__, "cwd": cmd.cwd}), depth + 1, variables)
+                if inner:
+                    return f"{inner} (in {where})" if where else inner
+    for code in parsed.code:
+        # inline code that runs a process, names an agent CLI and a banned model id (subprocess.run([...]));
+        # print('claude ... claude-fable-5-1') or a read-only audit one-liner is data
+        if _EXEC_CALL.search(code) and _AGENT_WORD.search(code) and (found := _BANNED_MODEL_TEXT.search(code)):
+            if why := banned_model(found.group(0)):
+                return f"{why}{_BANNED_REFUSAL}"
     return None
 
 

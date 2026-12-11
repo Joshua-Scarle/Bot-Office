@@ -486,7 +486,7 @@ def test_model_choices_report_effort_levels_and_tiers(settings):
     tiers = {m["id"]: m["capability_tier"] for m in by_engine["claude"]["models"]}
     assert tiers == {
         "claude-opus-5-5": "frontier", "claude-sonnet-5-5": "mid",
-        "claude-haiku-5-5": "small", "claude-fable-5-1": "mid",
+        "claude-haiku-5-5": "small", "claude-fable-5-2": "mid",
     }
     assert effort_levels("cursor") == ()
 
@@ -520,7 +520,7 @@ def test_effort_migration_is_additive_and_defaults_existing_bots(tmp_path):
     [
         ("claude-haiku-5-5", "small"), ("gpt-5.5-mini", "small"), ("gpt-6.1-nano", "small"),
         ("gemini-3.8-flash-lite", "small"), ("some-unknown-model", "small"), (None, "small"), ("", "small"),
-        ("claude-sonnet-5-5", "mid"), ("claude-fable-5-1", "mid"), ("composer-2.5", "mid"),
+        ("claude-sonnet-5-5", "mid"), ("claude-fable-5-2", "mid"), ("composer-2.5", "mid"),
         ("gemini-3.8-flash-high", "mid"), ("gpt-5.3-codex", "mid"), ("auto", "mid"),
         ("claude-opus-5-5", "frontier"), ("gpt-6.1-terra", "frontier"), ("o3", "frontier"),
         ("o4", "frontier"), ("claude-opus-5-thinking-high", "frontier"),

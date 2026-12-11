@@ -1,4 +1,4 @@
-"""0.11.0 #10 usage per run, daily budgets, timelines and the model-free digest."""
+"""0.11.0 #10 usage per run, timelines and the model-free digest (1.0.14: the daily budgets are gone)."""
 import json
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -34,37 +34,29 @@ def budget(store, bot, **values):
     store.update_bot(bot.id, daily_budget_json=json.dumps(budgets.check_budget({**budgets.DEFAULT_BUDGET, **values})))
 
 
-def test_turn_budget_holds_unattended_jobs_until_midnight_and_allow_releases(tmp_path):
+def test_no_daily_budget_holds_unattended_turns_any_more(tmp_path):
+    """1.0.14 smart limits: the daily unattended budget is gone. A gated bot far past the old 40 turns /
+    120 minutes (and a saved zero budget or token cap) keeps running its routine, trigger, wake-up and bot
+    turns today; nothing waits for midnight and Needs-you offers no "Allow +N"."""
     store = JobStore(tmp_path / "db.sqlite3")
     bot = store.create_bot("Ada", "", "codex", None)
     store.update_bot(bot.id, scheduled_runs="gated")
-    budget(store, bot, unattended_turns=2)
-    ran(store, bot, "routine")
-    ran(store, bot, "trigger")
-    ran(store, bot, "chat")  # Joshua's turns do not count
-    held = store.create("check", "codex", bot_id=bot.id, source="routine")
-    chat = store.create("hi", "codex", bot_id=bot.id, source="chat")
-    claimed = store.claim(["desktop-1"], {"codex"})
-    assert claimed.id == chat.id  # chat is never held
-    store.finish(chat.id, JobStatus.SUCCEEDED)
-    assert store.claim(["desktop-1"], {"codex"}) is None
-    job = store.get(held.id)
-    assert job.status == JobStatus.QUEUED and job.failure_kind == "budget"
-    assert job.not_before == budgets.next_day(now()) and job.not_before.astimezone(budgets.DAY_TZ).hour == 0
-    assert "2 unattended turns today (budget 2)" in job.error
-    lines = [m.text for m in store.list_messages(bot.id) if m.role == "system"]
-    assert lines == ["A routine turn waits until tomorrow: daily budget used (2 unattended turns today (budget 2))."]
-    item = next(item for item in needs_you.needs_you(store) if item["kind"] == "budget")
-    assert item["actions"] == ["allow"] and "1 turn(s)" in item["ask"]
-    assert store.allow_budget(bot.id, 1, 0, 0) == 1
-    assert store.claim(["desktop-1"], {"codex"}).id == held.id
+    budget(store, bot, unattended_turns=0, unattended_minutes=0, tokens=1)
+    for n in range(45):
+        ran(store, bot, ("routine", "trigger", "wakeup", "inbox")[n % 4], minutes=3.0, usage=None)
+    for source in ("routine", "trigger", "inbox", "assignment"):
+        job = store.create("more", "codex", bot_id=bot.id, source=source)
+        claimed = store.claim(["desktop-1"], {"codex"})
+        assert claimed is not None and claimed.id == job.id
+        store.finish(job.id, JobStatus.SUCCEEDED)
+    assert not [m for m in store.list_messages(bot.id) if m.role == "system" and "budget" in m.text]
     assert not [item for item in needs_you.needs_you(store) if item["kind"] == "budget"]
+    assert store.get_bot(bot.id).daily_budget == {"unattended_turns": None, "unattended_minutes": None, "tokens": None}
 
 
-def test_minutes_and_token_caps_count_every_attempt_and_fail_closed_on_unknown(tmp_path):
+def test_usage_still_counts_every_attempt(tmp_path):
     store = JobStore(tmp_path / "db.sqlite3")
     bot = store.create_bot("Ada", "", "codex", None)
-    store.update_bot(bot.id, scheduled_runs="gated")
     job = store.create("x", "codex", bot_id=bot.id, source="wakeup")
     store.claim(["desktop-1"], {"codex"})
     assert store.requeue(job.id, now(), "timeout", error="slow", reply_text=None, max_per_hour=10,
@@ -74,43 +66,22 @@ def test_minutes_and_token_caps_count_every_attempt_and_fail_closed_on_unknown(t
                    ((now() - timedelta(minutes=50)).isoformat(), str(job.id)))
         used = budgets.totals(budgets.runs(db, budgets.day_start(now()), now(), str(bot.id), unattended=True))
     assert used["turns"] == 1 and used["tokens"] == 1000 and used["minutes"] >= 49  # the queued retry is not a run
-    budget(store, bot, unattended_minutes=45)
-    with closing(store._connect()) as db:
-        assert "unattended minutes" in budgets.over_budget(db, str(bot.id), now())
-    budget(store, bot, unattended_minutes=None, tokens=5000)
-    with closing(store._connect()) as db:
-        assert budgets.over_budget(db, str(bot.id), now()) is None
-    ran(store, bot, "inbox", usage=None)  # usage unknown
-    with closing(store._connect()) as db:
-        assert "did not report token use" in budgets.over_budget(db, str(bot.id), now())
-    budget(store, bot, tokens=None)
-    with closing(store._connect()) as db:
-        assert budgets.over_budget(db, str(bot.id), now()) is None
-
-
-def test_default_bots_hold_only_trigger_runs_and_gate_refusals_do_not_count(tmp_path):
-    """scheduled_runs full (default): routines, wake-ups, assignments and inbox turns are
-    reported but never held, as in 0.10.x; a run refused by the release gate never counts."""
-    store = JobStore(tmp_path / "db.sqlite3")
-    bot = store.create_bot("Ada", "", "codex", None)
-    assert bot.scheduled_runs == "full"
-    budget(store, bot, unattended_turns=1)
     for source in ("routine", "wakeup", "assignment", "inbox"):
         ran(store, bot, source)
-    routine = store.create("check", "codex", bot_id=bot.id, source="routine")
-    assert store.claim(["desktop-1"], {"codex"}).id == routine.id
-    store.finish(routine.id, JobStatus.SUCCEEDED)
-    refused = ran(store, bot, "trigger", status="failed")
-    with closing(store._connect()) as db:
-        db.execute("UPDATE jobs SET failure_kind='gate' WHERE id=?", (str(refused.id),))
-        assert budgets.over_budget(db, str(bot.id), now()) is None
-    trigger = store.create("event", "codex", bot_id=bot.id, source="trigger")
-    assert store.claim(["desktop-1"], {"codex"}).id == trigger.id
-    store.finish(trigger.id, JobStatus.SUCCEEDED)
-    held = store.create("event", "codex", bot_id=bot.id, source="trigger")
-    assert store.claim(["desktop-1"], {"codex"}) is None and store.get(held.id).failure_kind == "budget"
     report = store.usage_by_day(1)[0]
-    assert report["budgeted"]["turns"] == 1 and report["unattended"]["turns"] == 7
+    assert report["unattended"]["turns"] == 5 and "budget" not in report and "budgeted" not in report
+
+
+def test_a_budget_hold_left_by_an_older_version_is_released(tmp_path):
+    store = JobStore(tmp_path / "db.sqlite3")
+    bot = store.create_bot("Ada", "", "codex", None)
+    held = store.create("check", "codex", bot_id=bot.id, source="routine")
+    with closing(store._connect()) as db:
+        db.execute("UPDATE jobs SET not_before=?, failure_kind='budget', error='held: daily budget used' WHERE id=?",
+                   ((now() + timedelta(hours=5)).isoformat(), str(held.id)))
+    assert store.claim(["desktop-1"], {"codex"}) is None
+    assert store.allow_budget(bot.id) == 1  # the old route only releases such holds
+    assert store.claim(["desktop-1"], {"codex"}).id == held.id
 
 
 def test_day_boundaries_are_new_york_days():
@@ -154,13 +125,14 @@ def test_endpoints_master_only_and_budget_validation(settings):
     with TestClient(create_app(settings, {"codex": FakeAdapter(enabled=False)})) as client:
         store = client.app.state.store
         bot = client.post("/v1/bots", headers=H, json={"name": "Ada"}).json()
-        assert bot["daily_budget"] == {"unattended_turns": 40, "unattended_minutes": 120, "tokens": None}
+        assert bot["daily_budget"] == {"unattended_turns": None, "unattended_minutes": None, "tokens": None}
         assert bot["digest"] is False
         bad = client.patch(f"/v1/bots/{bot['id']}", headers=H, json={"daily_budget": {"unattended_turns": -1}})
         assert bad.status_code == 422
         saved = client.patch(f"/v1/bots/{bot['id']}", headers=H,
                              json={"daily_budget": {"unattended_turns": 5, "tokens": 100000}, "digest": True}).json()
-        assert saved["daily_budget"] == {"unattended_turns": 5, "unattended_minutes": 120, "tokens": 100000}
+        # 1.0.14: an old client's budget is still validated, but never enforced: it reads as no cap
+        assert saved["daily_budget"] == {"unattended_turns": None, "unattended_minutes": None, "tokens": None}
         assert saved["digest"] is True
         routine = client.post(f"/v1/bots/{bot['id']}/routines", headers=H, json={"cron": "0 9 * * *", "prompt": "p"}).json()
         model = store.get_bot(bot["id"])
@@ -168,9 +140,9 @@ def test_endpoints_master_only_and_budget_validation(settings):
         runs = client.get(f"/v1/routines/{routine['id']}/runs", headers=H).json()
         assert [run["job_id"] for run in runs] == [str(job.id)] and runs[0]["attempts"] == []
         day = client.get("/v1/usage", headers=H).json()
-        assert day[0]["bot_name"] == "Ada" and day[0]["budget"]["unattended_turns"] == 5
-        assert client.post(f"/v1/bots/{bot['id']}/budget/allow", headers=H, json={"turns": 3}).json() == {"released": 0}
-        assert client.get("/v1/usage", headers=H).json()[0]["extra"]["turns"] == 3
+        assert day[0]["bot_name"] == "Ada" and "budget" not in day[0]
+        allowed = client.post(f"/v1/bots/{bot['id']}/budget/allow", headers=H, json={"turns": 3}).json()
+        assert allowed["released"] == 0 and "no daily budget" in allowed["note"]
         with closing(store._connect()) as db:
             db.execute("UPDATE jobs SET status='running' WHERE id=?", (str(job.id),))
         agent = {"Authorization": "Bearer " + store.issue_agent_token(store.get(job.id))}

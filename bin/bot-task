@@ -16,7 +16,8 @@ HELP = """bot-task: your assignments, wake-ups and routines (works only inside a
         P: urgent | high | normal | low (default normal); a task for another bot waits for that bot to start it,
         at most normal priority and at the end of its list (--first applies to your own list only)
   bot-task start ID|current | block ID --note TEXT | wait ID --on user|BOT --note TEXT
-        start a not-started task on your own list; continue an active task from its current turn
+        start a not-started task on your own list, or resume your own blocked or waiting_on_bot task
+        (not one the owner stopped, one waiting on the owner, or while the owner has a card open); continue an active task from its current turn
   bot-task done ID|current --evidence "how you verified it" [--note TEXT]
         a task counts as done only with evidence: tests run, a check, a command's result, a file
   bot-task drop ID --note TEXT | edit ID --version N [--title T] [--goal G] [--done-when D] [--due DATE] [--position N] [--priority P]
@@ -45,17 +46,26 @@ HELP = """bot-task: your assignments, wake-ups and routines (works only inside a
   bot-task approvals skip N [--note WHY]          in the resume turn an approval woke: the approved step is no
         longer needed, so do not run it; closes the card for good (once an hour per step)
 
+  bot-task asks [clear]                           what you are still waiting on the owner for (open cards, tasks
+        waiting on him, your last unanswered waiting_on_user), with ages; each clears once resolved.
+        "clear": you no longer need the owner, so hide your own task/reply asks (cards stay the owner's)
+
   bot-task wake <id>|current|- (--at ISO | --in 2h | --on-change <id>) [--note TEXT]
-        wake yourself later (5 min .. 30 days ahead; at most 5 pending, 24 a day); "-" = no assignment
+        wake yourself later (5 min .. 30 days ahead; at most 5 pending, no daily cap: wake-ups of a bot whose
+        turns make no progress are paced, never dropped); "-" = no assignment
   bot-task watch --pid PID|--file PATH [--regex PATTERN] [--log PATH] --note TEXT [--max-wait 3h]
         wake when work finishes. For a background command use --pid $! (fires when it exits). --file alone
         fires when the file appears and is refused if it already exists (cmd > out.md creates it at once);
-        with --regex it fires on a matching line, e.g. one only the finished output writes
+        with --regex it fires on a matching line, e.g. one only the finished output writes. A fired watch
+        wakes you at once (no daily wake-up limit; paced only while your turns make no progress)
   bot-task watch list | rm <id>                    background work watches
   bot-task wakes                                  your pending wake-ups
   bot-task unwake <wake-up id>
-  bot-task routine add --cron "0 9 * * 1-5" --prompt TEXT [--name N]   (at most 10, at least 15 min apart)
-  bot-task routine list | edit <id> [--cron C] [--prompt P] [--name N] [--on|--off] | rm <id>
+  bot-task routine add --cron "0 9 * * 1-5" --prompt TEXT [--name N] [--precheck]   (at most 10, at least 15 min apart)
+  bot-task routine list | edit <id> [--cron C] [--prompt P] [--name N] [--on|--off] [--precheck|--no-precheck] | rm <id>
+      --precheck: a progress/subordinate check runs only when something changed since its last run
+      (new messages, task or card changes, a finished watch, a worker idle 45 min on an active task);
+      otherwise it is skipped with no model call (it still runs at least every 2 h)
 
   App admin only (the owner sets it; bot-task admin check tells you):
   bot-task admin check                            are you an app admin?
@@ -65,6 +75,9 @@ HELP = """bot-task: your assignments, wake-ups and routines (works only inside a
         admin powers never reach a private bot, another admin or a bot with sudo (those stay the owner's)
   bot-task admin jobs BOT [--json]                a bot's queued and running jobs, and why each has not started:
         the scheduler's own claim checks, run read-only (same limits: never a private bot, another admin or sudo)
+  bot-task admin watches BOT [--since ISO] [--json]   a bot's background watches, newest first, and how each
+        ended (fired, expired, cancelled by restart or by the bot, wake-up skipped and why) with the wake-up
+        and job it made; read-only, same limits as admin jobs
   bot-task add TITLE --for BOT --start            give another bot a task and start it now
   bot-task edit / drop ID ...                     also any bot-made task on another bot's list (drop needs --note)
   bot-task routine list --bot BOT | add --for BOT ... | edit / rm <id>   another bot's bot-made routines
@@ -123,7 +136,7 @@ def title(item):
 def show(item):
     meter = f"{item['turns_used']}/{item['budget_turns']} turns, {round(item['minutes_used'])}/{item['budget_minutes']} min"
     print(f"{item['id']}  [{item['status']}]  {title(item)}  ({meter})")
-    if item.get("held_label"):  # 1.0.1: its turn is queued behind an auto-continue cap, not stuck
+    if item.get("held_label"):  # its turn is queued behind pacing or the office ceiling (1.0.14), not stuck
         print(f"  {item['held_label']}")
     if item.get("status_note"):
         print(f"  note: {foreign(item['status_note'], item.get('updated_by', 'user') != 'user')}")
@@ -294,6 +307,20 @@ def main(argv):
             if item.get("summary"):
                 line += f"  — {item['summary']}"
             print(line)
+    elif command == "asks":
+        parser.add_argument("action", nargs="?", choices=["clear"])
+        args = parser.parse_args(rest)
+        if args.action == "clear":
+            done = call("POST", "/v1/agent/asks/clear", {})
+            print(f"cleared {done['cleared']} of your asks")
+            for item in done["left"]:
+                print(f"still open (only the owner can settle it): {item['kind']} {item['ref'][:12]}  {item['what']}")
+            sys.exit(0)
+        items = call("GET", "/v1/agent/asks")
+        if not items:
+            print("nothing is waiting on the owner")
+        for item in items:
+            print(f"{item['kind']:<9} {item['ref'][:12]:<12} open {item['age']:>4}  {item['what']}")
     elif command == "list":
         for item in call("GET", "/v1/agent/assignments"):
             show(item)
@@ -441,6 +468,8 @@ def show_wakeup(item):
 
 def show_routine(item):
     state = "on" if item["enabled"] else "off"
+    if item.get("precheck"):
+        state += f", precheck, {item.get('precheck_skips') or 0} skipped"
     print(f"{item['id']}  [{state}, {item['created_by']}]  {item['cron']}  {item.get('name') or item['prompt'][:60]}")
 
 
@@ -458,8 +487,11 @@ def routine(argv):
         parser.add_argument("--prompt", required=True)
         parser.add_argument("--name")
         parser.add_argument("--for", dest="for_bot")
+        parser.add_argument("--precheck", action="store_true")
         args = parser.parse_args(rest)
         body = {"cron": args.cron, "prompt": args.prompt, "name": args.name}
+        if args.precheck:
+            body["precheck"] = True
         if args.for_bot:
             body["for_bot"] = args.for_bot
         show_routine(call("POST", "/v1/agent/routines", body))
@@ -470,6 +502,8 @@ def routine(argv):
         parser.add_argument("--name")
         parser.add_argument("--on", dest="enabled", action="store_true", default=None)
         parser.add_argument("--off", dest="enabled", action="store_false")
+        parser.add_argument("--precheck", dest="precheck", action="store_true", default=None)
+        parser.add_argument("--no-precheck", dest="precheck", action="store_false")
         args = parser.parse_args(rest)
         body = {k: v for k, v in vars(args).items() if k != "id" and v is not None}
         show_routine(call("PATCH", f"/v1/agent/routines/{quote(args.id)}", body))
@@ -492,6 +526,8 @@ def admin(argv):
         return 0
     if action == "jobs":
         return admin_jobs(parser, rest)
+    if action == "watches":
+        return admin_watches(parser, rest)
     if action != "edit-bot":
         print(HELP, file=sys.stderr)
         return 2
@@ -525,7 +561,8 @@ def admin_jobs(parser, rest):
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return 0
     lanes = data["lanes"]
-    print(f"{data['bot_name']} ({data['bot_id']}): lanes {lanes['busy']}/{lanes['total']} busy "
+    owner = f", owner lanes {lanes['owner_busy']}/{lanes['owner_total']} busy" if "owner_total" in lanes else ""
+    print(f"{data['bot_name']} ({data['bot_id']}): lanes {lanes['busy']}/{lanes['total']} busy{owner} "
           f"(running rows in the database: {lanes['running_rows']}); "
           f"paused: {'yes' if data['paused'] else 'no'}; run loop: {'alive' if data['loop_alive'] else 'NOT RUNNING'}; "
           f"enabled providers: {', '.join(data['enabled_providers']) or 'none'}")
@@ -544,6 +581,36 @@ def admin_jobs(parser, rest):
         if item.get("error"):
             print(f"    error: {item['error']}")
         print(f"    why: {'; '.join(item['why'])}")
+    return 0
+
+
+def admin_watches(parser, rest):
+    """GET /v1/agent/bots/BOT/watches, a read-only view of a bot's watches and how each ended."""
+    parser.add_argument("bot")
+    parser.add_argument("--since", help="only watches created at or after this ISO time (UTC unless it has an offset)")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(rest)
+    query = f"?{urllib.parse.urlencode({'since': args.since})}" if args.since else ""
+    data = call("GET", f"/v1/agent/bots/{quote(args.bot)}/watches{query}")
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    since = f" since {data['since']}" if data.get("since") else ""
+    print(f"{data['bot_name']} ({data['bot_id']}): {len(data['watches'])} watches{since}, newest first")
+    for item in data["watches"]:
+        ended = f"  ended {item['ended_at']}" if item.get("ended_at") else ""
+        print(f"{item['id']}  [{item['status']}]  {item['kind']}{' (auto)' if item['auto'] else ''}  "
+              f"created {item['created_at']}{ended}")
+        how = item["how_ended"] + (f": {item['detail']}" if item.get("detail") else "")
+        print(f"    how: {how}")
+        if item.get("deferred_at"):
+            print(f"    deferred at {item['deferred_at']} (pre-1.0.14 daily wake-up limit; fires at the next poll)")
+        if item.get("result"):
+            print(f"    result: {item['result']}")
+        wake = item.get("wakeup")
+        if wake:
+            print(f"    wake-up {wake['id']} [{wake['status'] or 'missing'}]  job {wake['job_id'] or '-'}")
+        print(f"    note: {item['note']}")
     return 0
 
 

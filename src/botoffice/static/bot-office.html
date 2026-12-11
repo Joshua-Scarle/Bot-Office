@@ -12,6 +12,8 @@
   --bg: #0f1115; --side: #14171c; --panel: #1a1e25; --raised: #222731;
   --line: #2a303b; --text: #e4e7ec; --muted: #8b94a3; --accent: #8ab4f8;
   --accent-ink: #0f1115; --danger: #f28b82; --ok: #81c995; --warn: #fdd663;
+  /* Dec 4: the red "needs you" badge: white on #c5221f is 5.6:1 (WCAG AA), on any page background */
+  --needs: #c5221f; --needs-ink: #ffffff;
   /* 0.12.59: chat bubbles: white text on both sides; bot replies on dark grey */
   --bubble-ink: #ffffff; --bubble-bot: #2a2a2a;
 }
@@ -50,7 +52,14 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 2px s
 body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .bot-search { margin: 0 8px 6px; width: calc(100% - 16px); padding: 7px 10px; font-size: 13px; }
 .brand { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px 6px; font-weight: 600; font-size: 16px; }
-.new-bot { margin: 4px 12px 10px; text-align: left; }
+/* 1.2.0: the + (new bot / new group) and the hide-sidebar button sit in the corner of the brand row */
+.brand-actions { display: flex; gap: 4px; align-items: center; }
+.icon-btn { width: 30px; height: 30px; padding: 0; display: inline-grid; place-items: center; border-radius: 9px; font-size: 18px; line-height: 1; background: var(--raised); color: var(--text); }
+.icon-btn.quiet { background: transparent; border-color: transparent; color: var(--muted); }
+.icon-btn.quiet:hover:not(:disabled) { color: var(--text); background: rgba(255,255,255,.06); border-color: transparent; }
+.icon-btn svg { width: 16px; height: 16px; display: block; }
+.app.side-collapsed { grid-template-columns: minmax(0, 1fr); }
+.app.side-collapsed .sidebar { display: none; }
 .bot-list { flex: 1; overflow-y: auto; padding: 0 6px 8px; display: flex; flex-direction: column; gap: 2px; font-size: 14px; }
 /* 0.12.0: dense rows (avatar 36px, name + one muted line), the status dot sits on the avatar */
 .bot-row { position: relative; border-radius: 12px; }
@@ -74,6 +83,9 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 @media (prefers-reduced-motion: reduce) { .dot.running { animation: none; } }
 .unread { font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 999px; background: var(--accent); color: var(--accent-ink); white-space: nowrap; }
 .bot-item.has-unread .name { font-weight: 800; }
+.unread.needs-owner { background: var(--needs); color: var(--needs-ink); }
+.unread.needs-owner.clickable { cursor: pointer; }
+.unread.needs-owner.clickable:hover { outline: 2px solid var(--needs-ink); outline-offset: 1px; }
 .row-menu, .sec-menu { all: unset; box-sizing: border-box; cursor: pointer; width: 26px; height: 26px; display: grid; place-items: center; border-radius: 8px; color: var(--muted); font-size: 16px; line-height: 1; opacity: 0; }
 .row-menu { position: absolute; right: 6px; top: 13px; background: var(--raised); }
 .bot-row:hover .row-menu, .bot-row:focus-within .row-menu, .sec-head:hover .sec-menu, .sec-head:focus-within .sec-menu { opacity: 1; }
@@ -106,7 +118,6 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .sidebar-menu button.danger { color: var(--danger); }
 .sidebar-menu .menu-label { padding: 6px 10px 2px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-.new-section { margin: 0 8px 6px; text-align: left; font-size: 12px; padding: 2px 6px; }
 #section-dialog { max-width: 400px; border-radius: 14px; }
 .msg.inbox .body { border: 1px solid #6385ad; }
 #desktop-screen { height: min(65vh, 650px); min-height: 260px; background: #080a0e; }
@@ -119,7 +130,6 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .tools-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .tools-bar select { width: auto; max-width: 100%; }
 /* bounded: many items scroll inside the panel and never push the bot list or the footer off-screen */
-#yolo-banner { background: #9b3100; color: white; font-weight: bold; padding: 10px; }
 .needs-you { margin: 0 8px 8px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; flex: none; max-height: 40vh; overflow-y: auto; overscroll-behavior: contain; }
 /* starts collapsed: one row with a count badge; the list opens on click and the choice is remembered */
 .needs-toggle { all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 6px; width: 100%; padding: 3px 0; font-weight: 700; cursor: pointer; }
@@ -131,6 +141,10 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 #notify-enable { justify-self: start; margin: 2px 0 4px; }
 .needs-you:not(.open) #needs-list, .needs-you:not(.open) #needs-clear-all { display: none; }
 .needs-you.open #needs-list { margin-top: 4px; }
+.owner-asks-box { display: grid; gap: 8px; padding: 16px; max-height: calc(100vh - 48px); overflow-y: auto; }
+.owner-asks-box .needs-item { font-size: 14px; }
+.needs-options { margin: 4px 0; padding-left: 20px; }
+.needs-reply { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 14em; overflow: auto; margin: 4px 0; }
 .needs-item { padding: 4px 0; border-top: 1px solid var(--line); }
 .needs-item .tools-bar { gap: 4px; flex-wrap: wrap; }
 .needs-ask { all: unset; cursor: pointer; display: block; }
@@ -156,17 +170,39 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .avatar.lg { width: 44px; height: 44px; font-size: 24px; border-radius: 13px; }
 
 .chat { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-/* the header controls wrap onto further rows rather than pushing any off-screen */
-.chat-head .av-wrap { width: 44px; height: 44px; flex: none; }
-.chat-head .av-wrap .dot { width: 12px; height: 12px; border-color: var(--bg, #0f1115); }
-.chat-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px 20px; border-bottom: 1px solid var(--line); }
-.chat-head h2 { margin: 0; font-size: 16px; }
-.chat-head .grow { flex: 1 1 180px; min-width: 0; }
-.chat-head > button, .chat-head > .model-pill { flex: none; }
-.chat-head .head-meta { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
-.chat-head .head-meta .model-pill { font-size: 11px; padding: 0 8px; }
-#head-more { font-size: 18px; line-height: 1; padding-left: 12px; padding-right: 12px; }
-.chat-head .desc { font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 1.2.0: a compact header: the bot bar (avatar + name) opens the options panel; mode, model and effort stay beside it */
+.chat-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 9px 16px; border-bottom: 1px solid var(--line); }
+.bot-pill { display: inline-flex; align-items: center; gap: 9px; min-width: 0; max-width: min(100%, 420px); padding: 4px 14px 4px 5px; border-radius: 999px; border: 1px solid var(--line); background: #0a0b0d; color: #fff; font-weight: 600; font-size: 15px; line-height: 1.2; }
+.bot-pill:hover:not(:disabled) { background: #181b20; border-color: var(--muted); }
+.bot-pill .av-wrap { width: 28px; height: 28px; flex: none; }
+.bot-pill .av-wrap .dot { width: 9px; height: 9px; border-color: #0a0b0d; }
+.bot-pill .pill-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.bot-pill .chev { color: var(--muted); font-size: 10px; flex: none; }
+.avatar.sm { width: 28px; height: 28px; font-size: 15px; border-radius: 50%; }
+.head-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
+.head-chip { font-size: 11px; line-height: 1.5; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 0 8px; white-space: nowrap; max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
+.head-chip.mode-yolo { color: var(--warn); border-color: #5a4f2a; }
+.side-expand { position: fixed; top: 9px; left: 12px; z-index: 30; background: var(--raised); }
+.app.side-collapsed .chat-head { padding-left: 54px; }
+/* a dot on the show-sidebar button while a bot needs the owner or has unread messages (the hidden sidebar would hide that) */
+.side-expand { overflow: visible; }
+.app.side-collapsed:has(.bot-item.has-unread, #needs-count:not([hidden])) .side-expand::after { content: ""; position: absolute; top: -3px; right: -3px; width: 10px; height: 10px; border-radius: 50%; background: var(--needs); border: 2px solid var(--bg); }
+/* the options panel: a large modal over a dimmed, greyed-out page */
+dialog.bot-panel { width: min(900px, calc(100vw - 32px)); height: min(680px, calc(100vh - 48px)); max-height: calc(100vh - 32px); overflow: hidden; background: var(--panel); }
+dialog.bot-panel[open] { display: flex; }
+dialog.bot-panel::backdrop { background: rgba(8, 9, 12, .72); backdrop-filter: grayscale(1) blur(2px); }
+.bp-inner { display: flex; flex-direction: column; width: 100%; min-height: 0; }
+.bp-head { display: flex; align-items: flex-start; gap: 14px; padding: 20px 22px 14px; border-bottom: 1px solid var(--line); }
+.bp-head .av-wrap { width: 52px; height: 52px; flex: none; }
+.bp-head .avatar.lg { width: 52px; height: 52px; }
+.bp-head .grow { flex: 1 1 auto; min-width: 0; }
+.bp-head h2 { margin: 0 0 4px; font-size: 20px; overflow-wrap: anywhere; }
+.bp-desc { margin: 0 0 8px; color: var(--muted); font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.bp-body { flex: 1; overflow-y: auto; padding: 8px 22px 22px; display: grid; gap: 6px; align-content: start; }
+.bp-body h3 { margin: 14px 0 4px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.bp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
+.bp-tile { text-align: left; padding: 14px 16px; border-radius: 12px; background: var(--raised); font-size: 15px; }
+.bp-tile[data-on="true"] { border-color: var(--accent); }
 .model-pill { font-size: 12px; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
 .priority-urgent { color: #b42318; border-color: #b42318; }
 .priority-high { color: #b54708; border-color: #b54708; }
@@ -228,6 +264,40 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .agent-chat-foot { display: flex; justify-content: center; padding: 10px; }
 .msg.flash .body { animation: msgflash 1.8s ease-out; }
 @keyframes msgflash { 0%, 40% { box-shadow: 0 0 0 3px var(--accent); } 100% { box-shadow: 0 0 0 3px transparent; } }
+/* 1.0.13: reply to a message (like iMessage): a Reply button on each bubble (on hover with a mouse, always
+   shown on touch screens, the main touch path; also a swipe right), a quote chip above the composer, and a quoted
+   preview on the reply's bubble that jumps to the original. No long-press: it is the native text selection.
+   pan-y: a sideways move on a bubble is the swipe, not a page pan (a wide table or code block inside still
+   scrolls itself, and pinch-zoom stays) */
+.msg .who button.mini.msg-reply-btn { font-size: 13px; }
+@media (hover: hover) and (pointer: fine) {
+  .msg .who button.mini.msg-reply-btn { opacity: 0; transition: opacity .12s; }
+  .msg:hover .who button.mini.msg-reply-btn, .msg:focus-within .who button.mini.msg-reply-btn { opacity: 1; }
+}
+.msg.replying .body { box-shadow: 0 0 0 2px var(--accent); }
+.msg { touch-action: pan-y pinch-zoom; }
+.msg.swiping { transition: none; }
+/* the quote never widens the message: its row has no width of its own (contain), so it is as wide as the bubble
+   below it, and the quote sits in that row on the bubble's side (right for the owner, as on desktop) */
+.msg-replied { display: flex; flex-direction: column; max-width: 100%; min-width: 0; }
+.msg-quote-row { display: flex; contain: inline-size; min-width: 0; }
+.msg.user .msg-replied { align-items: flex-end; }
+.msg.user .msg-quote-row { justify-content: flex-end; align-self: stretch; }
+.msg-quote { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; max-width: 100%; min-width: 0; margin: 0 0 3px; padding: 4px 10px;
+  border: 0; border-left: 3px solid var(--accent); border-radius: 8px; background: rgba(127,127,127,.12); color: var(--muted);
+  font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
+.msg-quote:hover, .msg-quote:focus-visible { color: var(--text); background: rgba(127,127,127,.2); }
+.msg-quote strong { font-weight: 600; color: var(--text); }
+.msg-quote span, .reply-chip-line { display: block; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.msg-quote.gone { cursor: default; font-style: italic; }
+.reply-chip { display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 10px; border-left: 3px solid var(--accent);
+  border-radius: 8px; background: rgba(127,127,127,.12); font-size: 13px; min-width: 0; }
+.reply-chip[hidden] { display: none; }
+.reply-chip-text { flex: 1; min-width: 0; cursor: pointer; }
+.reply-chip-who { font-size: 12px; color: var(--muted); }
+.reply-chip-who strong { color: var(--text); }
+.reply-chip button { flex: none; background: transparent; border-color: transparent; color: var(--muted); font-size: 16px; line-height: 1; padding: 4px 8px; }
+.reply-chip button:hover, .reply-chip button:focus-visible { color: var(--text); border-color: var(--line); }
 .load-older { align-self: center; font-size: 13px; padding: 4px 14px; border-radius: 999px; background: transparent; color: var(--muted); border: 1px solid var(--line); }
 .load-older:hover, .load-older:focus-visible { color: var(--text); }
 .jump-latest { display: flex; align-items: center; justify-content: center; gap: 12px; padding: 6px 12px; font-size: 13px; color: var(--muted); border-top: 1px solid var(--line); background: var(--panel); }
@@ -287,6 +357,9 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .composer { padding: 12px 20px 20px; border-top: 1px solid var(--line); }
 .attachment-list { display: flex; flex-wrap: wrap; gap: 8px; }
 .attachment-item { position: relative; font-size: 12px; }
+.attachment-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; width: 100%; }
+.attachment-list-full { max-height: 30vh; overflow-y: auto; width: 100%; }
+.attach-retry { position: static !important; margin-top: 2px; }
 .file-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 260px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); color: inherit; font: inherit; font-size: 12px; text-align: left; }
 button.file-chip { cursor: pointer; }
 button.file-chip:hover { border-color: var(--accent, #6385ad); }
@@ -404,23 +477,21 @@ dialog textarea { min-height: 90px; resize: vertical; }
 .version-badge[hidden] { display: none; }
 @media (max-width: 720px) { .version-badge { display: none; } }
 @media (max-width: 1100px) {
-  .chat-head { gap: 6px 8px; padding: 10px 14px; }
-  .chat-head > button { padding: 6px 9px; }
+  .chat-head { gap: 6px 8px; padding: 8px 14px; }
 }
 @media (max-width: 720px) {
   .app { grid-template-columns: 76px minmax(0, 1fr); }
   .sidebar-resize, .bot-search { display: none; }
-  .brand span, .bot-item .meta, .sidebar-foot .muted, .sec-name, .sec-count, .sec-menu, .row-menu, .new-section { display: none; }
+  .brand > span, .bot-item .meta, .sidebar-foot .muted, .sec-name, .sec-count, .sec-menu, .row-menu { display: none; }
   .bot-item .unread { grid-row: 1; grid-column: 1; justify-self: end; align-self: start; font-size: 10px; padding: 0 5px; }
   .bot-item { grid-template-columns: 36px; justify-content: center; }
   .sec-head { justify-content: center; margin-top: 4px; }
   .sec-toggle { flex: none; }
-  .new-bot { text-align: center; padding: 6px; }
-  .new-bot span { display: none; }
+  .brand { justify-content: center; padding: 14px 4px 6px; }
+  .brand-actions { flex-direction: column; }
   .msg { max-width: 100%; }
   .chat-head { flex-wrap: wrap; gap: 5px; padding: 8px; }
-  .chat-head .grow { min-width: 55%; }
-  .chat-head button { font-size: 12px; padding: 5px; }
+  .bot-pill { max-width: 100%; }
   .model-pill { display: none; }
   /* the narrow sidebar shows only "Needs you (n)"; tapping it opens the list as a bounded overlay */
   .needs-you { margin: 0 4px 6px; padding: 4px; max-height: none; overflow: visible; text-align: center; }
@@ -455,6 +526,12 @@ dialog textarea { min-height: 90px; resize: vertical; }
 .question-option { display: block; text-align: left; }
 .question-option small { display: block; opacity: .75; }
 .question-prompt { white-space: pre-wrap; }
+.question-option[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.question-nav { display: flex; flex-wrap: wrap; gap: 8px; }
+.question-progress { width: 100%; height: 4px; margin: -4px 0 0; border: 0; border-radius: 2px; background: #2a3140; accent-color: var(--accent); }
+.question-progress::-webkit-progress-bar { background: #2a3140; border-radius: 2px; }
+.question-progress::-webkit-progress-value { background: var(--accent); border-radius: 2px; }
+.question-progress::-moz-progress-bar { background: var(--accent); border-radius: 2px; }
 .msg.progress { font-size: .88em; }   /* 0.12.59: not faded (the grey "who" line fell below AA); tagged "progress" */
 
 /* live turn indicator (0.11.6): animated dots, a shimmering status line and the elapsed time */
@@ -514,19 +591,20 @@ dialog textarea { min-height: 90px; resize: vertical; }
 <div id="version-badge" class="version-badge" hidden></div>
 
 <div id="app" class="app" hidden>
-  <aside class="sidebar" aria-label="Bots">
-    <div class="brand"><span>Bot-Office</span></div>
-    <div id="yolo-banner" role="status" hidden>YOLO: no command approvals for any bot (bots still ask you for decisions)</div>
-    <button id="new-bot" class="new-bot" title="New bot">+ <span>New bot</span></button>
+  <button id="side-expand" class="icon-btn side-expand" type="button" aria-expanded="false" aria-controls="sidebar" aria-label="Show the sidebar" title="Show the sidebar" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2"/><path d="M6 2.75v10.5"/></svg></button>
+  <aside id="sidebar" class="sidebar" aria-label="Bots">
+    <div class="brand"><span>Bot-Office</span><div class="brand-actions">
+      <button id="add-open" class="icon-btn" type="button" aria-haspopup="menu" aria-label="New bot or new group" title="New bot or new group">+</button>
+      <button id="side-collapse" class="icon-btn quiet" type="button" aria-expanded="true" aria-controls="sidebar" aria-label="Hide the sidebar" title="Hide the sidebar"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2"/><path d="M6 2.75v10.5"/></svg></button>
+    </div></div>
     <button id="board-open" type="button">Board</button>
     <input id="bot-search" class="bot-search" type="search" placeholder="Search bots ( / )" aria-label="Search bots by name, description or model" autocomplete="off" spellcheck="false">
     <section id="computer-grants-banner" class="grant-banner" aria-label="Live computer access" aria-live="polite" hidden></section>
     <section id="needs-you" class="needs-you" aria-label="Needs you" hidden>
-      <div class="needs-head"><button id="needs-toggle" class="needs-toggle" type="button" aria-expanded="false" aria-controls="needs-list"><span>Needs you</span><span id="needs-count" class="needs-count" hidden>0</span></button><button id="notify-enable" class="ghost" type="button" hidden>Turn on notifications</button><button id="needs-clear-all" class="ghost" type="button" title="Hide every item that is not waiting on an approval or an answer; an item shows again if it changes" hidden>Clear all</button></div>
+      <div class="needs-head"><button id="needs-toggle" class="needs-toggle" type="button" aria-expanded="false" aria-controls="needs-list"><span>Needs you</span><span id="needs-count" class="needs-count" hidden>0</span></button><button id="notify-enable" class="ghost" type="button" hidden>Turn on notifications</button><button id="needs-clear-all" class="ghost" type="button" title="Hide every item in this list (approval cards and questions are not decided, they stay in the chat); an item shows again if it changes" hidden>Clear all</button></div>
       <div id="needs-yolo" role="status" hidden></div>
       <div id="needs-list"></div>
     </section>
-    <button id="new-section" class="ghost new-section" type="button" title="Create a section to group bots">+ New section</button>
     <nav id="bot-list" class="bot-list"></nav>
     <div id="sidebar-live" class="sr-only" role="status" aria-live="polite"></div>
     <div class="sidebar-foot"><span class="muted" id="engine-note"></span><span class="muted" id="remote-note" hidden>Signed in through Cloudflare Access</span><button id="office-settings" class="ghost" type="button" title="Settings for all bots">⚙ Settings</button><button id="lock-btn" class="ghost" title="Forget the token in this tab">Lock</button></div>
@@ -535,25 +613,22 @@ dialog textarea { min-height: 90px; resize: vertical; }
 
   <main class="chat">
     <header class="chat-head" id="chat-head" hidden>
-      <span class="av-wrap"><span id="head-icon" class="avatar lg"></span><span id="head-dot" class="dot"></span></span>
-      <div class="grow">
-        <h2 id="head-name"></h2>
-        <div id="head-desc" class="desc"></div>
-        <div class="head-meta">
-          <span id="head-model" class="model-pill"></span>
-          <span id="head-effort" class="model-pill" title="Thinking effort" hidden></span>
-          <span id="head-tier" class="model-pill tier" title="Capability tier, derived from the model"></span>
-        </div>
+      <button id="head-pill" class="bot-pill" type="button" aria-haspopup="dialog" aria-controls="bot-panel" title="Open this bot's options">
+        <span class="av-wrap"><span id="head-icon" class="avatar sm"></span><span id="head-dot" class="dot"></span></span>
+        <span id="head-name" class="pill-name"></span><span class="chev" aria-hidden="true">▾</span>
+      </button>
+      <div class="head-meta" aria-label="Permissions, model and effort">
+        <span id="head-mode" class="head-chip"></span>
+        <span id="head-model" class="head-chip"></span>
+        <span id="head-effort" class="head-chip" title="Thinking effort" hidden></span>
       </div>
-      <button id="mark-unread" type="button" title="Mark as unread (Alt+U)">Unread</button>
-      <button id="search-open" type="button" title="Search messages (Ctrl+Shift+F)">Search</button>
-      <button id="activity-open" type="button" title="What this bot is doing, its steps, log and recent turns">Activity</button>
-      <button id="desktop-open" title="Live desktops">Desktop</button>
-      <button id="routines-open">Routines</button>
-      <button id="assignments-open" title="Goals this bot works on until done">Assignments</button>
-      <button id="head-more" type="button" aria-haspopup="menu" aria-label="More" title="More: voice, archived messages, agents, memory, watchers, settings">⋯</button>
-      <!-- 0.12.30: the rest of the header buttons live behind the ⋯ menu; kept here hidden so their handlers stay as they were -->
-      <div id="head-more-items" hidden>
+      <!-- 1.2.0: these keep their own handlers; the bot panel (click the bot bar) opens them -->
+      <div id="head-actions" hidden>
+        <button id="search-open" type="button" title="Search messages (Ctrl+Shift+F)">Search</button>
+        <button id="activity-open" type="button" title="What this bot is doing, its steps, log and recent turns">Activity</button>
+        <button id="desktop-open" title="Live desktops">Desktop</button>
+        <button id="routines-open">Routines</button>
+        <button id="assignments-open" title="Goals this bot works on until done">Assignments</button>
         <button id="read-aloud" type="button" aria-pressed="false" title="Read new replies aloud" aria-label="Read new replies aloud" hidden>🔈</button>
         <button id="voice-open" type="button" title="Voice settings">Voice</button>
         <button id="show-archived" type="button" aria-pressed="false" title="Show messages archived by edits">Show archived</button>
@@ -563,6 +638,30 @@ dialog textarea { min-height: 90px; resize: vertical; }
         <button id="edit-bot" title="Bot settings">Settings</button>
       </div>
     </header>
+    <dialog id="bot-panel" class="bot-panel" aria-labelledby="bot-panel-title">
+      <div class="bp-inner">
+        <div class="bp-head">
+          <span class="av-wrap"><span id="bp-icon" class="avatar lg"></span><span id="bp-dot" class="dot"></span></span>
+          <div class="grow">
+            <h2 id="bot-panel-title"></h2>
+            <p id="bp-desc" class="bp-desc"></p>
+            <div class="head-meta">
+              <span id="bp-mode" class="head-chip"></span>
+              <span id="bp-model" class="head-chip"></span>
+              <span id="bp-effort" class="head-chip" title="Thinking effort" hidden></span>
+              <span id="bp-tier" class="head-chip" title="Capability tier, derived from the model" hidden></span>
+            </div>
+          </div>
+          <button id="bp-close" type="button" class="icon-btn quiet" aria-label="Close" title="Close (Esc)">✕</button>
+        </div>
+        <div class="bp-body">
+          <h3>This bot</h3>
+          <div id="bp-main" class="bp-grid"></div>
+          <h3>More</h3>
+          <div id="bp-more" class="bp-grid"></div>
+        </div>
+      </div>
+    </dialog>
     <div id="messages" class="messages" role="log" aria-live="polite">
       <div id="thread" class="thread"></div>
     </div>
@@ -572,12 +671,18 @@ dialog textarea { min-height: 90px; resize: vertical; }
     </div>
     <form id="composer" class="composer" hidden>
       <div class="composer-inner">
+        <div id="replyChip" class="reply-chip" hidden>
+          <div id="replyChipText" class="reply-chip-text" title="Show the message you are replying to"><div class="reply-chip-who">Replying to <strong id="replyChipWho"></strong></div><span id="replyChipLine" class="reply-chip-line"></span></div>
+          <button id="replyChipCancel" type="button" title="Cancel reply (Esc)" aria-label="Cancel reply">×</button>
+        </div>
         <div id="attachment-list" class="attachment-list"></div>
         <label id="queue-option" hidden><input id="queue-next" type="checkbox"> Send after this turn instead of steering</label>
         <input id="image-file" type="file" multiple hidden>
+        <input id="folder-file" type="file" webkitdirectory multiple hidden>
         <ul id="slash-list" class="slash-list" role="listbox" aria-label="Slash commands" hidden></ul>
         <div class="composer-row">
           <button id="attach" type="button" title="Attach files or images" aria-label="Attach files or images">📎</button>
+          <button id="attach-folder" type="button" title="Attach a folder (every file in it, subfolders kept)" aria-label="Attach folder">📁</button>
           <textarea id="text" rows="1" placeholder="Message (Ctrl+V or drop files to attach)" aria-label="Message" title="Type / for this bot's CLI commands" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded="false" aria-controls="slash-list"></textarea>
           <button id="mic" type="button" title="Dictate (Ctrl+Shift+M)" aria-label="Dictate" aria-pressed="false" hidden>🎤</button>
           <button id="stop" type="button" class="danger" title="Stop the turn that is running" hidden>Stop</button>
@@ -647,16 +752,14 @@ dialog textarea { min-height: 90px; resize: vertical; }
       <h3 id="set-behavior-title">Bot behavior</h3>
       <h4>Auto-continue</h4>
       <label class="check"><input id="auto-continue" type="checkbox"> Keep going automatically when a bot stops before its work is done (chats and assignments)</label>
-      <label class="inline">At most <input id="auto-continue-max" type="number" min="1" max="50" aria-label="Most automatic continuations in a row"> continuations in a row in a chat, then the bot waits for you</label>
       <label class="inline">Stop after <input id="auto-no-progress" type="number" min="1" max="100" aria-label="Turns in a row with no progress"> turns in a row with no progress</label>
-      <label class="inline">Each bot: at most <input id="auto-per-bot-day" type="number" min="1" max="100000" aria-label="Automatic turns per bot per day"> automatic turns a day</label>
-      <label class="check"><input id="auto-per-bot-day-unlimited" type="checkbox"> No cap per bot (unlimited)</label>
-      <label class="inline">All bots together: at most <input id="auto-per-hour" type="number" min="1" max="100000" aria-label="Automatic turns per hour, all bots"> automatic turns an hour</label>
-      <label class="check"><input id="auto-per-hour-unlimited" type="checkbox"> No cap for all bots (unlimited)</label>
-      <label class="inline">A turn held by a cap for more than <input id="auto-hold-hours" type="number" min="1" max="720" aria-label="Hours a held turn may wait"> hours is not run late</label>
+      <label class="check"><input id="pace-enabled" type="checkbox"> Pace a bot that makes no progress (slow it down, never drop its work)</label>
+      <label class="inline">After <input id="pace-stuck-after" type="number" min="1" max="100" aria-label="Turns without progress before pacing"> automatic turns in a row with no progress, wait <input id="pace-base" type="number" min="1" max="240" aria-label="Wait in minutes"> minutes after its last turn before the next one (a flat wait, never growing; a quiet answer to a wake-up or another bot's reply does not count)</label>
+      <label class="inline">Office pacing: when all bots together start <input id="auto-per-hour" type="number" min="1" max="100000" aria-label="Automatic turns per hour, all bots"> automatic turns in an hour, the next ones wait for the hour to slide</label>
+      <label class="check"><input id="auto-per-hour-unlimited" type="checkbox"> No office pacing</label>
       <label class="check"><input id="auto-evidence" type="checkbox"> An assignment counts as done only with evidence of how it was checked (tests, a check, a command's result, a file)</label>
       <label class="inline">Evidence counts only if given since the task last started, and at least <input id="auto-evidence-min" type="number" min="1" max="1000" aria-label="Shortest evidence in characters"> characters long</label>
-      <p class="muted">A message from you or Stop ends the run, and a bot also stops when it says it is blocked or needs you. Continuations run quietly: the bot stays "Working" in the chat. Automatic turns are chat continuations, assignment steps and checks, and wake-ups; your own messages, Start and Reply, and routines are not counted. A bot over a cap waits instead of dropping work, and its chat and Needs you say which cap. Assignments also keep their own turn budget (20 turns by default). Chat-only bots (set in a bot's dialog) never continue.</p>
+      <p class="muted">A message from you or Stop ends the run, and a bot also stops when it says it is blocked or needs you. Continuations run quietly: the bot stays "Working" in the chat. Automatic turns are chat continuations, assignment steps and checks, and wake-ups; your own messages, Start and Reply, and routines are not counted. There is no daily cap on a bot: a bot that makes progress (edits, commits, task updates, new replies) is never slowed. A bot whose automatic turns make no progress is paced: its continuations, wake-ups and replies wait longer and longer, but nothing is dropped, and it is back to full speed after one turn with progress or your message. Its chat says so once a day. Assignments also keep their own turn budget (20 turns by default). Chat-only bots (set in a bot's dialog) never continue.</p>
       <h4>Context compaction</h4>
       <p class="muted" id="compact-hard">Claude and Codex bots compact their conversation by themselves at the hard limit.</p>
       <label class="check"><input id="compact-smart" type="checkbox"> Smart compaction: compact earlier, between turns, when it cannot hurt the bot's work</label>
@@ -712,7 +815,7 @@ dialog textarea { min-height: 90px; resize: vertical; }
     </section>
     <section class="settings-section" id="set-computers" aria-labelledby="set-computers-title">
       <h3 id="set-computers-title">Computers</h3>
-      <p class="muted">Your own computers that bots can reach through Bot Office (botoffice-agent on the computer; it connects out to Bot Office, never the other way). Bots use it only when you ask or a task needs something that is only there; YOLO never covers it. A bot asks once per task with one card: read (list, read, copy, screenshot), files (also write files) or shell (also run commands). After "Allow for this task" its calls run without more cards until the task ends, you end the grant, or the time cap passes. Revoke cuts a computer off at once; the computer's own deny-list always wins.</p>
+      <p class="muted">Your own computers that bots can reach through Bot Office (botoffice-agent on the computer; it connects out to Bot Office, never the other way). A bot that needs your laptop for a job asks in its chat with a reason; only your own reply there ("yes" or "no") decides, for that one job. With your yes its calls run without cards until the job ends, you say stop in that chat, you press End, or the time cap passes. Deleting or overwriting your files still asks you with a card for that one action, and YOLO never covers it. Credential files are never read or copied. Revoke cuts a computer off at once; the computer's own deny-list always wins.</p>
       <div id="computers-access" class="tools-bar"></div>
       <div id="computers-list"></div>
       <div id="computers-grants"></div>
@@ -765,9 +868,9 @@ dialog textarea { min-height: 90px; resize: vertical; }
 
 <dialog id="section-dialog" aria-labelledby="section-dialog-title">
   <form method="dialog" id="section-delete-form">
-    <h2 id="section-dialog-title">Delete section?</h2>
+    <h2 id="section-dialog-title">Delete group?</h2>
     <p id="section-dialog-text"></p>
-    <div class="tools-bar"><button type="submit" value="cancel" id="section-delete-cancel" autofocus>Cancel</button><button type="submit" value="delete" id="section-delete-go" class="danger solid">Delete section</button></div>
+    <div class="tools-bar"><button type="submit" value="cancel" id="section-delete-cancel" autofocus>Cancel</button><button type="submit" value="delete" id="section-delete-go" class="danger solid">Delete group</button></div>
   </form>
 </dialog>
 <dialog id="bot-dialog" aria-labelledby="dialog-title">
@@ -799,8 +902,8 @@ dialog textarea { min-height: 90px; resize: vertical; }
       <span class="file-btn"><button type="button" tabindex="-1">Upload image…</button><input id="f-image" type="file" accept="image/png,image/jpeg,image/webp" aria-label="Upload icon image"></span>
       <p class="hint">PNG, JPEG or WebP, up to 2 MB; it is cropped square and resized to 256 px. It shows with a small status dot. Nothing changes until you choose a file.</p>
     </div>
-    <label class="check"><input id="f-hidden" type="checkbox"> Hide in the sidebar (moves the bot to the Hidden section)</label>
-    <p class="hint">A hidden bot works exactly as before: jobs, routines, watchers and messages are unaffected. Open the Hidden section, or search, to find it.</p>
+    <label class="check"><input id="f-hidden" type="checkbox"> Hide in the sidebar (moves the bot to the Hidden group)</label>
+    <p class="hint">A hidden bot works exactly as before: jobs, routines, watchers and messages are unaffected. Open the Hidden group, or search, to find it.</p>
     <label>Description<input id="f-desc" maxlength="500" placeholder="What this bot is for"></label>
     <div class="picker"><label for="f-model">Model</label>
       <input id="f-model" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="f-model-list" autocomplete="off" spellcheck="false" maxlength="100" placeholder="Type to search models">
@@ -831,10 +934,9 @@ dialog textarea { min-height: 90px; resize: vertical; }
       <p class="hint" id="f-isolation">Isolation: checking…</p>
       <label class="check"><input id="f-allow-sudo" type="checkbox"> Allow sudo for this bot</label>
       <p class="hint">Off by default. When on, this bot's commands may use sudo, so it can read the controller's token, database and bridge key. Only for a bot you fully trust.</p>
-      <label>Scheduled runs (routines, wake-ups, assignments, bot messages)<select id="f-scheduled-runs"><option value="full">Full (as before 0.11.0: same access, no approvals)</option><option value="gated">Gated (like watcher runs: proven gate, outbound and destructive actions need approval, daily budget)</option></select></label>
+      <label>Scheduled runs (routines, wake-ups, assignments, bot messages)<select id="f-scheduled-runs"><option value="full">Full (as before 0.11.0: same access, no approvals)</option><option value="gated">Gated (like watcher runs: proven gate, outbound and destructive actions need approval)</option></select></label>
       <p class="hint">Watcher runs are always gated. The protected-files tripwire applies to every run.</p>
-      <label>Daily budget for gated unattended turns (watchers; scheduled runs when gated)<span class="budget-row"><input id="f-budget-turns" type="number" min="0" placeholder="turns"> turns · <input id="f-budget-minutes" type="number" min="0" placeholder="minutes"> min · <input id="f-budget-tokens" type="number" min="0" placeholder="no cap"> tokens</span></label>
-      <p class="hint" id="f-usage">Your own chat turns are never held. Over budget, gated turns wait until midnight (New York) unless you allow more in Needs-you. Empty = no cap.</p>
+      <p class="hint" id="f-usage">No daily budget: a bot is slowed only when its automatic turns make no progress (Settings, Auto-continue).</p>
       <label class="check"><input id="f-digest" type="checkbox"> Post the daily digest in this chat (built without a model call)</label>
     </div>
     <p class="hint" id="f-model-hint">Only signed-in engines are listed. Claude and Codex continue their session on a same-engine model change. A different engine, or a restricted Codex or Cursor turn, starts a fresh session seeded with recent context.</p>
@@ -877,6 +979,12 @@ dialog textarea { min-height: 90px; resize: vertical; }
   </div>
   <div id="search-results" class="search-results" role="list" aria-live="polite"></div>
 </dialog>
+<dialog id="owner-asks-dialog" aria-labelledby="owner-asks-title">
+  <div class="owner-asks-box">
+    <div class="tools-bar"><h2 id="owner-asks-title">Needs you</h2><button type="button" id="owner-asks-close" class="ghost">Close</button></div>
+    <div id="owner-asks-list" aria-live="polite"></div>
+  </div>
+</dialog>
 <dialog id="slash-confirm" aria-labelledby="slash-confirm-title">
   <form method="dialog">
     <h2 id="slash-confirm-title">Confirm command</h2>
@@ -916,8 +1024,8 @@ const FALLBACK_EFFORTS = {
   claude: ["low", "medium", "high", "xhigh", "max"],
   antigravity: ["low", "medium", "high", "xhigh", "max"],
 };
-// mirrors catalog.model_carries_effort: an Antigravity id such as gemini-3.8-flash-high names its own effort
-function modelCarriesEffort(engine, model) { return engine === "antigravity" && /-(?:low|medium|high|xhigh|max)$/i.test(model || ""); }
+// mirrors catalog.model_carries_effort: an Antigravity id such as gemini-3.8-flash-high names its own effort; orchestrators reject --effort too
+function modelCarriesEffort(engine, model) { return engine === "antigravity" && /(?:-(?:low|medium|high|xhigh|max)$|^gemini-pro-orchestrator(?:-|$))/i.test(model || ""); }
 const FALLBACK_DEFAULT_EFFORT = { codex: "high", claude: "medium", antigravity: "medium" };
 
 // 0.12.23: set once at startup when /v1/remote/whoami says this page came through Cloudflare Access as the
@@ -1394,7 +1502,7 @@ function sectionNode(lay, sec, visible, filtering, headless) {
   if (open) {
     visible.forEach((bot, index) => body.append(botRow(lay, sec, bot, filtering)));
     if (!visible.length && !filtering) {
-      body.append(el("p", "sec-empty", sec.id === "ungrouped" ? "Drop bots here to ungroup them." : sec.id === "hidden" ? "No hidden bots. Drag a bot here, or use ⋯ then Hide." : "Empty. Drag bots here, or use ⋯ then Move to."));
+      body.append(el("p", "sec-empty", sec.id === "ungrouped" ? "Drop bots here to ungroup them." : sec.id === "hidden" ? "No hidden bots. Drag a bot here, or use ⋯ then Hide." : "Empty. Drag bots here, or use ⋯ then Move to group."));
     }
   }
   wrap.append(body);
@@ -1423,7 +1531,15 @@ function sectionHead(lay, sec, open, filtering) {
   toggle.append(chev, el("span", "sec-name", sec.name), el("span", "sec-count", String(sec.bots.length)));
   toggle.title = sec.name + " (" + sec.bots.length + ")";
   const unread = sec.bots.reduce((n, b) => n + (b.unread_count || (b.marked_unread ? 1 : 0)), 0);
-  if (!open && unread) { const badge = el("span", "unread", String(unread)); badge.setAttribute("aria-label", unread + " unread in " + sec.name); toggle.append(badge); }
+  const needing = sec.bots.filter((b) => b.needs_owner).length;
+  if (!open && (unread || needing)) {
+    // Dec 4: red when any bot in it needs the owner ("!" when nothing is unread)
+    const badge = el("span", needing ? "unread needs-owner" : "unread", unread ? String(unread) : "!");
+    badge.setAttribute("aria-label", (unread ? unread + " unread" : "") + (unread && needing ? ", " : "")
+      + (needing ? needing + (needing === 1 ? " bot needs you" : " bots need you") : "") + " in " + sec.name);
+    badge.title = badge.getAttribute("aria-label");
+    toggle.append(badge);
+  }
   toggle.onclick = () => toggleSection(sec);
   toggle.addEventListener("keydown", (event) => {
     if (fixed || !event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
@@ -1432,7 +1548,7 @@ function sectionHead(lay, sec, open, filtering) {
   head.append(toggle);
   if (!fixed) {
     const menu = el("button", "sec-menu", "⋯");
-    menu.type = "button"; menu.setAttribute("aria-haspopup", "menu"); menu.setAttribute("aria-label", "Options for section " + sec.name);
+    menu.type = "button"; menu.setAttribute("aria-haspopup", "menu"); menu.setAttribute("aria-label", "Options for group " + sec.name);
     menu.onclick = () => openMenu(menu, sectionMenuItems(sec.id));
     head.append(menu);
     head.draggable = !filtering;
@@ -1456,8 +1572,8 @@ function sectionHead(lay, sec, open, filtering) {
 
 function renameInput(value, id) {
   const input = el("input", "sec-rename");
-  input.value = value; input.maxLength = 60; input.setAttribute("aria-label", id ? "Section name" : "New section name");
-  input.placeholder = "Section name";
+  input.value = value; input.maxLength = 60; input.setAttribute("aria-label", id ? "Group name" : "New group name");
+  input.placeholder = "Group name";
   let done = false;
   const finish = (save) => {
     if (done) return; done = true;
@@ -1483,10 +1599,10 @@ function draftSectionNode() {
 }
 async function saveSectionName(id, name, previous) {
   try {
-    if (id === null) { await api("/v1/sections", { method: "POST", body: JSON.stringify({ name }) }); announce("Section " + name + " created"); }
-    else { await api("/v1/sections/" + id, { method: "PATCH", body: JSON.stringify({ name }) }); announce("Section renamed to " + name); }
+    if (id === null) { await api("/v1/sections", { method: "POST", body: JSON.stringify({ name }) }); announce("Group " + name + " created"); }
+    else { await api("/v1/sections/" + id, { method: "PATCH", body: JSON.stringify({ name }) }); announce("Group renamed to " + name); }
     await loadSections();
-  } catch (err) { sidebarFail(err, id === null ? "Could not create the section" : "Could not rename the section"); }
+  } catch (err) { sidebarFail(err, id === null ? "Could not create the group" : "Could not rename the group"); }
   renderSidebar();
 }
 function clearSearchForEdit() { const box = $("bot-search"); if (box && box.value) box.value = ""; }
@@ -1498,11 +1614,16 @@ function startCreateSection() {
   if (input) input.scrollIntoView({ block: "nearest" });
 }
 function startRename(sec) { clearSearchForEdit(); state.renaming = { id: sec.id }; renderSidebar(); }
-$("new-section").onclick = startCreateSection;
+// 1.2.0: one + in the sidebar corner asks whether to make a new bot or a new group
+$("add-open").onclick = () => {
+  const anchor = $("add-open");
+  if (sidebarMenu && sidebarMenuReturn === anchor) { closeMenu(true); return; }
+  openMenu(anchor, [{ text: "New bot", run: () => openDialog(null) }, { text: "New group", run: startCreateSection }]);
+};
 
 async function toggleSection(sec) {
   if (!state.sections) return;
-  if ($("bot-search").value.trim()) { setStatus("Clear the search to collapse or expand sections."); announce(""); requestAnimationFrame(() => announce("Clear the search to collapse or expand sections")); return; }   // a search shows every match
+  if ($("bot-search").value.trim()) { setStatus("Clear the search to collapse or expand groups."); announce(""); requestAnimationFrame(() => announce("Clear the search to collapse or expand groups")); return; }   // a search shows every match
   const next = !sec.collapsed;
   if (sec.id === "hidden" && !state.sections.hidden) state.sections.hidden = { id: "hidden", name: "Hidden", builtin: true, collapsed: true, bot_ids: [] };
   const target = sec.id === "ungrouped" ? state.sections.ungrouped : sec.id === "hidden" ? state.sections.hidden : state.sections.sections.find((s) => s.id === sec.id);
@@ -1510,7 +1631,7 @@ async function toggleSection(sec) {
   renderBots();
   focusSidebar('.sec-head[data-section="' + sec.id + '"] .sec-toggle');
   try { await api("/v1/sections/" + sec.id, { method: "PATCH", body: JSON.stringify({ collapsed: next }) }); }
-  catch (err) { sidebarFail(err, "Could not save the section state"); }
+  catch (err) { sidebarFail(err, "Could not save the group state"); }
 }
 function focusSidebar(selector) {
   const node = $("bot-list").querySelector(selector);
@@ -1523,9 +1644,9 @@ $("section-dialog").onclose = async () => {
   if (dialog.returnValue !== "delete" || !id) return;
   try {
     const result = await api("/v1/sections/" + id, { method: "DELETE" });
-    announce("Section deleted; " + result.moved_bot_ids.length + " bots moved to Ungrouped");
+    announce("Group deleted; " + result.moved_bot_ids.length + " bots moved to Ungrouped");
     await loadSections();
-  } catch (err) { sidebarFail(err, "Could not delete the section"); }
+  } catch (err) { sidebarFail(err, "Could not delete the group"); }
   renderBots();
 };
 function confirmDeleteSection(sec) {
@@ -1533,7 +1654,7 @@ function confirmDeleteSection(sec) {
   dialog.dataset.section = sec.id;
   dialog.returnValue = "";
   const n = sec.bots.length;
-  $("section-dialog-text").textContent = `Delete the section "${sec.name}"? ` + (n ? `Its ${n} ${n === 1 ? "bot moves" : "bots move"} to Ungrouped. ` : "") + "No bot is deleted.";
+  $("section-dialog-text").textContent = `Delete the group "${sec.name}"? ` + (n ? `Its ${n} ${n === 1 ? "bot moves" : "bots move"} to Ungrouped. ` : "") + "No bot is deleted.";
   dialog.showModal();
 }
 
@@ -1565,8 +1686,8 @@ async function placeSection(lay, id, targetId, after) {
   try {
     state.sections = await api("/v1/sections/order", { method: "PUT", body: JSON.stringify({ ids }) });
     const sec = state.sections.sections.find((s) => s.id === id);
-    announce("Section " + (sec ? sec.name : "") + " moved to position " + (ids.indexOf(id) + 1));
-  } catch (err) { sidebarFail(err, "Could not reorder the sections"); }
+    announce("Group " + (sec ? sec.name : "") + " moved to position " + (ids.indexOf(id) + 1));
+  } catch (err) { sidebarFail(err, "Could not reorder the groups"); }
   state.moving--;
   renderBots();
   focusSidebar('.sec-head[data-section="' + id + '"] .sec-toggle');
@@ -1596,17 +1717,18 @@ function endDrag() {
 function finishDrop(run) { clearDropMarks(); state.drag = null; run(); }
 document.addEventListener("dragend", endDrag);
 
-// 1.0.1: the short "until" of a turn an auto-continue cap holds (the full text is bot.held_label)
+// the short "until" of a held turn: pacing or the office ceiling (the full text is bot.held_label)
 function heldUntil(iso) {
   const at = iso ? new Date(iso) : null;
   return at && !isNaN(at) ? at.toLocaleString([], { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) + " ET" : "its window frees";
 }
-// draft: what holds a queued bot (bot.held_kind): an auto-continue cap, the daily budget or a usage-limit park
+// what holds a queued bot (bot.held_kind): 1.0.14 pacing (no progress), office pacing or a usage-limit park
 function heldText(bot, short) {
   const until = heldUntil(bot.held_until);
-  if (bot.held_kind === "budget") return (short ? "Held by budget until " : "Held by the daily budget until ") + until;
+  if (bot.held_kind === "paced") return (short ? "Paced until " : "Paced (no progress) until ") + until;
+  if (bot.held_kind === "budget") return "Waiting on an old budget hold";
   if (bot.held_kind === "usage_limit") return "Parked: usage limit until " + until;
-  return (short ? "Held by cap until " : "Held by the auto-continue cap until ") + until;
+  return (short ? "Office pacing until " : "Office pacing (all bots) until ") + until;
 }
 function botRow(lay, sec, bot, filtering) {
   const row = el("div", "bot-row");
@@ -1702,43 +1824,89 @@ function openMenu(anchor, items) {
   const first = menu.querySelector('button[role="menuitem"]:not([disabled])');
   if (first) first.focus();
 }
-// 0.12.30 (the owner, 2026-11-23: "Keep unread, search, activity, desktop, routines and assignments, with
-// everything else in a menu button"): the ⋯ menu clicks the hidden buttons, so each keeps its own handler
-function headMoreItems() {
-  const pick = (id) => () => $(id).click();
-  const items = [];
-  if (!$("read-aloud").hidden) {
-    const on = $("read-aloud").getAttribute("aria-pressed") === "true";
-    items.push({ text: on ? "🔊 Read replies aloud: on" : "🔈 Read replies aloud: off", run: pick("read-aloud") });
-  }
-  const archived = $("show-archived").getAttribute("aria-pressed") === "true";
-  items.push({ text: "Voice", run: pick("voice-open") },
-    { text: archived ? "Hide archived messages" : "Show archived messages", run: pick("show-archived") },
-    { text: "Agent messages", run: pick("agent-open") },
-    { text: "Memory", run: pick("memory-open") },
-    { text: "Watchers", run: pick("watchers-open") },
-    { text: "Settings", run: pick("edit-bot") });
-  return items;
-}
-$("head-more").onclick = () => {
-  if (sidebarMenu && sidebarMenuReturn === $("head-more")) { closeMenu(true); return; }
-  openMenu($("head-more"), headMoreItems());
+// 1.2.0 (the owner, 2026-12-10): the header is a compact bot bar; clicking it opens this panel, which holds what the
+// old header buttons and its ⋯ menu held. The tiles click the original (hidden) buttons, so each keeps its own handler.
+const PANEL_MAIN = ["search-open", "activity-open", "desktop-open", "routines-open", "assignments-open"];
+const PANEL_MORE = ["read-aloud", "voice-open", "show-archived", "agent-open", "memory-open", "watchers-open", "edit-bot"];
+const PANEL_TOGGLES = {
+  "read-aloud": (on) => on ? "🔊 Read replies aloud: on" : "🔈 Read replies aloud: off",
+  "show-archived": (on) => on ? "Hide archived messages" : "Show archived messages",
 };
+const PANEL_LABELS = { "voice-open": "Voice", "agent-open": "Agent messages", "memory-open": "Memory", "watchers-open": "Watchers", "edit-bot": "Settings" };
+function fillBotPanel() {
+  // the page polls and calls renderHeader often: rebuild the tiles only when one changed, so a press is never lost to a rebuild
+  const specs = [];
+  for (const [boxId, ids] of [["bp-main", PANEL_MAIN], ["bp-more", PANEL_MORE]]) {
+    for (const id of ids) {
+      const src = $(id);
+      if (src.hidden) continue;
+      const toggle = PANEL_TOGGLES[id];
+      const on = src.getAttribute("aria-pressed") === "true";
+      specs.push({ boxId, id, label: toggle ? toggle(on) : PANEL_LABELS[id] || src.textContent.trim(), title: src.title || "", toggle: Boolean(toggle), on });
+    }
+  }
+  const sig = JSON.stringify(specs);
+  if ($("bot-panel").dataset.sig === sig) return;
+  $("bot-panel").dataset.sig = sig;
+  const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.src : null;
+  const tiles = { "bp-main": [], "bp-more": [] };
+  for (const spec of specs) {
+    const src = $(spec.id);
+    const tile = el("button", "bp-tile", spec.label);
+    tile.type = "button"; tile.dataset.src = spec.id;
+    if (spec.title) tile.title = spec.title;
+    if (spec.toggle) tile.dataset.on = String(spec.on);   // the label already says the state; no aria-pressed, so it is not read twice
+    // a toggle stays open so its new state shows; anything else closes the panel and opens its own view
+    tile.onclick = spec.toggle ? () => { src.click(); fillBotPanel(); setTimeout(fillBotPanel, 0); } : () => { closeBotPanel(); src.click(); };
+    tiles[spec.boxId].push(tile);
+  }
+  for (const boxId of Object.keys(tiles)) $(boxId).replaceChildren(...tiles[boxId]);
+  if (focused) { const again = $("bot-panel").querySelector('.bp-tile[data-src="' + focused + '"]'); if (again) again.focus(); }
+}
+function openBotPanel() {
+  if (!currentBot()) return;
+  closeMenu(false);
+  fillBotPanel();
+  if (!$("bot-panel").open) $("bot-panel").showModal();
+}
+function closeBotPanel() { if ($("bot-panel").open) $("bot-panel").close(); }
+$("head-pill").onclick = openBotPanel;
+$("bp-close").onclick = closeBotPanel;
+{
+  // a click on the dimmed backdrop closes it; a press that started inside and ended outside does not
+  const panel = $("bot-panel");
+  let pressedBackdrop = false;
+  panel.addEventListener("pointerdown", (event) => { pressedBackdrop = event.target === panel; });
+  panel.addEventListener("click", (event) => { if (event.target === panel && pressedBackdrop) closeBotPanel(); pressedBackdrop = false; });
+}
 // The menu items look the layout up when they run, so a poll that re-rendered the list meanwhile cannot make them stale
 function botMenuItems(botId) {
   const lay = sidebarLayout(), sec = sectionOfBot(lay, botId), bot = state.bots.find((b) => b.id === botId);
   if (!sec || !bot) return [];
   const at = sec.bots.findIndex((b) => b.id === botId), filtering = Boolean($("bot-search").value.trim());
-  const items = [sec.id === "hidden" ? { text: "Unhide", run: () => moveBot(botId, "ungrouped", 1e6) } : { text: "Hide", run: () => moveBot(botId, "hidden", 1e6) }, { label: "Move to" }];
-  for (const target of [...lay.sections, lay.ungrouped]) {
-    if (target.id === sec.id) continue;
-    items.push({ text: target.name, run: () => moveBot(botId, target.id, 1e6) });
-  }
-  if (items.length === 2) items.push({ text: "Create a section first (+ New section)", run: () => {}, disabled: true });
+  // 1.2.0: Mark as unread first, Move to group second
+  const items = [{ text: "Mark as unread", run: () => markUnread(botId) }, { text: "Move to group…", run: () => openMoveToGroup(botId) },
+    sec.id === "hidden" ? { text: "Unhide", run: () => moveBot(botId, "ungrouped", 1e6) } : { text: "Hide", run: () => moveBot(botId, "hidden", 1e6) }];
   items.push({ label: "Order" },
     { text: "Move up", disabled: filtering || at <= 0, run: () => moveBotStep(sidebarLayout(), bot, -1) },
     { text: "Move down", disabled: filtering || at < 0 || at >= sec.bots.length - 1, run: () => moveBotStep(sidebarLayout(), bot, 1) });
   return items;
+}
+// the second menu of "Move to group…": every group but the bot's own, then Ungrouped
+function openMoveToGroup(botId) {
+  const lay = sidebarLayout(), sec = sectionOfBot(lay, botId);
+  if (!sec) return;
+  const row = document.querySelector('.bot-row[data-bot="' + botId + '"]');
+  let anchor = row && row.querySelector(".row-menu");
+  if (!anchor || !anchor.getClientRects().length) anchor = row && row.querySelector(".bot-item");   // the narrow sidebar hides the ⋯ button
+  if (!anchor) anchor = sidebarMenuReturn;
+  const items = [{ label: "Move to group" }];
+  for (const target of [...lay.sections, lay.ungrouped]) {
+    if (target.id === sec.id) continue;
+    items.push({ text: target.name, run: () => moveBot(botId, target.id, 1e6) });
+  }
+  if (items.length === 1) items.push({ text: "No other group. Create one with +", run: () => {}, disabled: true });
+  openMenu(anchor, items);
 }
 function sectionMenuItems(sectionId) {
   const lay = sidebarLayout(), sec = lay.sections.find((s) => s.id === sectionId);
@@ -1774,6 +1942,19 @@ document.addEventListener("keydown", (event) => {
   if (open || $("app").hidden || getComputedStyle(searchBox).display === "none") return;
   event.preventDefault(); searchBox.focus(); searchBox.select();
 });
+
+/* ---- 1.2.0: hide / show the sidebar (remembered) ---- */
+const SIDE_COLLAPSED_KEY = "bot-office-sidebar-collapsed";
+function setSidebarCollapsed(on, remember, moveFocus) {
+  $("app").classList.toggle("side-collapsed", on);
+  $("side-expand").hidden = !on;
+  for (const id of ["side-collapse", "side-expand"]) $(id).setAttribute("aria-expanded", String(!on));
+  if (remember) { try { if (on) localStorage.setItem(SIDE_COLLAPSED_KEY, "1"); else localStorage.removeItem(SIDE_COLLAPSED_KEY); } catch (err) { /* storage blocked: not remembered */ } }
+  if (moveFocus) (on ? $("side-expand") : $("side-collapse")).focus();
+}
+$("side-collapse").onclick = () => setSidebarCollapsed(true, true, true);
+$("side-expand").onclick = () => setSidebarCollapsed(false, true, true);
+try { if (localStorage.getItem(SIDE_COLLAPSED_KEY) === "1") setSidebarCollapsed(true, false, false); } catch (err) { /* ignored */ }
 
 /* ---- resizable sidebar ---- */
 const SIDEBAR_KEY = "bot-office-sidebar-width", SIDEBAR_DEFAULT = 272, SIDEBAR_MIN = 200, SIDEBAR_MAX = 520;
@@ -1833,8 +2014,8 @@ try {
 
 async function loadBots() {
   const [bots, , settings] = await Promise.all([api("/v1/bots"), loadSections(), api("/v1/settings")]);
-  $("yolo-banner").hidden = settings.approval_mode !== "yolo";
   showVersionBadge(settings.version);
+  if (Number.isInteger(settings.max_attachments) && settings.max_attachments > 0) maxAttachments = settings.max_attachments;
   state.officeYolo = settings.approval_mode === "yolo";
   noteStatuses(state.bots, bots);
   state.bots = bots;
@@ -1854,24 +2035,41 @@ function ageText(since) {
   const days = Math.floor(hours / 24);
   return [days + "d", days + (days === 1 ? " day" : " days")];
 }
+// Dec 4: red (class needs-owner) while the bot waits on the owner (server field needs_owner: an approval or
+// question card, a task waiting on him, an unanswered waiting_on_user). Shown even with nothing unread ("!");
+// opening the chat does not clear it, only resolving the ask does (the server recomputes it on every poll).
 function unreadBadge(bot) {
-  if (!bot.unread_count && !bot.marked_unread) return null;
-  const [short, long] = bot.unread_since ? ageText(bot.unread_since) : ["", ""];
-  const count = bot.unread_count ? String(bot.unread_count) : "●";
-  const badge = el("span", "unread", short ? count + " · " + short : count);
-  const what = bot.unread_count ? bot.unread_count + (bot.unread_count === 1 ? " unread message" : " unread messages") : "marked as unread";
+  const needs = Boolean(bot.needs_owner);
+  if (!bot.unread_count && !bot.marked_unread && !needs) return null;
+  const [short, long] = (bot.unread_count || bot.marked_unread) && bot.unread_since ? ageText(bot.unread_since) : ["", ""];
+  const count = bot.unread_count ? String(bot.unread_count) : bot.marked_unread ? "●" : "!";
+  const badge = el("span", needs ? "unread needs-owner" : "unread", short ? count + " · " + short : count);
+  const unread = bot.unread_count ? bot.unread_count + (bot.unread_count === 1 ? " unread message" : " unread messages")
+    : bot.marked_unread ? "marked as unread" : "";
+  const what = (needs ? "needs you: " + (bot.needs_owner_reason || "waiting on you") + (unread ? ", " : "") : "") + unread;
   badge.setAttribute("aria-label", what + (long ? ", oldest " + long + " ago" : ""));
   badge.title = badge.getAttribute("aria-label");
+  if (needs) {
+    // Dec 9 (owner): a click on the red badge opens what the bot waits on (its card, its reply, or its tasks)
+    // (it sits inside the row's button, so it is a mouse/touch shortcut; the Needs-you list stays the keyboard way)
+    badge.classList.add("clickable");
+    badge.title += " (click to open it)";
+    badge.onclick = (event) => { event.preventDefault(); event.stopPropagation(); openOwnerAsk(bot).catch(handleError); };
+  }
   return badge;
 }
+// 1.1.20 (owner): a click on the red badge lists EVERY open ask of that bot (cards with Approve/Deny, questions with
+// their options, the waiting reply, tasks), each with "Open in chat"; nothing open = a note, and no badge on the next poll
+async function openOwnerAsk(bot) { await showOwnerAsks(bot); }
 function updateTitle() {
   const total = state.bots.reduce((n, b) => n + (b.unread_count || (b.marked_unread ? 1 : 0)), 0);
-  document.title = total ? "(" + total + ") Bot-Office" : "Bot-Office";
+  const needs = state.bots.some((b) => b.needs_owner);   // Dec 4: "!" marks the count when a bot needs the owner
+  document.title = (needs ? "! " : "") + (total ? "(" + total + ") " : "") + "Bot-Office";
 }
 function applyUnread(fresh) {
   const bot = state.bots.find((b) => b.id === fresh.id);
   if (!bot) return;
-  for (const key of ["unread_count", "unread_since", "marked_unread", "read_revision"]) bot[key] = fresh[key];
+  for (const key of ["unread_count", "unread_since", "marked_unread", "read_revision", "needs_owner", "needs_owner_reason", "needs_owner_target"]) bot[key] = fresh[key];
   renderBots();
   updateTitle();
 }
@@ -1921,7 +2119,6 @@ async function markUnread(botId) {
     setStatus("Marked as unread");
   } catch (err) { handleError(err); }
 }
-$("mark-unread").onclick = () => { if (state.selected) markUnread(state.selected); };
 document.addEventListener("keydown", (event) => {
   if (event.altKey && !event.ctrlKey && !event.metaKey && (event.key === "u" || event.key === "U") && state.selected) {
     event.preventDefault(); markUnread(state.selected);
@@ -1937,23 +2134,37 @@ function renderHeader() {
   $("composer").hidden = !bot;
   if (!bot) {
     const box = el("div", "empty");
-    box.append(el("p", "", state.bots.length ? "Select a bot." : "Create your first bot with + New bot."));
+    box.append(el("p", "", state.bots.length ? "Select a bot." : "Create your first bot with the + button."));
     $("thread").replaceChildren(box);
     paintOwnerBubbles($("thread"), null);
     $("jump-latest").hidden = true;
     state.msgSig = "";
+    if ($("bot-panel").open) $("bot-panel").close();
     return;
   }
   fillAvatar($("head-icon"), bot);
+  fillAvatar($("bp-icon"), bot);
   paintOwnerBubbles($("thread"), bot);
   setDot($("head-dot"), bot);
-  $("head-name").textContent = bot.name + (botYolo(bot) ? " · YOLO" : "");
-  $("head-desc").textContent = bot.description || "";
-  $("head-model").textContent = modelLabel(bot.engine, bot.model);
-  const shownEffort = modelCarriesEffort(bot.engine, bot.model) ? "" : bot.effort;
-  $("head-effort").hidden = !shownEffort;
-  $("head-effort").textContent = shownEffort ? "effort: " + shownEffort : "";
-  $("head-tier").textContent = bot.capability_tier || "";
+  setDot($("bp-dot"), bot);
+  // 1.2.0: the compact bar always shows the permission mode, model and provider, and effort (the panel repeats them)
+  $("head-name").textContent = bot.name;
+  $("bot-panel-title").textContent = bot.name;
+  $("bp-desc").textContent = bot.description || "";
+  $("bp-desc").hidden = !bot.description;
+  const yolo = botYolo(bot), shownEffort = modelCarriesEffort(bot.engine, bot.model) ? "" : bot.effort;
+  for (const prefix of ["head", "bp"]) {
+    const mode = $(prefix + "-mode");
+    mode.textContent = yolo ? "YOLO" : "Ask first";
+    mode.className = "head-chip" + (yolo ? " mode-yolo" : "");
+    mode.title = yolo ? "Permissions: runs commands without asking you" : "Permissions: asks you to approve commands";
+    $(prefix + "-model").textContent = modelLabel(bot.engine, bot.model);
+    $(prefix + "-effort").hidden = !shownEffort;
+    $(prefix + "-effort").textContent = shownEffort ? "effort: " + shownEffort : "";
+  }
+  $("bp-tier").textContent = bot.capability_tier || "";
+  $("bp-tier").hidden = !bot.capability_tier;
+  if ($("bot-panel").open) fillBotPanel();
   const busy = bot.activity === "running" || bot.activity === "queued";
   // a running turn on an engine that cannot take input mid-run: said up front, not found out later
   const forced = bot.activity === "running" && bot.steering === "queue";
@@ -1993,7 +2204,7 @@ async function selectBot(id, jump) {
   const clicked = state.bots.find((b) => b.id === id);
   const click = { revision: clicked ? clicked.read_revision || 0 : 0,
                   synced: api("/v1/bots/" + id).catch(() => null) };
-  if (state.selected !== id) { saveDraft(state.selected, $("text").value); $("text").value = loadDraft(id); autoGrow(); closeSlash(); draftRevision++; clearImages(); clearImageCache(); state.editingMsg = null; $("queue-next").checked = false; stopDictation(); stopPlayback(); }
+  if (state.selected !== id) { saveDraft(state.selected, $("text").value); $("text").value = loadDraft(id); autoGrow(); closeSlash(); draftRevision++; clearImages(); clearImageCache(); state.editingMsg = null; $("queue-next").checked = false; cancelReply(false); stopDictation(); stopPlayback(); }
   state.selected = id;
   state.hist = newHist(jump);
   rememberBot(id);
@@ -2801,18 +3012,134 @@ function fileChip(name, size) {
   chip.append(el("span", "file-icon", fileIconFor(name)), el("span", "file-name", name), el("span", "file-size", size === undefined ? "" : formatBytes(size)));
   return chip;
 }
+// 1.1.17: many files at once. At most UPLOAD_PARALLEL go up together, the rest are "Queued"; past ATTACH_COLLAPSE_OVER
+// chips the list folds into one summary row that opens to the full list.
+const UPLOAD_PARALLEL = 3;
+const ATTACH_COLLAPSE_OVER = 8;
+let maxAttachments = 200;  // replaced by the server's BOT_OFFICE_MAX_ATTACHMENTS (GET /v1/settings)
+let attachListOpen = false;
+function itemState(item) { return item.id ? "done" : item.error ? "failed" : item.uploading ? "uploading" : "queued"; }
+function itemSize(item) { return item.file ? item.file.size : (item.blobSize || 0); }
+function attachSummary() {
+  const counts = {done: 0, uploading: 0, queued: 0, failed: 0};
+  let total = 0;
+  for (const item of pendingImages) { counts[itemState(item)]++; total += itemSize(item); }
+  return pendingImages.length + " files: " + counts.done + " uploaded, " + counts.uploading + " uploading, " + counts.queued + " queued, " + counts.failed + " failed" + (total ? " (" + formatBytes(total) + ")" : "");
+}
+function attachmentBox(item) {
+  const box = el("div", "attachment-item" + (item.file ? " is-file" : ""));
+  let shown;
+  if (item.file) shown = fileChip(item.file.name, item.file.size);
+  else { shown = document.createElement("img"); shown.src = item.preview; shown.alt = "Selected image"; }
+  const remove = el("button", "", "×"); remove.type = "button"; remove.setAttribute("aria-label", item.file ? "Remove file " + item.file.name : "Remove image");
+  remove.onclick = () => { removeImage(item); updateImages(); };
+  const state = itemState(item);
+  const label = state === "failed" ? item.error : state === "done" ? "Ready" : state === "uploading"
+    ? (item.retrying ? "Server busy, retrying…" : item.percent > 0 ? "Uploading " + item.percent + "%" : "Uploading…") : "Queued";
+  box.append(shown, remove, el("div", state === "failed" ? "bad" : "", label));
+  if (state === "failed") {
+    const retry = el("button", "attach-retry", "Retry"); retry.type = "button";
+    retry.onclick = () => { item.error = null; item.abort = new AbortController(); updateImages(); pumpUploads(); };
+    box.append(retry);
+  }
+  return box;
+}
 function updateImages() {
-  $("attachment-list").replaceChildren(...pendingImages.map((item) => {
-    const box = el("div", "attachment-item" + (item.file ? " is-file" : ""));
-    let shown;
-    if (item.file) shown = fileChip(item.file.name, item.file.size);
-    else { shown = document.createElement("img"); shown.src = item.preview; shown.alt = "Selected image"; }
-    const remove = el("button", "", "×"); remove.type = "button"; remove.setAttribute("aria-label", item.file ? "Remove file " + item.file.name : "Remove image");
-    remove.onclick = () => { removeImage(item); updateImages(); };
-    box.append(shown, remove, el("div", item.error ? "bad" : "", item.error || (item.id ? "Ready" : "Uploading…")));
-    return box;
-  }));
-  $("send").disabled = sendingImages || pendingImages.some((item) => !item.id);
+  const list = $("attachment-list");
+  if (pendingImages.length > ATTACH_COLLAPSE_OVER) {
+    const row = el("div", "attachment-summary");
+    const toggle = el("button", "", attachListOpen ? "Hide list" : "Show list"); toggle.type = "button";
+    toggle.onclick = () => { attachListOpen = !attachListOpen; updateImages(); };
+    const drop = el("button", "", "Remove all"); drop.type = "button"; drop.onclick = () => clearImages();
+    row.append(el("span", "", attachSummary()), toggle);
+    if (pendingImages.some((item) => item.error)) {  // 1.1.17: recover from a 507 or 429 mid-batch in one click
+      const retryAll = el("button", "", "Retry failed"); retryAll.type = "button"; retryAll.onclick = () => retryFailed();
+      const removeBad = el("button", "", "Remove failed"); removeBad.type = "button"; removeBad.onclick = () => removeFailed();
+      row.append(retryAll, removeBad);
+    }
+    row.append(drop);
+    const nodes = [row];
+    if (attachListOpen) { const full = el("div", "attachment-list attachment-list-full"); full.append(...pendingImages.map(attachmentBox)); nodes.push(full); }
+    list.replaceChildren(...nodes);
+  } else list.replaceChildren(...pendingImages.map(attachmentBox));
+  // Send waits for every upload that can still finish; a failed one stays on its chip (Retry or ×) and is not sent
+  $("send").disabled = sendingImages || pendingImages.some((item) => !item.id && !item.error);
+}
+// 1.2.3: an upload goes by XHR (only XHR reports upload progress; same headers as api()) and shows its percent. A
+// "server busy" or rate-limit answer (429/503) is retried by itself up to UPLOAD_RETRIES times, after the server's
+// Retry-After (else a short, growing pause); × during the pause ends it at once.
+const UPLOAD_RETRIES = 3;
+function sendUpload(item, url) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url);
+    if (getToken()) xhr.setRequestHeader("Authorization", "Bearer " + getToken());
+    if (REMOTE_CSRF) xhr.setRequestHeader("X-Bot-Office-CSRF", REMOTE_CSRF);
+    xhr.setRequestHeader("Content-Type", item.blob.type || "application/octet-stream");
+    xhr.withCredentials = !!REMOTE_OWNER;
+    // 1.0.5: no client deadline (a few MB on a slow uplink takes minutes); × cancels it; the server ends a stalled one (408)
+    xhr.upload.onprogress = (event) => {
+      if (!event.lengthComputable || item.removed) return;
+      const percent = Math.min(99, Math.floor(100 * event.loaded / event.total));
+      if (percent !== item.percent) { item.percent = percent; updateImages(); }
+    };
+    if (item.abort.signal.aborted) { const e = new Error("Cancelled."); e.status = 0; e.cancelled = true; reject(e); return; }
+    item.abort.signal.addEventListener("abort", () => xhr.abort(), {once: true});
+    xhr.onabort = () => { const e = new Error("Cancelled."); e.status = 0; e.cancelled = true; reject(e); };
+    xhr.onerror = () => reject(new Error("Network error while uploading. Check the connection and try again."));
+    xhr.onload = () => {
+      let body = {};
+      try { body = JSON.parse(xhr.responseText); } catch (err) { /* not JSON */ }
+      if (xhr.status === 401) { reject(new AuthError("Token rejected")); return; }
+      if (xhr.status >= 200 && xhr.status < 300) { resolve(body); return; }
+      let detail = body.detail;
+      if (Array.isArray(detail)) detail = detail.map((d) => d.msg).join("; ");
+      const error = new Error(detail || xhr.statusText || ("HTTP " + xhr.status));
+      error.status = xhr.status;
+      error.retryAfter = Number(xhr.getResponseHeader("Retry-After")) || 0;  // seconds
+      reject(error);
+    };
+    xhr.send(item.blob);
+  });
+}
+function retryPause(item, seconds) {
+  return new Promise((done) => {  // × during the pause ends it at once, freeing the upload slot
+    const timer = setTimeout(done, seconds * 1000);
+    item.abort.signal.addEventListener("abort", () => { clearTimeout(timer); done(); }, {once: true});
+  });
+}
+async function runUpload(item, url) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const result = await sendUpload(item, url);
+      item.id = result.id; item.percent = 100;
+      if (item.removed) deleteUpload(item);
+      return;
+    } catch (error) {
+      if (item.removed || error.cancelled) return;
+      if ((error.status === 429 || error.status === 503) && attempt < UPLOAD_RETRIES) {
+        item.retrying = true; updateImages();
+        await retryPause(item, Math.min(65, error.retryAfter || 1.5 * (attempt + 1)));
+        item.retrying = false; item.percent = 0;
+        if (item.removed || item.abort.signal.aborted) return;
+        continue;
+      }
+      item.error = error.message || "Upload failed";
+      return;
+    }
+  }
+}
+// starts queued uploads while fewer than UPLOAD_PARALLEL are running; called after every add, finish and retry
+function pumpUploads() {
+  let running = pendingImages.filter((item) => item.uploading).length;
+  for (const item of pendingImages) {
+    if (running >= UPLOAD_PARALLEL) break;
+    if (item.id || item.error || item.uploading || item.removed || !item.blob) continue;
+    item.uploading = true; item.percent = 0; running++;
+    const url = "/v1/bots/" + item.bot + "/attachments" + (item.isImage ? "" : "?name=" + encodeURIComponent(item.blob.name || "file") + (item.dir ? "&path=" + encodeURIComponent(item.dir) : ""));
+    runUpload(item, url).finally(() => { item.uploading = false; item.retrying = false; updateImages(); pumpUploads(); });
+  }
+  updateImages();
 }
 function deleteUpload(item) {
   if (item.id && !item.sending) api("/v1/bots/" + item.bot + "/attachments/" + encodeURIComponent(item.id), {method: "DELETE"}).catch(() => {});
@@ -2820,32 +3147,86 @@ function deleteUpload(item) {
 function removeImage(item, sent = false) {
   const i = pendingImages.indexOf(item); if (i >= 0) pendingImages.splice(i, 1);
   item.removed = true; if (!sent) deleteUpload(item);
-  if (!item.id && item.abort) item.abort.abort();  // 1.0.5: × on a chip still uploading cancels the upload itself
+  if (!item.id && item.uploading && item.abort) item.abort.abort();  // 1.0.5: × on a chip still uploading cancels the upload itself (a queued one just drops, 1.1.17)
   if (item.preview) URL.revokeObjectURL(item.preview);
 }
-function clearImages() { for (const item of [...pendingImages]) removeImage(item); updateImages(); }
+function retryFailed() {
+  for (const item of pendingImages) if (item.error) { item.error = null; item.abort = new AbortController(); }
+  updateImages(); pumpUploads();
+}
+function removeFailed() { for (const item of [...pendingImages]) if (item.error) removeImage(item); updateImages(); pumpUploads(); }
+function clearImages() { for (const item of [...pendingImages]) removeImage(item); updateImages(); pumpUploads(); }
 function clearImageCache() { for (const url of imageCache.values()) URL.revokeObjectURL(url); imageCache.clear(); }
-async function addImages(files) {
+const JUNK_FILES = new Set([".ds_store", "thumbs.db", "desktop.ini"]);
+async function addImages(files, forBot) {
   const bot = currentBot(); if (!bot) return 0;
-  let added = 0;
+  // a folder walk takes a while: the files go to the chat they were dropped on, never to whichever is open by then
+  if (forBot && forBot !== bot.id) { setStatus("The drop was ignored: you switched to another chat while it was read.", true); return 0; }
+  let added = 0, empty = 0, junk = 0, over = 0, tooBig = 0;
   for (const file of files) {
-    if (pendingImages.length >= 6) { setStatus("Maximum 6 attachments per message.", true); break; }
+    const base = (file.name || "file");
+    if (JUNK_FILES.has(base.toLowerCase())) { junk++; continue; }
+    if (!file.size) { empty++; continue; }
+    if (pendingImages.length >= maxAttachments) { over++; continue; }
     const isImage = ["image/png", "image/jpeg", "image/gif", "image/webp"].includes(file.type);
-    if (isImage && file.size > 10 * 1024 * 1024) { setStatus("Images must be at most 10 MiB.", true); continue; }
-    if (!file.size) { setStatus((file.name || "That file") + " is empty.", true); continue; }
+    if (isImage && file.size > 10 * 1024 * 1024) { tooBig++; continue; }
+    // a file from a folder keeps its subfolder (relPath from a dropped directory, webkitRelativePath from the folder picker)
+    const rel = file.relPath || file.webkitRelativePath || "";
+    const dir = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
     // any other type is uploaded as a file by name; the server's limit (50 MB unless configured) answers with a clear error
-    const item = isImage ? { preview: URL.createObjectURL(file), bot: bot.id } : { file: { name: file.name || "file", size: file.size }, bot: bot.id };
+    const item = isImage ? { preview: URL.createObjectURL(file), blobSize: file.size, bot: bot.id } : { file: { name: base, size: file.size }, bot: bot.id };
+    item.blob = file; item.isImage = isImage; item.dir = dir;
     item.abort = new AbortController();
-    pendingImages.push(item); added++; updateImages();
-    const url = "/v1/bots/" + bot.id + "/attachments" + (isImage ? "" : "?name=" + encodeURIComponent(file.name || "file"));
-    // 1.0.5: no 30 s deadline for images either: a few MB on a slow uplink (or a busy server) takes longer, and the
-    // browser used to abort it mid-body. The chip says "Uploading…"; × cancels it; the server ends a stalled one (408).
-    api(url, {method: "POST", body: file, timeoutMs: UPLOAD_TIMEOUT_MS, signal: item.abort.signal}).then((result) => { item.id = result.id; if (item.removed) deleteUpload(item); }).catch((error) => { item.error = error.message; }).finally(updateImages);
+    pendingImages.push(item); added++;
   }
+  const notes = [];
+  if (files.truncated) notes.push("the folder is larger than the limit: reading stopped after " + files.length + " files");
+  if (over) notes.push(over + " not added: maximum " + maxAttachments + " attachments per message");
+  if (tooBig) notes.push(tooBig + " image(s) over 10 MiB skipped");
+  if (empty) notes.push(empty + " empty file(s) skipped");
+  if (junk) notes.push(junk + " system file(s) skipped");
+  if (notes.length) setStatus(notes.join("; ") + ".", !!(over || tooBig || files.truncated));
+  updateImages(); pumpUploads();
   return added;
+}
+// 1.1.17: a dropped folder is walked with webkitGetAsEntry (read in batches until empty); each file remembers its relative path
+async function readAllEntries(reader) {
+  const all = [];
+  for (;;) {
+    const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+    if (!batch.length) return all;
+    all.push(...batch);
+  }
+}
+async function walkEntry(entry, out, prefix = "", limit = Infinity) {
+  if (out.length >= limit) { out.truncated = true; return; }  // far past the limit: stop reading
+  if (entry.isFile) {
+    const file = await new Promise((resolve, reject) => entry.file(resolve, reject)).catch(() => null);
+    if (file) {
+      file.relPath = prefix + file.name; out.push(file);
+      if (out.length % 25 === 0) setStatus("Reading folder… " + out.length + " files");
+    }
+  } else if (entry.isDirectory) {
+    for (const child of await readAllEntries(entry.createReader()).catch(() => [])) {
+      await walkEntry(child, out, prefix + entry.name + "/", limit);
+      if (out.truncated) return;
+    }
+  }
+}
+async function droppedFiles(transfer) {
+  // entries must be taken synchronously, before the first await: the browser clears the drop data afterwards
+  const entries = [...(transfer.items || [])].map((i) => (i.kind === "file" && i.webkitGetAsEntry) ? i.webkitGetAsEntry() : null);
+  if (!entries.some(Boolean)) return [...transfer.files];
+  const out = [];
+  setStatus("Reading folder… 0 files");
+  const limit = Math.max(maxAttachments - pendingImages.length, 0) + 50;  // a few past the limit, so the "not added" note is right
+  for (const entry of entries) { if (entry) await walkEntry(entry, out, "", limit); if (out.truncated) break; }
+  return out;
 }
 $("attach").onclick = () => $("image-file").click();
 $("image-file").onchange = (event) => { addImages(event.target.files); event.target.value = ""; };
+$("attach-folder").onclick = () => $("folder-file").click();
+$("folder-file").onchange = (event) => { addImages([...event.target.files]); event.target.value = ""; };
 // Clipboard access and cancellation must happen synchronously during the paste event.
 const pasteImageTypes = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 function pasteFocusAllowed() {
@@ -2974,7 +3355,13 @@ document.addEventListener("paste", (event) => {
 });
 for (const zone of [$("composer"), $("messages")]) {
   zone.addEventListener("dragover", (event) => { if (event.dataTransfer.types.includes("Files")) event.preventDefault(); });
-  zone.addEventListener("drop", (event) => { if (event.dataTransfer.files.length) { event.preventDefault(); addImages(event.dataTransfer.files); } });
+  zone.addEventListener("drop", (event) => {
+    if (!event.dataTransfer.files.length && ![...(event.dataTransfer.items || [])].some((i) => i.kind === "file")) return;
+    event.preventDefault();
+    const botId = currentBot()?.id;  // the chat the files were dropped on (a folder walk can take seconds)
+    droppedFiles(event.dataTransfer).then((files) => { setStatus(""); return addImages(files, botId); })
+      .catch(() => setStatus("Could not read the dropped files.", true));
+  });
 }
 $("image-close").onclick = () => $("image-view").close();
 $("file-preview-close").onclick = () => $("file-preview").close();
@@ -3134,6 +3521,7 @@ function renderUsageNotice(notice) {
 }
 
 const questionUi = new Map();  // open card id -> {index, answers, selected, custom}; survives re-renders
+// answers[i] is the owner's pick for question i; Back keeps every pick, and nothing is sent before the last question
 
 /* 0.11.10: an action that waits for the owner's yes (Settings > Approvals), shown in the chat */
 function approvalState(a) {
@@ -3215,26 +3603,22 @@ function computerClock(iso) {
   return iso ? new Date(iso).toLocaleTimeString([], { timeStyle: "short" }) : "";
 }
 function machineApprovalState(a) {
-  const g = a.machine.grant;
   if (a.status === "pending") return "Waiting for you" + (a.expires_at ? " · until " + computerClock(a.expires_at) : "");
-  if (a.status === "approved" && g && g.live) return "Allowed for this task · " + g.scope + " until the task ends, at the latest " + computerClock(g.expires_at);
-  if (a.status === "approved" && g) return "Allowed for this task · grant ended" + (g.end_reason ? " (" + g.end_reason + ")" : "");
-  if (a.status === "approved") return "Allowed for this task";
+  if (a.status === "approved") return "Allowed once";
   if (a.status === "denied") return "Denied";
   return "No answer in time · denied";
 }
 function machineGrantRows(a) {
   const m = a.machine;
   const rows = [["Bot", a.bot_name || ""], ["Computer", m.name + (m.hostname ? " (" + m.hostname + ")" : "")],
-    ["Task", m.task || ""], ["Scope", m.scope + (m.widen_from ? " (widens " + m.widen_from + ")" : "") + ": " + (m.scope_words || "")],
-    ["How long", "until the task ends, at most " + computerHours(m.cap_minutes)]];
-  (m.calls || []).forEach((c, i) => rows.push([i ? "" : "First calls", c]));
+    ["Job", m.task || ""], ["Reason given", (m.grant && m.grant.reason) || ""]];
+  (m.calls || []).forEach((c) => rows.push(["Action", c]));
   const list = el("dl", "machine-args");
   for (const [k, v] of rows) if (v) list.append(el("dt", "", k), el("dd", "", v));
   return list;
 }
 async function endComputerGrant(g, after) {
-  if (!confirm("End this grant now? Calls in flight stop and their commands are killed on " + (g.machine_name || "the computer") + ". The rest of this task asks again.")) return;
+  if (!confirm("End this laptop access now? Calls in flight stop and their commands are killed on " + (g.machine_name || "the computer") + ". The bot must ask you again in chat.")) return;
   try { await api("/v1/machine-grants/" + g.id + "/end", { method: "POST" }); }
   catch (e) { if (e instanceof AuthError) return handleError(e); setStatus(e.message, true); }
   if (after) await after();
@@ -3245,19 +3629,13 @@ function renderMachineApproval(a, bot) {
   const card = el("div", "approval-card " + a.status);
   card.setAttribute("role", "group");
   card.setAttribute("aria-label", "Computer approval " + a.id);
-  card.append(el("strong", "", bot.name + (m.widen_from ? " asks for wider access to " : " asks to use ") + "your computer " + m.name + " for this task"));
+  card.append(el("strong", "", bot.name + " wants to delete or overwrite files on your computer " + m.name));
   card.append(machineGrantRows({ ...a, bot_name: bot.name }));
-  if (m.full_access) card.append(el("div", "approval-warn", "Shell: commands run as you on this computer, with your files and network, unless sandboxing is on. Every call is in the audit; End grant stops them."));
+  card.append(el("div", "approval-warn", "This one action can delete or overwrite your files. Allow only if you expect it."));
   card.append(el("div", "muted", machineApprovalState(a)));
-  const g = m.grant;
-  if (a.status === "approved" && g && g.live) {
-    const bar = el("div", "tools-bar");
-    bar.append(computerButton("End grant", () => endComputerGrant({ id: g.id, machine_name: m.name }, async () => { state.msgSig = ""; await loadMessages(); })));
-    card.append(bar);
-  }
   if (a.status !== "pending") return card;
   const bar = el("div", "tools-bar");
-  const yes = el("button", "primary", "Allow for this task");
+  const yes = el("button", "primary", "Allow once");
   const no = el("button", "", "Deny");
   const act = async (fn) => {
     yes.disabled = no.disabled = true;
@@ -3271,18 +3649,18 @@ function renderMachineApproval(a, bot) {
   card.append(bar);
   return card;
 }
-/* the sidebar banner: every live task grant, with End grant */
+/* the sidebar banner: every live laptop lease, with End */
 async function loadGrantBanner() {
   const box = $("computer-grants-banner");
   let grants = [];
-  try { grants = (await api("/v1/machine-grants")).filter((g) => g.kind === "task"); }
+  try { grants = (await api("/v1/machine-grants")).filter((g) => g.kind === "lease"); }
   catch (e) { if (e instanceof AuthError) throw e; return; }
   box.hidden = !grants.length;
-  box.replaceChildren(...(grants.length ? [el("strong", "", "Computer access live")] : []), ...grants.map((g) => {
+  box.replaceChildren(...(grants.length ? [el("strong", "", "Laptop access live")] : []), ...grants.map((g) => {
     const line = el("div", "grant-line");
-    line.append(el("span", "", (g.bot_name || "a bot") + " · " + g.scope + " on " + (g.machine_name || "") + " · until " + computerClock(g.expires_at)),
-      computerButton("End grant", () => endComputerGrant(g)));
-    line.title = g.task || "";
+    line.append(el("span", "", (g.bot_name || "a bot") + " on " + (g.machine_name || "") + " for this job · at the latest " + computerClock(g.expires_at)),
+      computerButton("End", () => endComputerGrant(g)));
+    line.title = (g.task || "") + (g.reason ? "\nReason: " + g.reason : "");
     return line;
   }));
 }
@@ -3297,48 +3675,77 @@ function renderQuestion(question, botId) {
       card.append(el("div", "", steps[i].prompt + ": " +
         [...choice.selected, ...(choice.custom ? [choice.custom] : [])].join(", ")));
     });
-    questionUi.delete(question.id);
+    questionUiDrop(question.id);
     return card;
   }
-  if (!questionUi.has(question.id)) questionUi.set(question.id, {index: 0, answers: [], selected: new Set(), custom: ""});
+  if (!questionUi.has(question.id)) questionUi.set(question.id, questionUiRestore(question.id, steps.length));
   const ui = questionUi.get(question.id);
   const answers = ui.answers;
+  const persist = () => questionUiSave(question.id, ui);
   async function send(body) {
+    if (ui.sending) return;  // a double click or a held Enter posts once
+    ui.sending = true;
     try {
       await api("/v1/bots/" + botId + "/questions/" + question.id + "/answer", {
         method: "POST", body: JSON.stringify(body)
       });
-      questionUi.delete(question.id);
+      questionUiDrop(question.id);
       state.msgSig = ""; await loadMessages();
-    } catch (err) { setStatus(err.message, true); }
+    } catch (err) {
+      ui.sending = false;
+      if (err.status === 404 || err.status === 409) questionUiDrop(question.id);  // the card is gone or closed
+      setStatus(err.message, true);
+    }
   }
   function draw() {
     const step = steps[ui.index];
     card.replaceChildren();
     if (step.header) card.append(el("strong", "", step.header));
     card.append(el("div", "question-prompt", step.prompt));
-    if (steps.length > 1) card.append(el("small", "", (ui.index + 1) + " / " + steps.length));
+    if (steps.length > 1) {
+      card.append(el("small", "question-step", "Question " + (ui.index + 1) + " of " + steps.length));
+      // any number of questions (up to the server's cap): a thin bar shows how far along a long card is
+      const bar = document.createElement("progress"); bar.className = "question-progress";
+      bar.max = steps.length; bar.value = ui.index + 1;
+      bar.setAttribute("aria-label", "Question " + (ui.index + 1) + " of " + steps.length);
+      card.append(bar);
+    }
     const selected = ui.selected;
     let custom;
+    function go(index) {  // move to another question, restoring the answer picked there before
+      const saved = answers[index];
+      ui.index = index;
+      ui.selected = new Set(saved ? saved.selected : []); ui.custom = saved ? saved.custom : "";
+      persist(); draw();
+      // a long card on a phone: the next question's top may sit above the screen after the redraw
+      if (card.getBoundingClientRect && card.getBoundingClientRect().top < 0) card.scrollIntoView({block: "start"});
+      const focus = ['.question-option[aria-pressed="true"]', ".question-option input:checked", "button.question-option", ".question-option input", "input", "button"]
+        .map((sel) => card.querySelector(sel)).find(Boolean);
+      if (focus) focus.focus({preventScroll: true});
+    }
     function next() {
       const value = custom ? custom.value.trim() : "";
       if (!selected.size && !value) { setStatus("Choose or enter an answer", true); return; }
       if (!step.multiSelect && selected.size && value) { setStatus("Choose one answer", true); return; }
-      answers.push({selected: [...selected], custom: value});
-      ui.selected = new Set(); ui.custom = "";
-      if (++ui.index < steps.length) draw(); else send({steps: answers});
+      answers[ui.index] = {selected: [...selected], custom: value};
+      if (ui.index + 1 < steps.length) go(ui.index + 1); else { persist(); send({steps: answers.slice(0, steps.length)}); }
+    }
+    function back() {  // keeps what is picked here (checked again on the way forward) and shows the earlier pick
+      answers[ui.index] = {selected: [...selected], custom: custom ? custom.value.trim() : ""};
+      go(ui.index - 1);
     }
     for (const option of step.options) {
       if (step.multiSelect) {
         const label = el("label", "question-option");
         const check = document.createElement("input"); check.type = "checkbox"; check.checked = selected.has(option.value);
-        check.onchange = () => check.checked ? selected.add(option.value) : selected.delete(option.value);
+        check.onchange = () => { if (check.checked) selected.add(option.value); else selected.delete(option.value); persist(); };
         label.append(check, el("span", "", option.label));
         if (option.description) label.append(el("small", "", option.description));
         card.append(label);
       } else {
         const button = el("button", "question-option", option.label);
         button.type = "button"; button.title = option.description;
+        button.setAttribute("aria-pressed", String(selected.has(option.value)));
         button.onclick = () => { selected.clear(); selected.add(option.value); if (custom) custom.value = ""; next(); };
         card.append(button);
       }
@@ -3346,18 +3753,73 @@ function renderQuestion(question, botId) {
     if (step.allowCustom) {
       custom = document.createElement("input"); custom.type = "text";
       custom.placeholder = "Something else"; custom.maxLength = 2000; custom.value = ui.custom;
-      custom.oninput = () => { ui.custom = custom.value; };
+      custom.oninput = () => { ui.custom = custom.value; persist(); };
       custom.onkeydown = (event) => { if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); next(); } };
       card.append(custom);
     }
+    const nav = el("div", "question-nav");
+    if (ui.index > 0) {
+      const prev = el("button", "question-back", "← Back"); prev.type = "button";
+      prev.title = "Back to question " + ui.index + " (Alt+←)"; prev.setAttribute("aria-keyshortcuts", "Alt+ArrowLeft");
+      prev.onclick = back; nav.append(prev);
+    }
     if (step.multiSelect || step.allowCustom) {
-      const submit = el("button", "", step.multiSelect ? "Submit" : "Use answer");
-      submit.type = "button"; submit.onclick = next; card.append(submit);
+      // the last question of a multi-question card sends every answer, so the button says so
+      const last = steps.length > 1 && ui.index + 1 === steps.length;
+      const submit = el("button", "", last ? "Send answers" : step.multiSelect ? "Submit" : "Use answer");
+      submit.type = "button"; submit.onclick = next; nav.append(submit);
     }
     const skip = el("button", "", "Skip"); skip.type = "button";
-    skip.onclick = () => send({skip: true}); card.append(skip);
+    skip.onclick = () => send({skip: true}); nav.append(skip);
+    card.append(nav);
+    card.onkeydown = (event) => {
+      // in a text box Alt/Option+Left moves the cursor (by word on macOS), so it is not Back there
+      const target = event.target, tag = target && target.tagName;
+      const typing = tag === "TEXTAREA" || (tag === "INPUT" && !["checkbox", "radio", "button", "submit"].includes(target.type))
+        || Boolean(target && target.isContentEditable);
+      if (event.altKey && event.key === "ArrowLeft" && ui.index > 0 && !typing) { event.preventDefault(); back(); }
+    };
   }
   draw(); return card;
+}
+/* an open card's progress (question, picks, typed text) also lives in this tab's sessionStorage, so a
+   full page reload resumes it; it is dropped on submit, skip, or once the card is answered or gone */
+const QUESTION_UI_PREFIX = "bot-office-question:", QUESTION_UI_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
+function questionUiStorage() {
+  try { return typeof sessionStorage !== "undefined" ? sessionStorage : null; } catch (e) { return null; }
+}
+function questionUiSave(id, ui) {
+  const store = questionUiStorage();
+  if (!store) return;
+  try {
+    store.setItem(QUESTION_UI_PREFIX + id, JSON.stringify({index: ui.index, answers: ui.answers,
+      selected: [...ui.selected], custom: ui.custom, at: Date.now()}));
+  } catch (e) { /* storage full or blocked: the in-page state still works */ }
+}
+function questionUiDrop(id) {
+  questionUi.delete(id);
+  const store = questionUiStorage();
+  if (store) try { store.removeItem(QUESTION_UI_PREFIX + id); } catch (e) { /* ignore */ }
+}
+function questionUiRestore(id, count) {
+  const fresh = {index: 0, answers: [], selected: new Set(), custom: ""};
+  const store = questionUiStorage();
+  if (!store) return fresh;
+  try {
+    for (let i = store.length - 1; i >= 0; i--) {  // old leftovers (a card that vanished from the chat)
+      const key = store.key(i);
+      if (!key || !key.startsWith(QUESTION_UI_PREFIX)) continue;
+      let at = 0; try { at = JSON.parse(store.getItem(key)).at || 0; } catch (e) { /* bad entry */ }
+      if (Date.now() - at > QUESTION_UI_MAX_AGE_MS) store.removeItem(key);
+    }
+    const saved = JSON.parse(store.getItem(QUESTION_UI_PREFIX + id) || "null");
+    const pick = (a) => a && typeof a === "object" && Array.isArray(a.selected) && a.selected.every((v) => typeof v === "string")
+      && typeof a.custom === "string";
+    if (!saved || !Number.isInteger(saved.index) || saved.index < 0 || saved.index >= count || !Array.isArray(saved.answers)
+      || saved.answers.length > count || !saved.answers.every((a) => a === null || pick(a))
+      || !pick({selected: saved.selected, custom: saved.custom})) return fresh;
+    return {index: saved.index, answers: saved.answers.map((a) => a || undefined), selected: new Set(saved.selected), custom: saved.custom};
+  } catch (e) { return fresh; }
 }
 
 /* a steering message is an ordinary user message; this is its delivery mark */
@@ -3421,7 +3883,7 @@ async function loadMessages() {
       }
       view.status = m.job_status;
       view.notBefore = m.not_before || null;
-      view.continuing = m.continuing || null; // 0.11.10: an automatic continuation ("3 of 10")
+      view.continuing = m.continuing || null; // an automatic continuation ("turn 3"; 1.0.14: no "of max")
       view.queuedAfter = live.length - 1;
       view.who.textContent = who;
       setSince(view, m.created_at);
@@ -3462,6 +3924,16 @@ async function loadMessages() {
       whoLine.append(assign);
     }
     if (canPlay(m)) whoLine.append(playButton(m));
+    if (canReply(m)) {
+      const reply = el("button", "mini msg-reply-btn", "↩");
+      reply.type = "button";
+      reply.title = "Reply to this message";
+      reply.setAttribute("aria-label", "Reply");
+      reply.onclick = () => startReply(bot, m);
+      whoLine.append(reply);
+      replyGestures(wrap, bot, m);
+      if (state.reply && state.reply.id === m.id) wrap.classList.add("replying");
+    }
     if (canRetry(m, messages)) {
       const retry = el("button", "mini", "Retry");
       retry.type = "button";
@@ -3476,7 +3948,14 @@ async function loadMessages() {
     if (m.approval) { wrap.append(whoLine, renderApproval(m.approval, bot)); return wrap; }
     const body = el("div", "body");
     fillBody(body, m, m.text);
-    wrap.append(whoLine, body);
+    wrap.append(whoLine);
+    if (m.reply_to) {
+      const row = el("div", "msg-quote-row");
+      row.append(replyQuote(m, bot));
+      const replied = el("div", "msg-replied");
+      replied.append(row, body);
+      wrap.append(replied);
+    } else wrap.append(body);
     if (wrap.classList.contains("office") && (m.text.length > 280 || m.text.split("\n").length > 4)) {
       // long Bot-Office notes (a routine's prompt, an assignment start) start folded
       body.classList.add("folded");
@@ -3721,6 +4200,105 @@ function echoStillNeeded(echo, messages, botId) {
   return !!echo && echo.bot === botId && messages.filter((m) => m.id > echo.baseId && isOwnerMessage(m)).length < echo.need;
 }
 
+/* ---- 1.0.13: reply to a message. state.reply = {bot, id, who, line} while the chip shows; the post sends
+   reply_to: its id and the server checks it is a message of this bot's chat. ---- */
+function firstLine(text) {
+  const line = String(text || "").split("\n").map((part) => part.trim()).find(Boolean) || "";
+  return line.length > 140 ? line.slice(0, 140).trimEnd() + "…" : (line || "(no text)");
+}
+function canReply(m) { return m.id > 0 && !m.pending && !m.archived_at && !m.hidden && !m.approval && !isAgentRow(m); }
+function startReply(bot, m) {
+  if (!bot || !canReply(m)) return;
+  state.reply = { bot: bot.id, id: m.id, who: senderLabel(m, bot), line: firstLine(m.text) };
+  $("replyChipWho").textContent = state.reply.who;
+  $("replyChipLine").textContent = state.reply.line;
+  $("replyChip").hidden = false;
+  for (const node of $("thread").querySelectorAll(".msg.replying")) node.classList.remove("replying");
+  const shown = $("thread").querySelector('[data-mid="' + m.id + '"]');
+  if (shown) shown.classList.add("replying");
+  if (!textSelected()) $("text").focus();  // focusing now would drop a selection (and pop the keyboard over it)
+}
+function textSelected() {
+  const sel = window.getSelection ? window.getSelection() : null;
+  return !!(sel && !sel.isCollapsed && String(sel).trim());
+}
+function cancelReply(focus = true) {
+  if (!state.reply) return;
+  state.reply = null;
+  $("replyChip").hidden = true;
+  for (const node of $("thread").querySelectorAll(".msg.replying")) node.classList.remove("replying");
+  if (focus) $("text").focus();
+}
+/* the quoted preview on a reply's bubble: sender and the first line; a click shows the original */
+function replyQuote(m, bot) {
+  const p = m.reply_preview || { id: m.reply_to, missing: true };
+  const quote = el("button", "msg-quote" + (p.missing ? " gone" : ""));
+  quote.type = "button";
+  if (p.missing) quote.append(el("span", "", "Replying to a message that is no longer in this chat"));
+  else {
+    quote.append(el("strong", "", p.sender || "Message"), el("span", "", p.text || ""));
+    quote.title = p.archived ? "The original was archived (edit or rewind)" : "Show the original message";
+  }
+  quote.setAttribute("aria-label", p.missing ? "Replying to a deleted message" : "Replying to " + (p.sender || "a message") + ": " + (p.text || ""));
+  quote.onclick = () => showOriginal(bot.id, p);
+  return quote;
+}
+function flashMessage(node) {
+  const box = $("messages"), at = node.getBoundingClientRect(), view = box.getBoundingClientRect();
+  box.scrollTop += at.top - view.top - Math.max(0, (box.clientHeight - at.height) / 2);
+  node.classList.remove("flash"); void node.offsetWidth; node.classList.add("flash");
+  setTimeout(() => node.classList.remove("flash"), 2000);
+}
+async function showOriginal(botId, p) {
+  if (p.missing || (p.archived && !state.showArchived)) {
+    setStatus(p.missing ? "That message is no longer in this chat." : "That message was archived by an edit or rewind (Show archived to see it).");
+    return;
+  }
+  const node = $("thread").querySelector('[data-mid="' + p.id + '"]');
+  if (node) { flashMessage(node); return; }
+  await jumpToMessage(botId, p.id);   // not loaded: open the part of the chat around it ("Jump to latest" goes back)
+}
+/* touch: a swipe to the right on a bubble starts a reply (the ↩ button is the main path). Not from the left
+   screen edge (the system's back swipe), not inside anything that scrolls sideways (a wide table or code block),
+   not while text is selected; no long-press, which belongs to the native text selection. */
+const SWIPE_EDGE_PX = 24;
+function scrollsSideways(node, stop) {
+  for (let n = node; n && n !== stop && n.nodeType === 1; n = n.parentElement) {
+    if (n.scrollWidth > n.clientWidth + 1 && /(auto|scroll)/.test(getComputedStyle(n).overflowX)) return true;
+  }
+  return false;
+}
+function replyGestures(wrap, bot, m) {
+  let start = null;
+  const reset = () => { if (start) { wrap.style.transform = ""; wrap.classList.remove("swiping"); } start = null; };
+  wrap.addEventListener("touchstart", (event) => {
+    start = null;
+    if (event.touches.length !== 1 || event.target.closest("button, a, input, textarea, select, img, video, pre, table, .md-table")) return;
+    const t = event.touches[0];
+    if (t.clientX < SWIPE_EDGE_PX || scrollsSideways(event.target, wrap) || textSelected()) return;
+    start = { x: t.clientX, y: t.clientY, dx: 0, horizontal: null };
+  }, { passive: true });
+  wrap.addEventListener("touchmove", (event) => {
+    if (!start) return;
+    const t = event.touches[0], dx = t.clientX - start.x, dy = t.clientY - start.y;
+    if (start.horizontal === null && (Math.abs(dx) > 10 || Math.abs(dy) > 10)) start.horizontal = Math.abs(dx) > Math.abs(dy) * 1.5 && dx > 0;
+    if (!start.horizontal) return;
+    start.dx = Math.max(0, Math.min(dx, 80));
+    wrap.classList.add("swiping");
+    wrap.style.transform = "translateX(" + start.dx + "px)";
+  }, { passive: true });
+  wrap.addEventListener("touchend", () => { const swiped = start && start.horizontal && start.dx >= 60 && !textSelected(); reset(); if (swiped) startReply(bot, m); });
+  wrap.addEventListener("touchcancel", reset);
+}
+$("replyChipCancel").onclick = () => cancelReply();
+$("replyChipText").onclick = () => { if (state.reply) showOriginal(state.reply.bot, { id: state.reply.id }); };
+$("text").addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && state.reply && !event.isComposing) { event.preventDefault(); cancelReply(); }
+});
+document.addEventListener("keydown", (event) => {  // Esc anywhere in the chat, unless a dialog or menu took it
+  if (event.key === "Escape" && state.reply && !event.defaultPrevented && !document.querySelector("dialog[open]")) { event.preventDefault(); cancelReply(); }
+});
+
 let submitting = false;
 $("composer").onsubmit = async (event) => {
   event.preventDefault();
@@ -3729,18 +4307,21 @@ $("composer").onsubmit = async (event) => {
   const draft = $("text").value;
   const text = draft.trim();
   if (!bot || (!text && !pendingImages.length)) return;
-  if (text.startsWith("/") && !pendingImages.length) {
+  if (!text && !pendingImages.some((item) => item.id)) { setStatus("Nothing to send: every attachment failed. Retry them, remove them, or type a message.", true); return; }
+  if (text.startsWith("/") && !pendingImages.some((item) => !item.error)) {  // failed chips do not block a command
     if (submitting) return;  // the list may still be loading: a second Enter must not send the text twice
     submitting = true;
     let handled;
     try { handled = await trySlash(bot, text); } finally { submitting = false; }
-    if (handled) return;
+    if (handled) { if (state.reply) cancelReply(false); return; }  // a command is not a reply: the chip goes
   }
   if (sendingImages) { setStatus("Still sending the previous message… it gives up after " + Math.round(API_TIMEOUT_MS / 1000) + " s."); return; }
-  if (pendingImages.some((item) => !item.id || item.bot !== bot.id)) { setStatus("Waiting for the image upload to finish."); return; }
-  const sentImages = [...pendingImages];
+  if (pendingImages.some((item) => item.bot !== bot.id || (!item.id && !item.error))) { setStatus("Waiting for the uploads to finish."); return; }
+  const sentImages = pendingImages.filter((item) => item.id);  // a failed chip stays (Retry or ×) and is not sent
   const body = { text: text || (sentImages.every((item) => item.file) ? "Please see the attached files." : sentImages.some((item) => item.file) ? "Please see the attachments." : "Please see attached images."), attachments: sentImages.map((item) => item.id) };
   if (bot.activity === "running" || bot.activity === "queued") body.mode = $("queue-next").checked ? "queue" : "steer";
+  const replying = state.reply && state.reply.bot === bot.id ? state.reply : null;
+  if (replying) body.reply_to = replying.id;
   sendingImages = true; for (const item of sentImages) item.sending = true; updateImages();
   if (state.hist && state.hist.detached) { state.hist = newHist(null); state.stickBottom = true; state.msgSig = ""; await loadMessages().catch(() => {}); }  // the echo needs the newest id (shown.max)
   const echo = showEcho(bot, text, sentImages.length);
@@ -3751,6 +4332,7 @@ $("composer").onsubmit = async (event) => {
     if (state.selected === bot.id) saveDraft(bot.id, $("text").value);
     else if (loadDraft(bot.id) === draft) saveDraft(bot.id, "");
     $("queue-next").checked = false;  // one-shot: the next message steers again
+    if (replying && state.reply === replying) cancelReply(false);  // sent: the chip goes (kept if the send fails)
     renderHeader();
     for (const item of sentImages) { item.idSent = true; if (!item.removed) removeImage(item, true); }
     updateImages();
@@ -4758,10 +5340,6 @@ async function openDialog(bot) {
   $("f-allow-sudo").checked = Boolean(bot && bot.allow_sudo);
   $("f-scheduled-runs").value = bot && bot.scheduled_runs === "gated" ? "gated" : "full";
   $("f-digest").checked = Boolean(bot && bot.digest);
-  const budget = (bot && bot.daily_budget) || {};
-  $("f-budget-turns").value = budget.unattended_turns ?? "";
-  $("f-budget-minutes").value = budget.unattended_minutes ?? "";
-  $("f-budget-tokens").value = budget.tokens ?? "";
   $("f-gate").textContent = "Action gate: checking…";
   if (bot) {
     api("/v1/gate").then((gate) => {
@@ -4792,7 +5370,6 @@ async function openDialog(bot) {
   if (!state.choices || !state.choices.length) { await loadChoices(); if ($("bot-dialog").open) fillModelSelect(state.editing); }
 }
 
-$("new-bot").onclick = () => openDialog(null);
 $("edit-bot").onclick = () => { const bot = currentBot(); if (bot) openDialog(bot); };
 $("dialog-cancel").onclick = () => $("bot-dialog").close();
 $("bot-dialog").addEventListener("close", () => { clearPendingImage(); releaseStash(); state.editing = null; });
@@ -4870,10 +5447,6 @@ $("bot-form").onsubmit = async (event) => {
     if ($("f-bot-steer").checked !== (bot.bot_steer !== false)) body.bot_steer = $("f-bot-steer").checked;
     if ($("f-digest").checked !== Boolean(bot.digest)) body.digest = $("f-digest").checked;
     if ($("f-scheduled-runs").value !== (bot.scheduled_runs || "full")) body.scheduled_runs = $("f-scheduled-runs").value;
-    const cap = (id) => $(id).value === "" ? null : Math.round(Number($(id).value));
-    const wanted = {unattended_turns: cap("f-budget-turns"), unattended_minutes: cap("f-budget-minutes"), tokens: cap("f-budget-tokens")};
-    const had = bot.daily_budget || {};
-    if (Object.keys(wanted).some((key) => wanted[key] !== (had[key] ?? null))) body.daily_budget = wanted;
     if ($("f-allow-sudo").checked !== Boolean(bot.allow_sudo)) {
       if ($("f-allow-sudo").checked && !confirm("Allow sudo for " + bot.name + "? It can then read the controller's token, database and bridge key.")) {
         $("f-allow-sudo").checked = false;
@@ -4977,7 +5550,8 @@ $("tools-dialog").addEventListener("close", disconnectDesktop);
 function desktopLabel(d) {
   // remote-desktop: a bot's own desktop reads "<bot> · desktop-N · running"; pool desktops as before
   if (d.kind === "per-bot") return (d.bot || "(deleted bot)") + " · " + d.name + " · " + d.status + (d.owner_controlling ? " · you control it" : "");
-  return d.name + " · " + d.status + (d.kind === "pool" ? " · shared" : "") + (d.bot ? " · " + d.bot : "");
+  return d.name + " · " + d.status + (d.kind === "pool" ? " · shared" : "")
+    + (d.bot ? " · " + d.bot : (d.kind === "pool" && d.last_bot ? " · last used by " + d.last_bot : ""));
 }
 async function loadDesktops(prefer, stale) {
   const fresh = await api("/v1/desktops");
@@ -4998,7 +5572,10 @@ async function loadDesktops(prefer, stale) {
   }
   list.replaceChildren(...options);
   const mine = bot && desktopList.find((d) => d.kind === "per-bot" && d.bot_id === bot.id);
-  list.value = prefer || (mine ? mine.name : bot ? "bot:" + bot.id : (desktopList.find((d) => d.status === "running") || {}).name || "");
+  // the bot's own desktop is stopped (or absent): show the pool desktop it last worked on
+  const recent = bot && (!mine || mine.status !== "running")
+    && desktopList.find((d) => d.kind === "pool" && d.status === "running" && d.last_bot_id === bot.id);
+  list.value = prefer || (recent ? recent.name : mine ? mine.name : bot ? "bot:" + bot.id : (desktopList.find((d) => d.status === "running") || {}).name || "");
   $("desktop-status").textContent = options.length ? "View only by default. Press Connect." : "No desktops yet.";
 }
 $("desktop-open").onclick = async () => {
@@ -5152,10 +5729,12 @@ function showNotify(data) {
 function showBehavior(data) {
   const auto = data.auto_continue;
   $("auto-continue").checked = !!auto.enabled;
-  $("auto-continue-max").value = auto.max;
-  $("auto-continue-max").max = data.auto_continue_max_limit;
   $("auto-no-progress").value = auto.no_progress;
-  for (const key of ["per-bot-day", "per-hour"]) {
+  const pace = data.pacing || {};
+  $("pace-enabled").checked = pace.enabled !== false;
+  $("pace-stuck-after").value = pace.stuck_after ?? 3;
+  $("pace-base").value = pace.base_minutes ?? 5;
+  for (const key of ["per-hour"]) {
     const value = auto[key.replaceAll("-", "_")];
     $("auto-" + key + "-unlimited").checked = value === null;
     $("auto-" + key).disabled = value === null;
@@ -5163,7 +5742,6 @@ function showBehavior(data) {
   }
   $("auto-evidence").checked = !!auto.evidence;
   $("auto-evidence-min").value = auto.evidence_min;
-  $("auto-hold-hours").value = auto.hold_hours;
   const compact = data.compaction;
   if (compact) {   // 0.12.54 smart compaction
     $("compact-smart").checked = !!compact.smart;
@@ -5174,10 +5752,10 @@ function showBehavior(data) {
     $("compact-hard").textContent = `Claude and Codex bots compact their conversation by themselves at the hard limit: ${Number(compact.hard_tokens).toLocaleString()} tokens (BOT_OFFICE_COMPACT_TOKENS on the server), or 90% of a smaller model window.`;
   }
 }
-for (const key of ["per-bot-day", "per-hour"]) {
+for (const key of ["per-hour"]) {
   $("auto-" + key + "-unlimited").onchange = () => {
     $("auto-" + key).disabled = $("auto-" + key + "-unlimited").checked;
-    if (!$("auto-" + key + "-unlimited").checked && !$("auto-" + key).value) $("auto-" + key).value = 80;
+    if (!$("auto-" + key + "-unlimited").checked && !$("auto-" + key).value) $("auto-" + key).value = 240;
   };
 }
 const GATE_WORDS = { enforced: "can pause", advisory: "can pause (not yet proven on this computer)", none: "can't pause" };
@@ -5356,9 +5934,6 @@ function computerButton(label, onclick, cls) {
 const COMPUTER_FLAGS = [
   ["sandbox", "Sandbox shell commands (bwrap): run commands read-only, without network, with private folders hidden"],
   ["confirm_local", "Confirm on the computer too: one pop-up there per grant (and per widening)"]];
-const COMPUTER_PROMPTS = [["ask", "Always ask: one card per task (default)"],
-  ["remember", "Remember for this bot: after one card, its next tasks start without one (30 days)"],
-  ["allow", "Always allow: no cards; every call is still audited and capped"]];
 function computerRow(m) {
   const row = el("div", "computer-row " + m.status);
   row.append(el("strong", "", m.name + (m.hostname ? " (" + m.hostname + ")" : "")));
@@ -5387,19 +5962,6 @@ function computerRow(m) {
     computerAction("/v1/machines/" + m.id + "/revoke", { method: "POST" }, "Revoked.");
   }));
   row.append(bar);
-  const mode = el("select");
-  mode.setAttribute("aria-label", "Prompt setting for " + m.name);
-  for (const [value, label] of COMPUTER_PROMPTS) {
-    const o = el("option", "", label); o.value = value; mode.append(o);
-  }
-  mode.value = m.prompt_mode || "ask";
-  mode.onchange = async () => {
-    if (mode.value === "allow" && !confirm("Always allow on " + m.name + "? Bots then use it without any card; only the deny-list on the computer, the audit and the time cap remain.")) { mode.value = m.prompt_mode || "ask"; return; }
-    await computerAction("/v1/machines/" + m.id, { method: "PATCH", body: JSON.stringify({ prompt_mode: mode.value }) }, "Saved for " + m.name + ".");
-  };
-  const modeLabel = el("label", "", "Asking ");
-  modeLabel.append(mode);
-  row.append(modeLabel);
   const flags = m.flags || {}, local = m.local_flags || {};
   for (const [key, label] of COMPUTER_FLAGS) {
     const lab = el("label", "check");
@@ -5428,28 +5990,35 @@ function showComputers(data) {
   const cap = el("input");
   cap.type = "number"; cap.min = "1"; cap.max = "1440"; cap.value = String(data.grant_cap_min || 240);
   cap.setAttribute("aria-label", "Grant time cap in minutes");
-  const capLabel = el("label", "", "Grant cap (minutes) ");
+  const capLabel = el("label", "", "Lease cap (minutes) ");
   capLabel.append(cap);
-  cap.onchange = () => computerAction("/v1/machine-settings", { method: "PATCH", body: JSON.stringify({ grant_cap_min: Number(cap.value) }) }, "Saved: new grants end after " + cap.value + " min at the latest.");
+  cap.onchange = () => computerAction("/v1/machine-settings", { method: "PATCH", body: JSON.stringify({ grant_cap_min: Number(cap.value) }) }, "Saved: new leases end after " + cap.value + " min at the latest.");
   access.replaceChildren(on
     ? computerButton("Stop all computer access", () => {
-      if (!confirm("Stop all computer access? Every grant ends, running commands are killed, waiting cards are denied, and bots cannot use any computer until you resume.")) return;
+      if (!confirm("Stop all computer access? Every lease ends, running commands are killed, waiting requests and cards are denied, and bots cannot use any computer until you resume.")) return;
       computerAction("/v1/machines/stop-all", { method: "POST" }, "All computer access stopped.").then(loadGrantBanner);
     }, "")
     : computerButton("Resume computer access", () => computerAction("/v1/machines/resume-all", { method: "POST" }, "Resumed: bots can ask again."), "primary"),
     el("span", on ? "muted" : "approval-warn", on ? "Computer access is on." : "Computer access is stopped."), capLabel);
   $("computers-list").replaceChildren(...(machines.length ? machines.map(computerRow) : [el("p", "muted", "No computers yet.")]));
   const box = $("computers-grants");
-  box.replaceChildren(el("h4", "", "Live grants"));
-  if (!grants.length) box.append(el("p", "muted", "No live grants."));
+  const consents = data.consents || [];
+  box.replaceChildren(el("h4", "", "Laptop requests waiting for your reply"));
+  if (!consents.length) box.append(el("p", "muted", "None."));
+  for (const c of consents) {
+    const row = el("div", "engine-row");
+    row.append(el("span", "", (c.bot_name || "a bot") + " · " + (c.machine_name || "") + " · " + c.reason + " · asked " + computerTime(c.created_at)),
+      computerButton("Open chat", () => selectBot(c.bot_id)));
+    box.append(row);
+  }
+  box.append(el("h4", "", "Active laptop access"));
+  if (!grants.length) box.append(el("p", "muted", "None."));
   for (const g of grants) {
     const row = el("div", "engine-row");
-    const what = g.kind === "remember"
-      ? g.bot_name + " · remembered " + g.scope + " on " + g.machine_name + " · until " + new Date(g.expires_at).toLocaleDateString()
-      : g.bot_name + " · " + g.scope + " on " + g.machine_name + " · " + (g.task || "") + " · until " + computerClock(g.expires_at);
-    row.append(el("span", "", what), g.kind === "remember"
-      ? computerButton("Forget", () => computerAction("/v1/machine-grants/" + g.id + "/end", { method: "POST" }, "Forgotten: " + g.bot_name + " asks again."))
-      : computerButton("End grant", () => endComputerGrant(g, loadComputers)));
+    const text = el("div", "");
+    text.append(el("div", "", (g.bot_name || "a bot") + " · " + (g.machine_name || "") + " · " + (g.task || "") + " · since " + computerTime(g.approved_at || g.created_at) + " · at the latest " + computerClock(g.expires_at)),
+      el("div", "muted", "Reason: " + (g.reason || "")), el("div", "muted", "Your reply: \u201c" + (g.approval_text || "") + "\u201d"));
+    row.append(text, computerButton("End", () => endComputerGrant(g, loadComputers)));
     box.append(row);
   }
   const pick = (id, items, label) => {
@@ -5517,15 +6086,17 @@ layerButtons("rules", "/v1/rules-for-all-bots", "the rules for all bots");
 layerButtons("system", "/v1/system-prompt", "the system prompt");
 $("behavior-save").onclick = async () => {
   const cap = (key) => $("auto-" + key + "-unlimited").checked ? "unlimited" : Number($("auto-" + key).value);
-  const auto_continue = {enabled: $("auto-continue").checked, max: Number($("auto-continue-max").value),
+  const auto_continue = {enabled: $("auto-continue").checked,
     no_progress: Number($("auto-no-progress").value),
-    per_bot_day: cap("per-bot-day"), per_hour: cap("per-hour"), evidence: $("auto-evidence").checked,
-    evidence_min: Number($("auto-evidence-min").value), hold_hours: Number($("auto-hold-hours").value)};
+    per_hour: cap("per-hour"), evidence: $("auto-evidence").checked,
+    evidence_min: Number($("auto-evidence-min").value)};
+  const pacing = {enabled: $("pace-enabled").checked, stuck_after: Number($("pace-stuck-after").value),
+    base_minutes: Number($("pace-base").value)};
   try {
     const compaction = {smart: $("compact-smart").checked, soft_pct: Number($("compact-soft-pct").value),
       cooldown_min: Number($("compact-cooldown").value), bot_requests: $("compact-bot-requests").checked,
       nudge: $("compact-nudge").checked};
-    showBehavior(await api("/v1/settings", {method: "PUT", body: JSON.stringify({auto_continue, compaction})}));
+    showBehavior(await api("/v1/settings", {method: "PUT", body: JSON.stringify({auto_continue, pacing, compaction})}));
     $("behavior-state").textContent = "Saved.";
   } catch (e) { $("behavior-state").textContent = e.message; }
 };
@@ -5548,7 +6119,6 @@ $("notify-digest-now").onclick = async () => {
 $("office-approval-mode").onchange = async () => {
   try {
     const data = await api("/v1/settings", {method: "PUT", body: JSON.stringify({approval_mode: $("office-approval-mode").value})});
-    $("yolo-banner").hidden = data.approval_mode !== "yolo";
     await loadBots();
     $("approvals-state").textContent = "Permissions saved.";
   } catch (e) { $("approvals-state").textContent = e.message; }
@@ -5795,8 +6365,16 @@ let needsClearable = [];  // ids the Clear all button hides
 function notificationsAllowed() { return typeof Notification !== "undefined" && Notification.permission === "granted"; }
 async function needsAction(item, action) {
   try {
-    if (item.kind === "question" && action === "answer") {
-      await selectBot(item.bot_id);
+    if (action === "open") {  // 1.1.21: a laptop request is answered by replying in the bot's chat (no approval here)
+      $("owner-asks-dialog").open && $("owner-asks-dialog").close();
+      if (item.mid) await jumpToMessage(item.bot_id, item.mid);
+      else await selectBot(item.bot_id);
+      return;
+    } else if (item.kind === "question" && action === "answer") {
+      $("owner-asks-dialog").open && $("owner-asks-dialog").close();
+      if (item.mid || item.message_id) await jumpToMessage(item.bot_id, item.mid || item.message_id);
+      else await selectBot(item.bot_id);
+      return;
     } else if (item.kind === "question" && action === "skip") {
       await api("/v1/bots/" + item.bot_id + "/questions/" + item.question_id + "/answer",
         {method: "POST", body: JSON.stringify({skip: true})});
@@ -5813,7 +6391,7 @@ async function needsAction(item, action) {
       await api("/v1/assignments/" + item.assignment_id, {method: "PATCH", body: JSON.stringify({status: "done"})});
     } else if (action === "retry") {
       await api("/v1/jobs/" + item.job_id + "/retry", {method: "POST"});
-    } else if (action === "approve" || action === "rerun" || action === "deny" || action === "allow_task") {
+    } else if (action === "approve" || action === "rerun" || action === "deny") {
       // 0.12.65: a double click is a no-op (already_decided), shown as a note, not an error
       const done = await api("/v1/approvals/" + item.approval_id + "/" + (action === "deny" ? "deny" : "approve"),
         {method: "POST", body: JSON.stringify({seen: item.decisions || 0, rerun: action === "rerun"})});
@@ -5833,8 +6411,6 @@ async function needsAction(item, action) {
     } else if (action === "dismiss_exchange") {
       // 0.12.77: hides the item; nothing is lifted (it shows again if the exchange gets worse)
       await api("/v1/message-holds/" + item.pair + "/dismiss", {method: "POST"});
-    } else if (action === "allow") {
-      await api("/v1/bots/" + item.bot_id + "/budget/allow", {method: "POST", body: JSON.stringify({turns: 10, minutes: 30})});
     } else if (item.kind === "usage_limit" && action.startsWith("switch:")) {
       if (!(await switchProvider(item.job_id, action.slice(7)))) return;
     } else if (item.kind === "usage_limit" && action === "keep") {
@@ -5848,42 +6424,98 @@ async function needsAction(item, action) {
     } else {
       await api("/v1/jobs/" + item.job_id + "/dismiss", {method: "POST"});
     }
-  } catch (err) { $("needs-list").prepend(el("p", "muted", err.message)); return; }
+  } catch (err) { (ownerAsksBot && $("owner-asks-dialog").open ? $("owner-asks-list") : $("needs-list")).prepend(el("p", "muted", err.message)); return; }
   await loadNeedsYou();
+  if (ownerAsksBot && $("owner-asks-dialog").open) await showOwnerAsks(ownerAsksBot);
 }
+const NEEDS_LABELS = {reply: "Reply", start: "Continue", done: "Done", retry: "Retry", dismiss: "Dismiss",
+  approve: "Approve once", deny: "Deny", rerun: "Re-run", approve_batch: "Approve all once", deny_batch: "Deny all", resume: "Resume", allow_exchange: "Allow this exchange", dismiss_exchange: "Dismiss",
+  answer: "Answer", skip: "Skip", keep: "Keep waiting", settings: "Open Settings", clear: "Clear", open: "Open chat"};
+// one item: its ask, the whole command / options / last reply, and its buttons. inPanel: the red badge's list
+// (no "Clear" there, and a link to the chat line or the task list)
+function needsRow(item, inPanel) {
+  const row = el("div", "needs-item");
+  const ask = el("button", "needs-ask", item.ask);
+  ask.type = "button";
+  ask.onclick = () => { if (inPanel) $("owner-asks-dialog").close(); if (item.bot_id) selectBot(item.bot_id); };  // a job with no bot has no chat
+  const bar = el("div", "tools-bar");
+  // #10: "switch" is one "Retry on <provider>" button per enabled, signed-in other provider
+  const actions = item.actions.flatMap((action) => action === "switch"
+    ? (item.options || []).map((option) => "switch:" + option.provider) : [action])
+    .filter((action) => !(inPanel && action === "open"));  // the panel has its own "Open in chat"
+  if (!inPanel && item.clearable && !actions.includes("dismiss") && !actions.includes("clear")) actions.push("clear");  // 0.12.34: hide until it changes
+  const optionLabels = Object.fromEntries((item.options || []).map((o) => ["switch:" + o.provider, "Retry on " + o.label]));
+  for (const action of actions) {
+    const button = el("button", "ghost", optionLabels[action] || NEEDS_LABELS[action] || action);
+    button.type = "button";
+    button.onclick = () => needsAction(item, action);
+    bar.append(button);
+  }
+  if (inPanel) {
+    const open = el("button", "ghost", item.kind === "assignment" ? "Open tasks" : "Open in chat");
+    open.type = "button";
+    open.onclick = async () => {
+      $("owner-asks-dialog").close();
+      if (item.kind !== "assignment" && item.mid) await jumpToMessage(item.bot_id, item.mid);
+      else { if (state.selected !== item.bot_id) await selectBot(item.bot_id); if (item.kind === "assignment") openAssignments(); }
+    };
+    bar.append(open);
+  }
+  const parts = [ask];
+  if (item.commands) {  // 0.12.72: a batch lists each whole command (Sec 5)
+    const list = el("ol", "needs-batch");
+    for (const c of item.commands) { const li = el("li", "", "#" + c.approval_id + " (" + (c.class || "rule") + ")"); li.append(el("pre", "needs-command", c.command)); list.append(li); }
+    parts.push(list);
+  } else if (item.command) parts.push(el("pre", "needs-command", item.command));  // the whole command (Sec 5)
+  if (item.steps) {  // 1.1.20: a question with its options
+    for (const step of item.steps) {
+      parts.push(el("p", "", step.prompt));
+      const list = el("ul", "needs-options");
+      for (const option of step.options) list.append(el("li", "", option));
+      parts.push(list);
+    }
+    if (inPanel && item.kind === "question" && (item.answer_options || []).length) {  // one single-choice step: answer here
+      const choices = el("div", "tools-bar");
+      for (const option of item.answer_options) {
+        const pick = el("button", "", option.label);
+        pick.type = "button";
+        pick.onclick = async () => {
+          try {
+            await api("/v1/bots/" + item.bot_id + "/questions/" + item.question_id + "/answer",
+              {method: "POST", body: JSON.stringify({steps: [{selected: [option.value], custom: ""}]})});
+            state.msgSig = ""; await loadMessages();
+          } catch (err) { setStatus(err.message, true); }
+          if (ownerAsksBot && $("owner-asks-dialog").open) await showOwnerAsks(ownerAsksBot);
+        };
+        choices.append(pick);
+      }
+      parts.push(choices);
+    }
+  }
+  if (item.kind === "reply" && item.text) parts.push(el("pre", "needs-reply", item.text));
+  if (item.kind === "assignment" && item.status_note) parts.push(el("p", "muted", item.status_note));
+  row.append(...parts, bar);
+  return row;
+}
+let ownerAsksBot = null;
+async function showOwnerAsks(bot) {
+  ownerAsksBot = bot;
+  const dialog = $("owner-asks-dialog");
+  const items = await api("/v1/bots/" + bot.id + "/owner-asks");
+  $("owner-asks-title").textContent = (bot.name || "Bot") + (items.length ? " needs you" : "");
+  $("owner-asks-list").replaceChildren(...(items.length ? items.map((item) => needsRow(item, true))
+    : [el("p", "muted", "Nothing is waiting on you from " + (bot.name || "this bot") + " any more.")]));
+  if (!dialog.open) dialog.showModal();
+  if (!items.length) loadBots().catch(handleError);  // the badge was stale: drop it now
+}
+$("owner-asks-close").onclick = () => { ownerAsksBot = null; $("owner-asks-dialog").close(); };
+$("owner-asks-dialog").addEventListener("close", () => { ownerAsksBot = null; });
 async function loadNeedsYou() {
   const [items, , settings] = await Promise.all([api("/v1/needs-you"), loadTaskCounts(), api("/v1/settings")]);
   const yoloActive = state.bots.some((bot) => bot.approval_mode === "yolo" || (settings.approval_mode === "yolo" && bot.approval_mode !== "normal"));
   $("needs-yolo").hidden = !yoloActive;
   $("needs-yolo").textContent = "YOLO actions audited: " + settings.yolo_audit_count;
-  const labels = {reply: "Reply", start: "Continue", done: "Done", retry: "Retry", dismiss: "Dismiss",
-    approve: "Approve once", deny: "Deny", rerun: "Re-run", approve_batch: "Approve all once", deny_batch: "Deny all", resume: "Resume", allow: "Allow +10 today", allow_exchange: "Allow this exchange", dismiss_exchange: "Dismiss",
-    answer: "Answer", skip: "Skip", keep: "Keep waiting", settings: "Open Settings", clear: "Clear", allow_task: "Allow for this task"};
-  $("needs-list").replaceChildren(...items.map((item) => {
-    const row = el("div", "needs-item");
-    const ask = el("button", "needs-ask", item.ask);
-    ask.type = "button";
-    ask.onclick = () => { if (item.bot_id) selectBot(item.bot_id); };  // a job with no bot has no chat
-    const bar = el("div", "tools-bar");
-    // #10: "switch" is one "Retry on <provider>" button per enabled, signed-in other provider
-    const actions = item.actions.flatMap((action) => action === "switch"
-      ? (item.options || []).map((option) => "switch:" + option.provider) : [action]);
-    if (item.clearable && !actions.includes("dismiss")) actions.push("clear");  // 0.12.34: hide until it changes
-    const optionLabels = Object.fromEntries((item.options || []).map((o) => ["switch:" + o.provider, "Retry on " + o.label]));
-    for (const action of actions) {
-      const button = el("button", "ghost", optionLabels[action] || labels[action] || action);
-      button.type = "button";
-      button.onclick = () => needsAction(item, action);
-      bar.append(button);
-    }
-    if (item.commands) {  // 0.12.72: a batch lists each whole command (Sec 5)
-      const list = el("ol", "needs-batch");
-      for (const c of item.commands) { const li = el("li", "", "#" + c.approval_id + " (" + (c.class || "rule") + ")"); li.append(el("pre", "needs-command", c.command)); list.append(li); }
-      row.append(ask, list, bar);
-    } else if (item.command) row.append(ask, el("pre", "needs-command", item.command), bar);  // the whole command (Sec 5)
-    else row.append(ask, bar);
-    return row;
-  }));
+  $("needs-list").replaceChildren(...items.map((item) => needsRow(item, false)));
   $("needs-you").hidden = !items.length && !yoloActive;
   needsClearable = items.filter((item) => item.clearable).map((item) => item.id);
   $("needs-clear-all").hidden = !needsClearable.length;
@@ -5913,15 +6545,15 @@ function setNeedsOpen(open, remember) {
 try { setNeedsOpen(localStorage.getItem(NEEDS_OPEN_KEY) === "1", false); } catch (err) { setNeedsOpen(false, false); }
 $("needs-clear-all").onclick = async () => {
   if (!needsClearable.length) return;
-  const left = $("needs-count").textContent - needsClearable.length;
-  if (!confirm("Clear " + needsClearable.length + " item(s)? Each shows again if it changes." +
-    (left > 0 ? " " + left + " approval card(s) or question(s) stay until you answer them." : ""))) return;
+  if (!confirm("Clear all " + needsClearable.length + " item(s) from this list? Approval cards and questions are not approved, denied or answered: " +
+    "they stay in the bot's chat, and cleared items stay under the bot's red badge until they are settled. Each item shows again if it changes or is asked again.")) return;
   const ids = needsClearable.slice();  // the API takes at most 500 ids per call
   try {
     for (let i = 0; i < ids.length; i += 500)
       await api("/v1/needs-you/clear", {method: "POST", body: JSON.stringify({ids: ids.slice(i, i + 500)})});
   } catch (err) { await loadNeedsYou(); $("needs-list").prepend(el("p", "muted", err.message)); return; }
   await loadNeedsYou();
+  setStatus("Cleared " + ids.length + " item(s) from Needs you. Cards and questions were not decided; they stay in the chat.");
 };
 $("needs-toggle").onclick = () => setNeedsOpen(!$("needs-you").classList.contains("open"), true);
 $("notify-enable").onclick = async () => {
@@ -6002,16 +6634,40 @@ function lock(message) {
   $("token").focus();
 }
 
+/* 1.1.18: a desktop notification opens "#bot=<id>" (that bot's chat) or "#needs" (the Needs-you list) */
+function deepLink() {
+  const hash = location.hash || "";
+  const match = /^#bot=([0-9a-fA-F-]{1,64})$/.exec(hash);
+  if (match) return { bot: match[1] };
+  return hash === "#needs" ? { needs: true } : null;
+}
+function applyDeepLink(beforeLoad) {
+  const link = deepLink();
+  if (!link) return;
+  if (link.bot && beforeLoad) {
+    if (state.bots.some((b) => b.id === link.bot)) { state.selected = link.bot; rememberBot(link.bot); renderBots(); renderHeader(); }
+  } else if (link.needs && !beforeLoad) {
+    setNeedsOpen(true, false);
+  }
+}
+window.addEventListener("hashchange", () => {
+  const link = deepLink();
+  if (!link || $("app").hidden) return;
+  if (link.bot && state.selected !== link.bot && state.bots.some((b) => b.id === link.bot)) selectBot(link.bot).catch(handleError);
+  else if (link.needs) setNeedsOpen(true, false);
+});
 async function start() {
   $("lock").hidden = true;
   $("app").hidden = false;
   try {
     await loadBots();
+    applyDeepLink(true);
     await loadTaskSettings();
     await loadVoice();
     await loadMessages();
     poll();
     await loadNeedsYou();
+    applyDeepLink(false);
     await loadGrantBanner();
     await loadChoices();
   } catch (err) { handleError(err); }

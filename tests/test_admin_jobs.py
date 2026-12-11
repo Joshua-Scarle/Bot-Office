@@ -76,7 +76,7 @@ def test_reasons_follow_claims_checks_and_change_nothing(settings):
     # its gate reserved a turn (rolled back); claim takes the older claimable job of the bot first
     assert reasons[on_task] == ["claimable (waiting for a lane) (if picked; another job of this bot is ahead)"]
     assert "usage-limit park" in reasons[park][0] and future in reasons[park][0]
-    assert "a cap hold" in reasons[capped][0]
+    assert "office pacing" in reasons[capped][0]  # 1.0.14: a HELD job without a pacing reason
     assert "a retry wait" in reasons[retry][0]
     assert reasons[gone] == [("_assignment_gate: its assignment is gone (the next claim cancels it) "
                               "(if picked; another job of this bot is ahead)")]
@@ -97,7 +97,7 @@ def test_reasons_follow_claims_checks_and_change_nothing(settings):
     client.__exit__(None, None, None)
 
 
-def test_gate_reasons_stale_cap_and_budget(settings):
+def test_gate_reasons_stale_office_pacing_and_no_budget(settings):
     client, store, (_lead, eng, ops) = setup(settings)
     auto = queued(store, eng, auto_kind="task")
     with closing(store._connect()) as db, db:
@@ -105,18 +105,24 @@ def test_gate_reasons_stale_cap_and_budget(settings):
     assert why(store, eng)[auto] == ["stale hold: the bot is now chat-only (the next claim cancels it)"]
     with closing(store._connect()) as db, db:
         db.execute("UPDATE bots SET chat_only=0 WHERE id=?", (str(eng.id),))
+    # 1.0.14: the per-bot daily cap is retired (a saved value is ignored); the office ceiling paces
     continuation.update(store, {"per_bot_day": 1})
     with closing(store._connect()) as db, db:
         db.execute("INSERT INTO jobs (id,prompt,status,provider,created_at,started_at,bot_id,auto_kind) "
                    "VALUES ('old','p','succeeded','codex',?,?,?,'task')",
                    (now().isoformat(), now().isoformat(), str(eng.id)))
-    assert why(store, eng)[auto][0].startswith("cap_gate: the per-bot cap of 1 automatic turns a day is reached")
+    assert why(store, eng)[auto] == ["claimable (waiting for a lane)"]
+    continuation.update(store, {"per_hour": 1})
+    assert why(store, eng)[auto][0].startswith(
+        "cap_gate: office pacing: all bots together started 1 automatic turns in the last hour")
+    assert "not dropped" in why(store, eng)[auto][0]
+    # 1.0.14: no daily budget: a saved zero budget holds nothing
     inbox = queued(store, ops, source="inbox")
     with closing(store._connect()) as db, db:
         db.execute("UPDATE bots SET scheduled_runs='gated', daily_budget_json=? WHERE id=?",
                    (json.dumps({"unattended_turns": 0}), str(ops.id)))
     before = dump(store)
-    assert why(store, ops)[inbox][0].startswith("budget_gate: daily budget used (0 unattended turns today")
+    assert why(store, ops)[inbox] == ["claimable (waiting for a lane)"]
     assert dump(store) == before
     client.__exit__(None, None, None)
 
@@ -249,16 +255,22 @@ def test_stale_hold_branches(settings):
     assert why(store, eng)[gone] == ["stale hold: its task is no longer active (the next claim cancels it)"]
     with closing(store._connect()) as db, db:
         db.execute("UPDATE jobs SET status='cancelled' WHERE bot_id=?", (str(eng.id),))
-    # held longer than hold_hours
+    # 1.0.14: a turn held for a long time is not dropped for it (hold_hours is retired and ignored)
     continuation.update(store, {"hold_hours": 2})
     late = queued(store, eng, auto_kind="chat", failure_kind=continuation.HELD,
-                  held_at=(now() - timedelta(hours=3)).isoformat())
+                  held_at=(now() - timedelta(hours=30)).isoformat())
     with closing(store._connect()) as db, db:  # no owner message after it was held
         db.execute("UPDATE messages SET created_at=? WHERE bot_id=?",
-                   ((now() - timedelta(hours=4)).isoformat(), str(eng.id)))
+                   ((now() - timedelta(hours=31)).isoformat(), str(eng.id)))
     before = dump(store)
-    assert why(store, eng)[late] == ["stale hold: it waited more than 2 hours for a cap (the next claim cancels it)"]
+    assert why(store, eng)[late] == ["claimable (waiting for a lane)"]
     assert dump(store) == before
+    with closing(store._connect()) as db, db:
+        db.execute("UPDATE jobs SET status='cancelled' WHERE bot_id=?", (str(eng.id),))
+    # 1.0.14: a held wake-up (a reply, a watch result) is not dropped because the owner wrote since
+    wake = queued(store, eng, auto_kind="wakeup", source="wakeup", failure_kind=continuation.HELD, held_at=held_at)
+    store.add_message(eng.id, "user", "hello again", source="chat")
+    assert why(store, eng)[wake] == ["claimable (waiting for a lane)"]
     client.__exit__(None, None, None)
 
 
@@ -320,4 +332,65 @@ def test_only_the_newest_queued_jobs_are_checked_and_the_output_says_so(settings
     with _CliServer(client, token) as cli:
         out = cli.run("admin", "jobs", "Ops")  # a short queue: no note
         assert out.returncode == 0 and "newest of" not in out.stdout
+    client.__exit__(None, None, None)
+
+
+# --- 1.0.12: bot-task admin watches BOT [--since ISO] (GET /v1/agent/bots/{bot}/watches) ---
+
+def _watch(store, bot, tmp_path, name, note="check the review"):
+    from botoffice import run_watch
+    return run_watch.add(Assignments(store), bot.id, path=str(tmp_path / name), pattern="^EXIT ",
+                         note=note + " " + "x" * 200)
+
+
+def test_admin_watches_route_is_admin_only_and_read_only(settings, tmp_path):
+    from botoffice import run_watch
+    client, store, (lead, eng, ops) = setup(settings)
+    _, eng_token = running_token(store, eng)
+    wid = _watch(store, eng, tmp_path, "secret-out.log")
+    run_watch.remove(Assignments(store), eng.id, wid[:8])
+    assert client.get("/v1/agent/bots/Ops/watches", headers=eng_token).status_code == 403
+    assert client.get("/v1/agent/bots/Eng/watches", headers=eng_token).status_code == 403
+    assert client.get("/v1/agent/bots/Eng/watches", headers=H).status_code in (401, 403)
+    _, token = running_token(store, lead)
+    before = dump(store)
+    data = client.get("/v1/agent/bots/Eng/watches", headers=token).json()
+    assert dump(store) == before
+    assert data["bot_name"] == "Eng" and [w["id"] for w in data["watches"]] == [wid]
+    item = data["watches"][0]
+    assert item["kind"] == "regex" and item["status"] == "cancelled" and item["how_ended"] == "cancelled by the bot"
+    assert len(item["note"]) == 80 and item["ended_at"] and item["wakeup"] is None
+    text = json.dumps(data)
+    assert "secret-out" not in text and "^EXIT" not in text  # no paths, regex or prompt
+    later = client.get("/v1/agent/bots/Eng/watches", headers=token, params={"since": "2999-01-01T00:00"}).json()
+    assert later["watches"] == [] and later["since"].startswith("2999-01-01T00:00:00+00:00")
+    assert client.get("/v1/agent/bots/Eng/watches", headers=token, params={"since": "yesterday"}).status_code == 400
+    assert client.get("/v1/agent/bots/Nobody/watches", headers=token).status_code == 404
+    for flag in ({"team_private": True}, {"app_admin": True}, {"allow_sudo": True}):
+        client.patch(f"/v1/bots/{ops.id}", headers=H, json=flag)
+        assert client.get("/v1/agent/bots/Ops/watches", headers=token).status_code == 403, flag
+        client.patch(f"/v1/bots/{ops.id}", headers=H, json={key: False for key in flag})
+    assert client.get("/v1/agent/bots/Lead/watches", headers=token).status_code == 200  # itself
+    client.__exit__(None, None, None)
+
+
+def test_cli_admin_watches(settings, tmp_path):
+    client, store, (lead, eng, _ops) = setup(settings)
+    _, token = running_token(store, lead)
+    wid = _watch(store, eng, tmp_path, "out.log", note="review done")
+    with _CliServer(client, token) as cli:
+        out = cli.run("admin", "watches", "Eng")
+        assert out.returncode == 0, out.stderr
+        assert out.stdout.startswith(f"Eng ({eng.id}): 1 watches, newest first")
+        assert wid in out.stdout and "[pending]  regex" in out.stdout and "how: pending" in out.stdout
+        assert "note: review done" in out.stdout
+        none = cli.run("admin", "watches", "Eng", "--since", "2999-01-01")
+        assert none.returncode == 0 and "0 watches since 2999-01-01" in none.stdout
+        raw = cli.run("admin", "watches", "Eng", "--json")
+        assert raw.returncode == 0 and json.loads(raw.stdout)["watches"][0]["id"] == wid
+        client.patch(f"/v1/bots/{eng.id}", headers=H, json={"allow_sudo": True})
+        refused = cli.run("admin", "watches", "Eng")
+        assert refused.returncode == 1 and "403" in refused.stderr
+    out = subprocess.run([sys.executable, "-I", str(HELPER), "help"], capture_output=True, text=True, check=True)
+    assert "bot-task admin watches BOT [--since ISO]" in out.stdout
     client.__exit__(None, None, None)

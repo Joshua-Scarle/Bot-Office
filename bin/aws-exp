@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# aws-exp: experiments on AWS EC2 Spot (docs/aws-experiments.md); the code lives in ops/aws-exp
+# The account ID and bucket stay out of this public repo: they live in a machine-local config.
+if [ -z "${AWS_EXP_CONFIG:-}" ] && [ -f "$HOME/.config/aws-exp/config.toml" ]; then
+  export AWS_EXP_CONFIG="$HOME/.config/aws-exp/config.toml"
+fi
+exec python3 "$(dirname "$(readlink -f "$0")")/../ops/aws-exp/bin/aws-exp" "$@"

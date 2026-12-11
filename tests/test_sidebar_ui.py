@@ -140,5 +140,5 @@ def test_upload_accepts_any_type_and_non_images_become_chips():
     assert '"?name=" + encodeURIComponent' in PAGE and "isImage" in PAGE
     assert "Choose a PNG, JPEG, GIF or WebP image" not in PAGE
     assert 'Blob([blob], {type: "application/octet-stream"})' in PAGE and "link.download = name" in PAGE  # a download, never inline
-    assert "addImages(event.dataTransfer.files)" in PAGE  # drop
+    assert "droppedFiles(event.dataTransfer)" in PAGE and "addImages(files, botId)" in PAGE  # drop (a folder is walked first)
     assert 'if (!pasteImageTypes.includes(type) && hasText) return;' in PAGE  # paste

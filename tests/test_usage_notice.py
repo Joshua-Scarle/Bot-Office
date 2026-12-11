@@ -54,6 +54,16 @@ def park(store, scheduler, bot, text="write the report"):
     return saved
 
 
+def steer_into(store, bot, job, text):
+    """A pending steer attached to *job* the way it was before 1.1.4 (an owner message to a usage-parked turn no
+    longer joins it): rows from older versions, or a steer made while the turn was still running."""
+    with closing(store._connect()) as db:
+        cur = db.execute("INSERT INTO messages (bot_id,role,source,text,created_at,attachments,steer_job_id,steer_status) "
+                         "VALUES (?,'user','chat',?,?,'[]',?,'pending')",
+                         (str(bot.id), text, datetime.now(UTC).isoformat(), str(job.id)))
+    return store.get_message(cur.lastrowid)
+
+
 def notices(store, bot):
     return [m for m in store.list_messages(bot.id) if m.notice]
 
@@ -119,7 +129,7 @@ def test_switch_runs_that_job_on_the_other_provider_with_the_handoff(settings):
     asyncio.run(scheduler._execute(Slot.DESKTOP_1, store.claim(Slot.DESKTOP_1, {"codex"})))
     assert store.get(first.id).status == JobStatus.SUCCEEDED
     job = park(store, scheduler, bot)
-    message, _ = store.post_steer(bot.id, "also add a legend", [])  # 0.10.5: a steer into the parked job
+    message = steer_into(store, bot, job, "also add a legend")  # 0.10.5: a steer into the parked job
     assert message.steer_status == "pending"
     needs_you.post_usage_notices(store)
     switched = store.switch_provider(job.id, "claude", "claude-opus-5-5", "high", "codex is out of quota")
@@ -142,7 +152,7 @@ def test_switch_runs_that_job_on_the_other_provider_with_the_handoff(settings):
 def test_cancel_after_switch_still_queues_pending_steers(settings):
     store, scheduler, bot, *_ = rig(settings)
     job = park(store, scheduler, bot)
-    message, _ = store.post_steer(bot.id, "do X instead", [])
+    message = steer_into(store, bot, job, "do X instead")
     store.switch_provider(job.id, "claude", "claude-opus-5-5", "high", "quota")
     store.cancel(job.id)
     queued = store.get_message(message.id)

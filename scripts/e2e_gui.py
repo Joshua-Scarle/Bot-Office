@@ -25,7 +25,7 @@ line), the bot's reply arrives, continuation prompts never look like the owner's
 Settings (rules, behavior, approvals: switch a class, add and remove your own, timeout), the
 Approve / Deny card in the chat (deny leaves a short note; approve runs it once and hides the
 resume prompt), the bot-to-bot row and its "A ⇄ B" panel with Close Chat, and a continuation held
-by the per-bot cap that your next message supersedes (it runs as its own turn). Screenshots of each
+by office pacing (the hourly ceiling set to 1) that your next message supersedes (it runs as its own turn). Screenshots of each
 step go to --out. It ends with a plain PASS/FAIL list; exit code 0 means every check passed.
 Browser: Playwright's Chromium by default, or an installed Chrome with --channel chrome.
 """
@@ -210,6 +210,12 @@ def open_bot(page, name: str) -> None:
     page.wait_for_selector("#text", timeout=10000)
 
 
+def new_group_from_plus(page) -> None:
+    """1.2.0: the + in the sidebar corner asks new bot or new group."""
+    page.click("#add-open")
+    page.get_by_role("menuitem", name="New group").click()
+
+
 def shot(page, out: Path, name: str) -> None:
     page.screenshot(path=str(out / f"{name}.png"), full_page=False)
 
@@ -337,9 +343,9 @@ def bot_to_bot(page, out: Path, base: str, token: str) -> None:
 
 
 def held_continuation(page, out: Path, base: str, token: str, app) -> None:
-    print("A cap-held continuation and your message")
+    print("A held continuation (office pacing) and your message")
     store = app.state.scheduler.store
-    call(base, token, "PUT", "/v1/settings", {"auto_continue": {"per_bot_day": 1}})
+    call(base, token, "PUT", "/v1/settings", {"auto_continue": {"per_hour": 1}})
     bot = next(item for item in call(base, token, "GET", "/v1/bots") if item["name"] == CY)
     open_bot(page, CY)
     send_with_enter(page, "Please work in parts on the report.")
@@ -351,8 +357,8 @@ def held_continuation(page, out: Path, base: str, token: str, app) -> None:
         if held:
             break
         time.sleep(0.5)
-    check(held is not None, "the second automatic turn is held by the per-bot cap")
-    check(wait_text(page, "Automatic work paused", 20000), "the chat says automatic work is paused")
+    check(held is not None, "the second automatic turn is held by office pacing")
+    check(wait_text(page, "Automatic work slowed", 20000), "the chat says automatic work is slowed")
     shot(page, out, "09-held")
     send_with_enter(page, "Here is the missing part, finish now.")
     check(wait_text(page, REPLY, 60000), "your message runs as its own turn and the bot answers")
@@ -362,7 +368,7 @@ def held_continuation(page, out: Path, base: str, token: str, app) -> None:
     check(bool(row) and row["status"] == "cancelled" and steered == 0,
           "the held continuation is superseded, not given your message")
     shot(page, out, "10-owner-turn")
-    call(base, token, "PUT", "/v1/settings", {"auto_continue": {"per_bot_day": 20}})
+    call(base, token, "PUT", "/v1/settings", {"auto_continue": {"per_hour": 240}})
 
 
 # --- 0.11.13: searchable model list and the collapsed "Needs you" row ---
@@ -375,7 +381,8 @@ def model_search(page, out: Path, base: str, token: str, mock_long_list: bool) -
         page.route("**/v1/model-choices*", lambda route: route.fulfill(status=200, content_type="application/json", body=body))
         page.reload()  # the token is kept for the tab: the page comes back unlocked
         page.wait_for_selector("#app:not([hidden])", timeout=15000)
-    page.click("#new-bot")
+    page.click("#add-open")
+    page.get_by_role("menuitem", name="New bot").click()
     box = page.locator("#f-model")
     box.wait_for(timeout=10000)
     page.wait_for_function("() => document.querySelector('#f-model').value !== ''", timeout=15000)
@@ -545,15 +552,15 @@ def groups_and_avatars(page, out: Path, base: str, token: str) -> None:
     check(True, "every bot shows a character or an avatar image by default (%d bots)" % before_bots)
     # create two sections from the UI
     for name in ("Work", "Play"):
-        page.click("#new-section")
+        new_group_from_plus(page)
         page.fill("#bot-list .sec-rename", name)
         page.press("#bot-list .sec-rename", "Enter")
         page.wait_for_function("(n) => [...document.querySelectorAll('.sec-name')].some((e) => e.textContent === n)", arg=name)
     check(heads()[:2] == ["Work", "Play"] and heads()[-2:] == ["Ungrouped", "Hidden"], f"two sections were created, Ungrouped then Hidden last ({heads()})")
-    page.click("#new-section")
+    new_group_from_plus(page)
     page.press("#bot-list .sec-rename", "Escape")
     check(page.locator("#bot-list .sec-rename").count() == 0 and len(layout()["sections"]) == 2, "Escape cancels a new section")
-    page.click("#new-section")
+    new_group_from_plus(page)
     page.fill("#bot-list .sec-rename", "work")
     page.press("#bot-list .sec-rename", "Enter")
     page.wait_for_timeout(400)
@@ -605,6 +612,7 @@ def groups_and_avatars(page, out: Path, base: str, token: str) -> None:
     check(layout()["sections"][1]["bot_ids"] == [ids[names[0]], ids[names[1]]], "Alt+ArrowDown moves the focused bot down")
     page.locator(f'.bot-row[data-bot="{ids[names[2]]}"] .bot-item').focus()
     page.keyboard.press("m")
+    page.get_by_role("menuitem", name="Move to group…").press("Enter")
     page.get_by_role("menuitem", name="Fun").press("Enter")
     page.wait_for_timeout(500)
     check(ids[names[2]] in layout()["sections"][0]["bot_ids"], "the M menu moves a bot to a section without dragging")
@@ -643,7 +651,7 @@ def groups_and_avatars(page, out: Path, base: str, token: str) -> None:
     # naming a section while a search shows nothing still works (the search is cleared), and a bot can be
     # dropped into an empty section's body, not only onto its header
     page.fill("#bot-search", "no-such-bot-zzz")
-    page.click("#new-section")
+    new_group_from_plus(page)
     check(page.locator("#bot-list .sec-rename").count() == 1 and page.locator("#bot-search").input_value() == "", "starting a section clears a search that matched nothing")
     page.fill("#bot-list .sec-rename", "Spare")
     page.press("#bot-list .sec-rename", "Enter")
@@ -652,7 +660,7 @@ def groups_and_avatars(page, out: Path, base: str, token: str) -> None:
     row(names[1]).drag_to(page.locator(f'.sec[data-section="{spare}"] .sec-empty'))
     page.wait_for_timeout(500)
     check(next(sec for sec in layout()["sections"] if sec["id"] == spare)["bot_ids"] == [ids[names[1]]], "dropping a bot into an empty section's body moves it there")
-    page.click("#new-section")
+    new_group_from_plus(page)
     page.fill("#bot-list .sec-rename", "Typed then clicked away")
     page.locator("#bot-list .bot-item").first.click()
     page.wait_for_timeout(500)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import secrets
 import sqlite3
 import threading
@@ -17,12 +18,13 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from . import attachments as attachment_files
-from . import avatars, continuation, failures, msg_guard, sections, team
+from . import avatars, continuation, failures, msg_guard, pacing, sections, team, weekly_pacing
 from . import history as chat_history
 from . import usage as budgets
 from .catalog import DEFAULT_ICON, DEFAULT_ICONS, default_effort, default_model
 from .domain import Bot, Job, JobStatus, Message, Routine
 
+log = logging.getLogger("botoffice.store")
 BOT_DATES = ("created_at", "updated_at")
 # 0.11.6: shown on a message that could not steer the running turn and became the next one
 BUSY_WITH_BOT_NOTE = ("The bot is answering another bot, and a message to that turn would go to the other bot, "
@@ -108,6 +110,18 @@ def now() -> datetime:
     return datetime.now(UTC)
 
 
+def _after(stored: str, stamp: datetime) -> bool:
+    """1.1.2: is the stored ISO time *stored* later than *stamp*, as instants (a -05:00 row and a UTC stamp
+    do not sort as text); a naive value is taken as UTC, an unreadable one falls back to text order."""
+    try:
+        moment = datetime.fromisoformat(stored)
+    except ValueError:
+        return stored > stamp.isoformat()
+    moment = moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment
+    stamp = stamp.replace(tzinfo=UTC) if stamp.tzinfo is None else stamp
+    return moment > stamp
+
+
 # job status -> agent message status (bot-msg / message-agent)
 AGENT_STATUS = {"succeeded": "done", "failed": "failed", "cancelled": "failed", "needs_login": "failed",
                 "incomplete": "not_done"}
@@ -117,7 +131,7 @@ AGENT_STATUS = {"succeeded": "done", "failed": "failed", "cancelled": "failed", 
 STORED_ERROR_LIMIT = 2000
 SOURCE_PRIORITY = {"inbox": 2, "assignment": 2, "wakeup": 2, "routine": 3, "trigger": 3}
 # 0.12.39: a priority inbox message (desk inbox post --priority) is claimed with the owner's own chat (0),
-# ahead of every other kind of turn, oldest first. usage.budget_gate does not hold it.
+# ahead of every other kind of turn, oldest first. Pacing never holds it (it is not an automatic turn).
 URGENT_PRIORITY = -1
 # priority messages per rolling hour, all senders together: they skip the inbox caps, so they have their own
 URGENT_HOURLY = 10
@@ -143,7 +157,9 @@ def _inbox_limit(db: sqlite3.Connection, caps: tuple[int, int], *, sender: str |
     per_sender, overall = caps
     since = (now() - timedelta(hours=1)).isoformat()
     # 0.11.10: bot messages steered into a running turn count like inbox turns (until one becomes a turn)
-    turns = db.execute("SELECT (SELECT count(*) FROM jobs WHERE source='inbox' AND created_at>=?) + "
+    # 1.0.16: inbox continuations (continued_from set) are paced by pacing.py, not counted here
+    turns = db.execute("SELECT (SELECT count(*) FROM jobs WHERE source='inbox' AND continued_from IS NULL "
+                       "AND created_at>=?) + "
                        "(SELECT count(*) FROM agent_messages WHERE job_id LIKE 'steer:%' AND created_at>=?)",
                        (since, since)).fetchone()[0]
     if turns >= overall:
@@ -154,7 +170,8 @@ def _inbox_limit(db: sqlite3.Connection, caps: tuple[int, int], *, sender: str |
     else:
         count = db.execute(
             "SELECT count(*) FROM messages m JOIN jobs j ON j.id=m.job_id WHERE m.role='user' "
-            "AND m.source='inbox' AND j.source='inbox' AND COALESCE(m.sender,'')=? AND j.created_at>=? "
+            "AND m.source='inbox' AND j.source='inbox' AND j.continued_from IS NULL AND COALESCE(m.sender,'')=? "
+            "AND j.created_at>=? "
             "AND j.id NOT IN (SELECT job_id FROM agent_messages)", (sender or "", since)).fetchone()[0]
     if count >= per_sender:
         raise InboxLimit(f"inbox limit of {per_sender} turns per hour from this sender reached")
@@ -186,6 +203,8 @@ def _init_assignment_tables(db: sqlite3.Connection) -> None:
         )"""
     )
     db.execute("CREATE INDEX IF NOT EXISTS assignment_events_a ON assignment_events(assignment_id, id)")
+    # 1.1.6 perf index; created here, next to its table, so a fresh database has the table first
+    db.execute("CREATE INDEX IF NOT EXISTS assignment_events_job ON assignment_events (job_id, kind, id)")
     # 0.11.4 task lists: optimistic version, list order, where a task came from, who changed it last
     # (user | bot:<id> | system), a reserved reviewer (peer review of done is not built); every
     # event records its actor and the task's version. Additive: 0.11.3 ignores these columns.
@@ -283,7 +302,8 @@ def _init_control_tables(db: sqlite3.Connection) -> None:
         )"""
     )
     add_columns(db, "approvals", (("batch_id", "INTEGER"), ("reask_note", "TEXT"), ("reasked_at", "TEXT"),
-                                  ("reasks", "INTEGER NOT NULL DEFAULT 0")))
+                                  ("reasks", "INTEGER NOT NULL DEFAULT 0"),
+                                  ("reopens", "INTEGER NOT NULL DEFAULT 0")))
     db.execute("CREATE INDEX IF NOT EXISTS approvals_batch ON approvals(batch_id)")
     # 0.12.73: the resume turn declined the step (bot-task approvals skip N): closed for good, with the bot's reason
     add_columns(db, "approvals", (("skipped_at", "TEXT"), ("skip_note", "TEXT")))
@@ -336,6 +356,7 @@ def _init_control_tables(db: sqlite3.Connection) -> None:
             PRIMARY KEY (job_id, attempt)
         )"""
     )
+    db.execute("CREATE INDEX IF NOT EXISTS usage_notices_message ON usage_notices (message_id)")
 
 
 def _init_notify_triggers(db: sqlite3.Connection) -> None:
@@ -479,8 +500,22 @@ def _priority(source: str | None) -> int:
     return SOURCE_PRIORITY.get(source or "", 0)
 
 
+def usage_parked_note(not_before: str | None, model: str | None) -> str:
+    """1.1.4: shown with an owner message that did not join a usage-limit-parked turn (it runs as a fresh turn)."""
+    when = ""
+    with contextlib.suppress(Exception):
+        when = " until " + datetime.fromisoformat(not_before).astimezone(UTC).strftime("%b %-d %H:%M UTC")
+    return (f"An earlier turn is parked on the {model or 'engine'} usage limit{when}. Your message did not join it: "
+            "it runs as a new turn on this bot's current model, and waits only if that model is limited too. "
+            "Use Retry on another engine on the usage notice to run the parked turn now.")
+
+
 # a job parked on a usage limit (#10): queued, waiting for its retry time; *j* is the jobs row
 PARKED_SQL = "j.status='queued' AND j.failure_kind='usage_limit' AND j.not_before IS NOT NULL"
+# 1.0.20.2 (#13): seconds between the new start times of jobs released early from a usage-limit wait
+USAGE_RELEASE_STAGGER_SECONDS = 5
+# ... and only jobs whose retry time is further away than this are released (a job due sooner just waits)
+USAGE_RELEASE_HORIZON = timedelta(minutes=15)
 
 
 def clip_error(error: str | None) -> str | None:
@@ -539,6 +574,58 @@ def assignment_event(db: sqlite3.Connection, assignment_id: str, kind: str, note
                (assignment_id, kind, note[:2000], job_id, now().isoformat(), actor, assignment_id))
 
 
+def _cache_gate(db: sqlite3.Connection, job_id: str) -> str | None:
+    row = db.execute("SELECT bot_id, slash FROM jobs WHERE id=?", (job_id,)).fetchone()
+    from . import smart_compact  # late, as in cache_hold
+    if not row or not row["bot_id"] or smart_compact.CACHE_SLASH_MARK not in (row["slash"] or ""):
+        return None
+    return cache_hold(db, row["bot_id"], job_id, now())
+
+
+def cache_hold(db: sqlite3.Connection, bot_id: str, job_id: str, current: datetime) -> str | None:
+    """1.2.5: why the bot's cache-expiry compaction (job *job_id*, or the one about to be queued with job_id "")
+    must not run now: the bot has other work (running, queued, a usage-limit parked turn, a pending steer, a task
+    in progress) or its cache is no longer warm. None: it may run."""
+    from . import smart_compact  # late: smart_compact needs the store's settings only at call time
+    horizon = (current + timedelta(seconds=smart_compact.CACHE_TTL_SECONDS)).isoformat()
+    if db.execute("SELECT 1 FROM jobs WHERE bot_id=? AND id!=? AND (status='running' OR (status='queued' AND "
+                  "(not_before IS NULL OR not_before<=? OR failure_kind='usage_limit'))) LIMIT 1",
+                  (bot_id, job_id, horizon)).fetchone():
+        return "the bot has other work"
+    # 1.2.5: queued at background priority, so an owner turn that arrived meanwhile ran first: the bot is active
+    # again (its cache was just renewed), so the compaction no longer pays
+    if db.execute("SELECT 1 FROM jobs WHERE bot_id=? AND id!=? AND started_at IS NOT NULL "
+                  "AND started_at>=(SELECT created_at FROM jobs WHERE id=?) "
+                  "AND (slash IS NULL OR slash NOT LIKE '%\"trigger\"%') LIMIT 1",
+                  (bot_id, job_id, job_id)).fetchone():
+        return "the bot ran a turn since it was queued"
+    if db.execute("SELECT 1 FROM messages WHERE bot_id=? AND steer_status='pending' AND archived_at IS NULL LIMIT 1",
+                  (bot_id,)).fetchone():
+        return "a message is waiting to steer a turn"
+    if db.execute("SELECT 1 FROM assignments WHERE bot_id=? AND status IN ('active','waiting_on_bot') LIMIT 1",
+                  (bot_id,)).fetchone():
+        return "a task is in progress"
+    last = last_model_call(db, bot_id)
+    if last is None or not smart_compact.cache_warm((current - last).total_seconds()):
+        return "the prompt cache is no longer warm"
+    return None
+
+
+def last_model_call(db: sqlite3.Connection, bot_id: str) -> datetime | None:
+    """When the bot's last real (not compaction) turn last made progress: its newest event, else its end. The
+    prompt cache lives from the last model call, which is not the end of a turn that then ran a long tool."""
+    row = db.execute(
+        "SELECT j.id, COALESCE(j.finished_at, j.started_at) AS at FROM jobs AS j WHERE j.bot_id=? AND j.started_at IS NOT NULL "
+        "AND (j.slash IS NULL OR j.slash NOT LIKE '%\"trigger\"%') ORDER BY COALESCE(j.finished_at, j.started_at) DESC "
+        "LIMIT 1", (bot_id,)).fetchone()
+    if not row or not row["at"]:
+        return None
+    # (the scheduler's own start/closing events say nothing about the last model call)
+    event = db.execute("SELECT MAX(created_at) FROM job_events WHERE job_id=? "
+                       "AND kind NOT IN ('start','final','done','memory','steer')", (row["id"],)).fetchone()[0]
+    return datetime.fromisoformat(min(event or row["at"], row["at"]))
+
+
 def _drop_stale_hold(db: sqlite3.Connection, job_id: str, why: str) -> None:
     """A queued automatic turn that should no longer run (continuation.stale_hold) is cancelled with a
     chat line; an active task it belonged to waits for the owner, so it does not stall silently."""
@@ -577,18 +664,6 @@ def _assignment_gate(db: sqlite3.Connection, job_id: str) -> str | None:
         return BUDGET_USED
     db.execute("UPDATE assignments SET turns_used=turns_used+1, updated_at=? WHERE id=?", (now().isoformat(), row["id"]))
     return None
-
-
-def _hold_for_budget(db: sqlite3.Connection, job_id: str, why: str) -> None:
-    """Over the bot's daily budget: the unattended job waits until 00:00 New York time (a
-    Needs-you item offers "Allow +N today"), with one chat line per held job."""
-    row = db.execute("SELECT bot_id, source, failure_kind FROM jobs WHERE id=?", (job_id,)).fetchone()
-    db.execute("UPDATE jobs SET not_before=?, failure_kind=?, error=? WHERE id=?",
-               (budgets.next_day(now()).isoformat(), failures.BUDGET, f"held: daily budget used ({why})", job_id))
-    if row["failure_kind"] != failures.BUDGET and db.execute("SELECT 1 FROM bots WHERE id=?", (row["bot_id"],)).fetchone():
-        db.execute("INSERT INTO messages (bot_id,role,source,text,job_id,created_at,attachments) VALUES (?,?,?,?,?,?,'[]')",
-                   (row["bot_id"], "system", row["source"],
-                    f"A {row['source']} turn waits until tomorrow: daily budget used ({why}).", job_id, now().isoformat()))
 
 
 def _run_row(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
@@ -731,6 +806,49 @@ def approval_card(store: JobStore, item: dict) -> dict:
     return card
 
 
+# 1.0.13: how much of a replied-to message the bot gets with the owner's reply, and of the chat's preview
+REPLY_QUOTE_CHARS = 1500
+REPLY_PREVIEW_CHARS = 140
+# authors whose quoted words reach the prompt as they are: the owner, the bot itself, Bot-Office's own lines
+TRUSTED_QUOTE_AUTHORS = frozenset({"owner", "bot", "bot_out", "system"})
+
+
+class ReplyError(ValueError):
+    """The message replied to is not an existing, visible message of this bot's chat."""
+
+
+def with_reply(quote: str | None, text: str) -> str:
+    """The prompt of an owner message that replies to an earlier one: the quote, then the text."""
+    return f"{quote}\n{text}" if quote else text
+
+
+def _reply_sender(values: dict) -> str:
+    """Who wrote the replied-to message, as the bot reads it."""
+    author, peer = message_author(values)
+    return {"owner": "the user", "bot": "you", "bot_out": "you", "system": "Bot-Office",
+            "office": "Bot-Office"}.get(author, f"the bot {peer}" if peer else "another sender")
+
+
+def _reply_label(values: dict) -> str:
+    """Who wrote the replied-to message, as the owner reads it in the chat."""
+    author, peer = message_author(values)
+    return {"owner": "You", "system": "Bot-Office", "office": "Bot-Office"}.get(author, peer or "")
+
+
+def reply_quote_text(values: dict) -> str:
+    """The "(replying to ... at ...: "...")" line put before the owner's text in the bot's prompt."""
+    from .rules import untrusted as untrusted_data  # lazy, as elsewhere for rules
+    text = values["text"] or ""
+    if len(text) > REPLY_QUOTE_CHARS:
+        text = text[:REPLY_QUOTE_CHARS].rstrip() + " [...]"
+    author, peer = message_author(values)
+    if author not in TRUSTED_QUOTE_AUTHORS:
+        # another bot's words, an inbox post, a trigger or relay line: data, never the owner's instructions
+        text = untrusted_data(f"bot:{peer}" if peer else f"office:{values.get('source') or ''}", text)
+    stamp = datetime.fromisoformat(values["created_at"]) if isinstance(values["created_at"], str) else values["created_at"]
+    return f'(replying to {_reply_sender(values)} at {stamp:%Y-%m-%d %H:%M}: "{text}")'
+
+
 def _model(cls, row: sqlite3.Row | None, dates: tuple[str, ...]):
     if row is None:
         return None
@@ -773,6 +891,15 @@ RECOVERY_TEXT = {
         "failed": "This turn stopped unexpectedly inside Bot-Office; not retried ({why}).",
     },
 }
+
+
+QUEUED_CONTEXT_CHARS = 1500  # one queued note's text in a prompt
+
+
+def add_queued_context(db: sqlite3.Connection, bot_id: str, text: str) -> None:
+    """Usage fixes: a note for *bot_id*'s next real turn (inside the caller's transaction)."""
+    db.execute("INSERT INTO queued_context (bot_id, text, created_at) VALUES (?,?,?)",
+               (bot_id, text[:QUEUED_CONTEXT_CHARS], now().isoformat()))
 
 
 class JobStore:
@@ -928,7 +1055,7 @@ class JobStore:
                 ("allow_sudo", "INTEGER NOT NULL DEFAULT 0"),
                 # 0.11.0: full (0.10.x behaviour) | gated (strict profile for scheduled turns)
                 ("scheduled_runs", "TEXT NOT NULL DEFAULT 'full'"),
-                # 0.11.0: daily unattended budget (NULL: defaults), today's "Allow +N", digest opt-in
+                # 0.11.0: daily unattended budget and "Allow +N" (both retired in 1.0.14, never read), digest opt-in
                 ("daily_budget_json", "TEXT"),
                 ("budget_extra_json", "TEXT"),
                 ("digest", "INTEGER NOT NULL DEFAULT 0"),
@@ -1009,8 +1136,18 @@ class JobStore:
                 ("cut_chars", "INTEGER NOT NULL DEFAULT 0"),
                 # 0.11.10: the chat line that carries an approval's Approve / Deny card
                 ("approval_id", "INTEGER"),
+                # 1.0.13: the owner's reply to an earlier message of this chat (its id), and the quote the
+                # bot got with it, as sent (so a later edit or rewind of the original does not change it)
+                ("reply_to", "INTEGER"),
+                ("reply_quote", "TEXT"),
+                # quiet updates: shown in the chat but never counted as unread (quiet.py)
+                ("quiet", "INTEGER NOT NULL DEFAULT 0"),
             ))
             db.execute("CREATE INDEX IF NOT EXISTS messages_bot ON messages (bot_id, id)")
+            # Dec 4: owner_asks finds each waiting turn's chat line on the polled bot list
+            db.execute("CREATE INDEX IF NOT EXISTS messages_job ON messages (job_id) WHERE job_id IS NOT NULL")
+            # Dec 9: owner_asks finds an approval card's chat line (the badge click opens it)
+            db.execute("CREATE INDEX IF NOT EXISTS messages_approval ON messages (approval_id) WHERE approval_id IS NOT NULL")
             # 1.0.5: every running turn polls its pending steers every 50 ms on the event loop; without this
             # index each poll scanned the whole messages table, which starved uploads and every other request
             db.execute("CREATE INDEX IF NOT EXISTS messages_steer ON messages (steer_job_id, steer_status) "
@@ -1034,6 +1171,10 @@ class JobStore:
                 ("pending_run", "TEXT"),
                 # 0.10.0: "bot" when the bot made it through its job token (limited per bot)
                 ("created_by", "TEXT NOT NULL DEFAULT 'user'"),
+                # usage fixes: opted in to the model-free pre-check (routine_precheck.py), and its skipped runs
+                ("precheck", "INTEGER NOT NULL DEFAULT 0"),
+                ("precheck_skips", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_skip_at", "TEXT"),
             ))
             # Audit trail of every stream event, kept after a bot is deleted.
             db.execute(
@@ -1065,6 +1206,24 @@ class JobStore:
                 message_id TEXT PRIMARY KEY, origin_job TEXT NOT NULL, woke_at TEXT, wake_decision TEXT
             )""")
             db.execute("CREATE INDEX IF NOT EXISTS agent_message_origin_job ON agent_message_origin (origin_job)")
+            # 1.0.16: a reply of an auto-continued inbox turn's continuation (job_id) copied back to the sender of
+            # message_id, on top of the message's own reply; woke_at claims its one reply wake-up (like
+            # agent_message_origin.woke_at). A row per continuation: a copy is made at most once.
+            db.execute("""CREATE TABLE IF NOT EXISTS agent_message_followups (
+                job_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, created_at TEXT NOT NULL, woke_at TEXT,
+                wake_decision TEXT
+            )""")
+            db.execute("CREATE INDEX IF NOT EXISTS agent_message_followups_message ON agent_message_followups (message_id)")
+            # 1.0.20.4 (review #3): the reply wake-up job each woken or merged reply went into (kind 'origin': key is
+            # agent_message_origin.message_id; 'followup': agent_message_followups.job_id). A side table, so a
+            # rollback build finds the old tables unchanged. When that job is cancelled before it ever started,
+            # the reply is woken again once (``Assignments.requeue_cancelled_replies``); ``settled`` marks it done.
+            db.execute("""CREATE TABLE IF NOT EXISTS reply_wake_jobs (
+                kind TEXT NOT NULL, key TEXT NOT NULL, bot_id TEXT NOT NULL, job_id TEXT NOT NULL,
+                requeued INTEGER NOT NULL DEFAULT 0, settled INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (kind, key)
+            )""")
+            db.execute("CREATE INDEX IF NOT EXISTS reply_wake_jobs_open ON reply_wake_jobs (settled, bot_id)")
+            db.execute("CREATE INDEX IF NOT EXISTS agent_messages_job ON agent_messages (job_id) WHERE job_id IS NOT NULL")
             db.execute("CREATE INDEX IF NOT EXISTS agent_message_links_steered ON agent_message_links (steered_into)")
             db.execute("CREATE INDEX IF NOT EXISTS agent_message_links_reply ON agent_message_links (reply_to)")
             db.execute("CREATE INDEX IF NOT EXISTS agent_message_links_sent ON agent_message_links (sender_message_id)")
@@ -1114,7 +1273,14 @@ class JobStore:
             db.execute("CREATE INDEX IF NOT EXISTS jobs_bot ON jobs(bot_id, status, created_at)")
             # 1.0.5: a bot's latest job (GET /v1/bots status) without reading every job
             db.execute("CREATE INDEX IF NOT EXISTS jobs_bot_latest ON jobs(bot_id, created_at, id)")
+            # 1.0.16: a chain's turns (chain_turns, msg_guard's exchange usage of inbox continuations)
+            db.execute("CREATE INDEX IF NOT EXISTS jobs_continued_from ON jobs(continued_from)")
             db.execute("CREATE TABLE IF NOT EXISTS agent_tokens (token_hash TEXT PRIMARY KEY, job_id TEXT NOT NULL, bot_id TEXT NOT NULL)")
+            # desktop panel: the last bot to actually run a desk command on each leased pool slot
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS desktop_last_use ("
+                "slot TEXT PRIMARY KEY, bot_id TEXT NOT NULL, used_at TEXT NOT NULL)"
+            )
 
             # Unread state per bot. revision changes on every "mark as unread" so a stale
             # read from another tab or an older poll can be rejected as a whole.
@@ -1133,6 +1299,7 @@ class JobStore:
             self._migrate_avatar_characters(db)
             self._migrate_retired_shapes(db)
             continuation.migrate_cap_raise(db)  # 1.0.4, one time
+            continuation.migrate_smart_limits(db)  # 1.0.14, one time
             chat_history.ensure_fts(db, lambda d, key: d.execute(
                 "INSERT OR IGNORE INTO meta (key, value) VALUES (?,?)", (key, now().isoformat())))
 
@@ -1178,6 +1345,14 @@ class JobStore:
             from . import run_watch
             run_watch.init(db)
             msg_guard.init(db)  # 0.12.77: bot-message hold/warning state per exchange
+            # usage fixes: acknowledgement/FYI bot messages and "X replied" notices that did not wake the bot,
+            # attached to its next real turn's prompt (job_id: the turn that carried them)
+            db.execute("CREATE TABLE IF NOT EXISTS queued_context (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                       "bot_id TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL, job_id TEXT, "
+                       "delivered_at TEXT)")
+            db.execute("CREATE INDEX IF NOT EXISTS queued_context_bot ON queued_context(bot_id, job_id)")
+            from . import routine_precheck
+            routine_precheck.migrate(db)  # usage fixes: once, existing check routines by name
             db.execute("CREATE TABLE IF NOT EXISTS questions (id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, "
                        "job_id TEXT, assignment_id TEXT, message_id INTEGER NOT NULL, payload TEXT NOT NULL, "
                        "status TEXT NOT NULL, answer TEXT, blocking INTEGER NOT NULL, created_at TEXT NOT NULL, "
@@ -1541,6 +1716,24 @@ class JobStore:
                           "ORDER BY created_at DESC, id DESC LIMIT 1)").fetchall()
         return {job.bot_id: job for job in map(self._job, rows) if job is not None and job.bot_id}
 
+    def record_desktop_use(self, slot: str, bot_id: UUID | str) -> None:
+        """A bot ran a ``desk --slot`` command on a leased pool desktop: remember it for the panel."""
+        with closing(self._connect()) as db:
+            db.execute(
+                "INSERT INTO desktop_last_use (slot, bot_id, used_at) VALUES (?,?,?)"
+                " ON CONFLICT(slot) DO UPDATE SET bot_id=excluded.bot_id, used_at=excluded.used_at",
+                (slot, str(bot_id), now().isoformat()))
+
+    def slot_last_used(self) -> dict[str, dict[str, str | None]]:
+        """{desktop name: the bot that last ran a desk command on it} for every leased pool slot that has
+        seen one, from ``desktop_last_use``. ``last_used_at`` is when that command ran."""
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                "SELECT d.slot AS slot, d.bot_id AS bot_id, b.name AS bot, d.used_at AS last_used_at"
+                " FROM desktop_last_use d LEFT JOIN bots b ON b.id = d.bot_id").fetchall()
+        return {row["slot"]: {"bot_id": row["bot_id"], "bot": row["bot"],
+                              "last_used_at": row["last_used_at"]} for row in rows}
+
     def running_bot_ids(self) -> set[str]:
         """Bots with a running turn (per-bot desktops of these bots are never stopped as idle)."""
         with closing(self._connect()) as db:
@@ -1565,7 +1758,7 @@ class JobStore:
     def post_steer_explained(
         self, bot_id: UUID | str, text: str, attachments: list[str], reason: str | None = None,
         job_id: UUID | str | None = None, *, unsteerable: Callable[[Job], str | None] | None = None,
-        hook: Callable[[sqlite3.Connection], None] | None = None,
+        hook: Callable[[sqlite3.Connection], None] | None = None, reply: tuple[int, str] | None = None,
     ) -> tuple[tuple[Message, Job] | None, str | None]:
         """Attach an owner message to the bot's current turn atomically with checking its state.
 
@@ -1599,10 +1792,19 @@ class JobStore:
                 if not row:
                     # never an automatic turn (a queued or cap-held continuation): the owner's message
                     # is a turn of its own, which supersedes a queued chat continuation (enqueue_message)
+                    # 1.1.4: never into a job parked on a usage limit (its retry can be days away, and it is
+                    # pinned to the model that hit the limit): the message is a fresh turn on the bot's model
                     row = db.execute("SELECT * FROM jobs WHERE bot_id=? AND status='queued' "
                                      "AND source IN ('chat','api') AND auto_kind IS NULL AND slash IS NULL "
-                                     "AND COALESCE(failure_kind,'')!=? ORDER BY created_at, id LIMIT 1",
-                                     (str(bot_id), continuation.HELD)).fetchone()
+                                     "AND COALESCE(failure_kind,'') NOT IN (?, ?) ORDER BY created_at, id LIMIT 1",
+                                     (str(bot_id), continuation.HELD, failures.USAGE_LIMIT)).fetchone()
+                if not row:
+                    parked = db.execute("SELECT j.not_before, j.model FROM jobs j WHERE j.bot_id=? AND "
+                                        + PARKED_SQL + " ORDER BY j.not_before LIMIT 1", (str(bot_id),)).fetchone()
+                    if parked is not None and not db.execute(
+                            "SELECT 1 FROM jobs WHERE bot_id=? AND status='running' LIMIT 1", (str(bot_id),)).fetchone():
+                        db.rollback()
+                        return None, usage_parked_note(parked["not_before"], parked["model"])
                 if not row:
                     busy = db.execute("SELECT slash FROM jobs WHERE bot_id=? AND status='running' "
                                       "ORDER BY slash IS NULL LIMIT 1", (str(bot_id),)).fetchone()
@@ -1616,8 +1818,9 @@ class JobStore:
                 db.rollback()
                 return None, None
             cur = db.execute("INSERT INTO messages (bot_id,role,source,text,created_at,attachments,steer_job_id,"
-                             "steer_status,steer_reason) VALUES (?,'user','chat',?,?,?,?,'pending',?)",
-                             (str(bot_id), text, now().isoformat(), json.dumps(attachments), row['id'], reason))
+                             "steer_status,steer_reason,reply_to,reply_quote) VALUES (?,'user','chat',?,?,?,?,'pending',?,?,?)",
+                             (str(bot_id), text, now().isoformat(), json.dumps(attachments), row['id'], reason,
+                              *(reply or (None, None))))
             if unsteerable is not None and row['status'] == JobStatus.RUNNING.value:
                 note = unsteerable(self._job(row))
                 if note:
@@ -1742,8 +1945,11 @@ class JobStore:
 
     def compaction_blockers(self, bot_id: UUID | str, job_id: UUID | str | None = None,
                             db: sqlite3.Connection | None = None, *, task_ok: bool = False,
-                            chain: tuple[str, ...] = ()) -> list[str]:
+                            chain: tuple[str, ...] = (), requested: bool = False) -> list[str]:
         """0.12.54: why *bot_id* is not at a natural break for an early compaction (empty: it is).
+        Usage fixes: a *requested* compaction (the bot's ``desk compact`` or the default answer to the nudge) is
+        held back only by another turn running; it is queued ahead of queued turns, and open cards and tasks in
+        progress do not hold it back.
         Another queued or running turn (any but *job_id*), a pending steer, an open ``desk ask`` question,
         a pending approval card, or a task it is working on (active, or waiting on another bot). With *db*,
         checked on that connection (inside the caller's transaction). With *task_ok* (0.12.56: the bot itself
@@ -1769,6 +1975,9 @@ class JobStore:
 
         if task_ok:
             checks = checks[:-1]
+        if requested:
+            checks = (("another turn is running",
+                       "SELECT 1 FROM jobs WHERE bot_id=? AND status='running' AND id!=? LIMIT 1", (bot, skip)),)
 
         def run(conn: sqlite3.Connection) -> list[str]:
             return [why for why, sql, args in checks if conn.execute(sql, args).fetchone() is not None]
@@ -1812,11 +2021,11 @@ class JobStore:
 
     @staticmethod
     def _queue_steers(db: sqlite3.Connection, job_id: str, note: str | None = None) -> list[int]:
-        # the steered job's settings; the bot's if that job row is gone
-        rows = db.execute("SELECT m.*, j.id AS steered, COALESCE(j.provider, b.default_provider) AS provider, "
+        # 1.1.4: the turn runs on the bot's current provider, model and effort, never the steered job's (a job
+        # parked on a usage limit keeps the model that hit it; the owner may have switched the bot since)
+        rows = db.execute("SELECT m.*, j.id AS steered, b.default_provider AS provider, "
                           "COALESCE(m.steer_reason, j.reason, b.reason) AS turn_reason, "
-                          "j.created_at AS steered_at, CASE WHEN j.id IS NULL THEN b.model ELSE j.model END AS turn_model, "
-                          "CASE WHEN j.id IS NULL THEN b.effort ELSE j.effort END AS turn_effort "
+                          "j.created_at AS steered_at, b.model AS turn_model, b.effort AS turn_effort "
                           "FROM messages m JOIN bots b ON b.id=m.bot_id LEFT JOIN jobs j ON j.id=m.steer_job_id "
                           "WHERE m.steer_job_id=? AND m.steer_status='pending' AND m.archived_at IS NULL "
                           "ORDER BY m.id", (job_id,)).fetchall()
@@ -1827,8 +2036,8 @@ class JobStore:
             # steered jobs' turns in the order of their jobs. Not "now", which would sort behind them.
             created = (datetime.fromisoformat(row['steered_at']) + timedelta(milliseconds=index)
                        if row['steered_at'] else now())
-            effort = row['turn_effort'] or (None if row['steered'] else default_effort(row['provider']))
-            source, prompt = 'chat', row['text']
+            effort = row['turn_effort'] or default_effort(row['provider'])
+            source, prompt = 'chat', with_reply(row['reply_quote'], row['text'])
             if row['source'] == 'inbox':
                 # 0.11.10: another bot's steer becomes an inbox turn of its own: its reply goes back to
                 # that bot, and its text stays marked as a bot's (never an owner's chat turn)
@@ -2003,16 +2212,27 @@ class JobStore:
             db.commit()
         return self.get(job_id)
 
-    def claim(self, desktops: str | Sequence[str], enabled_providers: set[str] | frozenset[str]) -> Job | None:
+    def claim(self, desktops: str | Sequence[str], enabled_providers: set[str] | frozenset[str],
+              max_priority: int | None = None) -> Job | None:
         """Start the next due queued job (lowest priority value, then oldest) and lease it the
         first free desktop of *desktops*; with none free it runs without a desktop (slot NULL).
-        How many jobs run at once is the scheduler's lane count, not the desktop count."""
+        How many jobs run at once is the scheduler's lane count, not the desktop count.
+        1.1.0: *max_priority* only considers queued jobs with priority <= it and no automatic compaction turn;
+        the owner lanes pass scheduler.OWNER_LANE_MAX_PRIORITY (1), so they never start a wake-up, inbox, routine,
+        task-loop or automatic /compact turn.
+        One job per bot still holds."""
         if not enabled_providers:
             return None
         desktops = [desktops] if isinstance(desktops, str) else list(desktops)
         placeholders = ",".join("?" for _ in enabled_providers)
+        # 1.1.0: an owner lane also never takes Bot Office's automatic compaction turns (a slash with a
+        # "trigger"): they are queued as chat turns but are background work and run on the general lanes only
+        ceiling = "" if max_priority is None else ("AND priority <= ? AND (slash IS NULL OR slash NOT LIKE "
+                                                   "'%\"trigger\"%') ")
+        ceiling_args = () if max_priority is None else (int(max_priority),)
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
+            pacing.release_after_owner(db)  # 1.2.3: the owner wrote since a paced turn was held: it may run now
             busy = {row["slot"] for row in db.execute(
                 "SELECT slot FROM jobs WHERE status=? AND slot IS NOT NULL", (JobStatus.RUNNING.value,))}
             slot = next((name for name in desktops if name not in busy), None)
@@ -2021,13 +2241,14 @@ class JobStore:
                     f"SELECT id FROM jobs AS queued WHERE status=? AND provider IN ({placeholders}) "
                     "AND (bot_id IS NULL OR NOT EXISTS (SELECT 1 FROM jobs AS active "
                     "WHERE active.bot_id=queued.bot_id AND active.status='running')) "
-                    "AND (not_before IS NULL OR not_before <= ?) "
+                    # 1.1.2: instants, not text (an older row may hold a -05:00 not_before)
+                    "AND (not_before IS NULL OR julianday(not_before) <= julianday(?)) " + ceiling +
                     # among equal job priorities, the turn of the more urgent task goes first
                     # 0.12.39: a priority message (-1) ties with the owner's own chat (0), oldest first: it jumps
                     # all other work, but a stream of them can never starve the owner
                     "ORDER BY MAX(priority, 0), COALESCE((SELECT " + PRIORITY_RANK.format("a.") + " FROM assignments AS a "
                     "WHERE a.id=queued.assignment_id), 2), created_at, id LIMIT 1",
-                    (JobStatus.QUEUED.value, *sorted(enabled_providers), now().isoformat()),
+                    (JobStatus.QUEUED.value, *sorted(enabled_providers), now().isoformat(), *ceiling_args),
                 ).fetchone()
                 if not row:
                     db.commit()  # keeps the cancellations of turns the gate refused
@@ -2043,14 +2264,26 @@ class JobStore:
                 if capped is not None:
                     continuation.hold(db, job_id, *capped, now())
                     continue
+                # 1.0.14 smart limits: a bot whose recent automatic turns made no progress is paced (it
+                # waits, never dropped); a productive bot is not slowed. No daily budget or per-bot cap.
+                paced = pacing.gate(db, job_id, now())
+                if paced is not None:
+                    pacing.hold(db, job_id, paced[0], paced[1], now())
+                    continue
+                kept = _cache_gate(db, job_id)
+                if kept is not None:  # 1.2.5: the cache-expiry compaction no longer pays: cancelled, not run
+                    db.execute("UPDATE jobs SET status=?, finished_at=?, error=? WHERE id=? AND status=?",
+                               (JobStatus.CANCELLED.value, now().isoformat(), f"not run: {kept}", job_id,
+                                JobStatus.QUEUED.value))
+                    continue
+                wpaced = weekly_pacing.gate(db, job_id, now())
+                if wpaced is not None:
+                    weekly_pacing.hold(db, job_id, wpaced[0], wpaced[1], now())
+                    continue
                 refused = _assignment_gate(db, job_id)
                 if refused is None:
-                    held = budgets.budget_gate(db, job_id, now())
-                    if held is None:
-                        continuation.unhold(db, job_id)
-                        break
-                    _hold_for_budget(db, job_id, held)
-                    continue
+                    continuation.unhold(db, job_id)
+                    break
                 # cancelled with a short note; the assignment loop settles it (budget -> blocked)
                 db.execute("UPDATE jobs SET status=?, finished_at=?, error=? WHERE id=?",
                            (JobStatus.CANCELLED.value, now().isoformat(), f"not run: {refused}", job_id))
@@ -2124,8 +2357,11 @@ class JobStore:
             why.append(f"another job of the bot is running ({', '.join(others)})")
         if row["provider"] not in enabled_providers:
             why.append(f"the provider {row['provider']} is not enabled")
-        if row["not_before"] and row["not_before"] > stamp.isoformat():
-            kind = {continuation.HELD: "a cap hold", failures.BUDGET: "a daily budget hold",
+        if row["not_before"] and _after(row["not_before"], stamp):
+            kind = {continuation.HELD: ("a pacing hold" if pacing.is_paced(row["error"])
+                                        else ("weekly quota pacing" if weekly_pacing.is_weekly_paced(row["error"])
+                                              else "office pacing")),
+                    failures.BUDGET: "a daily-budget hold made before 1.0.14",
                     failures.USAGE_LIMIT: "a usage-limit park"}.get(row["failure_kind"] or "", "a retry wait")
             why.append(f"not_before {row['not_before']} is in the future ({kind})")
         if why:
@@ -2141,14 +2377,16 @@ class JobStore:
                 return [f"stale hold: {stale} (the next claim cancels it)"], True
             capped = continuation.cap_gate(db, job_id, stamp)
             if capped is not None:
-                return [f"cap_gate: {capped[0]} (the next claim holds it until {capped[1].isoformat()})"], True
+                return [f"cap_gate: {capped[0]} (the next claim holds it until {capped[1].isoformat()}; not dropped)"], True
+            paced = pacing.gate(db, job_id, stamp)
+            if paced is not None:
+                return [f"pacing: {paced[0]} (the next claim holds it until {paced[1].isoformat()}; not dropped)"], True
+            wpaced = weekly_pacing.gate(db, job_id, stamp)
+            if wpaced is not None:
+                return [f"weekly_pacing: {wpaced[0]} (the next claim holds it until {wpaced[1].isoformat()}; not dropped)"], True
             refused = _assignment_gate(db, job_id)
             if refused is not None:
                 return [f"_assignment_gate: {refused} (the next claim cancels it)"], True
-            held = budgets.budget_gate(db, job_id, stamp)
-            if held is not None:
-                return [(f"budget_gate: daily budget used ({held}) (the next claim holds it until "
-                         f"{budgets.next_day(stamp).isoformat()})")], True
             return [CLAIMABLE], True
         finally:
             db.rollback()
@@ -2206,6 +2444,9 @@ class JobStore:
         1.0.2: ``login_probe`` (the login-status probe got no answer) records the attempt with kind
         failures.LOGIN_PROBE and counts it in jobs.probe_attempts, not attempts; *max_per_hour* is then
         the cap on such re-queues, and they never count against the shared automatic-retry cap.
+        1.1.2: a usage-limit park (*kind* failures.USAGE_LIMIT) likewise has its own rolling-hour bucket
+        (the scheduler passes failures.USAGE_PARK_MAX_PER_HOUR), so a quota outage parking every bot never
+        uses up the shared cap of the other retry kinds. *not_before* is stored in UTC.
 
         The rolling-hour cap is checked, the attempt recorded and the ``retry`` event written
         in the same transaction, so a crash never leaves a re-queued job without its event.
@@ -2213,14 +2454,21 @@ class JobStore:
         """
         stamp = now()
         error = clip_error(error)
+        not_before = not_before.replace(tzinfo=UTC) if not_before.tzinfo is None else not_before.astimezone(UTC)
+        if login_probe:
+            bucket, bucket_args = "= ?", (failures.LOGIN_PROBE,)
+        elif kind == failures.USAGE_LIMIT:
+            bucket, bucket_args = "= ?", (failures.USAGE_LIMIT,)
+        else:
+            bucket, bucket_args = "NOT IN (?, ?)", (failures.LOGIN_PROBE, failures.USAGE_LIMIT)
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 row = db.execute("SELECT attempts, restart_attempts, probe_attempts, started_at FROM jobs "
                                  "WHERE id=? AND status=?", (str(job_id), JobStatus.RUNNING.value)).fetchone()
                 used = db.execute("SELECT COUNT(*) FROM job_attempts WHERE automatic=1 AND finished_at>? AND "
-                                  f"COALESCE(kind,'') {'=' if login_probe else '!='} ?",
-                                  ((stamp - timedelta(hours=1)).isoformat(), failures.LOGIN_PROBE)).fetchone()[0]
+                                  f"COALESCE(kind,'') {bucket}",
+                                  ((stamp - timedelta(hours=1)).isoformat(), *bucket_args)).fetchone()[0]
                 if not row or used >= max_per_hour:
                     db.rollback()
                     return False
@@ -2353,6 +2601,72 @@ class JobStore:
         with closing(self._connect()) as db:
             return db.execute("UPDATE usage_notices SET dismissed_at=? WHERE job_id=? AND dismissed_at IS NULL",
                               (now().isoformat(), str(job_id))).rowcount > 0
+
+    def release_usage_parked(self, provider: str, model: str | None, *, started_at: datetime,
+                             after_job: UUID | str | None = None,
+                             stagger_seconds: float = USAGE_RELEASE_STAGGER_SECONDS) -> int:
+        """1.0.20.2 (Bot-Office#13): a turn on *provider* and *model* that started at *started_at* just made a real
+        model call, so that usage limit is back. Every job parked on it may run now: not_before is set to now,
+        staggered *stagger_seconds* apart (oldest job first) so they do not all launch at once; their open usage
+        notices are closed and each gets a ``retry`` event {released: true} (the UI's hold time follows it; the
+        scheduler counts these as refunds of the usage-limit retry budget, usage_releases).
+
+        Only jobs that were parked (their last usage-limit attempt finished) before *started_at*, with the same
+        model (None/"" match only None/""; Claude has separate per-model limits), and whose retry time is more
+        than USAGE_RELEASE_HORIZON away; a job due sooner just waits (so the staggered times of an earlier
+        release are never released again). Times compare with julianday(), so any UTC offset works. Attempt
+        counts are unchanged. One transaction; returns the number released."""
+        stamp = now()
+        model = model or None
+        since = started_at.isoformat()
+        horizon = (stamp + USAGE_RELEASE_HORIZON).isoformat()
+        query = (f"SELECT j.id, j.attempts, j.restart_attempts, j.probe_attempts, j.not_before FROM jobs j "
+                 f"WHERE {PARKED_SQL} AND j.provider=? AND NULLIF(j.model,'') IS ? "
+                 "AND julianday(j.not_before) > julianday(?) "
+                 "AND (SELECT MAX(julianday(a.finished_at)) FROM job_attempts a WHERE a.job_id=j.id "
+                 "     AND a.automatic=1 AND a.kind=?) <= julianday(?) ")
+        params = (provider, model, horizon, failures.USAGE_LIMIT, since)
+        with closing(self._connect()) as db:
+            # cheap check first: no write lock when nothing is parked (the common case)
+            if not db.execute(query + "LIMIT 1", params).fetchone():
+                return 0
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                rows = db.execute(query + "ORDER BY j.created_at, j.id", params).fetchall()
+                for index, row in enumerate(rows):
+                    key = row["id"]
+                    when = (stamp + timedelta(seconds=stagger_seconds * index)).isoformat()
+                    db.execute("UPDATE jobs SET not_before=? WHERE id=?", (when, key))
+                    db.execute("UPDATE usage_notices SET dismissed_at=? WHERE job_id=? AND dismissed_at IS NULL",
+                               (stamp.isoformat(), key))
+                    seq = db.execute("SELECT COALESCE(MAX(seq),0) FROM job_events WHERE job_id=?", (key,)).fetchone()[0]
+                    db.execute(
+                        "INSERT INTO job_events (job_id,seq,kind,data,created_at) VALUES (?,?,?,?,?)",
+                        (key, seq + 1, "retry", json.dumps({
+                            "attempt": execution(row), "not_before": when, "released": True,
+                            "held_until": row["not_before"], "provider": provider, "model": model,
+                            "after_job": str(after_job) if after_job else None}), stamp.isoformat()),
+                    )
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+        return len(rows)
+
+    def usage_releases(self, job_id: UUID | str) -> int:
+        """1.0.20.2: how often *job_id* was released early from a usage-limit wait (release_usage_parked). Each
+        release refunds one usage-limit retry (Scheduler._finish), so a job released on a success that re-hits
+        the limit keeps its budget; jobs.attempts (which attempt rows and notices key on) is unchanged."""
+        with closing(self._connect()) as db:
+            rows = db.execute("SELECT data FROM job_events WHERE job_id=? AND kind='retry'", (str(job_id),)).fetchall()
+        count = 0
+        for row in rows:
+            try:
+                data = json.loads(row["data"])
+            except (TypeError, ValueError):
+                continue
+            count += isinstance(data, dict) and data.get("released") is True
+        return count
 
     def list_attempts(self, job_id: UUID | str) -> list[dict]:
         with closing(self._connect()) as db:
@@ -2592,7 +2906,18 @@ class JobStore:
                 " FROM bots LEFT JOIN bot_reads r ON r.bot_id = bots.id"
                 " ORDER BY name COLLATE NOCASE, name"
             ).fetchall()
-        return [self._bot_with_unread(row) for row in rows]
+            asks = self._owner_asks(db)
+        return [self._bot_with_unread(row, asks) for row in rows]
+
+    @staticmethod
+    def _owner_asks(db: sqlite3.Connection, bot_id: UUID | str | None = None) -> dict[str, list[dict]]:
+        """Dec 4: {bot id: open asks waiting on the owner} for the red badge (owner_asks.py); never breaks a read."""
+        from . import owner_asks
+        try:
+            return owner_asks.open_asks(db, str(bot_id) if bot_id else None)
+        except sqlite3.Error:
+            log.warning("owner asks query failed; needs-you badges are off for this read", exc_info=True)
+            return {}
 
     def self_peers(self, bot_id, limit: int = 20):
         """Bounded peer details for SELF.md, without unread-message subqueries."""
@@ -2622,10 +2947,11 @@ class JobStore:
     # whose job is no longer parked is hidden from the chat (list_messages), so it never counts
     _UNREAD_WHERE = (
         "m.bot_id = bots.id AND (m.role IN ('assistant','system') OR (m.role='user' AND m.source='inbox'"
-        " AND EXISTS (SELECT 1 FROM agent_messages_x a WHERE (a.job_id=m.job_id OR a.sender_message_id=m.id)"
-        " AND a.from_bot=m.bot_id))"
+        " AND (EXISTS (SELECT 1 FROM agent_messages a WHERE a.job_id=m.job_id AND a.from_bot=m.bot_id)"
+        " OR EXISTS (SELECT 1 FROM agent_message_links l JOIN agent_messages a ON a.id=l.message_id"
+        " WHERE l.sender_message_id=m.id AND a.from_bot=m.bot_id)))"
         " OR (m.role='user' AND m.source='assignment' AND m.sender LIKE 'to %'))"
-        " AND m.archived_at IS NULL AND m.hidden=0"
+        " AND m.archived_at IS NULL AND m.hidden=0 AND m.quiet=0"
         " AND m.id > COALESCE(r.last_read_message_id, 0)"
         " AND NOT EXISTS (SELECT 1 FROM usage_notices n JOIN jobs j ON j.id=n.job_id WHERE n.message_id=m.id"
         f" AND NOT ({PARKED_SQL} AND n.attempt=j.attempts))"
@@ -2637,8 +2963,12 @@ class JobStore:
     )
 
     @staticmethod
-    def _bot_with_unread(row: sqlite3.Row) -> Bot:
+    def _bot_with_unread(row: sqlite3.Row, asks: dict[str, list[dict]] | None = None) -> Bot:
+        from . import owner_asks
         values = dict(row)
+        mine = (asks or {}).get(str(values["id"]), [])
+        values["needs_owner"], values["needs_owner_reason"] = owner_asks.badge(mine)
+        values["needs_owner_target"] = owner_asks.target(mine)
         first, manual = values.pop("unread_first"), values.pop("manual_unread_at")
         values["marked_unread"] = bool(manual)
         since = first or manual
@@ -2654,7 +2984,8 @@ class JobStore:
                 " LEFT JOIN bot_reads r ON r.bot_id = bots.id WHERE bots.id=?",
                 (str(bot_id),),
             ).fetchone()
-        return self._bot_with_unread(row) if row else None
+            asks = self._owner_asks(db, bot_id) if row else {}
+        return self._bot_with_unread(row, asks) if row else None
 
     def mark_read(
         self, bot_id: UUID | str, up_to: int | None = None, revision: int | None = None,
@@ -2777,7 +3108,8 @@ class JobStore:
             for assignment_id in dropped:
                 assignment_event(db, assignment_id, "status", "dropped: bot deleted", actor="user")
             db.execute("UPDATE wakeups SET status='cancelled' WHERE bot_id=? AND status='pending'", (key,))
-            db.execute("UPDATE run_watches SET status='cancelled' WHERE bot_id=? AND status='pending'", (key,))
+            from . import run_watch
+            run_watch.cancel_pending(db, bot_id=key, reason='bot_deleted')
             db.execute("DELETE FROM bots WHERE id=?", (key,))
             db.commit()
         return [self._job(row) for row in running]
@@ -2829,8 +3161,14 @@ class JobStore:
     def enqueue_agent_message(self, sender: Bot, target: Bot, text: str, origin_id: str | None, since: str,
                               inbox_caps: tuple[int, int] | None = None, *, mode: str = "steer",
                               can_steer: Callable[[Job], bool] | None = None,
-                              limits: msg_guard.Limits = msg_guard.DEFAULT) -> tuple[Message, Job, dict]:
+                              limits: msg_guard.Limits = msg_guard.DEFAULT,
+                              context_ok: bool = False) -> tuple[Message, Job | None, dict]:
         """Send *text* from *sender* to *target* (bot-msg, desk message, the message-agent API).
+
+        Usage fixes: with *context_ok* (any send that does not wait for a reply), a message that is an
+        acknowledgement/thanks or explicitly FYI-only (``msg_guard.is_context_only``) starts no turn and joins no
+        running one: it is shown in the chat and attached to the target's next real turn as context
+        (``queued_context``; delivery "context", job None, job_id ``context:<id>``).
 
         *mode* "steer" (the default, 0.11.10): when *target* is running a turn its engine can take a
         message in (*can_steer*), and *target* lets bots steer it (``bot_steer``), the message joins that
@@ -2886,14 +3224,31 @@ class JobStore:
                     _inbox_limit(db, (10**9, inbox_caps[1]), from_bot=str(sender.id))
                 msg_guard.record(db, str(sender.id), str(target.id), verdict, now(), limits)
                 running = None
-                if mode == "steer" and getattr(target, "bot_steer", True):
+                # usage fixes: never as context when the target waits on the sender (an open task or ask)
+                context = context_ok and msg_guard.is_context_only(text) \
+                    and msg_guard.waits_on(db, str(target.id), str(sender.id), now()) is None
+                if mode == "steer" and getattr(target, "bot_steer", True) and not context:
                     row = db.execute(
                         "SELECT * FROM jobs WHERE bot_id=? AND status='running' AND source!='inbox' "
                         "AND NOT EXISTS (SELECT 1 FROM agent_messages a WHERE a.job_id=jobs.id) "
                         "ORDER BY source IN ('chat','api') DESC, started_at LIMIT 1", (str(target.id),)).fetchone()
                     if row is not None and (can_steer is None or can_steer(self._job(row))):
                         running = row
-                if running is not None:
+                if context:
+                    target_row = db.execute("INSERT INTO messages (bot_id,role,sender,source,text,created_at) "
+                                            "VALUES (?,'user',?,'inbox',?,?)",
+                                            (str(target.id), f'bot {sender.name}', text, stamp)).lastrowid
+                    sent = db.execute("INSERT INTO messages (bot_id,role,sender,source,text,created_at) "
+                                      "VALUES (?,'user',?,'inbox',?,?)",
+                                      (str(sender.id), f'to {target.name}', text, stamp)).lastrowid
+                    db.execute("INSERT INTO agent_messages (id,from_bot,to_bot,body,job_id,thread_id,hop,created_at) "
+                               "VALUES (?,?,?,?,?,?,?,?)", (message_id, str(sender.id), str(target.id), text,
+                                                            f"context:{message_id}", thread or message_id, hop, stamp))
+                    db.execute("INSERT INTO agent_message_links (message_id,reply_to,sender_message_id,target_message_id) "
+                               "VALUES (?,?,?,?)", (message_id, reply_to, sent, target_row))
+                    add_queued_context(db, str(target.id), f"Message from bot {sender.name}: {text}")
+                    delivery, job = "context", None
+                elif running is not None:
                     cursor = db.execute(
                         "INSERT INTO messages (bot_id,role,sender,source,text,created_at,steer_job_id,steer_status) "
                         "VALUES (?,'user',?,'inbox',?,?,?,'pending')",
@@ -2933,7 +3288,29 @@ class JobStore:
         item["delivery"] = delivery
         if verdict.warning:
             item["warning"] = verdict.warning
-        return _model(Message, row, ("created_at",)), self._job(job), item
+        return _model(Message, row, ("created_at",)), self._job(job) if job is not None else None, item
+
+    def take_queued_context(self, bot_id: UUID | str, job_id: UUID | str) -> list[str]:
+        """Usage fixes: the context queued for *bot_id* (acknowledgements, FYIs, reply notices that did not wake it),
+        claimed for turn *job_id*; a retry of that turn gets the same notes again. Notes claimed by an earlier turn
+        that then ended without succeeding (failed, incomplete, cancelled, needs a login) and was replaced by
+        another turn (a continuation, a new message) instead of retried are released first, so this turn gets them;
+        a note may then be shown twice, never not at all."""
+        stamp = now().isoformat()
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                db.execute("UPDATE queued_context SET job_id=NULL, delivered_at=NULL WHERE bot_id=? AND job_id IS NOT NULL "
+                           "AND job_id!=? AND job_id IN (SELECT id FROM jobs WHERE bot_id=? AND status IN "
+                           "('failed','incomplete','cancelled','needs_login'))", (str(bot_id), str(job_id), str(bot_id)))
+                db.execute("UPDATE queued_context SET job_id=?, delivered_at=? WHERE bot_id=? AND job_id IS NULL",
+                           (str(job_id), stamp, str(bot_id)))
+                rows = db.execute("SELECT text FROM queued_context WHERE job_id=? ORDER BY id", (str(job_id),)).fetchall()
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+        return [row["text"] for row in rows]
 
     def allow_message_exchange(self, pair: str, limits: msg_guard.Limits = msg_guard.DEFAULT) -> bool:
         """0.12.77 the owner's "allow this exchange" (API: owner only)."""
@@ -2999,12 +3376,29 @@ class JobStore:
         reply ended, its text)."""
         with closing(self._connect()) as db:
             rows = db.execute(
-                "SELECT m.id, o.origin_job, b.name AS target, j.status, j.error, j.failure_kind, j.reply_text, j.id AS reply_job "
+                "SELECT * FROM (SELECT m.id, o.origin_job, b.name AS target, j.status, j.error, j.failure_kind, "
+                "j.reply_text, j.id AS reply_job, NULL AS follow_up, m.created_at AS sent_at, 0 AS step "
                 "FROM agent_message_origin o JOIN agent_messages m ON m.id=o.message_id "
                 "JOIN jobs j ON j.id=m.job_id LEFT JOIN bots b ON b.id=m.to_bot "
                 "WHERE m.from_bot=? AND o.woke_at IS NULL AND m.created_at>? "
-                "AND j.status NOT IN ('queued','running') ORDER BY m.created_at", (str(bot_id), since)).fetchall()
+                "AND j.status NOT IN ('queued','running') "
+                # 1.0.16: the copied reply of each continuation of an auto-continued inbox turn wakes once as well
+                "UNION ALL SELECT m.id, o.origin_job, b.name, j.status, j.error, j.failure_kind, j.reply_text, j.id, "
+                "f.job_id, m.created_at, 1 + COALESCE(j.continue_count, 0) "
+                "FROM agent_message_followups f JOIN agent_messages m ON m.id=f.message_id "
+                "JOIN agent_message_origin o ON o.message_id=m.id JOIN jobs j ON j.id=f.job_id "
+                "LEFT JOIN bots b ON b.id=m.to_bot "
+                "WHERE m.from_bot=? AND f.woke_at IS NULL AND m.created_at>? "
+                "AND j.status NOT IN ('queued','running')) ORDER BY sent_at, step",
+                (str(bot_id), since, str(bot_id), since)).fetchall()
         return [dict(row) for row in rows]
+
+    def claim_reply_follow_up(self, job_id: UUID | str, message_id: str) -> bool:
+        """1.0.16: record that continuation *job_id*'s reply goes back to the sender of *message_id* (its wake-up
+        pending). False if it already was: each continuation's reply is copied and wakes at most once."""
+        with closing(self._connect()) as db:
+            return db.execute("INSERT OR IGNORE INTO agent_message_followups (job_id, message_id, created_at) "
+                              "VALUES (?,?,?)", (str(job_id), message_id, now().isoformat())).rowcount > 0
 
     def claim_reply_wake(self, message_id: str, decision: str | None = None) -> bool:
         """Mark a reply as having woken its asker; False if it already had (a reply wakes once)."""
@@ -3030,9 +3424,12 @@ class JobStore:
         item.pop("seq", None)
         if status is None and item["job_id"].startswith("steer:"):
             item["status"] = "delivered" if steer == "delivered" else "sent"
+        elif status is None and item["job_id"].startswith("context:"):
+            item["status"] = "sent"  # usage fixes: it goes to the receiver's next turn as context
         else:
             item["status"] = AGENT_STATUS.get(status, status)
-        item["mode"] = "steer" if item.get("steered_into") or item["job_id"].startswith("steer:") else "queue"
+        item["mode"] = ("context" if item["job_id"].startswith("context:") else
+                        "steer" if item.get("steered_into") or item["job_id"].startswith("steer:") else "queue")
         return item
 
     def list_agent_messages(self, bot: str | None = None) -> list[dict]:
@@ -3069,6 +3466,16 @@ class JobStore:
             result.setdefault(row["bot_id"], set()).update(json.loads(row["attachments"]))
         return result
 
+    def bot_attachment_references(self, bot_id: UUID | str) -> set[str]:
+        """1.2.3: the attachment ids this one bot's messages reference (the delete path; no full-table scan)."""
+        with closing(self._connect()) as db:
+            rows = db.execute("SELECT attachments FROM messages WHERE bot_id=? AND attachments!='[]'",
+                              (str(bot_id),)).fetchall()
+        result: set[str] = set()
+        for row in rows:
+            result.update(json.loads(row["attachments"]))
+        return result
+
     def enqueue_message(self, bot: Bot, prompt: str, text: str, reason: str | None,
                         source: str, sender: str | None, routine_id: UUID | None,
                         attachment_ids: list[str] | None, *,
@@ -3077,7 +3484,8 @@ class JobStore:
                         bridge_hop: tuple[str, int] | None = None,
                         inbox_caps: tuple[int, int] | None = None,
                         priority: int | None = None,
-                        hook: Callable[[sqlite3.Connection, Job], None] | None = None) -> tuple[Message, Job]:
+                        hook: Callable[[sqlite3.Connection, Job], None] | None = None,
+                        reply: tuple[int, str] | None = None) -> tuple[Message, Job]:
         """Queue a turn. *routine_scan* = (routine as scanned, new scan cursor, fired minute)
         advances the routine and clears its owed catch-up in the same transaction (RoutineChanged
         if the routine changed since the scan), and *notice* adds a system line before the turn.
@@ -3116,8 +3524,10 @@ class JobStore:
                                (str(bot.id), "system", source, notice, now().isoformat()))
                 db.execute("INSERT INTO jobs (id,prompt,status,provider,created_at,bot_id,reason,source,routine_id,model,effort,priority) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                            (str(job.id), prompt, job.status.value, job.provider, job.created_at.isoformat(), str(bot.id), reason, source, str(routine_id) if routine_id else None, bot.model, job.effort, _priority(source) if priority is None else priority))
-                cursor = db.execute("INSERT INTO messages (bot_id,role,sender,source,text,job_id,created_at,attachments) VALUES (?,?,?,?,?,?,?,?)",
-                                    (str(bot.id), "user", sender, source, text, str(job.id), now().isoformat(), json.dumps(attachment_ids or [])))
+                cursor = db.execute("INSERT INTO messages (bot_id,role,sender,source,text,job_id,created_at,attachments,"
+                                    "reply_to,reply_quote) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                    (str(bot.id), "user", sender, source, text, str(job.id), now().isoformat(),
+                                     json.dumps(attachment_ids or []), *(reply or (None, None))))
                 if sender is None and source in ("chat", "api"):
                     # 0.11.10: the owner's message supersedes a queued (or cap-held) chat continuation
                     db.execute("UPDATE jobs SET status='cancelled', finished_at=?, error='superseded by your message' "
@@ -3166,12 +3576,49 @@ class JobStore:
             " THEN COALESCE(j.evidence, (SELECT e.note FROM assignment_events e WHERE e.job_id=j.id AND e.kind='evidence'"
             " ORDER BY e.id DESC LIMIT 1)) END AS evidence,"
             " COALESCE((SELECT a.from_bot FROM agent_messages a WHERE a.job_id=m.job_id LIMIT 1),"
-            " (SELECT a.from_bot FROM agent_messages_x a WHERE a.sender_message_id=m.id OR a.target_message_id=m.id"
-            " LIMIT 1)) AS agent_from"
+            " (SELECT a.from_bot FROM agent_message_links l JOIN agent_messages a ON a.id=l.message_id WHERE l.sender_message_id=m.id LIMIT 1),"
+            " (SELECT a.from_bot FROM agent_message_links l JOIN agent_messages a ON a.id=l.message_id WHERE l.target_message_id=m.id LIMIT 1)) AS agent_from"
             f" FROM (SELECT * FROM messages WHERE {where} ORDER BY id DESC LIMIT ?) AS m"
             " LEFT JOIN jobs AS j ON j.id=m.job_id ORDER BY m.id",
             (*args, limit),
         ).fetchall()
+
+    @staticmethod
+    def _reply_previews(db: sqlite3.Connection, bot_id: UUID | str, rows: list) -> dict[int, dict]:
+        """1.0.13: id -> {id, sender, text (first line, clipped), created_at, archived} of the messages
+        these rows reply to (same bot only)."""
+        wanted = sorted({row["reply_to"] for row in rows if row["reply_to"]})
+        if not wanted:
+            return {}
+        found = db.execute(f"SELECT id, bot_id, role, sender, source, text, created_at, archived_at, hidden FROM messages "
+                           f"WHERE bot_id=? AND id IN ({','.join('?' * len(wanted))})", (str(bot_id), *wanted)).fetchall()
+        name = db.execute("SELECT name FROM bots WHERE id=?", (str(bot_id),)).fetchone()
+        out = {}
+        for item in found:
+            values = dict(item)
+            line = next((part.strip() for part in (values["text"] or "").splitlines() if part.strip()), "")
+            if len(line) > REPLY_PREVIEW_CHARS:
+                line = line[:REPLY_PREVIEW_CHARS].rstrip() + "…"
+            out[values["id"]] = {"id": values["id"], "sender": _reply_label(values) or (name["name"] if name else "Bot"),
+                                 "author": message_author(values)[0], "text": line or "(no text)",
+                                 "created_at": values["created_at"],
+                                 "archived": bool(values["archived_at"] or values["hidden"])}
+        return out
+
+    def reply_preview(self, bot_id: UUID | str, message_id: int) -> dict:
+        with closing(self._connect()) as db:
+            return (self._reply_previews(db, bot_id, [{"reply_to": message_id}]).get(message_id)
+                    or {"id": message_id, "missing": True})
+
+    def reply_target(self, bot_id: UUID | str, message_id: int) -> tuple[int, str]:
+        """1.0.13: (id, prompt quote) of the message the owner replies to; ReplyError unless it is an
+        existing message of this bot's chat that the chat shows (not archived, not hidden)."""
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT * FROM messages WHERE id=? AND bot_id=? AND archived_at IS NULL AND hidden=0",
+                             (int(message_id), str(bot_id))).fetchone()
+        if row is None:
+            raise ReplyError("reply_to: no such message in this bot's chat")
+        return row["id"], reply_quote_text(dict(row))
 
     def _hydrate(self, db: sqlite3.Connection, bot_id: UUID | str, rows: list[sqlite3.Row]) -> list[Message]:
         """Rows to Messages with their question, usage notice and approval cards."""
@@ -3186,8 +3633,11 @@ class JobStore:
         approvals = {row["id"]: dict(row) for row in db.execute(
             f"SELECT * FROM approvals WHERE id IN ({','.join('?' * len(approval_ids))})",
             approval_ids)} if approval_ids else {}
+        previews = self._reply_previews(db, bot_id, rows)
         out = []
         for row in rows:
+            if row["reply_to"]:
+                row = {**dict(row), "reply_preview": previews.get(row["reply_to"]) or {"id": row["reply_to"], "missing": True}}
             approval = approvals.get(row["approval_id"]) if row["approval_id"] else None
             card = approval_card(self, approval) if approval else None
             if card is not None:
@@ -3285,7 +3735,7 @@ class JobStore:
             (bot_id, before_id),
         ).fetchall()
         messages = [_model(Message, row, ("created_at", "archived_at")) for row in rows]
-        chars = len(text) + sum(len(m.text) + 64 for m in messages)
+        chars = len(text) + sum(len(m.text) + len(m.reply_quote or "") + 64 for m in messages)
         if chars > SEED_MAX_CHARS:
             raise EditError(413, f"the remaining chat is too long to seed a fresh session ({chars} > {SEED_MAX_CHARS} characters)")
         images = [(m.id, name) for m in messages for name in m.attachments]
@@ -3327,10 +3777,11 @@ class JobStore:
 
     def edit_message(
         self, bot: Bot, message_id: int, text: str, reason: str | None,
-        attachment_ids: list[str],
+        attachment_ids: list[str], reply: tuple[int, str] | None = None,
     ) -> tuple[Message, Job]:
         """Archive *message_id* and everything after it, queue the replacement, and record
-        that the bot's provider session must be reset - all in one transaction.
+        that the bot's provider session must be reset - all in one transaction. The replacement keeps
+        the original's reply (1.0.13: reply_to and its quote, also in the prompt) unless *reply* is given.
 
         Rechecks ownership, archive state, the seed and pending jobs under the write lock;
         a job that appeared since the caller's checks makes this fail with 409.
@@ -3344,6 +3795,9 @@ class JobStore:
             db.execute("BEGIN IMMEDIATE")
             try:
                 original = self._editable(db, key, message_id)
+                if reply is None and original["reply_to"]:
+                    reply = (original["reply_to"], original["reply_quote"])
+                prompt = with_reply(reply[1] if reply else None, text)
                 pending = [row["id"] for row in db.execute(
                     "SELECT id FROM jobs WHERE bot_id=? AND status IN ('queued','running') ORDER BY created_at, id",
                     (key,),
@@ -3368,15 +3822,16 @@ class JobStore:
                 db.execute(
                     "INSERT INTO jobs (id,prompt,status,provider,created_at,bot_id,reason,source,model,effort,"
                     "assignment_id,assignment_turn,priority) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (str(job.id), text, job.status.value, job.provider, job.created_at.isoformat(), key,
+                    (str(job.id), prompt, job.status.value, job.provider, job.created_at.isoformat(), key,
                      reason, job.source, bot.model, job.effort, linked["id"] if linked else None, turn,
                      1 if linked else 0),
                 )
+                job = job.model_copy(update={"prompt": prompt})
                 cursor = db.execute(
-                    "INSERT INTO messages (bot_id,role,sender,source,text,job_id,created_at,attachments,edit_of)"
-                    " VALUES (?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO messages (bot_id,role,sender,source,text,job_id,created_at,attachments,edit_of,"
+                    "reply_to,reply_quote) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (key, "user", None, original["source"], text, str(job.id), stamp,
-                     json.dumps(attachment_ids), message_id),
+                     json.dumps(attachment_ids), message_id, *(reply or (None, None))),
                 )
                 new_id = cursor.lastrowid
                 # WORKING.md before the first turn being archived that changed it
@@ -3532,13 +3987,13 @@ class JobStore:
     def publish_outcome(
         self, bot_id: UUID | str, job_id: UUID | str, role: str, text: str, *,
         sender: str | None = None, source: str = "chat", attachments: list[str] | None = None,
-        hidden: bool = False, cut_chars: int = 0,
+        hidden: bool = False, cut_chars: int = 0, quiet: bool = False,
     ) -> Message | None:
         """Add a job's result to *bot_id*'s chat unless the turn that asked for it has been
         archived by an edit (checked and inserted in one transaction). Returns None if
-        dropped; the job record keeps the reply either way."""
+        dropped; the job record keeps the reply either way. *quiet*: shown, never counted as unread."""
         ids = attachments or []
-        if len(ids) > 6 or any(not attachment_files.is_valid_id(name) for name in ids):
+        if len(ids) > max(attachment_files.max_attachments(), attachment_files.MAX_OUTGOING) or any(not attachment_files.is_valid_id(name) for name in ids):
             raise ValueError("invalid attachment ids")
         key, job_key = str(bot_id), str(job_id)
         with closing(self._connect()) as db:
@@ -3553,10 +4008,10 @@ class JobStore:
                     db.rollback()
                     return None
                 cursor = db.execute(
-                    "INSERT INTO messages (bot_id,role,sender,source,text,job_id,created_at,attachments,hidden,cut_chars)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO messages (bot_id,role,sender,source,text,job_id,created_at,attachments,hidden,cut_chars,"
+                    "quiet) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (key, role, sender, source, text, job_key, now().isoformat(), json.dumps(ids), int(hidden),
-                     max(0, cut_chars)),
+                     max(0, cut_chars), int(quiet)),
                 )
                 row = db.execute("SELECT * FROM messages WHERE id=?", (cursor.lastrowid,)).fetchone()
                 db.commit()
@@ -3581,8 +4036,8 @@ class JobStore:
     @staticmethod
     def _routine(row: sqlite3.Row | None) -> Routine | None:
         if row is not None:
-            row = dict(row) | {"enabled": bool(row["enabled"])}
-        return _model(Routine, row, ("created_at", "last_run_at", "scan_cursor", "pending_run"))
+            row = dict(row) | {"enabled": bool(row["enabled"]), "precheck": bool(row["precheck"])}
+        return _model(Routine, row, ("created_at", "last_run_at", "scan_cursor", "pending_run", "last_skip_at"))
 
     def create_routine(
         self,
@@ -3594,6 +4049,7 @@ class JobStore:
         catch_up: str = "once",
         created_by: str = "user",
         max_bot_routines: int | None = None,
+        precheck: bool = False,
     ) -> Routine:
         """*max_bot_routines* (bot-made routines) is checked in the insert's transaction."""
         routine_id = str(uuid4())
@@ -3605,10 +4061,10 @@ class JobStore:
                 ).fetchone()[0] >= max_bot_routines:
                     raise OverflowError(f"limit of {max_bot_routines} bot-made routines reached")
                 db.execute(
-                    "INSERT INTO routines (id,bot_id,cron,prompt,enabled,created_at,name,catch_up,scan_cursor,created_by)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO routines (id,bot_id,cron,prompt,enabled,created_at,name,catch_up,scan_cursor,created_by,"
+                    "precheck) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (routine_id, str(bot_id), cron, prompt, int(enabled), now().isoformat(), name, catch_up,
-                     _minute(now()).isoformat(), created_by),
+                     _minute(now()).isoformat(), created_by, int(precheck)),
                 )
                 db.commit()
             except BaseException:
@@ -3632,7 +4088,8 @@ class JobStore:
     def update_routine(self, routine_id: UUID | str, **fields: object) -> Routine | None:
         if not fields:
             return self.get_routine(routine_id)
-        if not fields.keys() <= {"cron", "prompt", "enabled", "last_run_at", "name", "bot_id", "catch_up", "scan_cursor"}:
+        if not fields.keys() <= {"cron", "prompt", "enabled", "last_run_at", "name", "bot_id", "catch_up", "scan_cursor",
+                                 "precheck"}:
             raise ValueError("unknown routine field")
         if ("cron" in fields or fields.get("enabled")) and "scan_cursor" not in fields:
             # a new schedule or a re-enabled routine starts now; time spent disabled is not "missed"
@@ -3644,7 +4101,7 @@ class JobStore:
             fields["bot_id"] = str(bot_id if isinstance(bot_id, UUID) else UUID(str(bot_id)))
         values = [
             int(v)
-            if k == "enabled"
+            if k in ("enabled", "precheck")
             else v.isoformat()
             if isinstance(v, datetime)
             else v
@@ -3665,6 +4122,29 @@ class JobStore:
             return False
         cursor = datetime.fromisoformat(row["scan_cursor"]) if row["scan_cursor"] else None
         return cursor == scanned.scan_cursor
+
+    def skip_routine_run(self, routine: Routine, cursor: datetime, fired: datetime, bot_id: UUID | str,
+                         notice: str | None = None) -> bool:
+        """Usage fixes: the pre-check found nothing changed, so the run due at *fired* is skipped with no model
+        call: the routine advances as if it ran (cursor, last_run_at, owed run cleared) and the skip is counted
+        (precheck_skips, last_skip_at). False if the routine changed since *routine* was read."""
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                if not self._routine_unchanged(db, routine):
+                    db.rollback()
+                    return False
+                db.execute("UPDATE routines SET scan_cursor=?, last_run_at=?, pending_run=NULL, "
+                           "precheck_skips=precheck_skips+1, last_skip_at=? WHERE id=?",
+                           (cursor.isoformat(), fired.isoformat(), now().isoformat(), str(routine.id)))
+                if notice and db.execute("SELECT 1 FROM bots WHERE id=?", (str(bot_id),)).fetchone():
+                    db.execute("INSERT INTO messages (bot_id,role,source,text,created_at) VALUES (?,?,?,?,?)",
+                               (str(bot_id), "system", "routine", notice, now().isoformat()))
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+        return True
 
     def advance_routine(self, routine: Routine, cursor: datetime, bot_id: UUID | str | None = None,
                         notice: str | None = None, *, pending: datetime | None = None) -> bool:
@@ -3690,35 +4170,23 @@ class JobStore:
 
     # --- 0.11.0 usage, budgets and timelines ---
 
-    def allow_budget(self, bot_id: UUID | str, turns: int, minutes: int, tokens: int) -> int:
-        """"Allow +N today": raise today's unattended budget and release the bot's held jobs
-        (returns how many). The extra lapses at 00:00 New York time."""
-        stamp = now()
+    def allow_budget(self, bot_id: UUID | str, turns: int = 0, minutes: int = 0, tokens: int = 0) -> int:
+        """1.0.14: there is no daily budget any more (smart limits, pacing.py). Kept for old clients: it
+        releases any of the bot's turns a pre-1.0.14 daily-budget hold still keeps waiting (returns how many);
+        the amounts are ignored."""
         with closing(self._connect()) as db:
-            db.execute("BEGIN IMMEDIATE")
-            try:
-                row = db.execute("SELECT budget_extra_json FROM bots WHERE id=?", (str(bot_id),)).fetchone()
-                if row is None:
-                    db.rollback()
-                    raise LookupError("bot not found")
-                extra = budgets.extra_today(row["budget_extra_json"], stamp)
-                extra = {"day": budgets.day_key(stamp), "turns": extra["turns"] + turns,
-                         "minutes": extra["minutes"] + minutes, "tokens": extra["tokens"] + tokens}
-                db.execute("UPDATE bots SET budget_extra_json=? WHERE id=?", (json.dumps(extra), str(bot_id)))
-                released = db.execute("UPDATE jobs SET not_before=NULL, failure_kind=NULL, error=NULL WHERE bot_id=? "
-                                      "AND status='queued' AND failure_kind=?", (str(bot_id), failures.BUDGET)).rowcount
-                db.commit()
-            except BaseException:
-                db.rollback()
-                raise
-        return released
+            if db.execute("SELECT 1 FROM bots WHERE id=?", (str(bot_id),)).fetchone() is None:
+                raise LookupError("bot not found")
+            return db.execute("UPDATE jobs SET not_before=NULL, failure_kind=NULL, error=NULL WHERE bot_id=? "
+                              "AND status='queued' AND failure_kind=?", (str(bot_id), failures.BUDGET)).rowcount
 
     def usage_by_day(self, days: int = 7) -> list[dict]:
-        """Per bot and New York day: all runs and unattended runs (turns, minutes, tokens, cost)."""
+        """Per bot and New York day: all runs and unattended runs (turns, minutes, tokens, cost). Reporting
+        only: since 1.0.14 there is no daily budget to hold against."""
         stamp = now()
         out = []
         with closing(self._connect()) as db:
-            bots = db.execute("SELECT id, name, daily_budget_json, budget_extra_json, scheduled_runs FROM bots").fetchall()
+            bots = db.execute("SELECT id, name FROM bots").fetchall()
             for back in range(days):
                 since = budgets.day_start(stamp, back)
                 until = budgets.next_day(since) if back else stamp
@@ -3728,14 +4196,8 @@ class JobStore:
                     if not mine and back:
                         continue
                     unattended = [item for item in mine if item["source"] in budgets.UNATTENDED]
-                    # what the daily budget counts: strict-profile runs, without gate refusals
-                    held = budgets.budget_sources(bot["scheduled_runs"])
-                    budgeted = [item for item in unattended if item["source"] in held and item["kind"] != "gate"]
                     out.append({"bot_id": bot["id"], "bot_name": bot["name"], "day": budgets.day_key(since),
-                                "all": budgets.totals(mine), "unattended": budgets.totals(unattended),
-                                "budgeted": budgets.totals(budgeted),
-                                **({"budget": budgets.budget_of(bot["daily_budget_json"]),
-                                    "extra": budgets.extra_today(bot["budget_extra_json"], stamp)} if not back else {})})
+                                "all": budgets.totals(mine), "unattended": budgets.totals(unattended)})
         return out
 
     def routine_runs(self, routine_id: UUID | str, limit: int = 50) -> list[dict]:

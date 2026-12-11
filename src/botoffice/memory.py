@@ -111,7 +111,14 @@ def merge_bounded(base: str, current: str, ours: str, seconds: float = MERGE_SEC
         return None
 
 
+def _in_group(path: Path) -> bool:
+    """data/groups or data/groups/<slug> (1.1.15: controller-written, bots read copies only)."""
+    return path.name == "groups" or path.parent.name == "groups"
+
+
 def _dir_mode(path: Path) -> int:
+    if _in_group(path):
+        return isolation.locked_dir_mode()
     # bots/<id> and the shared memory dir: sticky when isolated (see isolation.shared_dir_mode)
     return isolation.shared_dir_mode() if path.parent.name == "bots" or path.name in ("bots", "shared") \
         else isolation.dir_mode()
@@ -126,13 +133,15 @@ def _atomic_write(path: Path, text: str) -> None:
     """Replace *path* atomically; a link at *path* or above it (below the data dir) is refused or
     replaced, never written through."""
     _private_dir(path.parent)
-    safefs.write_text(path, text, isolation.file_mode())
+    safefs.write_text(path, text, isolation.locked_file_mode() if _in_group(path.parent) else isolation.file_mode())
 
 
 class Memory:
     def __init__(self, data_dir: Path):
         self.data_dir = data_dir
         safefs.add_root(data_dir)
+        from .groups import Groups
+        self.groups = Groups(self)  # 1.1.15: group shared memory (groups.py)
 
     def bot_dir(self, bot_id: UUID | str) -> Path:
         return self.data_dir / "bots" / str(bot_id)
@@ -198,7 +207,8 @@ class Memory:
         return current, merge_bounded(base, current, ours)
 
     def merge_write(self, path: Path, base: str, ours: str, job_id: UUID | str,
-                    prepared: tuple[str, Merge] | None = None, who: str = "a job") -> tuple[str, Path | None]:
+                    prepared: tuple[str, Merge] | None = None, who: str = "a job",
+                    dated: bool = True, allow=None) -> tuple[str, Path | None]:
         """Write a job's edit of *path* (made from *base*) without losing edits that other jobs
         or the GUI saved meanwhile: a three-way merge under the file's lock. Lines both sides
         changed keep the newer file's text; the job's version is appended under a marker.
@@ -206,9 +216,12 @@ class Memory:
         runs here within MERGE_SYNC_SECONDS. When no merge can be established (too large, over
         the time budget), the file is kept as it is and the job's whole version is saved next
         to it as ``<name>.conflict-<time>.md``, referenced under a dated heading. Returns the
-        file's text and that conflict file, if any."""
+        file's text and that conflict file, if any. *allow* (1.1.15 m2): a callable checked under the lock;
+        when it returns False nothing is written."""
         with self._lock(path.parent):
             current = self._read(path)
+            if allow is not None and not allow():
+                return current, None
             if prepared is not None and prepared[0] == current:
                 merge = prepared[1]
             else:
@@ -216,7 +229,10 @@ class Memory:
             conflict = None
             if merge is None:
                 moment = datetime.now(UTC)
-                conflict = path.with_name(f"{path.stem}.conflict-{moment:%Y%m%dT%H%M%S%fZ}.md")
+                if dated:
+                    conflict = path.with_name(f"{path.stem}.conflict-{moment:%Y%m%dT%H%M%S%fZ}.md")
+                else:  # a topic: a valid slug, so the bot sees it in memory/ (1.1.14)
+                    conflict = path.with_name(f"{path.stem[:34]}-conflict-{moment:%Y%m%d%H%M%S}.md")
                 _atomic_write(conflict, ours)
                 merged = (current.rstrip("\n") + f"\n\n## Unmerged edit from {who} ({moment:%Y-%m-%d %H:%M} UTC)\n"
                           f"This version could not be merged safely; it is kept in `{conflict.name}` "
@@ -228,7 +244,8 @@ class Memory:
             if merged != current:
                 mtime = freshness._mtime(path)
                 _atomic_write(path, merged)
-                freshness.record(path, current, merged, who, mtime)
+                if dated:  # topic files carry no freshness tags (their ledger would be shared by all bots)
+                    freshness.record(path, current, merged, who, mtime)
             return merged, conflict
 
     def worklog_path(self, bot_id: UUID | str) -> Path:
@@ -254,6 +271,40 @@ class Memory:
         _private_dir(self.data_dir / "bots")
         # no lock (as before 0.12.24): its callers hold the chat lock, and a lock failure must not drop a reply
         self._write_dated(self.working_path(bot_id), text, who)
+
+    def topics_dir(self, bot_id: UUID | str) -> Path:
+        return self.bot_dir(bot_id) / "topics"
+
+    def topic_path(self, bot_id: UUID | str, slug: str) -> Path:
+        return self.topics_dir(bot_id) / f"{slug}.md"
+
+    def read_topics(self, bot_id: UUID | str) -> dict[str, str]:
+        """slug -> text of the bot's valid topic files (1.1.14; see topics.read_dir for what is skipped)."""
+        from . import topics
+        return topics.read_dir(self.topics_dir(bot_id))
+
+    def update_topic(self, bot_id: UUID | str, slug: str, change) -> bool:
+        """1.1.16: replace a topic with ``change(current)`` under the directory lock (a stale mark, a link fix);
+        False when the topic is missing or *change* returns the same text."""
+        path = self.topic_path(bot_id, slug)
+        with self._lock(path.parent):
+            current = self._read(path)
+            if not current:
+                return False
+            after = change(current)
+            if after == current:
+                return False
+            _atomic_write(path, after)
+            return True
+
+    def delete_topic(self, bot_id: UUID | str, slug: str, base: str) -> bool:
+        """Remove a topic the bot deleted in its job dir, only if the file on disk is still the turn-start copy."""
+        path = self.topic_path(bot_id, slug)
+        with self._lock(path.parent):
+            if self._read(path) != base:
+                return False
+            safefs.unlink(path)
+            return True
 
     def ensure_shared(self) -> None:
         if not self.shared_path.exists():

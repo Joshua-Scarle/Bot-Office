@@ -245,7 +245,9 @@ def test_unread_gui_smoke():
 
     page = CHAT_PAGE.read_text()
     assert '"/read"' in page and '"/unread"' in page
-    assert 'id="mark-unread"' in page and "Mark as unread (Alt+U)" in page
+    # 1.2.0: no Unread button in the header; "Mark as unread" is the first item of a bot's ⋯ menu, Alt+U stays
+    assert 'id="mark-unread"' not in page and 'text: "Mark as unread", run: () => markUnread(botId)' in page
+    assert "event.altKey" in page and 'event.key === "u"' in page
     assert "oncontextmenu" in page and "document.title" in page
     assert '"visibilitychange"' in page
     # background reads never clear a manual unread; the revision travels with every read

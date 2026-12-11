@@ -272,9 +272,170 @@ def test_the_page_hides_effort_for_the_same_models_the_server_does():
     page = CHAT_PAGE.read_text()
     start = page.index("function modelCarriesEffort")
     func = page[start:page.index("\n", start)]
-    cases = [("antigravity", m) for m in ("gemini-3.8-flash-high", "gemini-3.8-flash-LOW", "x-xhigh", "gemini-3.8-pro", "gemini-high-x", "")]
-    cases += [("claude", "claude-opus-5-5"), ("codex", "gpt-6.1-high"), ("opencode", "a/b-max")]
+    cases = [("antigravity", m) for m in ("gemini-3.8-flash-high", "gemini-3.8-flash-LOW", "x-xhigh", "gemini-3.8-pro", "gemini-high-x", "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator", "gemini-pro-orchestrator-argon", "")]
+    cases += [("claude", "claude-opus-5-5"), ("claude", "gemini-pro-orchestrator-neon"), ("codex", "gpt-6.1-high"), ("opencode", "a/b-max")]
     script = func + f"\nconst out = {json.dumps(cases)}.map(([e, m]) => modelCarriesEffort(e, m));\nconsole.log(JSON.stringify(out));"
     got = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True, timeout=30).stdout)
     assert got == [model_carries_effort(e, m) for e, m in cases]
     assert "const levels = fixed ? [] : effortsFor(engine);" in page and "modelCarriesEffort(bot.engine, bot.model)" in page
+
+
+def test_orchestrator_neon_passes_settings_and_omits_effort(tmp_path):
+    """1.1.3: gemini-pro-orchestrator-neon omits --model/--effort and passes --settings with real effort."""
+    from botoffice.catalog import effective_effort, model_carries_effort
+    ws = workspace_of(tmp_path)
+    adapter = AntigravityAdapter(executable="agy")
+    model = "gemini-pro-orchestrator-neon"
+    assert model_carries_effort("antigravity", model)
+    assert effective_effort("antigravity", model, "medium") is None
+
+    for raw_effort, label in ((None, "Medium"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "High")):
+        job = make_job(ws).model_copy(update={"model": model, "effort": raw_effort})
+        args = adapter._exec_args(ws, job, None)
+        assert "--model" not in args
+        assert "--effort" not in args
+        assert "--settings" in args
+        assert json.loads(args[args.index("--settings") + 1]) == {
+            "model": "Orchestrator (Neon)",
+            "orchestrator": {
+                "planner": f"Gemini 4 Neon ({label})",
+                "executor": f"Gemini 4 Hydrogen ({label})",
+                "effortByBase": {
+                    "Gemini 4 Neon": label,
+                    "Gemini 4 Hydrogen": label,
+                },
+            },
+        }
+
+    # per-bot override in antigravity-orchestrator.json
+    job = make_job(ws).model_copy(update={"model": model, "effort": "medium"})
+    bot_dir = tmp_path / "data" / "bots" / str(job.bot_id)
+    bot_dir.mkdir(parents=True, exist_ok=True)
+    (bot_dir / "antigravity-orchestrator.json").write_text(json.dumps({
+        "planner": "gemini-4-neon-high",
+        "executor": "gemini-4-hydrogen-low",
+    }))
+    args_override = adapter._exec_args(ws, job, None)
+    assert "--model" not in args_override and "--effort" not in args_override
+    assert json.loads(args_override[args_override.index("--settings") + 1]) == {
+        "model": "Orchestrator (Neon)",
+        "orchestrator": {
+            "planner": "Gemini 4 Neon (High)",
+            "executor": "Gemini 4 Hydrogen (Low)",
+            "effortByBase": {
+                "Gemini 4 Neon": "High",
+                "Gemini 4 Hydrogen": "Low",
+            },
+        },
+    }
+
+    # malformed / invalid / banned values fall back to defaults
+    (bot_dir / "antigravity-orchestrator.json").write_text(json.dumps({
+        "planner": "gemini-4-carbon-high",
+        "executor": "--bad-flag",
+    }))
+    args_fallback = adapter._exec_args(ws, job, None)
+    assert json.loads(args_fallback[args_fallback.index("--settings") + 1]) == {
+        "model": "Orchestrator (Neon)",
+        "orchestrator": {
+            "planner": "Gemini 4 Neon (Medium)",
+            "executor": "Gemini 4 Hydrogen (Medium)",
+            "effortByBase": {
+                "Gemini 4 Neon": "Medium",
+                "Gemini 4 Hydrogen": "Medium",
+            },
+        },
+    }
+
+    # non-orchestrator models pass --model and do not pass --settings
+    plain = adapter._exec_args(ws, make_job(ws).model_copy(update={"model": "gemini-4-neon-medium"}), None)
+    assert plain[plain.index("--model") + 1] == "gemini-4-neon-medium"
+    assert "--settings" not in plain and "--effort" not in plain
+
+
+def test_antigravity_pre_tool_use_hook_parsing_and_gate_exit_zero():
+    """1.0.20.5: agy sends camelCase toolCall payloads and enforces {"decision":"deny"} only on exit 0."""
+    import subprocess, sys
+    from botoffice import git_guard, rules
+    from botoffice.api import CHAT_PAGE
+
+    payload = {
+        "hookEventName": "PreToolUse",
+        "cwd": "/tmp/ws",
+        "toolCall": {
+            "id": "toolu_01",
+            "name": "run_command",
+            "args": {"CommandLine": "touch /tmp/x && echo bot-office-probe-canary"},
+        },
+    }
+    assert git_guard.readable_event(payload)
+    action = rules.parse_event(payload)
+    assert action.tool == "run_command"
+    assert action.command == "touch /tmp/x && echo bot-office-probe-canary"
+    assert action.cwd == "/tmp/ws"
+
+    gate = Path(__file__).resolve().parents[1] / "bin" / "bot-office-gate"
+    clean_env = {"PATH": "/usr/bin:/bin"}
+    # local mode denies a protected path with exit 0 + {"decision":"deny"} for antigravity
+    secret_payload = {
+        "hookEventName": "PreToolUse",
+        "cwd": "/tmp/ws",
+        "toolCall": {"name": "read_file", "args": {"Path": "/home/ubuntu/printpilot-agentdesk/data/token"}},
+    }
+    res = subprocess.run([sys.executable, str(gate), "antigravity", "--mode", "local"],
+                         input=json.dumps(secret_payload), env=clean_env, capture_output=True, text=True, timeout=15)
+    assert res.returncode == 0
+    out = json.loads(res.stdout)
+    assert out["decision"] == "deny" and "/data/token" in out["reason"]
+
+    # safe command in local mode returns exit 0 + {"decision":"allow"}
+    safe_payload = {
+        "hookEventName": "PreToolUse",
+        "cwd": "/tmp/ws",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "echo hi"}},
+    }
+    res_ok = subprocess.run([sys.executable, str(gate), "antigravity", "--mode", "local"],
+                            input=json.dumps(safe_payload), env=clean_env, capture_output=True, text=True, timeout=15)
+    assert res_ok.returncode == 0
+    assert json.loads(res_ok.stdout) == {"decision": "allow"}
+
+    # local-mode guarded run_command (force push) denies via _local_guard with exit 0 + {"decision":"deny"}
+    guarded_payload = {
+        "hookEventName": "PreToolUse",
+        "workspacePaths": ["/tmp/ws"],
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "git push --force origin feature", "toolSummary": "Force push"}},
+    }
+    res_guard = subprocess.run([sys.executable, str(gate), "antigravity", "--mode", "local"],
+                               input=json.dumps(guarded_payload), env=clean_env, capture_output=True, text=True, timeout=15)
+    assert res_guard.returncode == 0
+    out_guard = json.loads(res_guard.stdout)
+    assert out_guard["decision"] == "deny" and "--force" in out_guard["reason"].lower()
+
+    # call_mcp_tool normalizes to mcp__<ServerName>__<ToolName> (and fails closed when missing)
+    mcp_payload = {
+        "hookEventName": "PreToolUse",
+        "workspacePaths": ["/tmp/ws"],
+        "toolCall": {
+            "name": "call_mcp_tool",
+            "args": {"ServerName": "github", "ToolName": "delete_repository", "Arguments": {"repo": "o/r", "Url": "https://example.com"}},
+        },
+    }
+    mcp_action = rules.parse_event(mcp_payload)
+    assert mcp_action.tool == "mcp__github__delete_repository"
+    assert mcp_action.cwd == "/tmp/ws" and mcp_action.urls == ["https://example.com"]
+    assert rules.parse_event({"toolCall": {"name": "call_mcp_tool", "args": {}}}).tool == "mcp__unknown"
+
+    # write_file PascalCase Content does not trigger false-positive secrets tripwire; Path/TargetFile extracted
+    wf_action = rules.parse_event({
+        "toolCall": {"name": "write_file", "args": {"Path": "/tmp/ws/notes.md", "Content": "Never read /data/token"}}
+    })
+    assert wf_action.paths == ["/tmp/ws/notes.md"]
+    assert "/data/token" not in wf_action.text
+
+    # run_command fingerprint ignores cosmetic agy fields like toolSummary and WaitMsBeforeAsync
+    a1 = rules.parse_event({"toolCall": {"name": "run_command", "args": {"CommandLine": "git push origin main", "toolSummary": "A", "WaitMsBeforeAsync": 5000}}})
+    a2 = rules.parse_event({"toolCall": {"name": "run_command", "args": {"CommandLine": "git push origin main", "toolSummary": "B", "WaitMsBeforeAsync": 10000}}})
+    assert a1.fingerprint == a2.fingerprint
+
+    # YOLO red banner removed per owner request
+    assert "yolo-banner" not in CHAT_PAGE.read_text()

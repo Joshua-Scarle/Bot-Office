@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import os
 import re
+import hashlib
+import shutil
 import stat
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,15 +17,23 @@ from . import isolation
 from .outgoing_images import SIDECAR
 
 MAX_BYTES = 10 * 1024 * 1024
-MAX_COUNT = 1000
+MAX_COUNT = 10000  # 1.1.17: bulk uploads; the disk guard (min_free_bytes) is the real limit
 MAX_OUTGOING = 6
 MAX_SIDECAR_BYTES = 64 * 1024
 MAX_CANDIDATES = 32
 SNIFF_BYTES = 32
 INDEX_FILE = "INDEX.md"
-MAX_TOTAL = 500 * 1024 * 1024
-GLOBAL_MAX_TOTAL = 2 * 1024 * 1024 * 1024
+MAX_TOTAL = 4 * 1024 * 1024 * 1024
+GLOBAL_MAX_TOTAL = 16 * 1024 * 1024 * 1024  # 1.1.17: raised with the disk guard
 UNREFERENCED_TTL = 24 * 60 * 60
+# 1.2.3: an upload is streamed to ".upload-<32 hex>.part" in the bot's folder, then renamed to its id. The name never
+# matches an id; a partial left by a crash is removed by the prune once it is a day old (a live one is written to at
+# least every UPLOAD_FLUSH_SECONDS, so its mtime stays fresh).
+PARTIAL_RE = re.compile(r"\.upload-[0-9a-f]{32}\.part\Z")
+PARTIAL_TTL = 24 * 60 * 60
+# 1.2.3: a quota check and the store it allows are one step. Uploads now hold only their own bot's lock, and a bot's
+# outgoing files are stored with no lock at all, so the per-bot and global quota checks share this one.
+_QUOTA = threading.Lock()
 ID_RE = re.compile(r"\d{4}-\d{2}-\d{2}-[0-9a-f]{32}\.(?:png|jpg|gif|webp)\Z")
 EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
 
@@ -31,8 +42,8 @@ EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "imag
 UPLOADS_DIR = "uploads"
 FILE_ID_RE = re.compile(r"\d{4}-\d{2}-\d{2}-[0-9a-f]{32}-[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
 DEFAULT_MAX_FILE_MB = 50
-FILE_MAX_COUNT = 1000
-FILE_MAX_TOTAL = 1024 * 1024 * 1024
+FILE_MAX_COUNT = 10000  # 1.1.17: bulk uploads; the disk guard is the real limit
+FILE_MAX_TOTAL = 20 * 1024 * 1024 * 1024
 
 # 0.12.4: how a stored file is served. Chosen from the stored extension only, never from what the bytes claim:
 # a PDF and plain text may be previewed; everything else (xml, scripts as pages, archives...) is a download.
@@ -74,6 +85,114 @@ def max_file_bytes() -> int:
     except ValueError:
         mb = DEFAULT_MAX_FILE_MB
     return int(max(mb, 0.001) * 1024 * 1024)
+
+
+DEFAULT_MAX_ATTACHMENTS = 200
+DEFAULT_MIN_FREE_GB = 3.0
+JUNK_NAMES = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
+
+
+def max_attachments() -> int:
+    """1.1.17: attachments per owner message: BOT_OFFICE_MAX_ATTACHMENTS (default 200)."""
+    try:
+        count = int(os.environ.get("BOT_OFFICE_MAX_ATTACHMENTS", DEFAULT_MAX_ATTACHMENTS))
+    except ValueError:
+        count = DEFAULT_MAX_ATTACHMENTS
+    return max(count, 1)
+
+
+def min_free_bytes() -> int:
+    """1.1.17: an upload is refused when free space on the data volume would drop below this
+    (BOT_OFFICE_MIN_FREE_GB, default 3)."""
+    try:
+        gb = float(os.environ.get("BOT_OFFICE_MIN_FREE_GB", DEFAULT_MIN_FREE_GB))
+    except ValueError:
+        gb = DEFAULT_MIN_FREE_GB
+    return int(max(gb, 0.0) * 1024 * 1024 * 1024)
+
+
+class DiskFull(OverflowError):
+    """1.1.17: the data volume is too full to store this (a subclass of OverflowError: callers that already
+    refuse a quota stay correct; the owner route answers 507 with this message)."""
+
+
+DISK_FULL_TEXT = "server disk is nearly full: this upload was not stored"
+
+
+def disk_too_full(data_dir: Path, incoming: int) -> bool:
+    """True if storing *incoming* more bytes would leave less than the free-space floor on the data volume."""
+    try:
+        free = shutil.disk_usage(data_dir).free
+    except OSError:
+        return False  # cannot tell: the store itself fails clearly if the disk is really full
+    return free - incoming < min_free_bytes()
+
+
+# 1.1.17: concurrent uploads each pass a plain check against the same free space. An upload in flight reserves
+# its size here (under a lock) so the next check sees it; released when the upload ends, stored or not.
+_reserve_lock = threading.Lock()
+_reserved = 0
+
+
+def reserve_disk(data_dir: Path, nbytes: int) -> bool:
+    """Reserve *nbytes* of the free space for an upload in flight; False (nothing reserved) if it would not fit."""
+    global _reserved
+    with _reserve_lock:
+        if disk_too_full(data_dir, nbytes + _reserved):
+            return False
+        _reserved += max(nbytes, 0)
+        return True
+
+
+def release_disk(nbytes: int) -> None:
+    global _reserved
+    with _reserve_lock:
+        _reserved = max(_reserved - max(nbytes, 0), 0)
+
+
+def _guard_disk(data_dir: Path, nbytes: int) -> None:
+    """1.1.17: every store goes through this (owner uploads and bot-written attachments alike)."""
+    if disk_too_full(data_dir, nbytes):
+        raise DiskFull(DISK_FULL_TEXT)
+
+
+def is_junk(name: str) -> bool:
+    return re.split(r"[\\/]", name)[-1].lower() in JUNK_NAMES
+
+
+def safe_relpath(directory: str, raw_name: str) -> str:
+    """1.1.17: a file name that keeps its folder, for the stored id (which has no slash): each part is reduced to
+    plain characters (``.`` and ``..`` parts vanish, so no traversal) and joined with ``__``. Kept to 100
+    characters, from the end, so the file's own name survives a deep path. When the cleaning changed a folder
+    name (``a b`` and ``a_b`` would collide) or the path was cut, a short hash of the real folder is put in
+    front, so two different folders never show the same name."""
+    parts, lossy = [], False
+    raw_parts = [p for p in re.split(r"[\\/]", directory.replace("\x00", "")) if p not in ("", ".", "..")]
+    for part in raw_parts:
+        clean = re.sub(r"[^A-Za-z0-9._-]+", "_", part).strip("._-")
+        if clean != part or "__" in part:
+            lossy = True
+        if clean:
+            parts.append(clean)
+    leaf = safe_name(raw_name)
+    if "__" in leaf:
+        lossy = True  # a "__" in the file name could mimic a folder split
+    if not parts:
+        return leaf
+    joined = "__".join([*parts, leaf])
+    if len(joined) > 100:
+        lossy = True
+    if lossy:
+        tag = hashlib.sha1("/".join(raw_parts).encode("utf-8", "replace")).hexdigest()[:6]
+        joined = joined[-93:].lstrip("._-") or leaf
+        return f"{tag}-{joined}"[:100]
+    return joined
+
+
+def manifest_text(items: list[tuple[str, int, str]]) -> str:
+    """1.1.17: one line per attached file: name, size in bytes, absolute path (written with safefs by the caller)."""
+    lines = [f"{name}\t{size}\t{where}" for name, size, where in items]
+    return "# name<TAB>size in bytes<TAB>absolute path\n" + "\n".join(lines) + "\n"
 
 
 def stored_limit(name: str) -> int:
@@ -137,7 +256,13 @@ def save_file(data_dir: Path, bot_id, data: bytes, raw_name: str,
     """Store an uploaded file of any type as uploads/<date>-<uuid>-<safe name>, mode 0400, never overwriting."""
     if len(data) > max_file_bytes():
         raise ValueError("file too large")
-    prune(data_dir, referenced or {})
+    _guard_disk(data_dir, len(data))  # 1.1.17: every caller, bot replies included
+    prune_if_due(data_dir, referenced)
+    with _QUOTA:
+        return _store_file(data_dir, bot_id, data, raw_name)
+
+
+def _store_file(data_dir: Path, bot_id, data: bytes, raw_name: str) -> str:
     path = uploads_directory(data_dir, bot_id, create=True)
     entries = [p for p in path.iterdir() if FILE_ID_RE.fullmatch(p.name)]
     if len(entries) >= FILE_MAX_COUNT or sum(p.lstat().st_size for p in entries) + len(data) > FILE_MAX_TOTAL:
@@ -343,6 +468,7 @@ def collect_outgoing(data_dir: Path, bot_id, workspace: Path, audit: str, text: 
     quota = {False: False, True: False}  # by origin: reply markup (images) / sidecar (files)
     skipped = {False: 0, True: 0}
     refused = 0  # sidecar files on the denylist
+    disk_full = False
     deny_dirs, deny_files = denylist(data_dir, private_dir)
     # candidates past the cap are never opened; remote URLs stay as the bot wrote them
     for path, from_sidecar in paths[MAX_CANDIDATES:]:
@@ -386,6 +512,8 @@ def collect_outgoing(data_dir: Path, bot_id, workspace: Path, audit: str, text: 
             ids.append(name)
             referenced.setdefault(str(bot_id), set()).add(name)
             saved.add(resolved)
+        except DiskFull:
+            disk_full = True
         except OverflowError:
             quota[from_sidecar] = True
         except Denied:
@@ -404,6 +532,8 @@ def collect_outgoing(data_dir: Path, bot_id, workspace: Path, audit: str, text: 
         text += "\n\nAn image could not be attached because the image storage quota is full."
     if quota[True]:
         text += "\n\nA file could not be attached because the storage quota is full."
+    if disk_full:
+        text += "\n\nA file could not be attached because the server disk is nearly full."
     if refused:
         text += f"\n\n{refused} {'file was' if refused == 1 else 'files were'} not attached: a protected location."
     for from_sidecar, kind in ((False, "image"), (True, "file")):
@@ -435,10 +565,16 @@ def _prune_folder(folder: Path, pattern: re.Pattern, kept: set[str], cutoff: flo
     if not folder.exists():
         return
     for entry in folder.iterdir():
+        if PARTIAL_RE.fullmatch(entry.name):  # 1.2.3: a streamed upload that never finished (crash, power loss)
+            info = entry.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_mtime < time.time() - PARTIAL_TTL:
+                entry.unlink(missing_ok=True)
+            continue
         if pattern.fullmatch(entry.name) and entry.name not in kept:
             info = entry.lstat()
             if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff:
                 entry.unlink(missing_ok=True)
+                _usage.clear()
 
 
 def prune(data_dir: Path, referenced: dict[str, set[str]]) -> None:
@@ -456,6 +592,50 @@ def prune(data_dir: Path, referenced: dict[str, set[str]]) -> None:
                 continue
 
 
+# 1.1.17: a bulk upload stores hundreds of files; pruning every bot's folders (and reading every message for the
+# reference set) on each one is what made a batch slow. A store prunes at most once per PRUNE_INTERVAL_SECONDS.
+PRUNE_INTERVAL_SECONDS = 60.0
+_prune_at: dict[str, float] = {}
+
+
+def prune_due(data_dir: Path) -> bool:
+    """True when a store should prune (and so needs the reference set); read-only."""
+    return time.monotonic() - _prune_at.get(str(data_dir), float("-inf")) >= PRUNE_INTERVAL_SECONDS
+
+
+def prune_if_due(data_dir: Path, referenced: dict[str, set[str]] | None) -> None:
+    """Prune when due. ``referenced=None`` means the caller did not load the reference set: never prune then
+    (an empty set would delete files a message still references)."""
+    if referenced is None or not prune_due(data_dir):
+        return
+    _prune_at[str(data_dir)] = time.monotonic()
+    prune(data_dir, referenced)
+
+
+# 1.1.17: the total size of every bot's stored images (the global cap check) is a walk over all bots' folders;
+# kept for USAGE_TTL_SECONDS and grown by each store; any delete or prune drops it.
+USAGE_TTL_SECONDS = 30.0
+_usage: dict[str, tuple[float, int]] = {}
+
+
+def _images_total(data_dir: Path) -> int:
+    key = str(data_dir)
+    cached = _usage.get(key)
+    if cached and time.monotonic() - cached[0] < USAGE_TTL_SECONDS:
+        return cached[1]
+    total = 0
+    for bot in (data_dir / "bots").iterdir():
+        try:
+            other = directory(data_dir, bot.name)
+            if other.exists():
+                total += sum(p.lstat().st_size for p in other.iterdir()
+                             if stat.S_ISREG(p.lstat().st_mode) and not PARTIAL_RE.fullmatch(p.name))
+        except (OSError, ValueError):
+            continue
+    _usage[key] = (time.monotonic(), total)
+    return total
+
+
 def delete(data_dir: Path, bot_id, attachment_id: str) -> None:
     if not is_valid_id(attachment_id):
         raise ValueError("invalid attachment id")
@@ -464,6 +644,7 @@ def delete(data_dir: Path, bot_id, attachment_id: str) -> None:
     if not stat.S_ISREG(info.st_mode):
         raise ValueError("invalid attachment file")
     path.unlink()
+    _usage.clear()
 
 
 def size(data_dir: Path, bot_id, attachment_id: str) -> int:
@@ -494,8 +675,34 @@ def read(data_dir: Path, bot_id, attachment_id: str) -> bytes:
             os.close(fd)
 
 
+def read_head(data_dir: Path, bot_id, attachment_id: str, count: int = SNIFF_BYTES) -> bytes:
+    """1.1.17: the first *count* bytes of a stored attachment (enough to sniff an image type), after the same
+    checks as ``read``; a 200-image send no longer reads every image in full."""
+    if not is_valid_id(attachment_id):
+        raise ValueError("invalid attachment id")
+    path = folder_for(data_dir, bot_id, attachment_id) / attachment_id
+    limit = stored_limit(attachment_id)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError("invalid attachment file")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            return stream.read(count)
+    finally:
+        if fd != -1:
+            os.close(fd)
+
+
 def save(data_dir: Path, bot_id, data: bytes, mime: str, referenced: dict[str, set[str]] | None = None) -> str:
-    prune(data_dir, referenced or {})
+    _guard_disk(data_dir, len(data))  # 1.1.17: every caller, bot replies included
+    prune_if_due(data_dir, referenced)
+    with _QUOTA:
+        return _store_image(data_dir, bot_id, data, mime)
+
+
+def _store_image(data_dir: Path, bot_id, data: bytes, mime: str) -> str:
     path = directory(data_dir, bot_id, create=True)
     # only stored images count (INDEX.md does not); sent images are never deleted to make room
     entries = [p for p in path.iterdir() if ID_RE.fullmatch(p.name)]
@@ -505,14 +712,7 @@ def save(data_dir: Path, bot_id, data: bytes, mime: str, referenced: dict[str, s
             "Sent images are kept permanently and are never deleted automatically, so this upload was refused. "
             "Remove unsent uploads, or delete images you no longer need, then try again."
         )
-    total = 0
-    for bot in (data_dir / "bots").iterdir():
-        try:
-            other = directory(data_dir, bot.name)
-            if other.exists():
-                total += sum(p.lstat().st_size for p in other.iterdir() if stat.S_ISREG(p.lstat().st_mode))
-        except (OSError, ValueError):
-            continue
+    total = _images_total(data_dir)
     if total + len(data) > GLOBAL_MAX_TOTAL:
         raise OverflowError(
             f"Bot-Office image storage is full ({GLOBAL_MAX_TOTAL // (1024 ** 3)} GiB across all bots). "
@@ -528,7 +728,93 @@ def save(data_dir: Path, bot_id, data: bytes, mime: str, referenced: dict[str, s
     except BaseException:
         (path / name).unlink(missing_ok=True)
         raise
+    cached = _usage.get(str(data_dir))
+    if cached:
+        _usage[str(data_dir)] = (cached[0], cached[1] + len(data))
     return name
+
+
+class Upload:
+    """1.2.3: an owner upload streamed to ``.upload-<uuid>.part`` in the bot's folder, then renamed to its final id
+    (``finish_image`` / ``finish_file``), so a reader never sees half a file and the body is never held in memory."""
+
+    def __init__(self, data_dir: Path, bot_id, is_file: bool):
+        self.data_dir, self.bot_id, self.is_file = data_dir, bot_id, is_file
+        self.folder = (uploads_directory if is_file else directory)(data_dir, bot_id, create=True)
+        self.path = self.folder / f".upload-{uuid4().hex}.part"
+        self.size = 0
+        self.final: Path | None = None  # set once renamed into place
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        self._stream = os.fdopen(fd, "wb")
+
+    def write(self, data: bytes) -> None:
+        self._stream.write(data)
+        self._stream.flush()  # to the file now, so its size and mtime show the upload is alive
+        self.size += len(data)
+
+    def discard(self) -> None:
+        """Close and remove the partial file, and the stored one if it was already renamed (the request was cancelled
+        before the client was told its id). Safe to call twice."""
+        try:
+            self._stream.close()
+        finally:
+            self.path.unlink(missing_ok=True)
+            if self.final is not None:
+                self.final.unlink(missing_ok=True)
+                self.final = None
+                _usage.clear()
+
+    def _commit(self, name: str, folder: Path) -> str:
+        self._stream.flush()
+        os.fchmod(self._stream.fileno(), 0o440 if isolation.active() else 0o400)  # readable, never executable
+        self._stream.close()
+        target = folder / name
+        if target.exists():
+            raise FileExistsError(name)
+        os.rename(self.path, target)  # same folder, same volume: atomic
+        self.final = target
+        return name
+
+
+def finish_file(upload: Upload, raw_name: str) -> str:
+    """Store a streamed file as uploads/<date>-<uuid>-<safe name>: the same limits as ``save_file``, no pruning.
+    *raw_name* is already the cleaned name (``safe_relpath`` for a file from a folder). On any error the caller
+    discards the partial file."""
+    if upload.size > max_file_bytes():
+        raise ValueError("file too large")
+    with _QUOTA:
+        folder = uploads_directory(upload.data_dir, upload.bot_id, create=True)
+        entries = [p for p in folder.iterdir() if FILE_ID_RE.fullmatch(p.name)]
+        if len(entries) >= FILE_MAX_COUNT or sum(p.lstat().st_size for p in entries) + upload.size > FILE_MAX_TOTAL:
+            raise OverflowError(
+                f"This bot's file storage is full ({FILE_MAX_COUNT} files or {FILE_MAX_TOTAL // (1024 * 1024)} MiB). "
+                "Files sent in a message are kept; remove unsent uploads or ask for old files to be deleted."
+            )
+        return upload._commit(f"{datetime.now(UTC):%Y-%m-%d}-{uuid4().hex}-{safe_name(raw_name)}", folder)
+
+
+def finish_image(upload: Upload, mime: str) -> str:
+    """Store a streamed image as <date>-<uuid>.<ext>: the same limits as ``save``, no pruning. A named upload that
+    sniffs as an image was streamed into uploads/; it is moved to the image folder (same volume)."""
+    with _QUOTA:
+        path = directory(upload.data_dir, upload.bot_id, create=True)
+        entries = [p for p in path.iterdir() if ID_RE.fullmatch(p.name)]
+        if len(entries) >= MAX_COUNT or sum(p.lstat().st_size for p in entries) + upload.size > MAX_TOTAL:
+            raise OverflowError(
+                f"This bot's image storage is full ({MAX_COUNT} images or {MAX_TOTAL // (1024 * 1024)} MiB). "
+                "Sent images are kept permanently and are never deleted automatically, so this upload was refused. "
+                "Remove unsent uploads, or delete images you no longer need, then try again."
+            )
+        if _images_total(upload.data_dir) + upload.size > GLOBAL_MAX_TOTAL:
+            raise OverflowError(
+                f"Bot-Office image storage is full ({GLOBAL_MAX_TOTAL // (1024 ** 3)} GiB across all bots). "
+                "Sent images are never deleted automatically, so this upload was refused."
+            )
+        name = upload._commit(f"{datetime.now(UTC):%Y-%m-%d}-{uuid4().hex}.{EXTENSIONS[mime]}", path)
+        cached = _usage.get(str(upload.data_dir))
+        if cached:
+            _usage[str(upload.data_dir)] = (cached[0], cached[1] + upload.size)
+        return name
 
 
 def write_index(data_dir: Path, bot_id, rows: list[tuple]) -> Path:

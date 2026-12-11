@@ -669,6 +669,7 @@ NOUNS = {  # needs-you item (kind, state) -> (singular, plural); at most 19 char
     ("approval", "pending"): ("approval_waiting", "approvals_waiting"),
     ("approval", "expired"): ("expired_approval", "expired_approvals"),
     ("approval_batch", "pending"): ("approval_batch", "approval_batches"),  # 0.12.72: one item per batch
+    ("laptop", "pending"): ("approval_waiting", "approvals_waiting"),  # 1.1.21: a laptop request (answered in chat)
     ("assignment", "waiting_on_user"): ("task_waiting_on_you", "tasks_waiting_on_you"),
     ("assignment", "waiting_on_bot"): ("task_on_another_bot", "tasks_on_other_bots"),
     ("assignment", "blocked"): ("blocked_task", "blocked_tasks"),

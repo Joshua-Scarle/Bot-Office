@@ -342,27 +342,278 @@ def test_pid_of_another_user_refused(settings):
             run_watch.add(a, bot['id'], pid=4_000_000, note='no such process')
 
 
-def test_restart_ends_gone_pid_watches_without_turns(settings):
-    """Low: after a restart, watches whose processes are gone end with a chat line, no turn storm."""
+def test_restart_wakes_each_bot_once_for_its_ended_watches(settings):
+    """1.0.12 (was: chat line only): after a restart, watches whose processes are gone end, and their bot gets
+    one normal wake-up turn listing them (not one per watch), plus the chat line."""
     with client_for(settings) as client:
         bot, task = make(client)
+        other, _ = make(client, name='Bea')
         a = Assignments(client.app.state.store)
-        procs_ = [subprocess.Popen(['sleep', '30']) for _ in range(2)]
+        procs_ = [subprocess.Popen(['sleep', '30']) for _ in range(3)]
         try:
-            for p in procs_:
-                run_watch.add(a, bot['id'], assignment_id=task['id'], pid=p.pid, note=f'build {p.pid}')
+            ids = [run_watch.add(a, bot['id'], assignment_id=task['id'], pid=p.pid, note=f'build {p.pid}') for p in procs_[:2]]
+            ids.append(run_watch.add(a, other['id'], pid=procs_[2].pid, note='review'))
             for p in procs_:
                 p.terminate(); p.wait()
-            assert run_watch.after_restart(a) == 2
-            assert run_watch.poll(a) == 0 and not jobs_of(a.store, task['id'])
+            assert run_watch.after_restart(a) == 3
+            jobs = jobs_of(a.store, task['id'])
+            assert len(jobs) == 1
+            assert all(i[:8] in jobs[0].prompt for i in ids[:2]) and 'Bot-Office restarted' in jobs[0].prompt
+            assert len([j for j in a.store.list() if j.bot_id and str(j.bot_id) == other['id']]) == 1  # a chat turn
+            assert run_watch.poll(a) == 0 and run_watch.after_restart(a) == 0  # ended: never again
             with closing(a.store._connect()) as db:
                 lines = db.execute("SELECT text FROM messages WHERE bot_id=? AND text LIKE 'Bot-Office restarted%'",
                                    (bot['id'],)).fetchall()
+                rows = db.execute(f"SELECT status, end_reason, wakeup_id, ended_at FROM run_watches WHERE id IN "
+                                  f"({','.join('?' * 3)})", ids).fetchall()
             assert len(lines) == 1
+            assert {(r[0], r[1]) for r in rows} == {('cancelled', 'restart')} and all(r[2] and r[3] for r in rows)
+            listed = run_watch.admin_listing(a, bot['id'])
+            assert {w['how_ended'] for w in listed} == {'cancelled by restart'}
+            assert listed[0]['wakeup']['status'] == 'fired' and listed[0]['wakeup']['job_id'] == str(jobs[0].id)
         finally:
             for p in procs_:
                 if p.poll() is None:
                     p.terminate(); p.wait()
+
+
+def test_restart_wake_follows_the_wake_up_rules(settings):
+    """The restart wake-up is a normal wake-up: auto-continue off skips it (recorded on the watch)."""
+    from botoffice import continuation
+    with client_for(settings) as client:
+        bot, task = make(client)
+        a = Assignments(client.app.state.store)
+        proc = subprocess.Popen(['sleep', '30'])
+        wid = run_watch.add(a, bot['id'], assignment_id=task['id'], pid=proc.pid, note='build')
+        proc.terminate(); proc.wait()
+        continuation.update(a.store, {'enabled': False})
+        assert run_watch.after_restart(a) == 1
+        assert not jobs_of(a.store, task['id'])
+        item = run_watch.admin_listing(a, bot['id'])[0]
+        assert item['id'] == wid and item['how_ended'] == 'cancelled by restart'
+        assert item['detail'].startswith('restart wake-up skipped: auto-continue is off')
+
+
+OLD_DAILY_LIMIT = 24  # MAX_WAKEUPS_PER_DAY before 1.0.14 (smart limits removed it)
+
+
+def _fill_wake_limit(a, bot_id, hours_ago=1, n=OLD_DAILY_LIMIT + 6):
+    """*n* wake-ups fired in the last day: past the old daily limit."""
+    stamp = (now() - timedelta(hours=hours_ago)).isoformat()
+    with closing(a.store._connect()) as db:
+        db.executemany("INSERT INTO wakeups (id,bot_id,note,status,created_at,fired_at) VALUES (?,?,'old','fired',?,?)",
+                       [(str(uuid4()), bot_id, stamp, stamp) for _ in range(n)])
+        db.commit()
+
+
+def test_watch_past_the_old_daily_wake_limit_fires_at_once(settings, tmp_path):
+    """Dec 3 (MS Worker 1, MS Lead) and 1.0.14 smart limits: a watch that fires while the bot had more than 24
+    wake-ups in 24 hours wakes it at once (no daily limit any more): nothing is deferred or dropped."""
+    with client_for(settings) as client:
+        bot, task = make(client)
+        a = Assignments(client.app.state.store)
+        _fill_wake_limit(a, bot['id'])
+        proc = subprocess.Popen(['sleep', '30'])
+        wid = run_watch.add(a, bot['id'], assignment_id=task['id'], pid=proc.pid, note='apply the review')
+        proc.terminate(); proc.wait()
+        assert run_watch.poll(a) == 1
+        jobs = jobs_of(a.store, task['id'])
+        assert len(jobs) == 1 and f'PID {proc.pid} exited' in jobs[0].prompt
+        assert 'daily wake-up limit' not in jobs[0].prompt
+        item = run_watch.admin_listing(a, bot['id'])[0]
+        assert (item['id'], item['status'], item['how_ended'], item['deferred_at']) == (wid, 'fired', 'fired', None)
+        with closing(a.store._connect()) as db:
+            assert not db.execute("SELECT 1 FROM messages WHERE bot_id=? AND text LIKE 'Background work finished%'",
+                                  (bot['id'],)).fetchone()
+        assert run_watch.poll(a) == 0
+
+
+def test_a_watch_an_older_version_deferred_fires_at_the_next_poll(settings, tmp_path):
+    """A watch 1.0.12 deferred at its daily limit (pending, deferred_at, first result kept) fires at the first
+    poll after the upgrade, with its kept result, even past its deadline."""
+    with client_for(settings) as client:
+        bot, task = make(client)
+        a = Assignments(client.app.state.store)
+        proc = subprocess.Popen(['sleep', '30'])
+        wid = run_watch.add(a, bot['id'], assignment_id=task['id'], pid=proc.pid, note='apply the review')
+        proc.terminate(); proc.wait()
+        with closing(a.store._connect()) as db:
+            db.execute("UPDATE run_watches SET deferred_at=?, result=?, deadline=? WHERE id=?",
+                       ((now() - timedelta(hours=3)).isoformat(), f'PID {proc.pid} exited',
+                        (now() - timedelta(seconds=1)).isoformat(), wid))
+            db.commit()
+        assert run_watch.admin_listing(a, bot['id'])[0]['how_ended'].startswith('pending, deferred (pre-1.0.14')
+        assert run_watch.poll(a) == 1
+        [job] = jobs_of(a.store, task['id'])
+        assert f'PID {proc.pid} exited' in job.prompt and 'timed out' not in job.prompt
+        assert 'daily wake-up limit of an older Bot-Office version' in job.prompt
+
+
+@pytest.mark.parametrize('state', ['waiting_on_user', 'blocked'])
+def test_watch_that_could_never_fire_ends_now(settings, tmp_path, state):
+    """Review P3: a wake-up _fire cancels (blocked, waiting on the owner) ends at once with its reason, also
+    past the old daily limit."""
+    with client_for(settings) as client:
+        bot, task = make(client)
+        a = Assignments(client.app.state.store)
+        _fill_wake_limit(a, bot['id'])
+        wid = _add_due(a, bot['id'], assignment_id=task['id'], path=tmp_path / 'done', note='check it')
+        with closing(a.store._connect()) as db:
+            db.execute('UPDATE assignments SET status=? WHERE id=?', (state, task['id']))
+            db.commit()
+        assert run_watch.poll(a) == 0
+        with closing(a.store._connect()) as db:
+            waits = db.execute("SELECT 1 FROM messages WHERE bot_id=? AND text LIKE 'Background work finished%'",
+                               (bot['id'],)).fetchall()
+            skipped = db.execute("SELECT text FROM messages WHERE bot_id=? AND text LIKE 'Wake-up (\"check it\") skipped:%'",
+                                 (bot['id'],)).fetchall()
+        assert not waits and len(skipped) == 1
+        item = run_watch.admin_listing(a, bot['id'])[0]
+        assert (item['id'], item['status'], item['how_ended']) == (wid, 'cancelled', 'fired, but the wake-up was skipped')
+        assert item['detail'] and not item['deferred_at'] and item['result'] == 'file appeared'
+        assert not run_watch.listing(a, bot['id'])
+
+
+def test_watch_skip_reason_cut_to_120(settings, tmp_path):
+    """Review P3: the skip reason (here naming a long task title) is cut to 120 characters."""
+    with client_for(settings) as client:
+        bot, task = make(client, title='T' * 200)
+        a = Assignments(client.app.state.store)
+        _fill_wake_limit(a, bot['id'])
+        _add_due(a, bot['id'], assignment_id=task['id'], path=tmp_path / 'done', note='check')
+        with closing(a.store._connect()) as db:
+            db.execute('UPDATE assignments SET turns_used=budget_turns WHERE id=?', (task['id'],))
+            db.commit()
+        assert run_watch.poll(a) == 0
+        item = run_watch.admin_listing(a, bot['id'])[0]
+        assert item['detail'].startswith('the budget of') and len(item['detail']) == run_watch.WHY_CAP == 120
+        with closing(a.store._connect()) as db:
+            assert len(db.execute('SELECT end_detail FROM run_watches').fetchone()[0]) == 120
+
+
+def test_restart_auto_watches_get_the_chat_line_only(settings):
+    """Review P2: only manual PID watches trigger the restart wake-up; an auto watch ends with the chat line."""
+    with client_for(settings) as client:
+        bot, task = make(client)
+        a = Assignments(client.app.state.store)
+        job = SimpleNamespace(id='restart-auto-job', bot_id=bot['id'], assignment_id=task['id'])
+        proc = subprocess.Popen(['sleep', '30'], env={**os.environ, 'BOT_OFFICE_JOB_ID': job.id})
+        wid = run_watch.auto_watch(a, job, 'leftovers')
+        proc.terminate(); proc.wait()
+        assert wid and run_watch.after_restart(a) == 1
+        assert not [j for j in a.store.list() if j.bot_id and str(j.bot_id) == bot['id']]
+        with closing(a.store._connect()) as db:
+            assert db.execute("SELECT 1 FROM messages WHERE bot_id=? AND text LIKE 'Bot-Office restarted%leftovers%'",
+                              (bot['id'],)).fetchone()
+            assert not db.execute("SELECT 1 FROM wakeups WHERE bot_id=?", (bot['id'],)).fetchone()
+        item = run_watch.admin_listing(a, bot['id'])[0]
+        assert (item['how_ended'], item['detail'], item['wakeup']) == ('cancelled by restart', 'auto watch: chat line only', None)
+
+
+def test_restart_wake_past_the_old_limit_fires_once(settings):
+    """Review P2 and 1.0.14: past the old daily limit the restart wake-up is not deferred: one wake-up for the
+    bot's manual watches (on two tasks) fires at once, and a second restart adds nothing."""
+    with client_for(settings) as client:
+        bot, task = make(client)
+        a = Assignments(client.app.state.store)
+        second = client.post(f"/v1/bots/{bot['id']}/assignments", headers=H,
+                             json={"title": "Other", "goal": "g", "done_when": "d"}).json()
+        _fill_wake_limit(a, bot['id'])
+        procs_ = [subprocess.Popen(['sleep', '30']) for _ in range(2)]
+        ids = [run_watch.add(a, bot['id'], assignment_id=t, pid=p.pid, note=f'run {i}')
+               for i, (t, p) in enumerate(zip((task['id'], second['id']), procs_))]
+        for p in procs_:
+            p.terminate(); p.wait()
+        assert run_watch.after_restart(a) == 2
+        assert run_watch.after_restart(a) == 0 and run_watch.poll(a) == 0
+        mine = [j for j in a.store.list() if j.bot_id and str(j.bot_id) == bot['id']]
+        assert len(mine) == 1 and all(i[:8] in mine[0].prompt for i in ids)
+        assert 'daily wake-up limit' not in mine[0].prompt
+        with closing(a.store._connect()) as db:
+            fired = db.execute("SELECT id FROM wakeups WHERE bot_id=? AND note!='old' AND status='fired'",
+                               (bot['id'],)).fetchall()
+            assert not db.execute("SELECT 1 FROM messages WHERE bot_id=? AND text LIKE '%waits until the limit%'",
+                                  (bot['id'],)).fetchone()
+        assert len(fired) == 1
+        listed = run_watch.admin_listing(a, bot['id'])
+        assert {(w['status'], w['how_ended'], w['detail']) for w in listed} == {
+            ('cancelled', 'cancelled by restart', 'woken once after the restart')}
+        assert not run_watch.listing(a, bot['id'])
+
+
+def test_restart_wake_that_could_never_fire_ends_now(settings):
+    """Review P3 for the restart wake-up: auto-continue off ends the watches at once, also past the old limit."""
+    from botoffice import continuation
+    with client_for(settings) as client:
+        bot, task = make(client)
+        a = Assignments(client.app.state.store)
+        _fill_wake_limit(a, bot['id'])
+        proc = subprocess.Popen(['sleep', '30'])
+        run_watch.add(a, bot['id'], assignment_id=task['id'], pid=proc.pid, note='build')
+        proc.terminate(); proc.wait()
+        continuation.update(a.store, {'enabled': False})
+        assert run_watch.after_restart(a) == 1
+        item = run_watch.admin_listing(a, bot['id'])[0]
+        assert (item['status'], item['how_ended']) == ('cancelled', 'cancelled by restart')
+        assert item['detail'].startswith('restart wake-up skipped: auto-continue is off') and not item['deferred_at']
+        with closing(a.store._connect()) as db:
+            assert not db.execute("SELECT 1 FROM messages WHERE bot_id=? AND text LIKE '%waits until the limit%'",
+                                  (bot['id'],)).fetchone()
+
+
+def test_every_ending_is_recorded(settings, tmp_path):
+    """bot-task admin watches can say how each watch ended: the bot, the owner's Stop, a skipped wake-up (and
+    why), a chat-only bot, an expired auto watch."""
+    from botoffice import continuation
+    with client_for(settings) as client:
+        bot, task = make(client)
+        a = Assignments(client.app.state.store)
+        by_bot = run_watch.add(a, bot['id'], assignment_id=task['id'], path=str(tmp_path / 'x'), note='mine')
+        run_watch.remove(a, bot['id'], by_bot[:8])
+        continuation.update(a.store, {'enabled': False})
+        skipped = _add_due(a, bot['id'], path=tmp_path / 'done', note='n' * 200)
+        assert run_watch.poll(a) == 0
+        continuation.update(a.store, {'enabled': True})
+        stopped = run_watch.add(a, bot['id'], assignment_id=task['id'], path=str(tmp_path / 'y'), note='stop me')
+        a.stop(task['id'])
+        listed = {w['id']: w for w in run_watch.admin_listing(a, bot['id'])}
+        assert listed[by_bot]['how_ended'] == 'cancelled by the bot' and listed[by_bot]['ended_at']
+        assert listed[skipped]['how_ended'] == 'fired, but the wake-up was skipped'
+        assert listed[skipped]['detail'].startswith('auto-continue is off')
+        assert listed[skipped]['wakeup']['status'] == 'cancelled' and listed[skipped]['result'] == 'file appeared'
+        assert listed[skipped]['note'] == 'n' * 80 and listed[skipped]['kind'] == 'file'
+        assert listed[stopped]['how_ended'] == "cancelled by the owner's Stop"
+        for item in listed.values():  # never a path or a prompt
+            assert str(tmp_path) not in json.dumps(item)
+        assert run_watch.admin_listing(a, bot['id'], since=(now() + timedelta(minutes=1)).isoformat()) == []
+
+        other, _ = make(client, name='Chatty')
+        chat = _add_due(a, other['id'], path=tmp_path / 'c', pattern=None, note='chat')
+        with closing(a.store._connect()) as db:
+            db.execute('UPDATE bots SET chat_only=1 WHERE id=?', (other['id'],))
+            db.commit()
+        assert run_watch.poll(a) == 0
+        item = run_watch.admin_listing(a, other['id'])[0]
+        assert (item['id'], item['how_ended'], item['detail']) == (chat, 'fired, but no wake-up was made', 'chat-only bot')
+
+
+def test_listing_infers_endings_recorded_before_1_0_12(settings, tmp_path):
+    with client_for(settings) as client:
+        bot, task = make(client)
+        a = Assignments(client.app.state.store)
+        ids = [run_watch.add(a, bot['id'], path=str(tmp_path / n), note=n) for n in ('a', 'b', 'c')]
+        stamp = now().isoformat()
+        with closing(a.store._connect()) as db:
+            db.execute("INSERT INTO wakeups (id,bot_id,note,status,created_at,fired_at) VALUES ('w1',?,'x','cancelled',?,?)",
+                       (bot['id'], stamp, stamp))
+            db.execute("UPDATE run_watches SET status='cancelled', wakeup_id='w1' WHERE id=?", (ids[0],))
+            db.execute("UPDATE run_watches SET status='cancelled' WHERE id=?", (ids[1],))
+            db.execute("UPDATE run_watches SET status='expired' WHERE id=?", (ids[2],))
+            db.commit()
+        listed = {w['id']: w for w in run_watch.admin_listing(a, bot['id'])}
+        assert listed[ids[0]]['how_ended'] == 'fired, but the wake-up was skipped' and listed[ids[0]]['ended_at'] == stamp
+        assert listed[ids[1]]['how_ended'] == 'cancelled' and 'not recorded' in listed[ids[1]]['detail']
+        assert listed[ids[2]]['how_ended'].startswith('expired')
 
 
 def test_old_table_gets_new_columns(tmp_path):
@@ -375,7 +626,7 @@ def test_old_table_gets_new_columns(tmp_path):
     run_watch.init(db)
     run_watch.init(db)
     cols = {r[1] for r in db.execute('PRAGMA table_info(run_watches)')}
-    assert {'pids', 'offset'} <= cols
+    assert {'pids', 'offset', 'ended_at', 'end_reason', 'end_detail', 'result', 'deferred_at'} <= cols
 
 
 # --- a plain file watch on a file that already exists (Dec 3: `claude -p ... > review.md` + --file review.md) ---

@@ -168,7 +168,7 @@ def _outcome(reply: str | None, error: str | None) -> str:
 
 
 def _state(db: sqlite3.Connection, bot_id: str) -> str:
-    """running | queued | held_cap (1.0.1: all its queued work is held by an auto-continue cap) | idle."""
+    """running | queued | held_cap (all its queued work waits on pacing or the office ceiling, 1.0.14) | idle."""
     row = db.execute("SELECT CASE WHEN SUM(status='running') > 0 THEN 'running' "
                      "WHEN SUM(COALESCE(failure_kind,'')!=?) > 0 THEN 'queued' WHEN COUNT(*) > 0 THEN ? "
                      "ELSE 'idle' END FROM jobs WHERE bot_id=? AND status IN ('queued','running')",
@@ -286,6 +286,40 @@ def retained_messages(db: sqlite3.Connection, bot_id: str, limit: int = 20, sinc
 def team_transcript(db: sqlite3.Connection, target: sqlite3.Row, limit: int, since: str | int | None) -> dict:
     messages = retained_messages(db, target["id"], limit, since)
     return {"untrusted": True, "bot": target["name"], "count": len(messages), "messages": messages}
+
+
+MEMORY_FILE_CHARS = 60_000  # one memory file in a memory read
+MEMORY_TOTAL_CHARS = 200_000  # all files of one memory read
+
+
+def memory_target(db: sqlite3.Connection, reader_id: str, ref: str) -> sqlite3.Row:
+    """1.1.15 (owner, Dec 10 2026: "I want private bots opened too"): any bot but oneself, private bots included,
+    whatever the reader's team_read setting or section. Read only."""
+    reader = db.execute("SELECT id FROM bots WHERE id=?", (str(reader_id),)).fetchone()
+    target = _bot_row(db, ref.strip()) if ref and ref.strip() else None
+    if reader is None or target is None or target["id"] == reader["id"]:
+        raise TeamError(404, "bot not found")
+    return target
+
+
+def team_memory(memory, target: sqlite3.Row) -> dict:
+    """memory.md, WORKING.md and the topic files of *target*, as text (never a write path), each file and the
+    total cut to a character budget."""
+    files = {"memory.md": memory.read_bot(target["id"]), "WORKING.md": memory.read_working(target["id"])}
+    for slug, text in sorted(memory.read_topics(target["id"]).items()):
+        files[f"memory/{slug}.md"] = text
+    out, used, cut, truncated = {}, 0, [], []
+    for name, text in files.items():
+        if used >= MEMORY_TOTAL_CHARS:
+            cut.append(name)
+            continue
+        if len(text) > MEMORY_FILE_CHARS or used + len(text) > MEMORY_TOTAL_CHARS:
+            text = text[:min(MEMORY_FILE_CHARS, MEMORY_TOTAL_CHARS - used)]
+            truncated.append({"file": name, "cut_at": len(text)})
+        used += len(text)
+        out[name] = text
+    return {"untrusted": True, "bot": target["name"], "private": bool(target["team_private"]), "files": out,
+            "not_shown": cut, "truncated": truncated}
 
 
 def log_read(store, job, kind: str, target_id: str, count: int) -> None:

@@ -17,12 +17,16 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from . import attachments, autocontinue, baseline, continuation, failures, git_guard, isolation, needs_you, procs
-from . import freshness, house_style, rules_sync, safefs, shared_work, smart_compact, stall_sweep
+from . import freshness, house_style, quiet, rules_sync, safefs, shared_work, smart_compact, stall_sweep
+from . import groups as groups_mod
+from . import memory_upkeep
+from . import topics as topics_mod
 from . import slash as slash_mod
 from . import usage as budgets
+from . import weekly_pacing
 from .assignments import BOT_ROUTINE_MIN_GAP, Assignments
 from .catalog import ENGINE_LABELS
 from .compaction import WORKING_FILE, cap_working
@@ -33,7 +37,7 @@ from .memory import MAX_MEMORY_BYTES, Memory, Merge
 from .providers.base import ProviderAdapter, RunResult
 from .providers.cli import REPO_BIN, SESSION_ENGINES, CliAdapter, archive_session
 from .rules import Rules, gate_state, github_token, github_token_path, helpers_reachable, is_unattended
-from .store import VIEW_QUEUED_LIMIT, JobStore, RoutineChanged, now
+from .store import SOURCE_PRIORITY, VIEW_QUEUED_LIMIT, JobStore, RoutineChanged, cache_hold, last_model_call, now
 from .streaming import EventSink
 from .turns import InboxLimitError, MessageHeldError, TurnError, Turns
 from .watchers import Watchers
@@ -57,6 +61,10 @@ HUNG_GRACE_SECONDS = 60
 # draft: a RUNNING row no lane task runs (an orphan) is finished or requeued by the watchdog after this long
 ORPHAN_GRACE_SECONDS = 120
 ORPHAN_FINISH_DELAYS = (0.5, 1.0, 2.0, 4.0)  # _reap_tasks retries failing an orphan while the database is locked
+# 1.1.0: owner lanes only claim jobs at or below this priority: the owner's chat, edits and API jobs and priority
+# messages (<= 0), and the owner's task start/reply and approval resume turns (assignments.USER_PRIORITY, 1).
+# Inbox, wake-up, task-loop (2), routine and trigger (3) turns never run on them.
+OWNER_LANE_MAX_PRIORITY = 1
 CLAIM_ERROR_SLEEP = 1.0  # a claim that raised: the run loop logs it, waits this long and goes on
 MAX_INBOX_BYTES = 200_000
 MAX_INBOX_PER_TICK = 20
@@ -86,22 +94,58 @@ def _mark_handoff_pending(bot_dir: Path) -> None:
 
 
 # 0.11.10 auto-continue: turns of these sources that end not_done are continued (assignment turns have
-# their own loop; bot-to-bot replies go back to the sender; watcher runs have their own quotas). The
-# continuation keeps the source, so it runs under the same attended/unattended rules as the turn it continues.
-AUTO_CONTINUE_SOURCES = ("chat", "api", "routine", "wakeup")
+# their own loop; watcher runs have their own quotas). The continuation keeps the source, so it runs under the
+# same attended/unattended rules as the turn it continues. 1.0.16: "inbox" too (another bot's message, how most
+# lead work arrives). Its reply routing is unchanged (the not_done reply goes back to the sender as always);
+# each continuation's reply is copied back as well (_copy_continued_reply).
+AUTO_CONTINUE_SOURCES = ("chat", "api", "routine", "wakeup", "inbox")
 AUTO_CONTINUE_FAILED = "Could not continue automatically. Reply to keep it going."
-AUTO_CONTINUE_LINE = "Continuing automatically ({n} of {max})"
+AUTO_CONTINUE_LINE = "Continuing automatically ({n})"
 AUTO_CONTINUE_PROMPT = (
-    "Automatic continuation {n} of {max}: your previous turn ended not_done, so carry on with the same task "
+    "Automatic continuation {n}: your previous turn ended not_done, so carry on with the same task "
     "from where you stopped (WORKING.md and your last reply have the state). Keep going until it is done, you "
     "are stuck and need the user, or a rule or instruction tells you to stop. Do not start work beyond that "
     "task. If it is still unfinished when you stop, end with the BOT-OFFICE-STATUS line. The owner did not see "
     "your previous reply: your final reply reports the whole task.")
+# 1.0.16: an inbox turn's not_done reply already went back to the bot that asked (and the owner saw it)
+AUTO_CONTINUE_INBOX_PROMPT = (
+    "Automatic continuation {n}: your previous turn, answering another bot's message, ended not_done, so carry "
+    "on with the same task from where you stopped (WORKING.md and your last reply have the state). Keep going "
+    "until it is done, you are stuck and need the user, or a rule or instruction tells you to stop. Do not start "
+    "work beyond that task. If it is still unfinished when you stop, end with the BOT-OFFICE-STATUS line. Your "
+    "previous reply already went back to that bot; your final reply goes back to it too, so report what is new "
+    "since then and the result.")
 
 
 class _NotABreak(Exception):
     """0.12.54: the natural break ended while a compaction turn was being queued (rolled back)."""
 
+
+CACHE_SCAN_SECONDS = 20.0  # 1.2.5: how often the loop looks for idle bots whose prompt cache is about to expire
+
+
+def _queue_ahead(db, bot_id: str, new_job_id: str, floor: datetime | None) -> None:
+    """Usage fixes: date the compaction turn *new_job_id* just before the oldest queued turn of the bot (and *floor*,
+    the turn that asked for it), so the claim (oldest first among equal priorities) takes it before them."""
+    row = db.execute("SELECT MIN(created_at) FROM jobs WHERE bot_id=? AND status='queued' AND id!=?",
+                     (bot_id, new_job_id)).fetchone()
+    stamps = [datetime.fromisoformat(value) for value in (row[0] if row else None,) if value]
+    if floor is not None:
+        stamps.append(floor if floor.tzinfo else floor.replace(tzinfo=UTC))
+    if stamps:
+        first = min(stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC) for stamp in stamps)
+        db.execute("UPDATE jobs SET created_at=? WHERE id=?",
+                   ((first - timedelta(microseconds=1)).isoformat(), new_job_id))
+
+
+
+def _used_tokens(result: RunResult | None) -> bool:
+    """1.0.20.2: the run reported a model call (some ``*tokens`` count above 0 in RunResult.usage)."""
+    usage = result.usage if result else None
+    if not isinstance(usage, dict):
+        return False
+    return any(key.endswith("tokens") and isinstance(value, int | float) and not isinstance(value, bool) and value > 0
+               for key, value in usage.items())
 
 class Scheduler:
     def __init__(
@@ -118,7 +162,9 @@ class Scheduler:
         self.on_needs_login: Callable[[], None] | None = None  # 0.12.8: the engine sign-in cache hooks in here
         self.memory = Memory(settings.data_dir)
         self.turns = Turns(store, settings, providers)
+        self.turns.on_owner_turn = self.kick  # 1.1.0: an owner turn wakes the run loop at once
         self.assignments = Assignments(store)
+        self._upkeep_running = False
         self.assignments.watch_private_dir = settings.private_dir
         self.assignments.cancel_running = self._cancel_dropped
         self.rules = Rules(store, settings.approval_ttl_min, self.protected_paths(),
@@ -126,20 +172,26 @@ class Scheduler:
         self.watchers = Watchers(store, settings, self.turns, self.rules)
         self._snapshots: dict[str, tuple[str, str]] = {}
         self._prepared: dict[str, list[tuple[Path, str, str, tuple[str, Merge] | None]]] = {}
+        self._topic_bases: dict[str, dict[str, str]] = {}  # 1.1.14: the topic files a turn started from
+        self._group_bases: dict[str, dict[str, str]] = {}  # 1.1.15: the group memory files a turn started from
         self._reply_marks: dict[str, tuple[int, int]] = {}  # 0.12.76: reply.txt as last posted mid-turn
         self._early_replies: dict[str, list[str]] = {}  # 0.12.76: replies posted mid-turn, by job id
         self._sinks: dict[str, EventSink] = {}
         self._steer_deferrals: dict[str, int] = {}
         self._compact_lines: dict[str, str] = {}  # 0.12.54: a compaction turn's chat line, by job id
+        self._cache_checked_at = 0.0  # 1.2.5: monotonic time of the last cache-expiry compaction scan
+        self._idle_checked: set[str] = set()  # usage fixes: queued wake turns already checked for an idle compaction
         self._last_tick = 0.0
         self._last_watchdog = 0.0
         self._last_run_watch = 0.0
+        self._last_reply_requeue = 0.0  # 1.0.20.4: replies of reply wake-ups cancelled before they started
         self._run_watch_thread: threading.Thread | None = None
         self._last_sweep = 0.0  # 0.12.39 stall sweep and the daily rules sync (every SWEEP_SECONDS)
         self._pause_seen = False
         self._pause_seen_at = 0.0
         self._cancel_reasons: dict[str, str] = {}
-        # run lanes (Settings.run_lanes) -> running job task / job id; desktops are leased by claim
+        # run lanes (Settings.run_lanes general lanes 0 .. run_lanes-1, then Settings.owner_lanes owner lanes that
+        # only claim the owner's turns, OWNER_LANE_MAX_PRIORITY) -> running job task / job id; desktops are leased by claim
         self._tasks: dict[int, asyncio.Task[None]] = {}
         self._job_ids: dict[int, str] = {}
         self._loop_task: asyncio.Task[None] | None = None
@@ -149,6 +201,7 @@ class Scheduler:
         self._finishing: set[str] = set()
         self._orphans: set[str] = set()  # changed on the loop thread only (see _discard_orphan)
         self._loop: asyncio.AbstractEventLoop | None = None  # the loop start() runs on
+        self._wake: asyncio.Event | None = None  # 1.1.0: set by kick(), ends the run loop's pause between passes
         self._orphan_tasks: set[asyncio.Task[None]] = set()
         self._orphan_thread: threading.Thread | None = None
         self.orphan_runner: Callable[[Callable[[], None]], None] = self._orphan_thread_runner
@@ -181,6 +234,7 @@ class Scheduler:
             run_watch.after_restart(self.assignments)  # the restart stopped the watched processes
         self._stopping = False
         self._loop = asyncio.get_running_loop()
+        self._wake = asyncio.Event()
         self._loop_task = asyncio.create_task(self._run_loop(), name="botoffice-scheduler")
 
     def _cleanup_stale_attachments(self) -> None:
@@ -215,6 +269,54 @@ class Scheduler:
         age = round(time.monotonic() - self._last_tick, 1) if self._last_tick else None
         return {"alive": bool(task and not task.done()), "last_tick_age_seconds": age}
 
+    def kick(self) -> None:
+        """1.1.0: wake the run loop now (an owner turn was queued) instead of after its pause between passes.
+        Safe from any thread, and a no-op while the scheduler is not running (unit tests, before start)."""
+        loop, wake = self._loop, self._wake
+        if loop is None or wake is None or loop.is_closed():
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        try:
+            if running is loop:
+                wake.set()
+            else:
+                loop.call_soon_threadsafe(wake.set)
+        except RuntimeError:
+            pass  # the loop closed meanwhile
+
+    async def _nap(self, seconds: float) -> None:
+        """The run loop's pause between passes; kick() ends it early."""
+        wake = self._wake
+        if wake is None:
+            await asyncio.sleep(seconds)
+            return
+        if not wake.is_set():
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(wake.wait(), seconds)
+        wake.clear()
+
+    def lane_count(self) -> int:
+        """General run lanes plus the owner lanes (1.1.0)."""
+        return self.settings.run_lanes + self.settings.owner_lanes
+
+    def is_owner_lane(self, lane: int) -> bool:
+        return lane >= self.settings.run_lanes
+
+    def lane_occupancy(self, live: dict[str, int] | None = None) -> dict[str, int]:
+        """1.1.0, for /healthz and bot-task admin jobs: general lanes (``total``/``busy``) and owner lanes
+        (``owner_total``/``owner_busy``) with a lane task still running. *live*: job id -> lane, if already read.
+        Safe off the loop thread (a copy of the lane map is read)."""
+        if live is None:
+            tasks = dict(self._tasks)
+            live = {job_id: lane for lane, job_id in list(self._job_ids.items())
+                    if (task := tasks.get(lane)) is not None and not task.done()}
+        owner = sum(self.is_owner_lane(lane) for lane in live.values())
+        return {"total": self.settings.run_lanes, "busy": len(live) - owner,
+                "owner_total": self.settings.owner_lanes, "owner_busy": owner}
+
     async def _run_loop(self) -> None:
         while not self._stopping:
             claim_failed = False
@@ -227,31 +329,54 @@ class Scheduler:
             except Exception:
                 # review P3: reaping reads the database and starts finishers; an error there must not end the loop
                 log.exception("reaping finished run tasks failed; the next pass retries")
-            for lane in range(self.settings.run_lanes):
-                task = self._tasks.get(lane)
-                if task and not task.done():
-                    continue
-                if self._stopping or self._pause_seen:
-                    break
-                try:
-                    job = self.store.claim(self.settings.desktops, self._enabled_providers())
+            if not self._pause_seen:
+                try:  # 1.2.5: an idle bot is compacted shortly before its prompt cache expires
+                    await self._cache_expiry_scan()
                 except Exception:
-                    # draft: a claim error (e.g. "database is locked") must never end the run loop
-                    log.exception("claim failed; the run loop retries in %s s", CLAIM_ERROR_SLEEP)
-                    claim_failed = True
+                    log.exception("cache-expiry compaction check failed")
+            # 1.1.0: the owner lanes first (they only take the owner's turns, OWNER_LANE_MAX_PRIORITY, never an
+            # automatic /compact), then the general lanes (any turn, the owner's first). Owner turns use the owner
+            # lanes before they spill onto general lanes, which stay free for background work; and the owner never
+            # waits behind background work that fills the general lanes.
+            general_free_seen = False
+            for owner_pass, lanes in ((True, range(self.settings.run_lanes, self.lane_count())),
+                                      (False, range(self.settings.run_lanes))):
+                for lane in lanes:
+                    task = self._tasks.get(lane)
+                    if task and not task.done():
+                        continue
+                    if self._stopping or self._pause_seen:
+                        break
+                    if not owner_pass and not general_free_seen:
+                        general_free_seen = True
+                        # usage fixes: before a claim, a wake after an idle hour compacts first. 1.1.0: only with a
+                        # general lane free, the only lanes such a background compaction turn may run on
+                        try:
+                            self._idle_wake_compactions()
+                        except Exception:
+                            log.exception("idle-wake compaction check failed")
+                    try:
+                        job = self.store.claim(self.settings.desktops, self._enabled_providers(),
+                                               max_priority=OWNER_LANE_MAX_PRIORITY if owner_pass else None)
+                    except Exception:
+                        # draft: a claim error (e.g. "database is locked") must never end the run loop
+                        log.exception("claim failed; the run loop retries in %s s", CLAIM_ERROR_SLEEP)
+                        claim_failed = True
+                        break
+                    if not job:
+                        break  # no owner turn left: on to the general lanes; none at all: this pass is done
+                    task = asyncio.create_task(self._execute(lane, job), name=f"job-{job.id}")
+                    self._tasks[lane] = task
+                    self._job_ids[lane] = str(job.id)
+                if claim_failed or self._stopping or self._pause_seen:
                     break
-                if not job:
-                    break
-                task = asyncio.create_task(self._execute(lane, job), name=f"job-{job.id}")
-                self._tasks[lane] = task
-                self._job_ids[lane] = str(job.id)
             if time.monotonic() - self._last_tick >= TICK_SECONDS:
                 self._last_tick = time.monotonic()
                 try:
                     self.tick()
                 except Exception:
                     log.exception("scheduler tick failed")
-            await asyncio.sleep(CLAIM_ERROR_SLEEP if claim_failed else 0.05)
+            await self._nap(CLAIM_ERROR_SLEEP if claim_failed else 0.05)
 
     def paused(self) -> bool:
         """Maintenance pause: while the file <data_dir>/PAUSE exists nothing new starts and nothing fires
@@ -274,6 +399,9 @@ class Scheduler:
             self._fire_routines()
             self._read_inboxes()
             self.assignments.fire_due()
+            if time.monotonic() - self._last_reply_requeue >= 60:
+                self._last_reply_requeue = time.monotonic()
+                self._requeue_cancelled_replies()
             if time.monotonic() - self._last_run_watch >= 60:
                 self._last_run_watch = time.monotonic()
                 self._start_run_watch_poll()
@@ -309,7 +437,8 @@ class Scheduler:
         the rules sync from the drop folder (rules_sync.py). Each is model-free; a failure is logged only."""
         try:
             stall_sweep.sweep(self.store, self.assignments, self.settings.stall_sweep_hours,
-                              per_hour=self.settings.stall_sweep_per_hour, blocking=False, paused=self.paused)
+                              per_hour=self.settings.stall_sweep_per_hour, blocking=False, paused=self.paused,
+                              data_dir=self.settings.data_dir)
         except Exception:
             log.exception("stall sweep failed")
         try:
@@ -319,11 +448,26 @@ class Scheduler:
         except Exception:
             log.exception("rules sync failed")
         try:
+            if memory_upkeep.due(self.store) and not self._upkeep_running:
+                self._upkeep_running = True  # off the loop: a big memory tree (and the optional Haiku call) takes a while
+                threading.Thread(target=self._memory_upkeep, name="botoffice-memory-upkeep", daemon=True).start()
+        except Exception:
+            self._upkeep_running = False
+            log.exception("memory upkeep failed to start")
+        try:
             if shared_work.due(self.settings.data_dir, self.settings.shared_work_dir, self.settings.shared_work_minutes):
                 # 1.0.11: off the loop (copy, gitleaks, push can take minutes)
                 threading.Thread(target=self._shared_work_sync, name="botoffice-shared-work", daemon=True).start()
         except Exception:
             log.exception("shared work sync failed to start")
+
+    def _memory_upkeep(self) -> None:
+        try:
+            memory_upkeep.nightly(self.store, self.memory, self.settings.memory_upkeep_model)
+        except Exception:
+            log.exception("memory upkeep failed")
+        finally:
+            self._upkeep_running = False
 
     def _shared_work_sync(self) -> None:
         try:
@@ -556,6 +700,8 @@ class Scheduler:
         if run is None:
             self.store.advance_routine(routine, current, bot.id, notice)
             return
+        if routine.precheck and self._precheck_skips(routine, bot, current, run, notice):
+            return
         try:
             self.turns.post_message(bot, routine.prompt, source="routine", routine_id=routine.id,
                                     routine_scan=(routine, current, run), notice=notice)
@@ -564,6 +710,26 @@ class Scheduler:
         except TurnError as exc:
             failed = f"Routine {self._routine_label(routine)} could not start: {exc}"
             self.store.advance_routine(routine, current, bot.id, f"{notice}\n{failed}" if notice else failed)
+
+    def _precheck_skips(self, routine: Routine, bot: Bot, current: datetime, run: datetime, notice: str | None) -> bool:
+        """Usage fixes: a pre-checked routine (routine_precheck.py) whose bot saw no change since the routine's last
+        run is skipped with no model call (counted on the routine). True when skipped. A pre-check that fails
+        fails open: the routine runs, with a warning in the log."""
+        from . import routine_precheck
+
+        try:
+            with contextlib.closing(self.store._connect()) as db:
+                go, why = routine_precheck.decide(db, str(bot.id), self.store.routine_last_start(routine.id),
+                                                  self.clock().astimezone(UTC), routine.prompt)
+        except Exception as exc:  # a broken pre-check must never stop the check itself
+            log.warning("routine %s pre-check failed, so it runs: %s", routine.id, exc, exc_info=True)
+            return False
+        if go:
+            log.info("routine %s pre-check: runs (%s)", routine.id, why)
+            return False
+        if self.store.skip_routine_run(routine, current, run, bot.id, notice):
+            log.info("routine %s pre-check: skipped, no model call (%s)", routine.id, why)
+        return True  # (changed meanwhile: the next tick scans the new version)
 
     def _too_soon(self, routine: Routine, due: list[datetime], current: datetime) -> bool:
         """Whether a run now would follow the previous one by less than the bot minimum gap,
@@ -866,7 +1032,8 @@ class Scheduler:
                 bot_dir = self.memory.bot_dir(bot.id)
                 state = isolation.state_dir(bot_dir)  # pointers, marker, snapshots
                 marker = state / ".handoff-pending"
-                effective_job = job.model_copy(update={"cli_access": bot.cli_access})
+                effective_job = job.model_copy(update={"cli_access": bot.cli_access, "bot_name": bot.name,
+                                                       "app_admin": bot.app_admin})
                 can_resume = getattr(adapter, "_can_resume", lambda job: True)(effective_job)
                 current = self.store.job_message(bot.id, job.id)
                 # the edit whose seed this turn carries (see prepare_bot_workspace)
@@ -877,6 +1044,8 @@ class Scheduler:
                 # turn always starts a fresh one
                 self.reconcile_session(bot.id, seeding=bool(current and (current.edit_of is not None
                                                                          or seed_generation is not None)))
+                if not compact_trigger and hasattr(adapter, "_prepare_session"):
+                    adapter._prepare_session(workspace, effective_job)
                 # also on a seeded turn: the seed prompt names the switch, and a pending seed that
                 # outgrew its limits falls back to the handoff instead of a plain fresh start
                 saved_session = getattr(adapter, "_saved_session", lambda workspace, job: None)
@@ -888,7 +1057,9 @@ class Scheduler:
                 # next turn to rebuild context, even after an in-session model switch.
                 if handoff or not can_resume or seed_generation is not None or (current and current.edit_of is not None):
                     _mark_handoff_pending(bot_dir)
-                if (handoff and not resume_switch) or not can_resume:
+                if ((handoff and not resume_switch) or not can_resume) and not (
+                    compact_trigger and job.provider == "antigravity"
+                ):
                     archive_error = None
                     try:
                         archive_session(bot_dir, job.provider, f"handoff-{int(time.time())}")
@@ -901,7 +1072,9 @@ class Scheduler:
                 # messages sent while this turn was queued or parked: claimed atomically (the provider's
                 # steer loop never sees them) and part of every attempt's prompt, also a retry's. Known
                 # trade-off: a retry in a resumed provider session may show such a steer a second time.
-                parked, claimed = self.store.take_pending_steers(job.id)
+                # (not on a compaction turn: Claude only sees "/compact", so the steer would be marked delivered
+                # and lost; it stays pending for the owner's next turn)
+                parked, claimed = ([], []) if compact_trigger else self.store.take_pending_steers(job.id)
                 for message_id, stamp in claimed:  # right away: a failing prompt build must not hide them
                     sink.emit("steer", message_id=message_id, status="delivered", delivered_at=stamp)
                 prompt, bot_memory, shared = prepare_bot_workspace(
@@ -909,7 +1082,10 @@ class Scheduler:
                     own_desktop=self.settings.desktop_mode == "per-bot",
                 )
                 self._snapshots[str(job.id)] = (bot_memory, shared)
+                self._topic_bases[str(job.id)] = topics_mod.read_dir(workspace / topics_mod.JOB_DIR)
+                self._group_bases[str(job.id)] = dict(job.group_texts or {})
                 run_job = job.model_copy(update={"prompt": prompt, "bot_name": bot.name,
+                    "app_admin": bot.app_admin,
                     "api_url": f"http://127.0.0.1:{self.settings.port}",
                     "agent_token": self.store.issue_agent_token(job),
                     "cli_access": bot.cli_access, "resume_prompt": job.resume_prompt,
@@ -935,10 +1111,16 @@ class Scheduler:
                 run_job = job.model_copy(update={
                     "gate_command": f"{REPO_BIN / 'bot-office-gate'} {job.provider} --mode local",
                     "unattended": False})
-            result: RunResult = await asyncio.wait_for(
-                adapter.run(run_job, workspace, log_path, timeout),
-                timeout=timeout + 10,
-            )
+            agy_compact_line = None
+            if bot and compact_trigger and job.provider == "antigravity":
+                result, agy_compact_line = self._run_antigravity_compaction(
+                    adapter, bot, bot_dir, job, compact_trigger, log_path
+                )
+            else:
+                result = await asyncio.wait_for(
+                    adapter.run(run_job, workspace, log_path, timeout),
+                    timeout=timeout + 10,
+                )
             if result.status != "succeeded" and not self._stopping and (result.exit_code or 0) < 0:
                 # killed by a signal: the service's SIGTERM may reach this process a moment after the child
                 await asyncio.sleep(SIGNAL_GRACE_SECONDS)
@@ -952,11 +1134,14 @@ class Scheduler:
             if status not in {JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.NEEDS_LOGIN}:
                 status = JobStatus.FAILED
             if bot:
-                try:
-                    line = self._record_context(job, bot, result, compact_trigger)
-                except Exception:
-                    log.exception("could not record the context use of job %s", job.id)
-                    line = None
+                if agy_compact_line is not None:
+                    line = agy_compact_line
+                else:
+                    try:
+                        line = self._record_context(job, bot, result, compact_trigger)
+                    except Exception:
+                        log.exception("could not record the context use of job %s", job.id)
+                        line = None
                 if line and status == JobStatus.SUCCEEDED:
                     self._compact_lines[str(job.id)] = line
                     result.final_text = sink.final_text = line
@@ -975,6 +1160,10 @@ class Scheduler:
                         safefs.unlink(marker)
                 try:
                     save_rules_snapshot(shared, self.memory.bot_dir(bot.id))
+                    seen_topics = topics_mod.parse_all(self._topic_bases.get(str(job.id), {}))
+                    topics_mod.save_snapshot(self.memory.bot_dir(bot.id), topics_mod.index_block(seen_topics))
+                    topics_mod.save_linked_snapshot(self.memory.bot_dir(bot.id), topics_mod.linked_hash(
+                        topics_mod.linked_block(seen_topics, job.assignment_id), job.assignment_id))
                 except OSError:
                     log.warning("Could not save rules snapshot for bot %s", bot.id, exc_info=True)
                 for layer in baseline.LAYERS:
@@ -1042,6 +1231,8 @@ class Scheduler:
             if not job.bot_id:
                 self._record_refusals(job)
             self._snapshots.pop(str(job.id), None)
+            self._topic_bases.pop(str(job.id), None)
+            self._group_bases.pop(str(job.id), None)
             self._prepared.pop(str(job.id), None)
             self._reply_marks.pop(str(job.id), None)
             self._early_replies.pop(str(job.id), None)
@@ -1050,6 +1241,83 @@ class Scheduler:
             sink.uninstall(token)
 
     # ---- 0.12.54: context meter and smart early compaction (smart_compact) ----
+    def _run_antigravity_compaction(
+        self,
+        adapter: ProviderAdapter,
+        bot: Bot,
+        bot_dir: Path,
+        job: Job,
+        trigger: str,
+        log_path: Path,
+    ) -> tuple[RunResult, str]:
+        """Headless Antigravity compaction: archive the session and reset context to 0 tokens."""
+        before_state = smart_compact.read_state(bot_dir)
+        before_tokens = (
+            before_state.get("tokens")
+            if before_state.get("engine") == job.provider and isinstance(before_state.get("tokens"), int)
+            else None
+        )
+        window = before_state.get("window") if before_state.get("engine") == job.provider else None
+        archive_error: OSError | None = None
+        try:
+            if hasattr(adapter, "reset_session"):
+                adapter.reset_session(bot_dir, tag=f"compact-{trigger}")
+            else:
+                archive_session(bot_dir, job.provider, f"compact-{trigger}")
+        except OSError as exc:
+            archive_error = exc
+        pointer = isolation.state_dir(bot_dir) / f"{job.provider}-session"
+        if safefs.exists(pointer):
+            smart_compact.log_compaction(
+                self.settings.data_dir,
+                bot_dir,
+                bot_id=str(bot.id),
+                engine=job.provider,
+                model=job.model,
+                trigger=trigger,
+                before=before_tokens,
+                after=before_tokens,
+                job_id=str(job.id),
+                ran=False,
+                duration_ms=0,
+            )
+            detail = f"Could not archive {job.provider} session pointer: {pointer} still exists{f' ({archive_error})' if archive_error else ''}"
+            log_path.write_text(f"Bot-Office: {detail}\n", encoding="utf-8")
+            with contextlib.suppress(OSError):
+                log_path.chmod(0o600)
+            line = smart_compact.status_line(trigger, before_tokens, None, ran=False)
+            return RunResult("failed", exit_code=1, error=detail), line
+        smart_compact.forget_session(bot_dir)
+        smart_compact.record_usage(
+            bot_dir,
+            engine=job.provider,
+            model=job.model,
+            session=None,
+            tokens=0,
+            window=window,
+        )
+        smart_compact.log_compaction(
+            self.settings.data_dir,
+            bot_dir,
+            bot_id=str(bot.id),
+            engine=job.provider,
+            model=job.model,
+            trigger=trigger,
+            before=before_tokens,
+            after=0,
+            job_id=str(job.id),
+            ran=True,
+            duration_ms=0,
+        )
+        log_path.write_text(
+            f"Bot-Office: archived Antigravity session for {trigger} compaction (before={before_tokens}, after=0)\n",
+            encoding="utf-8",
+        )
+        with contextlib.suppress(OSError):
+            log_path.chmod(0o600)
+        line = smart_compact.status_line(trigger, before_tokens, 0, 0)
+        return RunResult("succeeded", exit_code=0, final_text=line), line
+
     def _record_context(self, job: Job, bot: Bot, result: RunResult, trigger: str | None) -> str | None:
         """Save what the turn reported about its context and log its compactions. A compaction turn gets
         its chat line back; a compaction the CLI did by itself inside a turn (the hard limit) gets one too."""
@@ -1106,6 +1374,9 @@ class Scheduler:
         if (slash_mod.decode_slash(job.slash) or {}).get("trigger"):
             return "a compaction turn"
         if not nudged:
+            owed = None if asked else smart_compact.pending(bot_dir)
+            if owed:  # usage fixes: a requested compaction a running turn held back runs now
+                return self._queue_compaction(job, status, bot, owed, owed=True)
             return self._queue_compaction(job, status, bot, asked)
         if asked and asked.get("defer"):
             decision, by, reason = "defer", "bot", asked.get("reason") or ""
@@ -1122,16 +1393,20 @@ class Scheduler:
         return outcome
 
     def _queue_compaction(self, job: Job, status: JobStatus, bot: Bot, asked: dict | None,
-                          nudged: bool = False) -> str:
+                          nudged: bool = False, owed: bool = False) -> str:
         """Queue the compaction turn (or say why not). *nudged*: the bot was asked this turn and chose (or by
-        default got) compact, so neither a task in progress nor the automatic continuation of this turn (or
-        unfinished turn) holds it back: the compaction is queued ahead of that continuation. A refusal is
-        logged with the decision instead of a chat line each turn."""
+        default got) compact. A refusal is logged with the decision instead of a chat line each turn.
+
+        Usage fixes: a *requested* compaction (the bot asked, or chose or defaulted to compact when nudged) is held
+        back only by another turn running: it is queued ahead of every queued turn of the bot, and open question
+        or approval cards and tasks in progress do not hold it back. When a turn is running it stays pending
+        (smart_compact.set_pending) and runs when that turn ends (*owed*: this is that pending request)."""
         bot_dir = self.memory.bot_dir(bot.id)
         trigger = "bot" if asked else "smart"
+        requested = bool(asked) or nudged
 
         def skipped(why: str) -> str:
-            if asked and not nudged:  # the bot asked: say why it did not happen
+            if asked and not nudged and not owed:  # the bot asked: say why it did not happen
                 with contextlib.suppress(Exception):
                     self.store.add_message(bot.id, "system", f"Compaction asked by the bot not run: {why}.",
                                            source=job.source)
@@ -1139,13 +1414,14 @@ class Scheduler:
 
         if bot.default_provider not in smart_compact.ENGINES or job.provider != bot.default_provider:
             return skipped("this engine compacts on its own")
-        if status not in (JobStatus.SUCCEEDED, JobStatus.INCOMPLETE) or (status == JobStatus.INCOMPLETE
-                                                                          and not (asked or nudged)):
+        if not owed and (status not in (JobStatus.SUCCEEDED, JobStatus.INCOMPLETE)
+                         or (status == JobStatus.INCOMPLETE and not requested)):
             return skipped("the turn did not finish")
         if self._stopping or self.paused():
             return skipped("Bot Office is pausing")
         adapter = self.providers.get(bot.default_provider)
-        effective = job.model_copy(update={"cli_access": bot.cli_access})
+        effective = job.model_copy(update={"cli_access": bot.cli_access, "bot_name": bot.name,
+                                           "app_admin": bot.app_admin})
         workspace = self.settings.data_dir / "workspaces" / str(job.id)
         if bot.cli_access != "full" or adapter is None or not getattr(adapter, "_can_resume", lambda j: False)(effective):
             return skipped("the bot has no resumable session (full CLI access only)")
@@ -1153,42 +1429,280 @@ class Scheduler:
             return skipped("there is no saved session to compact")
         state = smart_compact.read_state(bot_dir)
         same = state.get("engine") == bot.default_provider
-        hard, _soft = smart_compact.limits(self.store, bot, state)
-        # the chains this turn's automatic continuation belongs to (its root: this job or the chain's)
-        chain = (str(job.id), str(job.continued_from or job.id)) if nudged else ()
-        # an asked turn's compact (the bot's or the default) follows the bot-request rules: no smart cooldown or
+        hard, soft = smart_compact.limits(self.store, bot, state)
+        # a requested compaction (the bot's or the default) follows the bot-request rules: no smart cooldown or
         # thrash guard, only the two-minute guard and a minimum size
         go, why = smart_compact.decide(
-            "bot" if nudged else trigger, tokens=state.get("tokens") if same else None, hard=hard, settings=smart_compact.get(self.store),
-            blockers=self.store.compaction_blockers(bot.id, job.id, task_ok=nudged, chain=chain), last=state.get("last"),
-            now=datetime.now(UTC))
+            "bot" if requested else trigger, tokens=state.get("tokens") if same else None, hard=hard,
+            settings=smart_compact.get(self.store),
+            blockers=self.store.compaction_blockers(bot.id, job.id, requested=requested), last=state.get("last"),
+            now=datetime.now(UTC), soft=soft)
         if not go:
             log.info("no early compaction for bot %s after job %s: %s", bot.id, job.id, why)
-            return skipped(why)
+            return self._compaction_held(bot, job, why, asked, nudged, owed) if requested else skipped(why)
         encoded = slash_mod.encode_slash("compact", "", "raw", trigger=trigger)
 
         def mark(db, new_job: Job) -> None:
-            # checked again inside the enqueue transaction (BEGIN IMMEDIATE): a turn, question or task that
-            # arrived since the check above cancels it, so nothing can slip in ahead of the compaction
-            late = self.store.compaction_blockers(bot.id, new_job.id, db=db, task_ok=nudged, chain=chain)
+            # checked again inside the enqueue transaction (BEGIN IMMEDIATE): a turn (or, for a smart compaction,
+            # a question or task) that arrived since the check above cancels it
+            late = self.store.compaction_blockers(bot.id, new_job.id, db=db, requested=requested)
             if late:
                 raise _NotABreak(", ".join(late))
-            if nudged:  # oldest first: it runs before this turn's automatic continuation, queued just before
-                db.execute("UPDATE jobs SET created_at=(SELECT created_at FROM jobs WHERE id=?) WHERE id=?",
-                           (str(job.id), str(new_job.id)))
+            if requested:  # claimed before every queued turn of the bot
+                _queue_ahead(db, str(bot.id), str(new_job.id), job.created_at)
             db.execute("UPDATE jobs SET slash=? WHERE id=?", (encoded, str(new_job.id)))
             new_job.slash = encoded
             # the chat shows the result line, not a "/compact" the owner never typed
             db.execute("UPDATE messages SET hidden=1 WHERE job_id=? AND role='user'", (str(new_job.id),))
 
         try:
-            self.turns.post_message(bot, "/compact", source="chat", sender="Bot-Office", prompt="/compact", hook=mark)
+            self.turns.post_message(bot, "/compact", source="chat", sender="Bot-Office", prompt="/compact", hook=mark,
+                                    kick=False)
         except _NotABreak as exc:
-            return skipped(f"not at a natural break: {exc}")
+            why = f"not at a natural break: {exc}"
+            return self._compaction_held(bot, job, why, asked, nudged, owed) if requested else skipped(why)
         except (TurnError, InboxLimitError) as exc:
             return skipped(f"could not queue it ({exc})")
+        if requested:
+            smart_compact.clear_pending(bot_dir)
         log.info("queued a %s compaction for bot %s after job %s: %s", trigger, bot.id, job.id, why)
         return "queued"
+
+    def _compaction_held(self, bot: Bot, job: Job, why: str, asked: dict | None, nudged: bool, owed: bool) -> str:
+        """Usage fixes: a requested compaction a running turn holds back stays pending and runs when that turn
+        ends (one chat line when the bot itself asked); any other refusal (too small, compacted two minutes ago)
+        drops it."""
+        bot_dir = self.memory.bot_dir(bot.id)
+        if not why.startswith("not at a natural break"):
+            smart_compact.clear_pending(bot_dir)
+            if asked and not nudged and not owed:
+                with contextlib.suppress(Exception):
+                    self.store.add_message(bot.id, "system", f"Compaction asked by the bot not run: {why}.",
+                                           source=job.source)
+            return why
+        smart_compact.set_pending(bot_dir, (asked or {}).get("reason") or "compact by default (nudge)")
+        if asked and not nudged and not owed:
+            with contextlib.suppress(Exception):
+                self.store.add_message(bot.id, "system", "Compaction asked by the bot waits: another turn is running; "
+                                                         "it runs when that turn ends, before any queued turn.",
+                                       source=job.source)
+        return f"pending ({why})"
+
+    # ---- usage fixes: compact before a wake that follows an idle hour ----
+    def _idle_wake_compactions(self) -> None:
+        """Before a claim: each queued wake turn (wake-up, routine, watch, bot message) is checked once; if its bot
+        has been idle for more than an hour with more than 100k of context (smart_compact.idle_wake_due), a
+        compaction turn is queued ahead of it. The cache is cold after an hour, so the wake would re-write the
+        whole context; compacting first re-writes a summary instead."""
+        marks = ",".join("?" for _ in smart_compact.WAKE_SOURCES)
+        with contextlib.closing(self.store._connect()) as db:
+            rows = db.execute(f"SELECT id, bot_id, provider, created_at FROM jobs WHERE status='queued' AND "
+                              f"bot_id IS NOT NULL AND slash IS NULL AND source IN ({marks})",
+                              smart_compact.WAKE_SOURCES).fetchall()
+        current = {row["id"] for row in rows}
+        self._idle_checked &= current
+        for row in rows:
+            if row["id"] in self._idle_checked:
+                continue
+            self._idle_checked.add(row["id"])
+            try:
+                self._idle_wake_compact(row["id"], row["bot_id"], row["provider"])
+            except Exception:
+                log.exception("idle-wake compaction check failed for job %s", row["id"])
+
+    def _idle_wake_compact(self, job_id: str, bot_id: str, provider: str) -> str:
+        bot = self.store.get_bot(bot_id)
+        if bot is None or bot.default_provider not in smart_compact.ENGINES or provider != bot.default_provider:
+            return "not an engine Bot Office compacts"
+        settings = smart_compact.get(self.store)
+        if not settings["smart"]:
+            return "smart compaction is off"
+        with contextlib.closing(self.store._connect()) as db:
+            if db.execute("SELECT 1 FROM jobs WHERE bot_id=? AND (status='running' OR (status='queued' AND slash LIKE "
+                          "'%\"trigger\"%')) LIMIT 1", (bot_id,)).fetchone():
+                return "busy or already compacting"
+            row = db.execute("SELECT MAX(finished_at) AS last FROM jobs WHERE bot_id=? AND started_at IS NOT NULL",
+                             (bot_id,)).fetchone()
+        if not row or not row["last"]:
+            return "no earlier turn"
+        idle = (self.clock().astimezone(UTC) - datetime.fromisoformat(row["last"])).total_seconds()
+        bot_dir = self.memory.bot_dir(bot.id)
+        state = smart_compact.read_state(bot_dir)
+        tokens = state.get("tokens") if state.get("engine") == bot.default_provider else None
+        if not smart_compact.idle_wake_due(tokens, idle):
+            return "not idle long enough or the context is small"
+        adapter = self.providers.get(bot.default_provider)
+        probe = Job(id=UUID(job_id), prompt="", status=JobStatus.QUEUED, created_at=now(), bot_id=bot.id,
+                    provider=bot.default_provider, cli_access=bot.cli_access, bot_name=bot.name,
+                    app_admin=bot.app_admin)
+        workspace = self.settings.data_dir / "workspaces" / job_id
+        if bot.cli_access != "full" or adapter is None or not getattr(adapter, "_can_resume", lambda j: False)(probe) \
+                or not getattr(adapter, "_saved_session", lambda w, j: None)(workspace, probe):
+            return "no resumable session"
+        hard, soft = smart_compact.limits(self.store, bot, state)
+        go, why = smart_compact.decide("idle", tokens=tokens, hard=hard, settings=settings, blockers=[],
+                                       last=state.get("last"), now=datetime.now(UTC), soft=soft)
+        if not go:
+            return why
+        encoded = slash_mod.encode_slash("compact", "", "raw", trigger="idle")
+
+        def mark(db, new_job: Job) -> None:
+            if db.execute("SELECT 1 FROM jobs WHERE bot_id=? AND status='running' LIMIT 1", (bot_id,)).fetchone() \
+                    or not db.execute("SELECT 1 FROM jobs WHERE id=? AND status='queued'", (job_id,)).fetchone():
+                raise _NotABreak("the wake already started")
+            _queue_ahead(db, bot_id, str(new_job.id), None)
+            # 1.1.0: background work at the priority of the wake turn it runs ahead of (not the chat 0 it was
+            # queued with); like every automatic compaction it never runs on an owner lane (store.claim)
+            db.execute("UPDATE jobs SET slash=?, priority=(SELECT priority FROM jobs WHERE id=?) WHERE id=?",
+                       (encoded, job_id, str(new_job.id)))
+            new_job.slash = encoded
+            db.execute("UPDATE messages SET hidden=1 WHERE job_id=? AND role='user'", (str(new_job.id),))
+
+        try:
+            self.turns.post_message(bot, "/compact", source="chat", sender="Bot-Office", prompt="/compact", hook=mark,
+                                    kick=False)
+        except (_NotABreak, TurnError, InboxLimitError) as exc:
+            return f"not queued ({exc})"
+        log.info("queued an idle-wake compaction for bot %s before job %s (%.0f s idle, %s tokens)", bot_id, job_id,
+                 idle, tokens)
+        return "queued"
+
+    # ---- 1.2.5: compact an idle bot just before its prompt cache expires ----
+    async def _cache_expiry_scan(self) -> list[str]:
+        """The run loop's call: the throttle is kept on the loop side, the scan itself (its own database connections)
+        runs in a worker thread so it never blocks claiming turns or the owner lanes."""
+        if time.monotonic() - self._cache_checked_at < CACHE_SCAN_SECONDS:
+            return []
+        self._cache_checked_at = time.monotonic()
+        return await asyncio.to_thread(self._cache_expiry_compactions, force=True)
+
+    def _cache_expiry_compactions(self, *, force: bool = False) -> list[str]:
+        """Once every CACHE_SCAN_SECONDS: each Claude bot whose last model call was 55 minutes ago (the 1-hour prompt
+        cache expires at 60; idle_cache_margin_min) gets one compaction turn while the cache is still warm. The
+        compaction then reads the context at the cache-read price and writes only a summary, where the next wake
+        would have re-written the whole context at the 2x write price (or compacted it on a cold cache, which
+        costs the same write). Returns the bots queued (for tests)."""
+        if not force and time.monotonic() - self._cache_checked_at < CACHE_SCAN_SECONDS:
+            return []
+        self._cache_checked_at = time.monotonic()
+        started = time.monotonic()
+        try:
+            return self._cache_scan_body()
+        finally:
+            took = time.monotonic() - started
+            if took > 0.25:
+                log.warning("the idle cache-expiry scan took %.0f ms", took * 1000)
+
+    def _cache_scan_body(self) -> list[str]:
+        settings = smart_compact.get(self.store)
+        if not settings["idle_cache"]:
+            return []
+        current = self.clock().astimezone(UTC)
+        low = (current - timedelta(seconds=smart_compact.CACHE_TTL_SECONDS)).isoformat()  # last_model_call is never later than the end
+        with contextlib.closing(self.store._connect()) as db:
+            bot_ids = [row["bot_id"] for row in db.execute(
+                "SELECT bot_id FROM jobs WHERE bot_id IS NOT NULL AND started_at IS NOT NULL "
+                "AND COALESCE(finished_at, started_at)>=? GROUP BY bot_id "
+                "HAVING MAX(CASE WHEN status='running' THEN 1 ELSE 0 END)=0",
+                (low,)).fetchall()]
+        queued: list[str] = []
+        for bot_id in bot_ids:
+            try:
+                if self._cache_compact(bot_id, settings, current) == "queued":
+                    queued.append(bot_id)
+            except Exception:
+                log.exception("cache-expiry compaction check failed for bot %s", bot_id)
+        return queued
+
+    def _cache_compact(self, bot_id: str, settings: dict, current: datetime) -> str:
+        """Queue the compaction for *bot_id* if it is idle, its cache is in the window and it pays; why not otherwise."""
+        bot = self.store.get_bot(bot_id)
+        if bot is None or bot.default_provider not in smart_compact.CACHE_ENGINES or bot.cli_access != "full":
+            return "not an engine that charges for cache writes"
+        with contextlib.closing(self.store._connect()) as db:
+            last = db.execute("SELECT provider FROM jobs WHERE bot_id=? AND started_at IS NOT NULL "
+                              "ORDER BY COALESCE(finished_at, started_at) DESC LIMIT 1", (bot_id,)).fetchone()
+            called = last_model_call(db, bot_id)
+            if not last or called is None or last["provider"] != bot.default_provider:
+                return "no earlier turn"
+            idle = (current - called).total_seconds()
+            if not smart_compact.cache_due(idle, settings):
+                return "the cache is not about to expire"
+            # one per idle period: a compaction (or a failed one) after the last real turn is the period's
+            if db.execute("SELECT 1 FROM jobs WHERE bot_id=? AND slash LIKE '%\"trigger\"%' AND started_at IS NOT NULL "
+                          "AND started_at>=COALESCE((SELECT MAX(COALESCE(finished_at, started_at)) FROM jobs WHERE bot_id=? "
+                          "AND started_at IS NOT NULL AND (slash IS NULL OR slash NOT LIKE '%\"trigger\"%')), '') "
+                          "LIMIT 1", (bot_id, bot_id)).fetchone():
+                return "already compacted in this idle period"
+            if db.execute("SELECT COUNT(*) FROM jobs WHERE slash LIKE ? AND created_at>=?",
+                          (f"%{smart_compact.CACHE_SLASH_MARK}%", (current - timedelta(hours=1)).isoformat())).fetchone()[0] >= settings["idle_cache_per_hour"]:
+                return "rate limit"
+            horizon = (current + timedelta(seconds=smart_compact.CACHE_TTL_SECONDS)).isoformat()
+            if db.execute("SELECT 1 FROM jobs WHERE bot_id=? AND (status='running' OR (status='queued' AND "
+                          "(not_before IS NULL OR not_before<=? OR failure_kind='usage_limit'))) LIMIT 1",
+                          (bot_id, horizon)).fetchone():
+                return "a turn is running, queued (or parked on a usage limit) or due within the hour"
+        if self._routine_due(bot_id, current, smart_compact.CACHE_TTL_SECONDS):
+            return "a routine is due within the hour"
+        # queued turns were judged above (only ones due after the cache is gone remain); an open question or approval
+        # card stays in the database and the compaction summary keeps it (COMPACT_POLICY); a pending steer, or a
+        # task in progress (mid-task), does hold it back
+        blockers = [why for why in self.store.compaction_blockers(bot_id)
+                    if why not in ("a question is open", "an approval is pending", "another turn is queued or running")]
+        bot_dir = self.memory.bot_dir(bot.id)
+        state = smart_compact.read_state(bot_dir)
+        same = state.get("engine") == bot.default_provider
+        tokens = state.get("tokens") if same else None
+        # 1.2.5: live's compaction ladder (1.1.5) wins where they meet: a bot that chose to keep its context to a
+        # later rung (+50k deferral) is not compacted behind its back
+        deferred = state.get("defer_until_tokens") if same else None
+        if isinstance(deferred, int) and not isinstance(deferred, bool) and deferred > 0:
+            return "the bot deferred its compaction to a later rung"
+        go, why = smart_compact.decide("cache", tokens=tokens, hard=0, settings=settings, blockers=blockers,
+                                       last=state.get("last"), now=current)
+        if not go:
+            return why
+        adapter = self.providers.get(bot.default_provider)
+        probe = Job(id=uuid4(), prompt="", status=JobStatus.QUEUED, created_at=now(), bot_id=bot.id,
+                    provider=bot.default_provider, cli_access=bot.cli_access)
+        if adapter is None or not getattr(adapter, "_can_resume", lambda j: False)(probe) \
+                or not getattr(adapter, "_saved_session", lambda w, j: None)(
+                    self.settings.data_dir / "workspaces" / str(probe.id), probe):
+            return "no resumable session"
+        encoded = slash_mod.encode_slash("compact", "", "raw", trigger="cache")
+
+        def mark(db, new_job: Job) -> None:
+            # inside the enqueue transaction: nothing may have been queued or started for the bot meanwhile, no
+            # steer or task appeared, and the cache is still warm (store.cache_hold)
+            held = cache_hold(db, bot_id, str(new_job.id), current)
+            if held:
+                raise _NotABreak(held)
+            # 1.2.5: background work (a wake-up's priority, never the owner's chat 0); like every automatic compaction
+            # it never runs on an owner lane (store.claim)
+            db.execute("UPDATE jobs SET slash=?, priority=? WHERE id=?",
+                       (encoded, SOURCE_PRIORITY["wakeup"], str(new_job.id)))
+            new_job.slash = encoded
+            db.execute("UPDATE messages SET hidden=1 WHERE job_id=? AND role='user'", (str(new_job.id),))
+
+        try:
+            # kick=False (1.1.0): an automatic compaction never wakes the run loop for an owner lane
+            self.turns.post_message(bot, "/compact", source="chat", sender="Bot-Office", prompt="/compact", hook=mark,
+                                    kick=False)
+        except (_NotABreak, TurnError, InboxLimitError, MessageHeldError) as exc:
+            return f"not queued ({exc})"
+        log.info("queued a cache-expiry compaction for bot %s (%.0f s idle, %s tokens)", bot_id, idle, tokens)
+        return "queued"
+
+    def _routine_due(self, bot_id: str, current: datetime, seconds: int) -> bool:
+        """An enabled routine of the bot fires within the next *seconds*."""
+        routines = [r for r in self.store.list_routines(bot_id) if r.enabled]
+        minute = current.replace(second=0, microsecond=0)
+        for routine in routines:
+            for ahead in range(1, seconds // 60 + 1):
+                with contextlib.suppress(ValueError):
+                    if cron_matches(routine.cron, to_cron_time(minute + timedelta(minutes=ahead))):
+                        return True
+        return False
 
     def _record_refusals(self, job: Job) -> None:
         """fix3 #4: what the gate, the shims and the pre-push check refused a job with no bot (it
@@ -1239,6 +1753,12 @@ class Scheduler:
             audit = compact_line  # a compaction turn reports one line, never the checkpoint's "OK"
         with contextlib.suppress(OSError):
             log_path.chmod(0o600)
+        # 1.0.20.2: the provider answered with a real model call (also when the bot then says not done); a
+        # compaction turn or a run that reported no tokens proves nothing about the usage limit
+        turn_slash = slash_mod.decode_slash(job.slash)
+        compaction = bool(compact_line) or bool(
+            job.provider in smart_compact.ENGINES and (turn_slash or {}).get("trigger"))
+        ran = status == JobStatus.SUCCEEDED and not compaction and _used_tokens(result)
         outcome = None
         verified, evidence = None, ""  # 0.12.16: did a done say how it was checked (failures.judge_evidence)
         stated = ("", "")  # the status line the bot ended with, if any (state, reason)
@@ -1246,6 +1766,12 @@ class Scheduler:
             # a finished run is not a finished task: the bot says so on its last line
             audit, state, reason = failures.split_status(audit)
             state, reason = self._waiting_for_bot(job, audit, state, reason)
+            # 1.2.2: a quiet "nothing new" is not a finished turn when a started gate failed or is still running
+            if state == "done" and quiet.nothing_new(reason):
+                from . import gate_status
+                blocked = gate_status.blocking_reason(workspace)
+                if blocked:  # 1.2.3: the reason names the file (or the live/candidate pair) that refused it
+                    state, reason = "not_done", f"a started release or gate failed or is still in progress ({blocked})"
             if state != "unverified":
                 stated = (state, reason)
             outcome = f"{state}: {reason}" if reason and state != "done" else state
@@ -1258,12 +1784,25 @@ class Scheduler:
         early = self._early_replies.get(str(job.id), [])
         full = "\n\n".join([*early, audit] if audit else early)
         probe = bool(result and result.login_probe) and status == JobStatus.FAILED
+        usage_park = False
         if probe:  # 1.0.2: an unanswered login probe has its own budget, never a provider-error retry
             next_try = failures.login_probe_retry_at(job.probe_attempts, now())
             cap = failures.LOGIN_PROBE_MAX_PER_HOUR
         else:
-            next_try = failures.retry_at(kind, job.attempts, reset, now()) if status == JobStatus.FAILED and kind and retryable else None
-            cap = self.settings.max_retries_per_hour
+            retries_done = job.attempts
+            if kind == failures.USAGE_LIMIT and status == JobStatus.FAILED:
+                # 1.0.20.2: each early release (store.release_usage_parked) refunds one usage-limit retry
+                try:
+                    retries_done = max(job.attempts - self.store.usage_releases(job.id), 0)
+                except Exception:
+                    log.exception("could not count the usage-limit releases of job %s", job.id)
+            next_try = failures.retry_at(kind, retries_done, reset, now()) if status == JobStatus.FAILED and kind and retryable else None
+            # 1.1.2: usage-limit parks have their own hourly bucket (store.requeue), never the shared one
+            usage_park = kind == failures.USAGE_LIMIT and status == JobStatus.FAILED
+            if usage_park and reset is not None:
+                with contextlib.suppress(Exception):
+                    weekly_pacing.record_usage_hit(self.store, job.provider, reset)
+            cap = failures.USAGE_PARK_MAX_PER_HOUR if usage_park else self.settings.max_retries_per_hour
         if sink is not None:
             self._queue_pending_steers(job.id, sink)  # before the terminal state a client may poll
         if next_try is not None:
@@ -1284,6 +1823,8 @@ class Scheduler:
             if probe:  # worded like the last attempt (cli._run), then why it stopped early
                 error = (f"{error}{failures.login_probe_gave_up(job.execution + 1)} (not retried: limit of {cap} "
                          "login-status re-queues per hour reached)")
+            elif usage_park:
+                error = f"{error or kind} (not retried: limit of {cap} usage-limit re-queues per hour reached)"
             else:
                 error = f"{error or kind} (not retried: limit of {cap} automatic retries per hour reached)"
         self.store.finish(
@@ -1298,6 +1839,8 @@ class Scheduler:
             usage=result.usage if result else None,
             outcome=outcome, verified=verified, evidence=evidence,
         )
+        if ran and job.started_at is not None:
+            self._release_usage_parked(job)
         if job.bot_id and status != JobStatus.CANCELLED:  # a turn the owner stopped leaves nothing to resume
             from . import run_watch
             with contextlib.suppress(Exception):
@@ -1312,36 +1855,12 @@ class Scheduler:
             # 0.11.10: this turn read another bot's answer to a steer; the answer needs no answer back
             agent_message = None
         if agent_message:
-            sender = self.store.get_bot(agent_message["from_bot"])
-            target = self.store.get_bot(agent_message["to_bot"])
-            if sender and target:
-                if status == JobStatus.SUCCEEDED:
-                    text = full
-                elif status == JobStatus.INCOMPLETE:
-                    text = f"Message {error[0].lower()}{error[1:]}" + (f"\n\n{full}" if full else "")
-                else:
-                    # only the kind: the target's error text stays out of another bot's context
-                    text = f"Message failed ({failures.KIND_LABELS.get(kind or '', kind or status.value)})."
-                ids: list[str] = []
-                if status in (JobStatus.SUCCEEDED, JobStatus.INCOMPLETE) and text:
-                    # the reply's images travel with the copy, into the receiving bot's own store
-                    # (same limits and validation as a normal reply); attached markup is removed
-                    try:
-                        text, ids = attachments.collect_outgoing(
-                            self.settings.data_dir, sender.id, workspace, full, text,
-                            self.store.attachment_references(), source_bot_id=target.id,
-                            private_dir=self.settings.private_dir)
-                    except Exception:
-                        log.exception("Could not collect images for the inbox copy of job %s", job.id)
-                # dropped if the sender's ask ("to <target>" row of this job) was archived by an edit
-                with self.store.chat_lock:
-                    if self.store.publish_outcome(sender.id, job.id, "assistant", text or "(no reply)",
-                                                  sender=f"from {target.name}", source="inbox",
-                                                  attachments=ids) is not None and ids:
-                        with contextlib.suppress(Exception):
-                            _image_index(self.store, sender)
-                # the reply wakes the bot that asked (once; not while it is running: its turn end asks again)
-                self._wake_for_replies(sender.id)
+            self._reply_to_sender(agent_message, job, job.id, workspace, status, full, error, kind)
+        elif job.bot_id and job.source == "inbox" and job.continued_from:
+            try:
+                self._copy_continued_reply(job, workspace, status, full, error, kind)
+            except Exception:
+                log.exception("could not copy the reply of inbox continuation %s to its sender", job.id)
         if job.bot_id:
             with contextlib.suppress(Exception):
                 self._record_outcome(job, workspace, status, log_path, error, audit, kind=kind, reset=reset,
@@ -1370,6 +1889,96 @@ class Scheduler:
             with contextlib.suppress(Exception):
                 sink.emit("final", text=audit)
                 sink.emit("done", status=status.value, exit_code=exit_code, error=error)
+
+    def _release_usage_parked(self, job: Job) -> None:
+        """1.0.20.2 (Bot-Office#13): *job* made a real model call on its provider and model, so that usage limit is
+        back before the reset time the provider gave. Jobs parked on it before *job* started are released now
+        (staggered; store.release_usage_parked). Never raises into _finish."""
+        try:
+            released = self.store.release_usage_parked(job.provider, job.model, started_at=job.started_at,
+                                                       after_job=job.id)
+        except Exception:
+            log.exception("could not release jobs parked on the %s usage limit", job.provider)
+            return
+        if released:
+            log.info("%s usage is back (a turn succeeded): released %d job(s) parked on its usage limit",
+                     job.provider, released)
+        with contextlib.suppress(Exception):
+            weekly_pacing.release_held(self.store, provider=job.provider)
+
+    def _reply_to_sender(self, agent_message: dict, job: Job, chat_job_id: UUID | str, workspace: Path,
+                         status: JobStatus, full: str, error: str | None, kind: str | None) -> bool:
+        """Copy the reply of *job*, which answered another bot's *agent_message*, into the sender's chat (under
+        *chat_job_id*: the message's turn) and wake the sender. Returns whether both bots still exist.
+        1.0.20.3 (Bot-Office#11): the copy is always posted, but a reply with no content (empty, "(no reply)", a
+        quiet status-only line) wakes no one, and a further reply joins the sender's queued reply wake-up instead
+        of adding one (both decided in ``assignments.wake_for_replies``)."""
+        sender = self.store.get_bot(agent_message["from_bot"])
+        target = self.store.get_bot(agent_message["to_bot"])
+        if not (sender and target):
+            return False
+        if status == JobStatus.SUCCEEDED:
+            text = full
+        elif status == JobStatus.INCOMPLETE:
+            text = f"Message {error[0].lower()}{error[1:]}" + (f"\n\n{full}" if full else "")
+        else:
+            # only the kind: the target's error text stays out of another bot's context
+            text = f"Message failed ({failures.KIND_LABELS.get(kind or '', kind or status.value)})."
+        ids: list[str] = []
+        if status in (JobStatus.SUCCEEDED, JobStatus.INCOMPLETE) and text:
+            # the reply's images travel with the copy, into the receiving bot's own store
+            # (same limits and validation as a normal reply); attached markup is removed
+            try:
+                text, ids = attachments.collect_outgoing(
+                    self.settings.data_dir, sender.id, workspace, full, text,
+                    self.store.attachment_references(), source_bot_id=target.id,
+                    private_dir=self.settings.private_dir)
+            except Exception:
+                log.exception("Could not collect images for the inbox copy of job %s", job.id)
+        # dropped if the sender's ask ("to <target>" row of this job) was archived by an edit
+        with self.store.chat_lock:
+            if self.store.publish_outcome(sender.id, chat_job_id, "assistant", text or "(no reply)",
+                                          sender=f"from {target.name}", source="inbox",
+                                          attachments=ids) is not None and ids:
+                with contextlib.suppress(Exception):
+                    _image_index(self.store, sender)
+        # the reply wakes the bot that asked (once; not while it is running: its turn end asks again; 1.0.20.3:
+        # not for a reply with no content, and merged into a reply wake-up already queued)
+        self._wake_for_replies(sender.id)
+        return True
+
+    def _copy_continued_reply(self, job: Job, workspace: Path, status: JobStatus, full: str, error: str | None,
+                              kind: str | None) -> None:
+        """1.0.16: a continuation of an inbox turn (another bot's message) that ended not_done. That turn's reply
+        already went back to the sender as usual; this turn's reply goes back too, through the same routing (a
+        "from <bot>" row under the message's turn, then a reply wake-up of the sender), found through the chain
+        root (continued_from) and its agent message. Only a reply the bot wrote (succeeded / incomplete): a
+        continuation that failed or was stopped adds nothing, the sender keeps the interim reply. Skipped when
+        the root message is gone, and at most once per continuation (agent_message_followups)."""
+        if status not in (JobStatus.SUCCEEDED, JobStatus.INCOMPLETE) or not job.continued_from:
+            return
+        agent_message = self._inbox_chain_message(job.continued_from)
+        if not agent_message:
+            return
+        if not self.store.claim_reply_follow_up(job.id, agent_message["id"]):
+            return
+        self._reply_to_sender(agent_message, job, agent_message["job_id"], workspace, status, full, error, kind)
+
+    def _inbox_chain_message(self, job_id: UUID | str) -> dict | None:
+        """1.0.16: the other bot's message an inbox chain answers: *job_id*'s own, else that of the turn it
+        continued, walking back. An owner steer restarts the chain at the steered continuation (its
+        continued_from still names the turn before), so the walk finds the original message through it. None
+        for a turn that is not answering a bot (bridge, API, inbox file) or that read an answer to a steer."""
+        seen: set[str] = set()
+        current: str | None = str(job_id)
+        while current and current not in seen and len(seen) < 200:
+            seen.add(current)
+            message = self.store.agent_message_for_job(current)
+            if message:
+                return None if message.get("reply_to") else message
+            turn = self.store.get(current)
+            current = str(turn.continued_from) if turn and turn.continued_from else None
+        return None
 
     # a reason that names the wait for another bot's reply (the bot's own words for it)
     _BOT_WAIT = re.compile(r"\b(?:repl(?:y|ies|ied)|asynchronous\w*|bot-msg|another bot|other bot|"
@@ -1401,6 +2010,17 @@ class Scheduler:
             return "waiting_on_bot", reason
         return "done", reason
 
+    def _requeue_cancelled_replies(self) -> None:
+        """1.0.20.4 (review #3): a reply wake-up cancelled before it started (task gate, stop, cleanup) does not
+        lose its replies: they are made unwoken again and each bot concerned is asked to wake for them."""
+        try:
+            bots = self.assignments.requeue_cancelled_replies()
+        except Exception:
+            log.exception("could not requeue the replies of cancelled reply wake-ups")
+            return
+        for bot_id in bots:
+            self._wake_for_replies(bot_id)
+
     def _wake_for_replies(self, bot_id: UUID | str) -> None:
         try:
             self.assignments.wake_for_replies(bot_id)
@@ -1410,11 +2030,21 @@ class Scheduler:
     def _auto_continue(self, job: Job) -> str:
         """0.11.10: a turn that ended ``not_done`` is continued in the same session when
         ``continuation.decide`` says so (the same rules as the task loop). Not for assignment turns (the
-        loop decides those), bot-to-bot or watcher turns, nor a turn whose chat line an edit withdrew.
+        loop decides those) or watcher turns, nor a turn whose chat line an edit withdrew.
         A message the owner steered into the turn starts a new chain. Decided once per job (a second
-        call returns "already decided"). Returns the decision code."""
+        call returns "already decided"). Returns the decision code.
+
+        1.0.16, inbox turns that answer another bot's message (not bridge, API or inbox-file turns): continued
+        like routine and wake-up turns (auto_kind 'chat', so pacing.py paces it at claim). The hourly inbox caps
+        do not apply to continuations: they are not checked when one is queued, nor counted against later messages.
+        The message is not delivered again (the continue prompt only) and no new bot message is created; the
+        not_done reply went back to the sender as usual, and each continuation's reply follows it there
+        (_copy_continued_reply, through the chain root's agent message)."""
         assert job.bot_id
-        if job.assignment_id or job.source not in AUTO_CONTINUE_SOURCES or self.store.agent_message_for_job(job.id):
+        if job.assignment_id or job.source not in AUTO_CONTINUE_SOURCES:
+            return "not eligible"
+        if job.source == "inbox" and not self._inbox_chain_message(job.id):
+            # only another bot's message: its reply goes back to that bot (bridge, API, inbox files: no one to copy to)
             return "not eligible"
         if not self.store.claim_auto_decision(job.id):
             return "already decided"
@@ -1441,14 +2071,13 @@ class Scheduler:
             self.store.record_stop_decision(job.id, decision.code, bot.id, continuation.chat_stop_line(decision),
                                             source=job.source)
             return decision.code
-        limit = continuation.chat_limit(settings)  # what the chain really gets ("n of max")
-        text = AUTO_CONTINUE_LINE.format(n=number, max=limit)
+        text = AUTO_CONTINUE_LINE.format(n=number)  # 1.0.14: no chat limit, so no "n of max"
 
         def mark(db, new_job: Job) -> None:
             db.execute("UPDATE jobs SET auto_decision=? WHERE id=?", (decision.code, str(job.id)))
             db.execute("UPDATE jobs SET continue_count=?, continued_from=?, auto_kind='chat' WHERE id=?",
                        (number, str(root), str(new_job.id)))
-            # the owner sees the working bubble carry on ("continuing, n of max"), not these lines
+            # the owner sees the working bubble carry on ("continuing, turn n"), not these lines
             db.execute("UPDATE messages SET hidden=1 WHERE job_id=? AND role='user' AND sender='Bot-Office'",
                        (str(new_job.id),))
             db.execute("UPDATE messages SET hidden=1 WHERE job_id=? AND role='system' AND text LIKE 'Not done%'",
@@ -1466,7 +2095,9 @@ class Scheduler:
 
         try:
             self.turns.post_message(bot, text, source=job.source, sender="Bot-Office",
-                                    prompt=AUTO_CONTINUE_PROMPT.format(n=number, max=limit), hook=mark)
+                                    prompt=(AUTO_CONTINUE_INBOX_PROMPT if job.source == "inbox"
+                                            else AUTO_CONTINUE_PROMPT).format(n=number), hook=mark,
+                                    continuation=True)  # paced by pacing.py, not by the inbox caps
         except TurnError as exc:
             self.store.add_message(bot.id, "system", f"Could not continue automatically: {exc}", source=job.source)
             self.store.set_auto_decision(job.id, "error")
@@ -1525,7 +2156,7 @@ class Scheduler:
                                           attachments=ids, cut_chars=cut) is None:
                 return False  # the turn was archived by an edit
             for card in cards[-1:]:
-                questions.create(self.store, job.bot_id, job.id, card)
+                self._ask_card(job, card)
         if ids:
             with contextlib.suppress(Exception):
                 bot = self.store.get_bot(job.bot_id)
@@ -1534,6 +2165,17 @@ class Scheduler:
         self._early_replies.setdefault(key, []).append(audit)
         log.info("posted the reply of job %s that a steer superseded", job.id)
         return True
+
+    def _ask_card(self, job: Job, card: dict) -> None:
+        """An ```ask fence's card; a sub-bot's goes to its lead instead (ask_route). If that message
+        cannot be sent, the owner gets the card as before, so the question is never lost."""
+        from . import ask_route, questions
+        try:
+            if ask_route.route(self.store, self.turns, job, card, mode="queue") is not None:
+                return
+        except (TurnError, ValueError) as exc:
+            log.warning("could not route the question of job %s to its lead (%s); making a card", job.id, exc)
+        questions.create(self.store, job.bot_id, job.id, card)
 
     @staticmethod
     def _read_text(path: Path, limit: int) -> str:
@@ -1568,7 +2210,7 @@ class Scheduler:
             # the ⟦date · age · by⟧ tags shown in the workspace are never stored (freshness)
             with self.store.chat_lock:
                 before = self.memory.read_working(job.bot_id)
-                # read with room for the tags; the limit applies to the stripped text
+                # read with room for the tags; only the runaway hard limit applies to the stripped text
                 text = cap_working(freshness.strip(self._read_text(working, 2 * MAX_MEMORY_BYTES), before))
                 if text != before and self.store.snapshot_working(job.bot_id, job.id, before):
                     bot = self.store.get_bot(job.bot_id)
@@ -1625,17 +2267,27 @@ class Scheduler:
             # 0.12.37: the chat copy loses a leading header, bold labels and a filler closing (house_style);
             # the job keeps the reply as written
             text = house_style.tidy_reply(text)
+        # quiet updates: on a turn the owner did not start, "done — nothing new" posts nothing (stored hidden;
+        # the job keeps the reply), a status-only "done" or a repeat of the open ask is shown but not unread (quiet.py)
+        try:
+            loudness = quiet.decide(self.store, job, data_dir=self.settings.data_dir, state=stated[0],
+                                    reason=stated[1], from_reply=from_reply, has_card=bool(cards),
+                                    has_files=bool(ids), workspace_dir=workspace)
+        except Exception:
+            log.exception("could not decide how to post job %s; posting it as usual", job.id)
+            loudness = "show"
         # The chat message and the memory write are published together under the chat
         # lock, so an edit either archived this turn first (both are skipped; the job
         # keeps the reply) or commits after both.
         with self.store.chat_lock:
             if self.store.publish_outcome(
                 job.bot_id, job.id, "assistant", text, source=job.source, attachments=ids, cut_chars=cut,
+                quiet=loudness in ("quiet", "fold"), hidden=loudness == "silent",
             ) is None:
                 return
             # One card per reply: the last ```ask fence wins; earlier ones are dropped.
             for card in cards[-1:]:
-                questions.create(self.store, job.bot_id, job.id, card)
+                self._ask_card(job, card)
             if ids:
                 with contextlib.suppress(Exception):
                     bot = self.store.get_bot(job.bot_id)
@@ -1645,8 +2297,11 @@ class Scheduler:
                 # an assignment step that carries on is machinery: the next turn shows it (0.11.10)
                 # waiting on an approval: the chat's Approve / Deny card already says so
                 waiting_card = stated[0] == "waiting_on_user" and self.store.pending_approval(job.id)
+                # quiet updates: the stop line of a repeated ask is shown but not counted as unread, like the ask
                 self.store.publish_outcome(job.bot_id, job.id, "system", error or "Not done", source=job.source,
-                                           hidden=(bool(job.assignment_id) and stated[0] == "continue") or waiting_card)
+                                           hidden=(bool(job.assignment_id) and stated[0] == "continue") or waiting_card
+                                           or loudness == "silent",
+                                           quiet=loudness == "fold")
             self._write_memory(job, workspace)
 
     @staticmethod
@@ -1675,7 +2330,96 @@ class Scheduler:
             ours = freshness.strip(ours, base)[:MAX_MEMORY_BYTES] if ours is not None else None
             if ours is not None and ours != base:
                 edits.append((target, base, ours))
+        edits += self._group_edits(job, workspace)
+        base_topics = self._topic_bases.get(str(job.id), {})
+        rejects: list[tuple[str, str]] = []
+        try:
+            mine = topics_mod.read_dir(workspace / topics_mod.JOB_DIR, rejects)  # valid files only: never a link
+        except OSError:
+            log.warning("topic memory dir of job %s could not be listed", job.id, exc_info=True)
+            return edits
+        known = len(self.memory.read_topics(job.bot_id))
+        for slug in sorted(mine):
+            base = base_topics.get(slug, "")
+            if mine[slug] == base:
+                continue
+            if slug not in base_topics:
+                if known >= topics_mod.MAX_TOPICS:
+                    log.warning("topic memory %s not saved: more than %d topic files", slug, topics_mod.MAX_TOPICS)
+                    rejects.append((f"{slug}.md", f"more than {topics_mod.MAX_TOPICS} topic files: merge topics"))
+                    continue
+                known += 1
+            edits.append((self.memory.topic_path(job.bot_id, slug), base, mine[slug]))
+        if rejects:  # shown to the bot as an error note on its next prompt, then cleared
+            with contextlib.suppress(OSError):
+                topics_mod.save_rejects(self.memory.bot_dir(job.bot_id), rejects)
         return edits
+
+    def _group_edits(self, job: Job, workspace: Path) -> list[tuple[Path, str, str]]:
+        """(target, base, the job's version) of each group memory file the job changed. Only a bot that is still on
+        the group's member list is saved (a bot that was removed meanwhile, or never was, changes nothing)."""
+        assert job.bot_id
+        directory = workspace / groups_mod.GROUPS_DIR
+        info = safefs.lstat(directory)
+        if info is None or not stat.S_ISDIR(info.st_mode):
+            return []
+        edits, rejects = [], []
+        for slug, base in sorted(self._group_bases.get(str(job.id), {}).items()):
+            ours = self._read_own_file(directory / f"{slug}.md", 2 * MAX_MEMORY_BYTES)
+            ours = freshness.strip(ours, base)[:MAX_MEMORY_BYTES] if ours is not None else None
+            if ours is None or ours == base:
+                continue  # unchanged or deleted: nothing to save, nothing lost
+            if not self.memory.groups.is_member(slug, job.bot_id):
+                rejects.append((slug, f"you are not a member of {slug}"))
+                continue
+            edits.append((self.memory.groups.path(slug), base, ours))
+        known = set(self._group_bases.get(str(job.id), {}))
+        for name in safefs.names(directory, "*.md"):  # a group the bot is not in: it was never copied, so this is a stray file
+            slug = name[:-3]
+            if slug in known or not groups_mod.valid_slug(slug):
+                continue
+            if self._read_own_file(directory / name, 2 * MAX_MEMORY_BYTES) is None:
+                continue
+            exists = self.memory.groups.exists(slug)
+            rejects.append((slug, f"you are not a member of {slug}" if exists else f"no such group {slug}"))
+        if rejects:  # shown as an ERROR note on the bot's next prompt, once
+            with contextlib.suppress(OSError):
+                groups_mod.save_rejects(self.memory.bot_dir(job.bot_id), rejects)
+        return edits
+
+    def _topic_deletions(self, job: Job, workspace: Path) -> list[tuple[str, str]]:
+        """(slug, base) of each topic the job deleted from its memory/ dir (a rejected file is not a deletion)."""
+        directory = workspace / topics_mod.JOB_DIR
+        info = safefs.lstat(directory)
+        if info is None or not stat.S_ISDIR(info.st_mode):
+            return []  # gone, or a link/file in its place: never read as 'delete every topic'
+        try:
+            mine = topics_mod.read_dir(directory)
+            rejected = topics_mod.invalid_names(directory)
+            os.listdir(directory)  # a directory that cannot be listed is not 'every topic deleted'
+        except OSError:
+            log.warning("topic memory dir %s could not be listed: no topic deleted", directory, exc_info=True)
+            return []
+        return [(slug, base) for slug, base in sorted(self._topic_bases.get(str(job.id), {}).items())
+                if slug not in mine and slug not in rejected]
+
+    def _upkeep_after_save(self, job: Job, who: str, target: Path, base: str, ours: str, is_topic: bool,
+                           is_group: bool, lint_hits: list[tuple[str, str]]) -> None:
+        """1.1.16 (memory_upkeep.py), no model, never blocks the save: a new fact value marks the other memories
+        holding that key stale, a re-verified topic loses its stale mark, and new lines that put a number next to
+        best/current/latest/now without a pointer are counted for one lint note."""
+        try:
+            if is_topic or is_group:
+                written = ("topic", str(job.bot_id), target.stem) if is_topic else ("group", target.parent.name,
+                                                                                   target.parent.name)
+                memory_upkeep.clear_if_reverified(self.memory, written, base, ours)
+                memory_upkeep.supersede(self.memory, self.store, who, base, ours, written, writer_id=str(job.bot_id))
+                name = f"memory/{target.stem}.md" if is_topic else f"groups/{target.parent.name}.md"
+            else:
+                name = "memory.md"
+            lint_hits += [(name, line) for line in memory_upkeep.lint_lines(base, ours)]
+        except Exception:
+            log.warning("memory upkeep after save failed for job %s", job.id, exc_info=True)
 
     def _prepare_memory(self, job: Job, workspace: Path) -> None:
         """Compute the memory merges ahead of _finish (called in a worker thread, so a large
@@ -1690,15 +2434,49 @@ class Scheduler:
             prepared = [(*edit, None) for edit in self._memory_edits(job, workspace)]
         bot = self.store.get_bot(job.bot_id)
         who = bot.name if bot else "a bot"
+        for slug, base in self._topic_deletions(job, workspace):
+            # the bot removed it in its job dir; gone from the store too unless it changed there meanwhile
+            if self.memory.delete_topic(job.bot_id, slug, base):
+                data = {"file": "memory", "topic": slug, "diff": "(topic deleted)"}
+                sink = self._sinks.get(str(job.id))
+                with contextlib.suppress(Exception):
+                    if sink is not None:
+                        sink.emit("memory", **data)  # the sink numbers the job's events
+                    else:
+                        self.store.add_event(job.id, self.store.last_event_seq(job.id) + 1, "memory", data)
         # merged, not overwritten: other bots (shared) or the GUI may have saved meanwhile
+        lint_hits: list[tuple[str, str]] = []
         for target, base, ours, merge in prepared:
-            _, conflict = self.memory.merge_write(target, base, ours, job.id, merge, who=who)
+            is_topic = target.parent.name == topics_mod.TOPICS_DIR
+            is_group = target.parent.parent == self.memory.groups.root
+            dropped = []
+
+            def allow(target=target, is_group=is_group, dropped=dropped) -> bool:
+                if is_group and not self.memory.groups.is_member(target.parent.name, job.bot_id):
+                    dropped.append(target.parent.name)  # removed from the group after the check in _group_edits
+                    return False
+                return True
+            _, conflict = self.memory.merge_write(target, base, ours, job.id, merge, who=who, dated=not is_topic,
+                                                  allow=allow if is_group else None)
+            if dropped:
+                with contextlib.suppress(OSError):
+                    groups_mod.save_rejects(self.memory.bot_dir(job.bot_id),
+                                            [(dropped[0], f"you are not a member of {dropped[0]}")])
+                continue
+            if base != ours and target != self.memory.shared_path and conflict is None:  # only a save that landed
+                self._upkeep_after_save(job, who, target, base, ours, is_topic, is_group, lint_hits)
             if base != ours:
                 # 0.11.0: the edit as a job event, shown in timelines
                 name = "shared" if target == self.memory.shared_path else "memory"
+                if is_group:
+                    name = "group"
                 diff = "\n".join(list(difflib.unified_diff(base.splitlines(), ours.splitlines(), "before", "after",
                                                            n=0, lineterm=""))[2:])
                 data = {"file": name, "diff": failures.redact(diff)[:2000]}
+                if is_topic:
+                    data["topic"] = target.stem
+                if is_group:
+                    data["group"] = target.parent.name
                 sink = self._sinks.get(str(job.id))
                 with contextlib.suppress(Exception):
                     if sink is not None:
@@ -1707,10 +2485,17 @@ class Scheduler:
                         self.store.add_event(job.id, self.store.last_event_seq(job.id) + 1, "memory", data)
             if conflict is not None:
                 name = "shared memory" if target == self.memory.shared_path else "memory"
+                if is_group:
+                    name = f"group memory ({target.parent.name})"
                 self.store.publish_outcome(
                     job.bot_id, job.id, "system",
                     f"This turn's {name} edit could not be merged; the current file is kept and "
                     f"this turn's version is saved as {conflict.name}.", source=job.source)
+        with contextlib.suppress(Exception):  # 1.1.16: the notes this turn's prompt showed are done with
+            memory_upkeep.finish_notes(self.memory.bot_dir(job.bot_id))
+        if lint_hits:  # 1.1.16: one line for the whole turn, shown on the bot's next prompt
+            with contextlib.suppress(Exception):
+                memory_upkeep.add_note(self.memory.bot_dir(job.bot_id), memory_upkeep.lint_note(lint_hits))
 
     def _log_steer_turn(self, message_id: int) -> None:
         """Claude-use log entry (with the turn's reason) for the queued turn a steer became."""
@@ -1773,7 +2558,9 @@ class Scheduler:
     async def claim_view(self, bot_id: UUID | str) -> dict:
         """bot-task admin jobs, read-only: the bot's queued and running jobs with why claim skips
         each now (store.claim_blockers), plus the run lanes as this process sees them. ``busy`` counts lane
-        tasks still running; ``running_rows`` counts RUNNING rows in the database (what /healthz shows).
+        tasks still running on the general lanes, ``owner_busy`` on the owner lanes (1.1.0: ``owner_total`` of
+        them, which only take the owner's turns); ``running_rows`` counts RUNNING rows in the database (what
+        /healthz shows, all lanes).
         A running job with ``lane`` None has no lane task here: nothing will finish it before a restart.
         ``queued``: only the VIEW_QUEUED_LIMIT newest queued jobs are listed; total says how many there are."""
         def live() -> dict[str, int]:
@@ -1793,7 +2580,7 @@ class Scheduler:
                                     f"until the watchdog finishes or requeues it (~{ORPHAN_GRACE_SECONDS} s after "
                                     "it started)")]
         return {"bot_id": str(bot_id), "paused": self.paused(), "loop_alive": self.liveness()["alive"],
-                "lanes": {"total": self.settings.run_lanes, "busy": len(lanes),
+                "lanes": {**self.lane_occupancy(lanes),
                           "running_rows": len(await asyncio.to_thread(self.store.running_job_ids))},
                 "enabled_providers": sorted(self._enabled_providers()), "jobs": jobs,
                 "queued": {"total": queued_total, "shown": sum(item["status"] == JobStatus.QUEUED.value for item in jobs),

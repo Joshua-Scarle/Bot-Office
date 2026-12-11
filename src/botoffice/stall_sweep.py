@@ -14,8 +14,10 @@ Progress (a task's ``last_progress_at`` moving, or any newer turn of the bot oth
 wake-ups) starts a new stall: the strikes count again. A stalled last turn whose strike-1 wake-up ended done
 counts as resolved (no strike 2). Not swept: tasks that are only open (never started, or stopped by the owner),
 bots that are working (a turn queued or running), have an approval card pending or a wake-up pending,
-bots in the Retired or Hidden section, and bots on the sweep's exclude list. Every wake goes through
-``Assignments._fire``, so chat-only bots, auto-continue off and the wake-up and automatic-turn caps still
+bots in the Retired or Hidden section, and bots on the sweep's exclude list. Usage fixes: nor a bot with a live
+background job: a pending background watch (``bot-task watch``), or a running process or ``systemd --user`` unit of
+the bot (background.py; read outside the write transaction, once per bot per pass). Every wake goes through
+``Assignments._fire``, so chat-only bots, auto-continue off and (at claim) pacing and the office ceiling still
 apply, and a wake-up that does not run says why in the chat. At most ``BOT_OFFICE_STALL_SWEEP_PER_HOUR``
 turns (default 6) are queued an hour, across all bots (wake-ups that were not queued do not count). A lead
 that is busy is asked on a later pass; one that is excluded or in Retired/Hidden counts as no lead.
@@ -36,6 +38,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from uuid import uuid4
 
+from . import background
 from .cron import to_cron_time
 from .domain import CLOSED_STATUSES
 from .rules import untrusted
@@ -48,6 +51,8 @@ SWEPT_TASK_STATUSES = ("active", "waiting_on_bot", "waiting_on_user", "blocked")
 SWEPT_JOB_STATUSES = ("incomplete", "failed")
 SKIPPED_SECTIONS = ("Retired", "Hidden")
 LOOKBACK_HOURS = 72  # an older stalled turn is history, not something to wake a bot for
+RECENT_JOB_DAYS = 7  # usage fixes: the turn workspaces a background job of the bot may run in
+BACKGROUND_SKIP_HOURS = 24  # usage fixes: a stall skipped this long for a live background job is woken anyway
 
 
 class StallSweepError(ValueError):
@@ -61,6 +66,10 @@ def _table(db: sqlite3.Connection) -> None:
                "woke INTEGER NOT NULL DEFAULT 0, wake_job TEXT, lead_job TEXT, lead_retried INTEGER NOT NULL DEFAULT 0)")
     db.execute("CREATE TABLE IF NOT EXISTS stall_wakes (at TEXT NOT NULL, subject TEXT NOT NULL, bot_id TEXT NOT NULL, "
                "job_id TEXT)")
+    # usage fixes: per stall (subject + marker), when the sweep first left it alone for a live background job and
+    # how many passes did; after BACKGROUND_SKIP_HOURS of that the bot is woken regardless
+    db.execute("CREATE TABLE IF NOT EXISTS stall_background_skips (subject TEXT PRIMARY KEY, marker TEXT NOT NULL, "
+               "first_at TEXT NOT NULL, skips INTEGER NOT NULL DEFAULT 0, last_at TEXT NOT NULL)")
 
 
 def config(store: JobStore) -> dict:
@@ -110,24 +119,32 @@ def update(store: JobStore, *, leads: dict[str, str] | None = None, exclude: lis
     return current
 
 
-def lead_of(db: sqlite3.Connection, bot: sqlite3.Row, cfg: dict) -> sqlite3.Row | None:
-    def get(bot_id: str | None) -> sqlite3.Row | None:
-        if not bot_id or bot_id == bot["id"]:
-            return None
-        return db.execute("SELECT * FROM bots WHERE id=?", (bot_id,)).fetchone()
+def _other_bot(db: sqlite3.Connection, bot: sqlite3.Row, bot_id: str | None) -> sqlite3.Row | None:
+    if not bot_id or bot_id == bot["id"]:
+        return None
+    return db.execute("SELECT * FROM bots WHERE id=?", (bot_id,)).fetchone()
 
-    found = get(cfg["leads"].get(bot["id"]))
+
+def direct_lead_of(db: sqlite3.Connection, bot: sqlite3.Row, cfg: dict) -> sqlite3.Row | None:
+    """The bot's own lead: its explicit ``leads`` entry, else "<first word> Lead (BO)". Not the ``"*"`` default
+    nor the app-admin fallback, so a lead, the Chief of Staff or a Head-of bot has none (ask_route: sub-bots)."""
+    found = _other_bot(db, bot, cfg["leads"].get(bot["id"]))
     if found is None:
         prefix = (bot["name"].split() or [""])[0]
         if prefix and not bot["name"].startswith(f"{prefix} Lead"):
             row = db.execute("SELECT id FROM bots WHERE name=?", (f"{prefix} Lead (BO)",)).fetchone()
-            found = get(row["id"] if row else None)
+            found = _other_bot(db, bot, row["id"] if row else None)
+    return found
+
+
+def lead_of(db: sqlite3.Connection, bot: sqlite3.Row, cfg: dict) -> sqlite3.Row | None:
+    found = direct_lead_of(db, bot, cfg)
     if found is None:
-        found = get(cfg["leads"].get("*"))
+        found = _other_bot(db, bot, cfg["leads"].get("*"))
     if found is None:
         row = db.execute("SELECT id FROM bots WHERE app_admin=1 AND id!=? ORDER BY created_at LIMIT 1",
                          (bot["id"],)).fetchone()
-        found = get(row["id"] if row else None)
+        found = _other_bot(db, bot, row["id"] if row else None)
     return found
 
 
@@ -275,8 +292,37 @@ def _wake(assignments, db: sqlite3.Connection, bot_id: str, note: str, custom: t
     return job_id
 
 
+def live_background(store: JobStore, bot_ids: set[str], data_dir=None) -> dict[str, list[str]]:
+    """Usage fixes: the bots of *bot_ids* with a live background job, and what it is. Model-free; outside any
+    write transaction (it reads /proc and asks ``systemctl --user`` once)."""
+    probe = background.Probe(data_dir)
+    out: dict[str, list[str]] = {}
+    since = (now() - timedelta(days=RECENT_JOB_DAYS)).isoformat()
+    with closing(store._connect()) as db:
+        rows = {row["id"]: row for row in db.execute("SELECT id, name FROM bots").fetchall()}
+        for bot_id in sorted(bot_ids):
+            if bot_id not in rows:
+                continue
+            found = []
+            try:
+                watch = db.execute("SELECT note FROM run_watches WHERE bot_id=? AND status='pending' ORDER BY created_at "
+                                   "LIMIT 1", (bot_id,)).fetchone()
+            except sqlite3.Error:
+                watch = None
+            if watch is not None:
+                found.append(f"a pending watch ({watch['note'][:80]})")
+            jobs = [row["id"] for row in db.execute("SELECT id FROM jobs WHERE bot_id=? AND created_at>?", (bot_id, since))]
+            try:
+                found += probe.live(bot_id, rows[bot_id]["name"], jobs)
+            except Exception:
+                log.exception("background check failed for bot %s", bot_id)
+            if found:
+                out[bot_id] = found
+    return out
+
+
 def sweep(store: JobStore, assignments, hours: float, *, per_hour: int = 6, stamp: datetime | None = None,
-          blocking: bool = True, paused=None) -> dict:
+          blocking: bool = True, paused=None, data_dir=None) -> dict:
     """One pass. Returns {"woken": n, "escalated": n, "skipped": n} ("busy": True when *blocking* is False and
     another pass is running: the scheduler never waits for a manual one). One bad item never stops the pass."""
     counts = {"woken": 0, "escalated": 0, "skipped": 0}
@@ -287,19 +333,25 @@ def sweep(store: JobStore, assignments, hours: float, *, per_hour: int = 6, stam
     try:
         if paused is not None and paused():
             return {**counts, "paused": True}  # checked again once the lock is held (a manual pass may wait)
-        return _sweep(store, assignments, hours, per_hour, stamp or now(), counts, paused)
+        return _sweep(store, assignments, hours, per_hour, stamp or now(), counts, paused, data_dir)
     finally:
         _LOCK.release()
 
 
 def _sweep(store: JobStore, assignments, hours: float, per_hour: int, stamp: datetime, counts: dict,
-           paused=None) -> dict:
+           paused=None, data_dir=None) -> dict:
     cutoff = stamp - timedelta(hours=hours)
     with closing(store._connect()) as db:
         _table(db)
         db.commit()
         items = _stalls(db, cutoff, stamp)
+    live = live_background(store, {item["bot_id"] for item in items}, data_dir) if items else {}
     for item in sorted(items, key=lambda item: item["since"]):
+        if item["bot_id"] in live and _background_skip(store, item, stamp):  # waiting on its own background job
+            log.info("stall sweep: %s not woken, its bot has a live background job: %s", item["subject"],
+                     "; ".join(live[item["bot_id"]][:3]))
+            counts["skipped"] += 1
+            continue
         if paused is not None and paused():
             break  # PAUSE appeared during the pass: nothing more is woken
         with closing(assignments._tx()) as db:
@@ -318,6 +370,34 @@ def _sweep(store: JobStore, assignments, hours: float, per_hour: int, stamp: dat
             break
         counts[done] += 1
     return counts
+
+
+def _background_skip(store: JobStore, item: dict, stamp: datetime) -> bool:
+    """Usage fixes: count one more pass that leaves this stall alone for a live background job; False (wake it
+    anyway) once that has gone on for BACKGROUND_SKIP_HOURS. A new marker (progress, a new stall) starts over."""
+    with closing(store._connect()) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            row = db.execute("SELECT * FROM stall_background_skips WHERE subject=?", (item["subject"],)).fetchone()
+            if row is None or row["marker"] != item["marker"]:
+                db.execute("INSERT INTO stall_background_skips (subject,marker,first_at,skips,last_at) VALUES "
+                           "(?,?,?,1,?) ON CONFLICT(subject) DO UPDATE SET marker=excluded.marker, "
+                           "first_at=excluded.first_at, skips=1, last_at=excluded.last_at",
+                           (item["subject"], item["marker"], stamp.isoformat(), stamp.isoformat()))
+                db.commit()
+                return True
+            if stamp - datetime.fromisoformat(row["first_at"]) >= timedelta(hours=BACKGROUND_SKIP_HOURS):
+                db.commit()
+                log.info("stall sweep: %s left alone for a live background job for %d passes since %s; woken anyway",
+                         item["subject"], row["skips"], row["first_at"])
+                return False
+            db.execute("UPDATE stall_background_skips SET skips=skips+1, last_at=? WHERE subject=?",
+                       (stamp.isoformat(), item["subject"]))
+            db.commit()
+            return True
+        except BaseException:
+            db.rollback()
+            raise
 
 
 def _step(assignments, db: sqlite3.Connection, item: dict, cfg: dict, skipped: set[str], hours: float,

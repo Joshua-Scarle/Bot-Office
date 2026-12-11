@@ -41,8 +41,9 @@ def test_healthz_shape_no_auth_and_no_secrets(settings, tmp_path, monkeypatch):
         body = resp.json()
         text = resp.text
     assert set(body) == {"ok", "version", "uptime_seconds", "scheduler", "db_reachable", "paused", "pause_requested", "notify_backlog",
-                         "running_jobs", "backup", "disk_free_pct", "shared_work"}
+                         "running_jobs", "lanes", "backup", "disk_free_pct", "shared_work"}
     assert body["db_reachable"] is True and body["running_jobs"] == 0
+    assert body["lanes"] == {"total": settings.run_lanes, "busy": 0, "owner_total": settings.owner_lanes, "owner_busy": 0}
     assert set(body["backup"]) == {"state", "age_hours", "bytes", "stale"}
     assert body["backup"]["state"] == "ok"
     assert isinstance(body["disk_free_pct"], float)
@@ -72,6 +73,23 @@ def test_healthz_db_failure_is_reported_not_raised(settings, tmp_path, monkeypat
     assert resp.status_code == 200
     assert resp.json()["db_reachable"] is False and resp.json()["ok"] is False
 
+
+
+def test_healthz_db_transient_failure_is_retried_once(settings, tmp_path, monkeypatch):
+    """Bot-Office#9: one transient DB error is retried, not reported as unreachable."""
+    monkeypatch.setenv(health.BACKUP_STATUS_ENV, str(tmp_path / "missing.json"))
+    app = create_app(settings)
+    with TestClient(app) as client:
+        real, calls = app.state.store.running_job_ids, []
+
+        def flaky():
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("database is locked")
+            return real()
+        monkeypatch.setattr(app.state.store, "running_job_ids", flaky)
+        resp = client.get("/healthz")
+    assert resp.json()["db_reachable"] is True and len(calls) == 2
 
 def test_backup_state_and_staleness(tmp_path):
     ok = health.backup_status(_status(tmp_path, state="ok", finished=_iso(5), bytes=9), NOW)

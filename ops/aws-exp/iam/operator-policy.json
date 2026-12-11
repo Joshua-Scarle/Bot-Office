@@ -1,0 +1,263 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "Identity",
+      "Effect": "Allow",
+      "Action": "sts:GetCallerIdentity",
+      "Resource": "*"
+    },
+    {
+      "Sid": "Read",
+      "Effect": "Allow",
+      "Resource": "*",
+      "Action": [
+        "ec2:DescribeInstances",
+        "ec2:DescribeImages",
+        "ec2:DescribeSpotPriceHistory",
+        "ec2:DescribeSecurityGroups",
+        "servicequotas:GetServiceQuota",
+        "ce:GetCostAndUsage"
+      ]
+    },
+    {
+      "Sid": "RunSpotAllowedTypes",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:*:*:instance/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/project": "printpilot-exp",
+          "ec2:InstanceMarketType": "spot",
+          "ec2:InstanceType": [
+            "c6a.4xlarge",
+            "c6a.8xlarge",
+            "c6a.xlarge",
+            "c6i.4xlarge",
+            "c6i.8xlarge",
+            "c7a.4xlarge",
+            "c7a.8xlarge",
+            "c7a.xlarge",
+            "c7i.4xlarge",
+            "c7i.8xlarge",
+            "c7i.xlarge",
+            "g4dn.xlarge",
+            "g5.2xlarge",
+            "g5.xlarge",
+            "g6.2xlarge",
+            "g6.xlarge",
+            "g6e.xlarge",
+            "m7a.xlarge",
+            "t3.micro",
+            "t3a.micro"
+          ],
+          "aws:RequestedRegion": [
+            "us-east-1"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "RunTaggedVolumesUpToDiskCap",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:*:*:volume/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/project": "printpilot-exp",
+          "aws:RequestedRegion": [
+            "us-east-1"
+          ]
+        },
+        "NumericLessThanEquals": {
+          "ec2:VolumeSize": 200
+        }
+      }
+    },
+    {
+      "Sid": "RunTaggedSpotRequests",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:*:*:spot-instances-request/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/project": "printpilot-exp",
+          "aws:RequestedRegion": [
+            "us-east-1"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "RunSupporting",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": [
+        "arn:aws:ec2:*::image/*",
+        "arn:aws:ec2:*:*:subnet/*",
+        "arn:aws:ec2:*:*:network-interface/*",
+        "arn:aws:ec2:*:*:security-group/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": [
+            "us-east-1"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "DenyRunOutsideRegions",
+      "Effect": "Deny",
+      "Action": "ec2:RunInstances",
+      "Resource": "*",
+      "Condition": {
+        "StringNotEquals": {
+          "aws:RequestedRegion": [
+            "us-east-1"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "DenyOtherInstanceTypes",
+      "Effect": "Deny",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:*:*:instance/*",
+      "Condition": {
+        "StringNotEquals": {
+          "ec2:InstanceType": [
+            "c6a.4xlarge",
+            "c6a.8xlarge",
+            "c6a.xlarge",
+            "c6i.4xlarge",
+            "c6i.8xlarge",
+            "c7a.4xlarge",
+            "c7a.8xlarge",
+            "c7a.xlarge",
+            "c7i.4xlarge",
+            "c7i.8xlarge",
+            "c7i.xlarge",
+            "g4dn.xlarge",
+            "g5.2xlarge",
+            "g5.xlarge",
+            "g6.2xlarge",
+            "g6.xlarge",
+            "g6e.xlarge",
+            "m7a.xlarge",
+            "t3.micro",
+            "t3a.micro"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "DenyVolumesAboveDiskCap",
+      "Effect": "Deny",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:*:*:volume/*",
+      "Condition": {
+        "NumericGreaterThan": {
+          "ec2:VolumeSize": 200
+        }
+      }
+    },
+    {
+      "Sid": "TagOnLaunch",
+      "Effect": "Allow",
+      "Action": "ec2:CreateTags",
+      "Resource": [
+        "arn:aws:ec2:*:*:instance/*",
+        "arn:aws:ec2:*:*:volume/*",
+        "arn:aws:ec2:*:*:spot-instances-request/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "ec2:CreateAction": "RunInstances"
+        }
+      }
+    },
+    {
+      "Sid": "TerminateTaggedOnly",
+      "Effect": "Allow",
+      "Action": "ec2:TerminateInstances",
+      "Resource": "arn:aws:ec2:*:*:instance/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/project": "printpilot-exp"
+        }
+      }
+    },
+    {
+      "Sid": "SpotServiceLinkedRole",
+      "Effect": "Allow",
+      "Action": "iam:CreateServiceLinkedRole",
+      "Resource": "arn:aws:iam::*:role/aws-service-role/spot.amazonaws.com/AWSServiceRoleForEC2Spot",
+      "Condition": {
+        "StringEquals": {
+          "iam:AWSServiceName": "spot.amazonaws.com"
+        }
+      }
+    },
+    {
+      "Sid": "PassInstanceRole",
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::*:role/printpilot-exp-instance",
+      "Condition": {
+        "StringEquals": {
+          "iam:PassedToService": "ec2.amazonaws.com"
+        }
+      }
+    },
+    {
+      "Sid": "BucketList",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket",
+        "s3:GetBucketLocation"
+      ],
+      "Resource": "arn:aws:s3:::printpilot-exp-*"
+    },
+    {
+      "Sid": "ObjectsRead",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::printpilot-exp-*/*"
+    },
+    {
+      "Sid": "JobObjects",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:DeleteObject"
+      ],
+      "Resource": "arn:aws:s3:::printpilot-exp-*/jobs/*"
+    },
+    {
+      "Sid": "ControlMarkersWriteOnly",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": [
+        "arn:aws:s3:::printpilot-exp-*/control/KILLSWITCH",
+        "arn:aws:s3:::printpilot-exp-*/control/LINE-*-PAUSED",
+        "arn:aws:s3:::printpilot-exp-*/control/approvals-used/*"
+      ]
+    },
+    {
+      "Sid": "NeverDeleteControl",
+      "Effect": "Deny",
+      "Action": [
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion"
+      ],
+      "Resource": "arn:aws:s3:::printpilot-exp-*/control/*"
+    },
+    {
+      "Sid": "BudgetRead",
+      "Effect": "Allow",
+      "Action": "budgets:ViewBudget",
+      "Resource": "arn:aws:budgets::*:budget/printpilot-exp"
+    }
+  ]
+}

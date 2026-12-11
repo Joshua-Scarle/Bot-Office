@@ -3,7 +3,7 @@
 The hard limit (``compaction.hard_limit``, 400k by default) is what each CLI auto-compacts at by itself,
 mid-turn if need be. Smart compaction lets a bot compact *earlier*, but only where it cannot hurt its
 work: after a turn has finished, with its context above a soft threshold (``soft_pct`` of the hard
-limit, 60% by default) and the bot at a natural break (``store.compaction_blockers`` is empty: no other
+limit, 38% by default: about 150k of 400k) and the bot at a natural break (``store.compaction_blockers`` is empty: no other
 turn queued or running, no pending steer, no open question or approval card, no task in progress).
 A bot may also ask for it (``desk compact``) when it judges it is at a good break; that request is
 carried out after the turn that made it ends, unless a question or approval is open.
@@ -24,6 +24,14 @@ neither a task in progress nor the turn's own automatic continuation holds such 
 ahead of the continuation); another queued turn, a steer, an open question or an approval still do. A deferral also holds back the smart compaction after that turn. The bot is asked again
 every turn until it compacts (the context drops below the threshold) or the CLI compacts at the hard limit.
 
+Usage fixes (owner, Dec 2 2026): a *requested* compaction (``desk compact``, or the default-compact answer to the
+nudge) runs before the bot's next queued turn: queued turns, open question or approval cards and tasks in
+progress no longer hold it back, only a turn still running does (``store.compaction_blockers(requested=True)``).
+If a turn is running, the request stays pending in the state and is carried out when that turn ends. A wake
+(wake-up, routine, watch, bot message) after more than ``IDLE_WAKE_SECONDS`` idle with the context over
+``IDLE_WAKE_TOKENS`` compacts first (trigger "idle"): the idle gap means the cache is cold anyway, so the wake
+would re-write the whole context; the compaction turn is queued ahead of the wake.
+
 State: ``<state dir>/context.json`` per bot (last reported usage, window, the last compaction and a
 pending bot request); every compaction is appended to ``<data>/compactions.jsonl`` (0600). Settings
 live in the ``compaction`` meta row (``GET/PUT /v1/settings``).
@@ -39,24 +47,42 @@ from pathlib import Path
 from typing import Any
 
 from . import isolation, safefs
-from .compaction import compact_token_limit, hard_limit, window_for
+from .compaction import (
+    DEFER_STEP_TOKENS,
+    FIRST_NUDGE_TOKENS,
+    HARD_CAP_TOKENS,
+    compact_token_limit,
+    first_threshold,
+    hard_limit,
+    window_for,
+)
 
-ENGINES = ("claude", "codex")  # the CLIs Bot Office can compact headless
-TRIGGERS = ("hard", "smart", "bot", "manual")
-TRIGGER_LABELS = {"hard": "auto at the hard limit", "smart": "smart", "bot": "asked by the bot", "manual": "manual"}
+ENGINES = ("claude", "codex", "antigravity")  # the CLIs Bot Office can compact headless
+TRIGGERS = ("hard", "smart", "bot", "manual", "idle", "cache")
+TRIGGER_LABELS = {"hard": "auto at the hard limit", "smart": "smart", "bot": "asked by the bot", "manual": "manual",
+                  "idle": "on a wake after an idle hour", "cache": "to save cache cost"}
 KEY = "compaction"
 DEFAULTS: dict[str, Any] = {
     "smart": True,  # compact early at a natural break
-    "soft_pct": 60,  # ... once context use reaches this share of the hard limit
+    "soft_pct": 38,  # ... once context use reaches this share of the hard limit (about 150k of 400k)
     "bot_requests": True,  # `desk compact` is honoured
     "cooldown_min": 10,  # no smart compaction this soon after the last compaction of the bot
     "nudge": True,  # 0.12.56: above the threshold, each turn asks the bot to compact or say why not
+    # 1.2.5: an idle Claude bot is compacted shortly before its prompt cache expires (see cache_due)
+    "idle_cache": True,
+    "idle_cache_min_tokens": 40_000,  # a smaller context is not worth a compaction turn (break-even is about 23k)
+    "idle_cache_margin_min": 5,  # compact this long before the cache expires (the cache lives CACHE_TTL_SECONDS)
+    "idle_cache_per_hour": 6,  # at most this many cache-expiry compactions queued per hour, all bots together
 }
-BOOLS = ("smart", "bot_requests", "nudge")
-BOUNDS = {"soft_pct": (1, 95), "cooldown_min": (0, 1440)}
+BOOLS = ("smart", "bot_requests", "nudge", "idle_cache")
+BOUNDS = {"soft_pct": (1, 95), "cooldown_min": (0, 1440), "idle_cache_min_tokens": (5_000, 1_000_000),
+          "idle_cache_margin_min": (4, 30), "idle_cache_per_hour": (1, 100)}
 ENV = {"smart": "BOT_OFFICE_SMART_COMPACT", "soft_pct": "BOT_OFFICE_SMART_COMPACT_PCT",
        "bot_requests": "BOT_OFFICE_BOT_COMPACT", "cooldown_min": "BOT_OFFICE_SMART_COMPACT_COOLDOWN_MIN",
-       "nudge": "BOT_OFFICE_COMPACT_NUDGE"}
+       "nudge": "BOT_OFFICE_COMPACT_NUDGE", "idle_cache": "BOT_OFFICE_IDLE_CACHE_COMPACT",
+       "idle_cache_min_tokens": "BOT_OFFICE_IDLE_CACHE_MIN_TOKENS",
+       "idle_cache_margin_min": "BOT_OFFICE_IDLE_CACHE_MARGIN_MIN",
+       "idle_cache_per_hour": "BOT_OFFICE_IDLE_CACHE_PER_HOUR"}
 BOT_COOLDOWN_SECONDS = 120  # a bot cannot have its session compacted more often than this
 STATE_FILE = "context.json"
 LOG_FILE = "compactions.jsonl"
@@ -64,6 +90,16 @@ DECISIONS_FILE = "compaction-decisions.jsonl"  # 0.12.56: one line per asked tur
 CODEX_PROMPT = ("Bot-Office context checkpoint: your conversation is being compacted between turns. "
                 "Do no work and use no tools. Reply with only: OK")
 CODEX_LIMIT_FLOOR = 1_000
+IDLE_WAKE_SECONDS = 3600  # a wake after this long idle ...
+IDLE_WAKE_TOKENS = 100_000  # ... with more context than this compacts first
+WAKE_SOURCES = ("wakeup", "routine", "trigger", "inbox")  # turns that wake an idle bot (not the owner's chat)
+PENDING_MAX_SECONDS = 24 * 3600  # a requested compaction still pending after this long is dropped
+# 1.2.5: how a cache-expiry compaction's stored slash reads (slash.encode_slash, json.dumps default separators);
+# the scheduler and the claim gate match it, test_idle_cache_compact pins it
+CACHE_SLASH_MARK = '"trigger": "cache"'
+CACHE_ENGINES = ("claude",)  # the engines that charge for cache writes (Codex, Cursor and Antigravity report none)
+CACHE_TTL_SECONDS = 3600  # Claude Code's extended prompt cache, measured: turns after a gap over 3600 s re-write the context
+CACHE_LAST_CALL_SECONDS = 120  # a compaction started with less than this left would miss the cache
 MIN_TOKENS = 2 * CODEX_LIMIT_FLOOR  # less than this is not worth a compaction turn
 _lock = threading.Lock()
 
@@ -162,7 +198,7 @@ def record_usage(bot_dir: Path, *, engine: str, model: str | None, session: str 
     """What the last turn reported. A new session or engine forgets the old numbers."""
     def change(data: dict) -> None:
         if data.get("engine") != engine or (session and data.get("session") and data.get("session") != session):
-            for key in ("tokens", "window", "at"):
+            for key in ("tokens", "window", "at", "defer_until_tokens"):
                 data.pop(key, None)
         elif data.get("model") != model:
             data.pop("window", None)  # another model's window
@@ -176,17 +212,47 @@ def record_usage(bot_dir: Path, *, engine: str, model: str | None, session: str 
     return _change_state(bot_dir, change)
 
 
+def record_assignment(bot_dir: Path, assignment_id: str | None) -> dict[str, Any]:
+    """Remember the current assignment id in context.json without disturbing other state."""
+    if not assignment_id:
+        return read_state(bot_dir)
+    return _change_state(bot_dir, lambda data: data.update(last_assignment_id=str(assignment_id)))
+
+
 def forget_session(bot_dir: Path) -> None:
     """Reset session: the meter starts again (the last compaction and a request are dropped too)."""
     _change_state(bot_dir, lambda data: data.clear())
 
 
-def request(bot_dir: Path, job_id: str, reason: str, *, defer: bool = False) -> dict[str, Any]:
+def request(bot_dir: Path, job_id: str, reason: str, *, defer: bool = False,
+            engine: str | None = None, soft: int | None = None) -> dict[str, Any]:
     """``desk compact`` (or, 0.12.56, ``desk compact --defer``): the bot's answer for turn *job_id*."""
     def change(data: dict) -> None:
         data["request"] = {"job_id": job_id, "reason": " ".join(reason.split())[:300], "at": _now()}
         if defer:
             data["request"]["defer"] = True
+            eng = engine or data.get("engine") or "claude"
+            tokens = data.get("tokens") if isinstance(data.get("tokens"), int) else None
+            asked = data.get("nudge") if isinstance(data.get("nudge"), dict) else {}
+            if isinstance(soft, int) and not isinstance(soft, bool) and soft > 0:
+                base_soft = soft
+            elif isinstance(asked.get("soft"), int) and not isinstance(asked.get("soft"), bool):
+                base_soft = asked["soft"]
+            else:
+                base_soft = first_threshold(eng, data.get("model"), observed_window=data.get("window"))
+            if isinstance(asked.get("hard"), int) and not isinstance(asked.get("hard"), bool) and asked["hard"] > 0:
+                hard_cap = asked["hard"]
+            else:
+                win = window_for(eng, data.get("window"), data.get("model"))
+                hard_cap = min(HARD_CAP_TOKENS, hard_limit(win)) if eng == "antigravity" else hard_limit(win)
+            existing = data.get("defer_until_tokens")
+            existing_int = existing if isinstance(existing, int) and not isinstance(existing, bool) else 0
+            effective_soft = max(base_soft, existing_int)
+            if tokens is None or tokens < effective_soft + DEFER_STEP_TOKENS:
+                next_rung = min(hard_cap, effective_soft + DEFER_STEP_TOKENS)
+            else:
+                next_rung = min(hard_cap, tokens + DEFER_STEP_TOKENS)
+            data["defer_until_tokens"] = next_rung
     return _change_state(bot_dir, change)
 
 
@@ -202,6 +268,33 @@ def take_request(bot_dir: Path, job_id: str) -> dict[str, Any] | None:
         return None
     _change_state(bot_dir, change)
     return taken[0] if taken else None
+
+
+def set_pending(bot_dir: Path, reason: str) -> None:
+    """A requested compaction a running turn held back: carried out when that turn ends."""
+    _change_state(bot_dir, lambda data: data.update(pending={"reason": " ".join(reason.split())[:300], "at": _now()}))
+
+
+def pending(bot_dir: Path, now: datetime | None = None) -> dict[str, Any] | None:
+    """The requested compaction still owed (None, also once it is older than PENDING_MAX_SECONDS)."""
+    item = read_state(bot_dir).get("pending")
+    if not isinstance(item, dict) or not isinstance(item.get("at"), str):
+        return None
+    with contextlib.suppress(ValueError):
+        if ((now or datetime.now(UTC)) - datetime.fromisoformat(item["at"])).total_seconds() <= PENDING_MAX_SECONDS:
+            return item
+    return None
+
+
+def clear_pending(bot_dir: Path) -> None:
+    if "pending" in read_state(bot_dir):
+        _change_state(bot_dir, lambda data: data.pop("pending", None))
+
+
+def idle_wake_due(tokens: int | None, idle_seconds: float | None) -> bool:
+    """A wake after more than an hour idle with more than 100k of context compacts first."""
+    return (isinstance(tokens, int) and tokens > IDLE_WAKE_TOKENS and idle_seconds is not None
+            and idle_seconds > IDLE_WAKE_SECONDS)
 
 
 # ---- 0.12.56: the per-turn compaction decision ----
@@ -223,9 +316,18 @@ def limits(store, bot, data: dict[str, Any] | None = None) -> tuple[int, int]:
     data = data or {}
     engine = bot.default_provider
     same = data.get("engine") == engine
-    hard = hard_limit(window_for(engine, data.get("window") if same and data.get("model") == bot.model else None,
-                                 bot.model))
-    return hard, int(hard * get(store)["soft_pct"] / 100)
+    observed = data.get("window") if same and data.get("model") == bot.model else None
+    window = window_for(engine, observed, bot.model)
+    hard = min(HARD_CAP_TOKENS, hard_limit(window)) if engine == "antigravity" else hard_limit(window)
+    settings = get(store)
+    if settings["soft_pct"] != DEFAULTS["soft_pct"]:
+        soft = int(hard * settings["soft_pct"] / 100)
+    else:
+        soft = first_threshold(engine, bot.model, observed_window=observed)
+    defer_until = data.get("defer_until_tokens") if same else None
+    if isinstance(defer_until, int) and not isinstance(defer_until, bool):
+        soft = max(soft, min(hard, defer_until))
+    return hard, min(hard, soft)
 
 
 def nudge(store, bot, bot_dir: Path, job) -> dict[str, Any] | None:
@@ -249,12 +351,25 @@ def nudge(store, bot, bot_dir: Path, job) -> dict[str, Any] | None:
     return asked
 
 
+def _next_rung(asked: dict[str, Any]) -> int:
+    soft = asked.get("soft") if isinstance(asked.get("soft"), int) else FIRST_NUDGE_TOKENS
+    hard = asked.get("hard") if isinstance(asked.get("hard"), int) else HARD_CAP_TOKENS
+    tokens = asked.get("tokens") if isinstance(asked.get("tokens"), int) else None
+    if tokens is None or tokens < soft + DEFER_STEP_TOKENS:
+        return min(hard, soft + DEFER_STEP_TOKENS)
+    return min(hard, tokens + DEFER_STEP_TOKENS)
+
+
 def nudge_note(asked: dict[str, Any]) -> str:
     """The reminder (kept short: it is in every resumed turn's prompt while the context stays high)."""
+    nxt = _next_rung(asked)
+    hard = asked.get("hard") if isinstance(asked.get("hard"), int) else HARD_CAP_TOKENS
+    defer_info = (f"deferring buys 50k more, to {tokens_label(nxt)}; you'll be asked again there."
+                  if nxt < hard else f"deferring pushes to the {tokens_label(hard)} hard limit.")
     return (f"\nContext: {tokens_label(asked['tokens'])} of {tokens_label(asked['hard'])} tokens, past the "
             f"{tokens_label(asked['soft'])} early-compaction threshold. Decide this turn: by default compact at the "
             "next break (run `desk compact` before you finish; WORKING.md and memory.md survive). Only if that would "
-            "meaningfully hurt your current work, run `desk compact --defer \"<one-line reason>\"` instead. "
+            f"meaningfully hurt your current work, run `desk compact --defer \"<one-line reason>\"` instead ({defer_info}) "
             "Saying nothing counts as compact.\n")
 
 
@@ -296,6 +411,12 @@ def status_line(trigger: str, before: int | None, after: int | None, duration_ms
                 *, ran: bool = True, unknown: bool = False) -> str:
     """The one chat line: ``Conversation compacted (smart: 250k → 20k tokens, 41.2s)``."""
     label = TRIGGER_LABELS.get(trigger, trigger)
+    if trigger == "cache" and ran and not unknown:  # 1.2.5: "Compacted to save cache cost (108k → 6k tokens, 31.0s)"
+        details = [f"{tokens_label(before)} → {tokens_label(after)} tokens"] \
+            if isinstance(before, int) and isinstance(after, int) else []
+        if isinstance(duration_ms, int | float) and not isinstance(duration_ms, bool) and duration_ms > 0:
+            details.append(f"{duration_ms / 1000:.1f}s")
+        return "Compacted to save cache cost" + (f" ({', '.join(details)})" if details else "")
     if unknown:
         return f"Compaction turn finished ({label}); the CLI did not report whether it compacted."
     if not ran:
@@ -321,6 +442,8 @@ def log_compaction(data_dir: Path, bot_dir: Path, *, bot_id: str, engine: str, m
     def change(data: dict) -> None:
         if ran:
             data["last"] = {k: entry[k] for k in ("at", "trigger", "before", "after", "job_id")}
+            data.pop("pending", None)  # a requested compaction still owed is done too
+            data.pop("defer_until_tokens", None)
             if isinstance(after, int):
                 data["tokens"], data["at"] = after, entry["at"]
     _change_state(bot_dir, change)
@@ -354,7 +477,7 @@ def meter(store, bot, bot_dir: Path) -> dict[str, Any]:
     engine = bot.default_provider
     same = data.get("engine") == engine
     window = window_for(engine, data.get("window") if same and data.get("model") == bot.model else None, bot.model)
-    hard = hard_limit(window)
+    hard, soft = limits(store, bot, data)
     settings = get(store)
     decision = data.get("decision") if isinstance(data.get("decision"), dict) else None
     tokens = data.get("tokens") if same else None
@@ -362,7 +485,7 @@ def meter(store, bot, bot_dir: Path) -> dict[str, Any]:
     return {
         "engine": engine, "supported": supported, "tokens": tokens if isinstance(tokens, int) else None,
         "window": window, "hard_limit": hard if supported else None,
-        "soft_limit": int(hard * settings["soft_pct"] / 100) if supported and settings["smart"] else None,
+        "soft_limit": soft if supported and settings["smart"] else None,
         "percent": round(100 * tokens / hard, 1) if supported and isinstance(tokens, int) and hard else None,
         "updated_at": data.get("at") if same else None, "last_compaction": data.get("last"),
         "requested": bool(data.get("request")) and not (data.get("request") or {}).get("defer"),
@@ -373,7 +496,7 @@ def meter(store, bot, bot_dir: Path) -> dict[str, Any]:
 
 
 def decide(trigger: str, *, tokens: int | None, hard: int, settings: dict[str, Any], blockers: list[str],
-           last: dict[str, Any] | None, now: datetime) -> tuple[bool, str]:
+           last: dict[str, Any] | None, now: datetime, soft: int | None = None) -> tuple[bool, str]:
     """Whether to compact now, and why (or why not). Pure; the scheduler gathers the inputs."""
     if blockers:
         return False, "not at a natural break: " + ", ".join(blockers)
@@ -381,6 +504,22 @@ def decide(trigger: str, *, tokens: int | None, hard: int, settings: dict[str, A
     if isinstance(last, dict) and isinstance(last.get("at"), str):
         with contextlib.suppress(ValueError):
             since = (now - datetime.fromisoformat(last["at"])).total_seconds()
+    if trigger == "idle":
+        if not settings["smart"]:
+            return False, "smart compaction is off"
+        if isinstance(tokens, int) and tokens < MIN_TOKENS:
+            return False, "the context is too small to compact"
+        if since is not None and since < settings["cooldown_min"] * 60:
+            return False, "compacted recently"
+        return True, "a wake after more than an hour idle"
+    if trigger == "cache":
+        if not settings["idle_cache"]:
+            return False, "cache-expiry compaction is off"
+        if not isinstance(tokens, int) or tokens < settings["idle_cache_min_tokens"]:
+            return False, "the context is too small for a compaction to pay"
+        if since is not None and since < settings["cooldown_min"] * 60:
+            return False, "compacted recently"
+        return True, "the prompt cache is about to expire on an idle bot"
     if trigger == "bot":
         if not settings["bot_requests"]:
             return False, "bot requests are turned off"
@@ -393,14 +532,34 @@ def decide(trigger: str, *, tokens: int | None, hard: int, settings: dict[str, A
         return False, "smart compaction is off"
     if not isinstance(tokens, int):
         return False, "context use unknown"
-    soft = int(hard * settings["soft_pct"] / 100)
-    if tokens < soft:
-        return False, f"{tokens_label(tokens)} is below the soft threshold {tokens_label(soft)}"
+    soft_limit = (
+        soft if isinstance(soft, int) and not isinstance(soft, bool) and soft > 0
+        else (int(hard * settings["soft_pct"] / 100)
+              if settings["soft_pct"] != DEFAULTS["soft_pct"]
+              else min(hard, FIRST_NUDGE_TOKENS))
+    )
+    if tokens < soft_limit:
+        return False, f"{tokens_label(tokens)} is below the soft threshold {tokens_label(soft_limit)}"
     if since is not None and since < settings["cooldown_min"] * 60:
         return False, "compacted recently"
-    if _thrashing(tokens, soft, hard, last):
+    if _thrashing(tokens, soft_limit, hard, last):
         return False, "the last compaction left the context near the threshold"
-    return True, f"{tokens_label(tokens)} ≥ soft threshold {tokens_label(soft)}"
+    return True, f"{tokens_label(tokens)} ≥ soft threshold {tokens_label(soft_limit)}"
+
+
+def cache_warm(idle_seconds: float) -> bool:
+    """The prompt cache is still alive (with CACHE_LAST_CALL_SECONDS to spare) *idle_seconds* after the last call."""
+    return idle_seconds <= CACHE_TTL_SECONDS - CACHE_LAST_CALL_SECONDS
+
+
+def cache_due(idle_seconds: float | None, settings: dict[str, Any]) -> bool:
+    """An idle bot's prompt cache (measured from its last model call) is in the compaction window: from
+    ``idle_cache_margin_min`` before it expires until CACHE_LAST_CALL_SECONDS before, after which the compaction
+    would start on a cache that is gone (and pay the full write it was meant to avoid)."""
+    if idle_seconds is None:
+        return False
+    return CACHE_TTL_SECONDS - settings["idle_cache_margin_min"] * 60 <= idle_seconds \
+        <= CACHE_TTL_SECONDS - CACHE_LAST_CALL_SECONDS
 
 
 def codex_limit(tokens: int | None) -> int:

@@ -15,6 +15,22 @@ def test_store_create_list_get_cancel_and_idempotent(tmp_path):
     assert store.get("missing") is None
 
 
+def test_record_desktop_use_upserts_and_joins_the_bot_name(tmp_path):
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    ada = store.create_bot("Ada", "", "codex", None)
+    bee = store.create_bot("Bee", "", "codex", None)
+    store.record_desktop_use("desktop-1", ada.id)
+    store.record_desktop_use("desktop-1", bee.id)          # upsert: the newest bot wins the slot
+    store.record_desktop_use("desktop-2", "unknown-bot")   # no bot row: the name is None
+    used = store.slot_last_used()
+    assert used["desktop-1"]["bot_id"] == str(bee.id)
+    assert used["desktop-1"]["bot"] == "Bee"
+    assert used["desktop-1"]["last_used_at"]
+    assert used["desktop-2"] == {"bot_id": "unknown-bot", "bot": None,
+                                 "last_used_at": used["desktop-2"]["last_used_at"]}
+    assert set(used) == {"desktop-1", "desktop-2"}
+
+
 def test_running_cancel_waits_for_scheduler_and_recovery_fails_interrupted_job(tmp_path):
     store = JobStore(tmp_path / "jobs.sqlite3")
     queued = store.create("queued")

@@ -211,3 +211,27 @@ def test_pool_mode_agent_endpoint_says_off(tmp_path):
         _, ha = run_job(d.store, a)
         r = d.client.post("/v1/agent/desktop", headers=ha)
         assert r.status_code == 409 and r.json()["detail"] == "per-bot desktops are off"
+
+
+def test_listing_reports_the_last_bot_to_run_a_desk_command_on_a_pool_desktop(settings, tmp_path, monkeypatch):
+    """1.1.8: a pool desktop remembers the bot that last ran desk --slot on it (not just whichever turn holds
+    the lane), so the Desktop panel can open the shared desktop a bot actually worked on."""
+    from botoffice import vnc
+    with Desk(settings) as d:
+        fake_manager(d, tmp_path)
+        drove = d.bot("Drove")
+        job, headers = run_job(d.store, drove)          # leases desktop-1 (holding the lane alone marks nothing)
+
+        async def desktops():
+            return [{"name": "desktop-1", "port": 5901, "status": "running"},
+                    {"name": "desktop-2", "port": 5902, "status": "running"}]
+        monkeypatch.setattr(vnc, "desktops", desktops)
+        before = {item["name"]: item for item in d.client.get("/v1/desktops", headers=MASTER).json()}
+        assert job.slot == "desktop-1"
+        assert before["desktop-1"]["last_bot_id"] is None and before["desktop-2"]["last_bot_id"] is None
+        assert d.client.post("/v1/agent/desktop", headers=headers, json={"slot": job.slot}).status_code == 200
+        after = {item["name"]: item for item in d.client.get("/v1/desktops", headers=MASTER).json()}
+    assert after["desktop-1"]["last_bot_id"] == str(drove.id)
+    assert after["desktop-1"]["last_bot"] == "Drove"
+    assert after["desktop-1"]["last_used_at"]
+    assert after["desktop-2"]["last_bot_id"] is None and after["desktop-2"]["last_bot"] is None

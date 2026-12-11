@@ -6,12 +6,12 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from .catalog import default_effort, effective_effort, valid_effort
+from .catalog import banned_model, default_effort, effective_effort, valid_effort
 from . import msg_guard
 from .config import Settings
 from .domain import Bot, Job, Message, Routine
 from .providers.base import ProviderAdapter
-from .store import URGENT_PRIORITY, InboxLimit, JobStore, now
+from .store import SOURCE_PRIORITY, URGENT_PRIORITY, InboxLimit, JobStore, now, with_reply
 
 
 class TurnError(Exception):
@@ -31,6 +31,16 @@ class Turns:
         self.store = store
         self.settings = settings
         self.providers = providers
+        # 1.1.0: called after an owner turn (chat, edit, API job: priority <= 0) is queued; the scheduler
+        # wakes its run loop
+        self.on_owner_turn: Callable[[], None] | None = None
+
+    def _queued(self, priority: int) -> None:
+        if priority <= 0 and (hook := self.on_owner_turn) is not None:
+            try:
+                hook()
+            except Exception:  # a wake-up is only a speed-up; the run loop's next pass claims the job anyway
+                pass
 
     def _inbox_caps(self) -> tuple[int, int]:
         return self.settings.inbox_per_sender_hourly, self.settings.inbox_global_hourly
@@ -68,6 +78,10 @@ class Turns:
         effort: str | None = None,
     ) -> Job:
         provider, reason = self._validate(provider, reason, bot)
+        # an explicit model (POST /v1/jobs, routines) is refused when banned; a bot's saved model is checked
+        # when the bot is created or edited
+        if model is not None and (why := banned_model(model)):
+            raise TurnError(why)
         if model is None and bot is not None and provider == bot.default_provider:
             model = bot.model
         # the job records the effort it was queued with; later bot edits never rewrite it
@@ -90,12 +104,15 @@ class Turns:
         )
         if provider == "claude":
             self._log_claude_use(job)
+        self._queued(SOURCE_PRIORITY.get(source or "", 0))
         return job
 
     def post_agent_message(self, sender: Bot, target: Bot, text: str, origin_id: str | None = None, *,
                            mode: str = "steer", can_steer: Callable[[Job], bool] | None = None,
-                           ) -> tuple[Message, Job, dict]:
-        """See JobStore.enqueue_agent_message: *mode* "steer" (default) or "queue"."""
+                           context_ok: bool = True) -> tuple[Message, Job | None, dict]:
+        """See JobStore.enqueue_agent_message: *mode* "steer" (default) or "queue". *context_ok* (usage fixes):
+        an acknowledgement or FYI-only message goes to the target's next turn as context (False: a send that
+        waits for the reply)."""
         if mode not in ("steer", "queue"):
             raise TurnError("mode must be steer or queue")
         if sender.id == target.id:
@@ -107,14 +124,14 @@ class Turns:
         try:
             result = self.store.enqueue_agent_message(sender, target, text, origin_id, since, self._inbox_caps(),
                                                       mode=mode, can_steer=can_steer,
-                                                      limits=self.settings.msg_limits)
+                                                      limits=self.settings.msg_limits, context_ok=context_ok)
         except InboxLimit as exc:
             raise InboxLimitError(str(exc)) from exc
         except msg_guard.MessageHeld as exc:
             raise MessageHeldError(str(exc)) from exc
         except ValueError as exc:
             raise TurnError(str(exc)) from exc
-        if target.default_provider == "claude" and result[2].get("delivery") != "steer":
+        if target.default_provider == "claude" and result[2].get("delivery") not in ("steer", "context"):
             self._log_claude_use(result[1])  # a steer is part of a turn already logged
         return result
 
@@ -134,32 +151,40 @@ class Turns:
         prompt: str | None = None,
         hook: Callable[[sqlite3.Connection, Job], None] | None = None,
         urgent: bool = False,
+        continuation: bool = False,
+        reply: tuple[int, str] | None = None,
+        kick: bool = True,
     ) -> tuple[Message, Job]:
         """*prompt* (default: *text*) is what the bot gets when it differs from the chat line;
         *hook* runs inside the enqueue transaction (JobStore.enqueue_message). *urgent* (0.12.39, a
         priority inbox message): claimed before every other queued turn, past the hourly inbox caps and
-        the daily-budget hold (store.URGENT_PRIORITY)."""
+        the daily-budget hold (store.URGENT_PRIORITY). *kick* False (1.1.0: Bot Office's own automatic
+        compaction turns): never wakes the run loop for an owner lane, as such a turn is background work."""
         provider, reason = self._validate(bot.default_provider, reason, bot)
-        prompt = prompt or (f"(from {sender}) {text}" if sender else text)
+        prompt = prompt or (f"(from {sender}) {text}" if sender else with_reply(reply[1] if reply else None, text))
         try:
             message, job = self.store.enqueue_message(
                 bot, prompt, text, reason, source, sender, routine_id, attachments,
                 routine_scan=routine_scan, notice=notice, bridge_hop=bridge_hop, hook=hook,
-                inbox_caps=self._inbox_caps() if source == "inbox" and not urgent else None,
-                priority=URGENT_PRIORITY if urgent else None)
+                inbox_caps=self._inbox_caps() if source == "inbox" and not urgent and not continuation else None,
+                priority=URGENT_PRIORITY if urgent else None, reply=reply if sender is None else None)
         except InboxLimit as exc:
             raise InboxLimitError(str(exc)) from exc
         if provider == "claude":
             self._log_claude_use(job)
+        if kick:
+            self._queued(URGENT_PRIORITY if urgent else SOURCE_PRIORITY.get(source or "", 0))
         return message, job
 
     def edit_message(
         self, bot: Bot, message_id: int, text: str, *, reason: str | None = None,
-        attachments: list[str] | None = None,
+        attachments: list[str] | None = None, reply: tuple[int, str] | None = None,
     ) -> tuple[Message, Job]:
-        """Rewind the chat to *message_id* and queue *text* in its place (see JobStore.edit_message)."""
+        """Rewind the chat to *message_id* and queue *text* in its place (see JobStore.edit_message);
+        the replacement keeps the original's reply unless *reply* is given (1.0.13)."""
         provider, reason = self._validate(bot.default_provider, reason, bot)
-        message, job = self.store.edit_message(bot, message_id, text, reason, attachments or [])
+        message, job = self.store.edit_message(bot, message_id, text, reason, attachments or [], reply=reply)
         if provider == "claude":
             self._log_claude_use(job)
+        self._queued(0)
         return message, job

@@ -89,7 +89,8 @@ def test_a_due_wakeup_fires_once_across_restarts(settings):
     client.__exit__(None, None, None)
 
 
-def test_unlinked_wakeup_and_the_daily_cap(settings):
+def test_unlinked_wakeup_and_no_daily_cap(settings):
+    """1.0.14 smart limits: no 24-a-day limit. A wake-up past it fires and queues its turn."""
     client, store, (ada, *_) = setup(settings)
     book = Assignments(store)
     wakeup = book.add_wakeup(ada.id, None, due_at=now() + timedelta(hours=1), note="ping")
@@ -97,14 +98,14 @@ def test_unlinked_wakeup_and_the_daily_cap(settings):
     assert book.fire_due() == 1 and wake_jobs(store, ada)[0].assignment_id is None
     stamp = now().isoformat()
     with closing(store._connect()) as db:
-        for i in range(23):
+        for i in range(30):
             db.execute("INSERT INTO wakeups (id,bot_id,status,created_at,fired_at) VALUES (?,?,'fired',?,?)",
                        (f"old-{i}", str(ada.id), stamp, stamp))
-    over = book.add_wakeup(ada.id, None, due_at=now() + timedelta(hours=1), note="one too many")
+    over = book.add_wakeup(ada.id, None, due_at=now() + timedelta(hours=1), note="the 32nd today")
     make_due(store, over.id)
-    assert book.fire_due() == 0
-    assert book._wakeup(over.id).status == "cancelled" and len(wake_jobs(store, ada)) == 1
-    assert any("24 wake-ups per day" in m.text for m in store.list_messages(ada.id) if m.role == "system")
+    assert book.fire_due() == 1
+    assert book._wakeup(over.id).status == "fired" and len(wake_jobs(store, ada)) == 2
+    assert not any("wake-ups per day" in m.text for m in store.list_messages(ada.id) if m.role == "system")
     client.__exit__(None, None, None)
 
 

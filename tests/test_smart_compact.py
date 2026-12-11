@@ -151,7 +151,7 @@ def _decide(trigger="smart", tokens=300_000, blockers=(), last=None, **settings)
 
 def test_decide_needs_a_natural_break_and_the_soft_threshold():
     assert _decide()[0] is True
-    assert _decide(tokens=230_000) == (False, "230k is below the soft threshold 240k")
+    assert _decide(tokens=140_000) == (False, "140k is below the soft threshold 150k")
     assert _decide(blockers=["a question is open"])[1] == "not at a natural break: a question is open"
     assert _decide(smart=False)[0] is False
     assert _decide(tokens=None)[0] is False
@@ -301,7 +301,8 @@ def test_bot_requested_compaction_after_its_turn(settings):
     assert "request" not in smart_compact.read_state(scheduler.memory.bot_dir(bot.id))
 
 
-def test_bot_request_is_refused_with_a_line_when_work_is_queued(settings):
+def test_bot_request_runs_ahead_of_work_queued_meanwhile(settings):
+    # usage fixes: a requested compaction is no longer refused because work is queued; it runs first
     def ask(job):
         smart_compact.request(scheduler.memory.bot_dir(bot.id), str(job.id), "done")
         scheduler.turns.post_message(bot, "more work")
@@ -312,9 +313,8 @@ def test_bot_request_is_refused_with_a_line_when_work_is_queued(settings):
     adapter.during = ask
     _run_one(store, scheduler)
     adapter.during = None
-    assert [q["slash"] for q in _queued(store, bot)] == [None]
-    assert _system(store, bot)[-1] == ("Compaction asked by the bot not run: not at a natural break: "
-                                       "another turn is queued or running.")
+    assert sorted(q["slash"] is None for q in _queued(store, bot)) == [False, True]
+    assert json.loads(store.claim(("desktop-1",), {"claude"}).slash)["trigger"] == "bot"
 
 
 def test_a_turn_queued_while_the_compaction_is_queued_cancels_it(settings, monkeypatch):
@@ -401,7 +401,7 @@ def test_context_meter_settings_and_agent_request_api(settings):
         bot_dir = Memory(settings.data_dir).bot_dir(bot.id)
         smart_compact.record_usage(bot_dir, engine="codex", model=None, session=SID, tokens=120_000, window=475_000)
         meter = d.client.get(f"/v1/bots/{bot.id}/context", headers=MASTER).json()
-        assert meter["tokens"] == 120_000 and meter["hard_limit"] == 400_000 and meter["soft_limit"] == 240_000
+        assert meter["tokens"] == 120_000 and meter["hard_limit"] == 400_000 and meter["soft_limit"] == 150_000
         assert meter["percent"] == 30.0 and meter["supported"] and meter["recent"] == []
         out = d.client.put("/v1/settings", headers=MASTER, json={"compaction": {"soft_pct": 50, "cooldown_min": 0}})
         assert out.status_code == 200 and out.json()["compaction"]["soft_pct"] == 50

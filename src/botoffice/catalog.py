@@ -36,7 +36,7 @@ STATIC_MODELS: dict[str, tuple[tuple[str, str], ...]] = {
         ("claude-opus-5-5", "Opus 5.5"),
         ("claude-sonnet-5-5", "Sonnet 5.5"),
         ("claude-haiku-5-5", "Haiku 5.5"),
-        ("claude-fable-5-1", "Fable 5.1"),
+        ("claude-fable-5-2", "Fable 5.2"),
     ),
     "cursor": (("auto", "Auto"),),
     "antigravity": (("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"),),
@@ -58,9 +58,10 @@ EFFORT_LEVELS: dict[str, tuple[str, ...]] = {
 DEFAULT_EFFORT: dict[str, str] = {"codex": "high", "claude": "medium", "antigravity": "medium"}
 
 
-# Antigravity model ids such as ``gemini-3.8-flash-high`` already name their effort, and the CLI refuses
-# ``--effort`` next to one ("model conflicts with --effort"). Such a model runs with no effort flag.
-_EFFORT_IN_NAME_RE = re.compile(r"-(?:low|medium|high|xhigh|max)$", re.I)
+# Antigravity model ids such as ``gemini-3.8-flash-high`` already name their effort, and orchestrator
+# models (``gemini-pro-orchestrator*``) delegate to planner/executor models that name their own effort;
+# the CLI refuses ``--effort`` next to either. Such a model runs with no effort flag.
+_EFFORT_IN_NAME_RE = re.compile(r"(?:-(?:low|medium|high|xhigh|max)$|^gemini-pro-orchestrator(?:-|$))", re.I)
 EFFORT_IN_NAME_ENGINES: frozenset[str] = frozenset({"antigravity"})
 
 
@@ -133,8 +134,34 @@ def valid_model_id(value: str) -> bool:
     return bool(MODEL_ID_RE.fullmatch(value))
 
 
+# 1.0.20.5 (Dec 5 2026 usage audit): models no bot may run, on any engine. Fable 5.1 is outdated
+# (Fable 5.2 replaces it); the Gemini 4 Carbon family and the plain ``gemini-pro-orchestrator`` (Carbon
+# planner/executor) are replaced by the Neon/Hydrogen models. policy.banned_model_launch applies the
+# same list to agent CLIs that bots launch themselves (scripts such as run-r9.sh).
+_BANNED_MODELS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^claude-fable-5-1(?![0-9])", re.I),
+     "is outdated; use claude-fable-5-2 or another current model"),
+    (re.compile(r"^gemini-4-carbon(?:-|$)|^gemini-pro-orchestrator(?:-carbon)?$", re.I),
+     "is a retired Carbon model; use Neon/Hydrogen (e.g. gemini-pro-orchestrator-neon, gemini-4-neon-medium)"),
+)
+
+
+def banned_model(model: str | None) -> str | None:
+    """Why *model* is banned on every engine (None if it is not). A provider prefix
+    (``anthropic/claude-fable-5-1``, ``google/gemini-4-carbon-high``) does not hide it."""
+    if not model:
+        return None
+    base = model.strip().rsplit("/", 1)[-1]
+    for pattern, why in _BANNED_MODELS:
+        if pattern.search(base):
+            return f"{base} {why}"
+    return None
+
+
 def model_error(engine: str, model: str | None) -> str | None:
     """Why *model* cannot be used with *engine* (None if fine or unset)."""
+    if banned := banned_model(model):
+        return banned
     if model and engine == "opencode":
         # provider/model, or a nested id such as openrouter/anthropic/claude-x
         parts = model.split("/")

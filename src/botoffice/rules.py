@@ -84,7 +84,7 @@ CHAT_KINDS = ("chat", "api", "wakeup")   # 0.12.47: unassigned runs that are one
 # visibility), sudo/system, deploys, remote hosts, publishing, secrets, credentials, scope or MCP tools.
 REMOTE_APPROVE_KEYS = frozenset({"send", "post", "message", "http-write", "outbound"})
 REMOTE_PRESET_HITS = frozenset({"outbound"})
-REMOTE_SHELL_TOOLS = frozenset({"bash", "shell", "exec_command", "run_shell_command"})
+REMOTE_SHELL_TOOLS = frozenset({"bash", "shell", "exec_command", "run_shell_command", "run_command"})
 REMOTE_CHANNELS = ("sheets",)
 
 
@@ -159,10 +159,11 @@ ALERT_WINDOW = timedelta(hours=72)
 # only as a whole name (`/data/token` is not `/data/tokenizer.json`). The controller adds its own
 # resolved token/DB/private paths.
 SECRET_MARKERS = ("agentdesk.sqlite3", "grok_webhook.json", "/data/token", "bot-office/private",
-                  ".config/bot-office/token", "gate-capabilities.json")
+                  ".config/bot-office/token", "gate-capabilities.json", ".config/bot-office/gmail")
 # tool-input fields that carry content or search text, not a location: the tripwire skips them
 CONTENT_KEYS = frozenset({"content", "contents", "new_string", "old_string", "new_source", "text", "pattern",
-                          "prompt", "description", "query", "message", "body", "edits", "todos"})
+                          "prompt", "description", "query", "message", "body", "edits", "todos",
+                          "Content", "Edits", "Replacement"})
 _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _OTHER_BOT_DIR = re.compile(rf"\bbots/({_UUID})\b")
 
@@ -341,7 +342,9 @@ class Action:
 
 
 # shell tool-input fields that do not change what runs (a retry may word them differently)
-_SHELL_COSMETIC = frozenset({"command", "description", "timeout", "run_in_background", "justification"})
+_SHELL_COSMETIC = frozenset({"command", "description", "timeout", "run_in_background", "justification",
+                             "CommandLine", "toolSummary", "WaitMsBeforeAsync", "NotificationTimeoutSeconds",
+                             "IsDaemon"})
 
 
 def _canonical(value: Any) -> str:
@@ -434,22 +437,35 @@ def parse_event(event: dict) -> Action:
     """Normalise a PreToolUse / beforeShellExecution / beforeReadFile hook payload."""
     if not isinstance(event, dict):
         event = {}
-    tool = str(event.get("tool_name") or event.get("tool") or event.get("toolName") or "")
-    data = event.get("tool_input") or event.get("input") or event.get("toolInput") or {}
+    tool_call = event.get("toolCall") if isinstance(event.get("toolCall"), dict) else {}
+    tool = str(event.get("tool_name") or event.get("tool") or event.get("toolName") or tool_call.get("name") or "")
+    data = event.get("tool_input") or event.get("input") or event.get("toolInput") or tool_call.get("args") or {}
     if not isinstance(data, dict):
         data = {"input": data}
+    if tool == "call_mcp_tool":
+        # Antigravity routes MCP calls through call_mcp_tool({ServerName, ToolName, Arguments});
+        # normalize to mcp__<server>__<tool> so all MCP/connector/outbound/repo-delete gates apply.
+        server = data.get("ServerName")
+        mcp_tool = data.get("ToolName")
+        if isinstance(server, str) and server and isinstance(mcp_tool, str) and mcp_tool:
+            tool = f"mcp__{server}__{mcp_tool}"
+        else:
+            tool = "mcp__unknown"
+        mcp_args = data.get("Arguments")
+        data = mcp_args if isinstance(mcp_args, dict) else ({"input": mcp_args} if mcp_args is not None else {})
     hook = str(event.get("hook_event_name") or event.get("hookEventName") or "")
     if not tool:
         tool = {"beforeShellExecution": "Shell", "beforeReadFile": "Read", "beforeMCPExecution": "MCP"}.get(hook, "")
-    command = data.get("command") if "command" in data else event.get("command")
+    command = data.get("command") or data.get("CommandLine") or event.get("command")
     if isinstance(command, list):
         command = shlex.join(str(part) for part in command)
     command = str(command or "")
-    paths = [str(data[key]) for key in ("file_path", "path", "notebook_path", "filePath", "filename")
+    paths = [str(data[key]) for key in ("file_path", "path", "notebook_path", "filePath", "filename",
+                                        "Path", "TargetFile", "AbsolutePath", "DirectoryPath")
              if isinstance(data.get(key), str)]
     if isinstance(event.get("file_path"), str):
         paths.append(event["file_path"])
-    urls = [str(data[key]) for key in ("url", "uri") if isinstance(data.get(key), str)]
+    urls = [str(data[key]) for key in ("url", "uri", "Url", "URL") if isinstance(data.get(key), str)]
     strings: list[str] = []
     _strings(data, strings)
     _strings({k: v for k, v in event.items() if k in ("command", "file_path", "url")}, strings)
@@ -457,14 +473,14 @@ def parse_event(event: dict) -> Action:
         tool = "Bash" if command else "unknown"
     cwd = event.get("cwd")
     if not isinstance(cwd, str):
-        roots = event.get("workspace_roots")
+        roots = event.get("workspace_roots") or event.get("workspacePaths")
         cwd = roots[0] if isinstance(roots, list) and roots and isinstance(roots[0], str) else None
     return Action(tool=tool, command=command, paths=paths, urls=urls, text="\n".join(strings)[:200_000],
                   data=data, cwd=cwd)
 
 
 def _is_shell(action: Action) -> bool:
-    return bool(action.command) or action.tool.lower() in ("bash", "shell", "exec_command", "run_shell_command")
+    return bool(action.command) or action.tool.lower() in ("bash", "shell", "exec_command", "run_shell_command", "run_command")
 
 
 def readable(event: Any) -> bool:
@@ -884,9 +900,15 @@ class Rules:
         if marker:
             return "never", "secrets", f"protected path ({marker})"
         from . import repo_delete
-        reason = repo_delete.detect(action.tool, action.command, action.data, self.scope(job, action))
+        early_scope = self.scope(job, action)
+        reason = repo_delete.detect(action.tool, action.command, action.data, early_scope)
         if reason:
             return "never", "repo-delete", reason
+        if _is_shell(action) and action.command:
+            # 1.0.20.5: an agent CLI started on a banned / outdated model (catalog.banned_model)
+            banned = policy.banned_model_launch(action.command, early_scope)
+            if banned:
+                return "never", "banned-model", banned
         stripped = memory_note_command(action)
         if stripped is not None:
             # 0.12.39: a note written to the bot's own memory is data; judge only the command that writes it
@@ -1121,6 +1143,10 @@ class Rules:
             git_guard.learn_default(action.cwd, str(action.data.get("remote") or ""),
                                     str(action.data.get("default_branch") or "") or None)
         reviewed_out = False  # a sudo step the auto-review did not clear: always the owner's card, YOLO or not
+        if effect == "ask" and preset == git_guard.SEND_KEY:
+            # Owner's rule, 9 Dec 2026: sending email (or any message to people) never runs without his card, in YOLO
+            # or any other auto-approve mode: the send class is not YOLO-skippable (like a sudo hard stop)
+            reviewed_out = True
         if effect == "review":
             verdict, reason = self._sudo_review(job, action)
             if verdict == "allow" and self._sudo_log(job, action, "allowed", "auto-review", verdict, reason):
@@ -1514,7 +1540,7 @@ class Rules:
         forbidden = self._github_merge_refused(action)
         if effect == "never" or forbidden:
             return [], forbidden or why
-        yolo_on = yolo.enabled(self.store, job.bot_id)
+        yolo_on = yolo.enabled(self.store, job.bot_id) and preset != git_guard.SEND_KEY  # a send always asks
         if yolo_on and yolo.hard_stop(action):
             return [], yolo.hard_stop(action)
         if yolo_on and job.bot_id and self._owner_denied(job, action) is not None:
@@ -1601,7 +1627,7 @@ class Rules:
                          "status='expired' AND resume_job_id IS NULL AND created_at>=? ORDER BY id DESC LIMIT 1",
                          (bot, action.fingerprint, key, (stamp - timedelta(hours=REUSE_HOURS)).isoformat())).fetchone()
         if old and db.execute("UPDATE approvals SET status='pending', decided_at=NULL, expires_at=?, job_id=?, "
-                              "assignment_id=?, source=?, scope=?, push_plan=? "
+                              "assignment_id=?, source=?, scope=?, push_plan=?, reopens=reopens+1 "
                               "WHERE id=? AND status='expired' AND resume_job_id IS NULL",
                               (self._expiry(stamp, unattended), str(job.id), assignment, job.source or "api", scope,
                                plan_json, old["id"])).rowcount:

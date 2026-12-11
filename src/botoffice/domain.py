@@ -7,6 +7,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
 
+from . import attachments as attachment_files
 from .catalog import capability_tier, valid_model_id
 from .cron import parse_cron
 from .usage import budget_of
@@ -51,6 +52,8 @@ class Job(BaseModel):
     # 0.11.10: the owner-side layers this turn's prompt carried, by layer key (snapshots are saved once
     # the turn succeeds)
     layer_texts: dict[str, str] | None = Field(default=None, exclude=True)
+    # 1.1.15: group memory files copied into this turn (slug -> the stored text, the save-back merge base)
+    group_texts: dict[str, str] | None = Field(default=None, exclude=True)
     # 0.11.4: the last task event the prompt's "changes by others" line covered (store.issue_agent_token)
     tasks_seen_event: int | None = Field(default=None, exclude=True)
     id: UUID
@@ -104,6 +107,7 @@ class Job(BaseModel):
     # 0.11.14: a slash command turn, JSON {"name","args","mode"} (slash.encode_slash); None for every other turn
     slash: str | None = None
     bot_name: str | None = Field(default=None, exclude=True)
+    app_admin: bool = Field(default=False, exclude=True)
     api_url: str | None = Field(default=None, exclude=True)
     agent_token: str | None = Field(default=None, exclude=True)
     cli_access: CliAccess = Field(default="full", exclude=True)
@@ -190,11 +194,11 @@ class Bot(BaseModel):
     activity: Literal["queued", "running"] | None = None
     # waiting / blocked come from the bot's assignments (0.10.0)
     status: Literal["idle", "working", "queued", "error", "offline", "waiting", "blocked"] = "idle"
-    # 1.0.1: status "queued" whose queued work is all held by an auto-continue cap (continuation.held_view)
+    # 1.0.1: status "queued" whose queued work is all held: 1.0.14 pacing or office pacing (continuation.held_view)
     held_until: datetime | None = None
     held_reason: str | None = None
     held_cap: str | None = None
-    held_kind: str | None = None  # draft: cap | budget | usage_limit (budget/usage_limit keep status "queued")
+    held_kind: str | None = None  # paced | cap (office) | usage_limit | budget (pre-1.0.14); the last two keep "queued"
     held_label: str | None = None
     # per-bot turn timeout in seconds (None: the service default); browser notifications on/off
     job_timeout: int | None = None
@@ -204,7 +208,7 @@ class Bot(BaseModel):
     # 0.11.0: "full" (default): routine, wake-up, assignment and inbox turns run as in 0.10.x;
     # "gated": they get the strict unattended profile too (trigger turns always do). Joshua only
     scheduled_runs: Literal["full", "gated"] = "full"
-    # 0.11.0: daily unattended budget (stored JSON; see daily_budget) and the daily digest opt-in
+    # 0.11.0: daily unattended budget (stored JSON, retired in 1.0.14: never enforced) and the daily digest opt-in
     daily_budget_json: str | None = Field(default=None, exclude=True)
     digest: bool = False
     # 0.11.10: other bots' messages may steer this bot's running turn (off: they wait for a turn of their own)
@@ -225,6 +229,12 @@ class Bot(BaseModel):
     unread_since: datetime | None = None
     marked_unread: bool = False
     read_revision: int = 0
+    # Dec 4: something of this bot waits on the owner (an approval or question card, a task waiting on him, or
+    # its last turn ended waiting_on_user unanswered): the red badge. Opening the chat never clears it (owner_asks)
+    needs_owner: bool = False
+    needs_owner_reason: str | None = None
+    # Dec 9: what a click on that badge opens: {kind, ref, mid} of the first ask (owner_asks.target)
+    needs_owner_target: dict | None = None
     # How a message sent while this bot works reaches it: "live" (written into the running CLI),
     # "interrupt" (the CLI is interrupted promptly and its session resumed with it), "restart" (0.11.7:
     # interrupted promptly and run again as the same turn with a note of what it had done, for engines or
@@ -249,8 +259,8 @@ class Bot(BaseModel):
     @computed_field
     @property
     def daily_budget(self) -> dict:
-        """unattended_turns / unattended_minutes / tokens per New York day (None: no cap)."""
-        return budget_of(self.daily_budget_json)
+        """1.0.14: retired (smart limits, pacing.py). Always no cap; a value an old client saves is ignored."""
+        return {key: None for key in budget_of(self.daily_budget_json)}
 
     @computed_field
     @property
@@ -335,20 +345,40 @@ class TextBody(BaseModel):
     text: str = Field(max_length=200_000)
 
 
+def _check_attachment_count(value: list[str]) -> list[str]:
+    """1.1.17: BOT_OFFICE_MAX_ATTACHMENTS (default 200), read per request so one constant serves domain, store and page."""
+    limit = attachment_files.max_attachments()
+    if len(value) > limit:
+        raise ValueError(f"at most {limit} attachments per message")
+    return value
+
+
 class MessageCreate(BaseModel):
-    attachments: list[str] = Field(default_factory=list, max_length=6)
+    attachments: list[str] = Field(default_factory=list)
     text: str = Field(min_length=1, max_length=100_000)
     reason: str | None = Field(default=None, max_length=1000)
     mode: Literal["steer", "queue"] | None = None
+    # 1.0.13: id of an earlier message of this bot's chat the owner replies to
+    reply_to: int | None = Field(default=None, ge=1)
+
+    @field_validator("attachments")
+    @classmethod
+    def _attachment_count(cls, value: list[str]) -> list[str]:
+        return _check_attachment_count(value)
 
 
 class MessageEdit(BaseModel):
     text: str = Field(min_length=1, max_length=100_000)
     # None keeps the original message's images
-    attachments: list[str] | None = Field(default=None, max_length=6)
+    attachments: list[str] | None = Field(default=None)
     reason: str | None = Field(default=None, max_length=1000)
     # cancel this bot's queued/running jobs first instead of answering 409
     cancel_running: bool = False
+
+    @field_validator("attachments")
+    @classmethod
+    def _attachment_count(cls, value: list[str] | None) -> list[str] | None:
+        return value if value is None else _check_attachment_count(value)
 
 
 class ReadMark(BaseModel):
@@ -409,12 +439,18 @@ class Message(BaseModel):
     peer: str | None = None
     # 0.11.10: Bot-Office machinery, listed only with ?archived=true (debugging)
     hidden: bool = False
-    # 0.11.10: on the live placeholder of an automatic continuation, e.g. "3 of 10"
+    # 0.11.10: on the live placeholder of an automatic continuation, e.g. "turn 3" (1.0.14: no "of max")
     continuing: str | None = None
     # 0.11.10: an approval request's card ({id, status, label, summary, tool, scope, expires_at,
     # decided_at, resumed}); the chat shows Approve / Deny while status is pending
     approval_id: int | None = None
     approval: dict | None = None
+    # 1.0.13: the owner's reply to an earlier message of this chat; reply_preview is what the bubble shows
+    # of it ({id, sender, author, text (first line, clipped), created_at, archived}, or {id, missing})
+    reply_to: int | None = None
+    reply_preview: dict | None = None
+    # the quote the bot got before the owner's text (internal: not in API responses)
+    reply_quote: str | None = Field(default=None, exclude=True)
 
 
 class MessagePage(BaseModel):
@@ -466,6 +502,12 @@ class Routine(BaseModel):
     catch_up: CatchUp = "once"
     # "bot": made by the bot itself through its job token (0.10.0, limited per bot)
     created_by: Literal["user", "bot"] = "user"
+    # usage fixes: a check routine (progress / subordinate check) opted in to the model-free pre-check: a run
+    # starts a turn only when something changed since the routine's last run (routine_precheck.py); a skipped
+    # run is counted here, with no model call
+    precheck: bool = False
+    precheck_skips: int = 0
+    last_skip_at: datetime | None = None
     scan_cursor: datetime | None = Field(default=None, exclude=True)
     version: int = Field(default=0, exclude=True)
     pending_run: datetime | None = Field(default=None, exclude=True)
@@ -477,6 +519,7 @@ class RoutineCreate(BaseModel):
     prompt: str = Field(min_length=1, max_length=100_000)
     enabled: bool = True
     catch_up: CatchUp = "once"
+    precheck: bool = False  # usage fixes: run only when something changed (routine_precheck.py)
 
     _cron = field_validator("cron")(_check_cron)
 
@@ -488,6 +531,7 @@ class RoutineUpdate(BaseModel):
     enabled: bool | None = None
     bot_id: UUID | None = None
     catch_up: CatchUp | None = None
+    precheck: bool | None = None
 
     @field_validator("cron")
     @classmethod
@@ -547,7 +591,7 @@ class Task(Assignment):
     blocked: bool = False  # blocked, or flagged stalled by the watchdog
     stalled: bool = False
     # working (turn running) | next_up (turn queued) | parked (queued, held until parked_until) | None
-    # | held_cap (1.0.1: queued, held by an auto-continue cap until held_until; held_label says so)
+    # | held_cap (queued, held by pacing or the office ceiling until held_until; held_label says so)
     activity: str | None = None
     parked_until: datetime | None = None
     held_until: datetime | None = None

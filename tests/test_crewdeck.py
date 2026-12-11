@@ -55,7 +55,7 @@ def messages(client, bot_id):
 
 
 def test_version_is_0_7_0():
-    assert botoffice.__version__ == "1.0.11"
+    assert botoffice.__version__ == "1.2.5"
 
 
 def test_model_choices_lists_only_signed_in_engines(settings):
@@ -90,7 +90,7 @@ def test_model_choices_claude_labels(settings):
     displays = [m["display"] for m in choices[0]["models"]]
     assert displays[0] == "Claude · Opus 5.5"
     assert {m["id"] for m in choices[0]["models"]} == {
-        "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1",
+        "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2",
     }
 
 
@@ -255,7 +255,7 @@ def test_root_page_is_dark_bot_office_with_strict_csp(settings):
     assert "sessionStorage" in html
     # localStorage holds layout preferences and per-bot drafts; the token stays in sessionStorage
     import re as _re
-    assert set(_re.findall(r"localStorage\.\w+\(\s*([A-Z_]+)", html)) <= {"NEEDS_OPEN_KEY", "SIDEBAR_KEY", "DRAFTS_KEY"}
+    assert set(_re.findall(r"localStorage\.\w+\(\s*([A-Z_]+)", html)) <= {"NEEDS_OPEN_KEY", "SIDEBAR_KEY", "SIDE_COLLAPSED_KEY", "DRAFTS_KEY"}
     assert "localStorage" in html and not _re.search(r"localStorage[^;\n]*(?:TOKEN|getToken|token)", html)
     assert '"Authorization": "Bearer "' in html and "?token" not in html
     assert 'style="' not in html  # CSP below forbids inline style attributes

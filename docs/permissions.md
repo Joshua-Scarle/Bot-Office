@@ -219,3 +219,25 @@ is skipped on purpose (its rules are left as they were). General Worker is the t
 rules from, so new bots start with the policy alone.
 
 A tripwire, not a sandbox: a bot with full CLI access, running as the same Unix user, can get around it.
+
+## AWS experiments (aws-exp, Dec 3 2026)
+
+The owner, 3 Dec 2026: experiments move from Railway to AWS EC2 Spot through `aws-exp`
+(docs/aws-experiments.md); Railway keeps production web services, and Kaggle stays first choice when a job fits.
+The live AWS test passed on the box (Dec 3 2026); the 0.12.49 Railway runner allows above stay until a
+release retires them.
+
+- **No card:** `aws-exp launch/ls/logs/status/fetch/cost/kill/reap/doctor/policy`, `aws-exp killswitch
+  status|trip` (tripping only stops spend), also run as `python3 .../aws-exp`. aws-exp enforces max-hours (hard
+  cap 24), $5 per job, 4 running jobs, and the $55/month budget kill switch itself. Raw `aws` reads:
+  `describe-*`, `list-*`, `get-*`, `head-*`, `wait`, `s3 ls`, `s3 presign`, `s3 cp/sync` to a local path,
+  `configure list/get`.
+- **Asks (`deploy`):** `aws-exp setup` (verify-only, same as `doctor`), `aws-exp killswitch reset`,
+  `--allow-cost` and `--allow-secret-env` (also abbreviated, as argparse accepts `--allow-c`), an aws-exp command word filled in at run time, and every
+  other raw `aws` call (`ec2 run-instances`, `terminate-instances`, `iam`, `budgets`, `lambda`, S3 uploads and
+  deletes).
+- **Asks (`credentials`):** `aws configure set/import/...` (writes the AWS key files).
+- **Off for now (Dec 4 2026):** over-cap jobs (`--approval`/`--allow-cost`) and `aws-exp killswitch reset`.
+  aws-exp itself refuses them while bots share a Unix user with passwordless sudo, because any bot could forge
+  the approval file. A card approval does not change that. They come back after the user separation
+  (ops/aws-exp/README.md "Owner approvals and sudo").

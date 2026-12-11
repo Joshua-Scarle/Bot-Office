@@ -6,6 +6,7 @@ import os
 import secrets
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -172,25 +173,132 @@ def test_sync_refuses_unless_repo_verified_private(tmp_path: Path, remote) -> No
     assert git(bare, "branch", "--list").strip() == ""
 
 
+def _diverge(tmp_path: Path, bare: Path, clone: Path, theirs: str, ours: str) -> None:
+    """Another writer pushes *theirs*; the clone has an unpushed commit of *ours* (both 'x.md'-style paths)."""
+    other = tmp_path / "other"
+    subprocess.run([GIT, "clone", "-q", str(bare), str(other)], check=True, capture_output=True)
+    write(other / theirs, "theirs\n")
+    git(other, "add", theirs)
+    git(other, "commit", "-qm", "elsewhere")
+    git(other, "push", "-q", "origin", "main")
+    write(clone / ours, "ours\n")
+    git(clone, "add", ours)
+    git(clone, "commit", "-qm", "local")
+
+
 @needs_gitleaks
-def test_sync_never_forces_on_diverged_clone(tmp_path: Path, remote) -> None:
+def test_sync_rebases_onto_another_writer_without_forcing(tmp_path: Path, remote) -> None:
+    bare, clone = remote
+    src = tmp_path / "work"
+    write(src / "bot" / "a.md")
+    assert sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare)).state == "ok"
+    _diverge(tmp_path, bare, clone, "grok-bots/x.md", "local.md")
+    theirs = git(bare, "rev-parse", "main").strip()
+    result = sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare))
+    assert result.state == "ok" and result.pushed, result.detail
+    assert any("rebased" in note for note in result.notes)
+    head = git(bare, "rev-parse", "main").strip()
+    assert git(bare, "merge-base", "--is-ancestor", theirs, head) == ""  # their commit kept: never forced
+    assert git(bare, "show", "main:local.md") == "ours\n"
+
+
+@needs_gitleaks
+def test_sync_never_forces_on_conflicting_clone(tmp_path: Path, remote) -> None:
+    bare, clone = remote
+    src = tmp_path / "work"
+    write(src / "bot" / "a.md")
+    assert sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare)).state == "ok"
+    _diverge(tmp_path, bare, clone, "same.md", "same.md")
+    before = git(bare, "rev-parse", "main")
+    local = git(clone, "rev-parse", "HEAD")
+    result = sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare))
+    assert result.state == "failed" and "diverged" in result.detail
+    assert git(bare, "rev-parse", "main") == before
+    assert git(clone, "rev-parse", "HEAD") == local  # the rebase was aborted, nothing lost
+    assert not (clone / ".git" / "rebase-merge").exists()
+
+
+@needs_gitleaks
+def test_index_keeps_another_writers_marked_block(tmp_path: Path, remote) -> None:
+    bare, clone = remote
+    src = tmp_path / "work"
+    write(src / "bot" / "a.md")
+    assert sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare)).state == "ok"
+    block = "<!-- grok-bots:start -->\n## Grok bots\n\nSee grok-bots/.\n<!-- grok-bots:end -->"
+    other = tmp_path / "other"
+    subprocess.run([GIT, "clone", "-q", str(bare), str(other)], check=True, capture_output=True)
+    readme = other / "README.md"
+    readme.write_text(readme.read_text() + "\n" + block + "\n")
+    git(other, "commit", "-qam", "grok block")
+    git(other, "push", "-q", "origin", "main")
+    write(src / "bot" / "b.md")
+    result = sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare))
+    assert result.state == "ok", result.detail
+    text = git(bare, "show", "main:README.md")
+    assert block in text and "b.md" in text
+    assert text.count("grok-bots:start") == 1
+
+
+@needs_gitleaks
+def test_sync_rebases_through_a_readme_only_conflict(tmp_path: Path, remote) -> None:
+    bare, clone = remote
+    src = tmp_path / "work"
+    write(src / "bot" / "a.md")
+    assert sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare)).state == "ok"
+    block = "<!-- grok-bots:start -->\nG\n<!-- grok-bots:end -->"
+    other = tmp_path / "other"
+    subprocess.run([GIT, "clone", "-q", str(bare), str(other)], check=True, capture_output=True)
+    (other / "README.md").write_text((other / "README.md").read_text() + "\n" + block + "\n")
+    write(other / "grok-bots" / "g.md")
+    git(other, "add", "-A")
+    git(other, "commit", "-qm", "grok")
+    git(other, "push", "-q", "origin", "main")
+    (clone / "README.md").write_text((clone / "README.md").read_text() + "\nlocal tail\n")
+    write(clone / "bots" / "bot" / "local.md")
+    git(clone, "add", "-A")
+    git(clone, "commit", "-qm", "local index + work")
+    result = sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare))
+    assert result.state == "ok" and result.pushed, result.detail
+    text = git(bare, "show", "main:README.md")
+    assert block in text and "local tail" not in text
+    assert git(bare, "show", "main:bots/bot/local.md") == "x\n"
+    assert git(bare, "show", "main:grok-bots/g.md")
+    # a second pass changes nothing: the rebuilt index is stable with the block kept
+    again = sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare))
+    assert again.state == "ok" and again.commits == 0 and not again.pushed, again.detail
+    assert git(bare, "show", "main:README.md") == text
+
+
+@needs_gitleaks
+def test_sync_aborts_when_readme_and_another_file_conflict(tmp_path: Path, remote) -> None:
     bare, clone = remote
     src = tmp_path / "work"
     write(src / "bot" / "a.md")
     assert sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare)).state == "ok"
     other = tmp_path / "other"
     subprocess.run([GIT, "clone", "-q", str(bare), str(other)], check=True, capture_output=True)
-    write(other / "x.md")
-    git(other, "add", "x.md")
-    git(other, "commit", "-qm", "elsewhere")
+    (other / "README.md").write_text((other / "README.md").read_text() + "\ntheirs\n")
+    write(other / "same.md", "theirs\n")
+    git(other, "add", "-A")
+    git(other, "commit", "-qm", "grok")
     git(other, "push", "-q", "origin", "main")
-    write(clone / "local.md")
-    git(clone, "add", "local.md")
+    (clone / "README.md").write_text((clone / "README.md").read_text() + "\nours\n")
+    write(clone / "same.md", "ours\n")
+    git(clone, "add", "-A")
     git(clone, "commit", "-qm", "local")
-    before = git(bare, "rev-parse", "main")
+    before, local = git(bare, "rev-parse", "main"), git(clone, "rev-parse", "HEAD")
     result = sw.sync(clone, tmp_path, [(src, "work")], check_private=lambda: True, drive=False, repo=repo_of(bare))
-    assert result.state == "failed" and "diverged" in result.detail
-    assert git(bare, "rev-parse", "main") == before
+    assert result.state == "failed" and "same.md" in result.detail
+    assert git(bare, "rev-parse", "main") == before and git(clone, "rev-parse", "HEAD") == local
+    assert not sw._rebasing(clone)
+    assert git(clone, "rev-parse", "--abbrev-ref", "HEAD").strip() == "main"
+
+
+def test_foreign_blocks() -> None:
+    text = "x\n<!-- a:start -->1<!-- a:end -->\n<!--Grok_2.x:start-->\n2\n<!--Grok_2.x:end-->\n<!-- c:start -->open"
+    assert sw.foreign_blocks(text) == ["<!-- a:start -->1<!-- a:end -->", "<!--Grok_2.x:start-->\n2\n<!--Grok_2.x:end-->"]
+    assert sw.foreign_blocks("") == []
+    assert sw.foreign_blocks("# index\n| a | b |\n") == []
 
 
 @needs_gitleaks
@@ -319,6 +427,7 @@ def test_drive_mirror_uploads_committed_content_only(monkeypatch, tmp_path: Path
     calls: list[list[str]] = []
     real_run = subprocess.run
     monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+    monkeypatch.setattr(sw, "_free_bytes", lambda path: 100 * 1024 ** 3)
 
     def fake_run(cmd, **kwargs):
         if str(cmd[0]).endswith("rclone"):
@@ -346,6 +455,152 @@ def test_drive_mirror_uploads_committed_content_only(monkeypatch, tmp_path: Path
     git(clone, "commit", "-qm", "c2")
     assert sw._drive_mirror(clone, [], [], data) == "ok"
     assert uploads[-1] == {"bots/b/saved/p/new.md": "not committed\n"}  # only what changed
+
+
+def _drive_repo(clone: Path, files: int) -> None:
+    for n in range(files):
+        write(clone / f"bots/b/saved/p/f{n:03d}.md", f"{n}\n" * 50)
+    git(clone, "add", "-A")
+    git(clone, "commit", "-qm", "many")
+
+
+def test_drive_export_stages_in_bounded_pieces(monkeypatch, tmp_path: Path, remote) -> None:
+    _, clone = remote
+    data = tmp_path / "data"
+    data.mkdir()
+    _drive_repo(clone, 250)  # three archives of up to 100 files
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+    monkeypatch.setattr(sw, "DRIVE_STAGE_BYTES", 1)  # flush after every archive
+    monkeypatch.setattr(sw, "_free_bytes", lambda path: 100 * 1024 ** 3)
+    uploads: list[set[str]] = []
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        if str(cmd[0]).endswith("rclone"):
+            src = Path(cmd[2])
+            uploads.append({p.relative_to(src).as_posix() for p in src.rglob("*") if p.is_file()})
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(sw.subprocess, "run", fake_run)
+    assert sw._drive_mirror(clone, [], [], data) == "ok"
+    assert len(uploads) == 3 and max(len(u) for u in uploads) == 100  # never more than one piece staged
+    assert set().union(*uploads) == {f"bots/b/saved/p/f{n:03d}.md" for n in range(250)}
+    assert json.loads((data / sw.DRIVE_STATE).read_text())["sha"] == git(clone, "rev-parse", "HEAD").strip()
+
+
+def test_drive_export_pauses_on_low_disk(monkeypatch, tmp_path: Path, remote) -> None:
+    _, clone = remote
+    data = tmp_path / "data"
+    data.mkdir()
+    _drive_repo(clone, 5)
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+    monkeypatch.setattr(sw, "_free_bytes", lambda path: 1024 ** 3)  # 1 GiB free
+    calls: list[list[str]] = []
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        if str(cmd[0]).endswith("rclone") or cmd[:4] == [sw.GIT, "-C", str(clone), "archive"]:
+            calls.append(cmd)
+        if str(cmd[0]).endswith("rclone"):
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(sw.subprocess, "run", fake_run)
+    notes: list[str] = []
+    assert sw._drive_mirror(clone, [], notes, data) == "failed"
+    assert calls == [] and any("under 3 GiB free" in n for n in notes)
+    assert not (data / sw.DRIVE_STATE).exists()  # retried in full next pass
+
+
+def test_drive_copy_failure_is_reported_and_not_recorded(monkeypatch, tmp_path: Path, remote) -> None:
+    _, clone = remote
+    data = tmp_path / "data"
+    data.mkdir()
+    _drive_repo(clone, 3)
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+    monkeypatch.setattr(sw, "_free_bytes", lambda path: 100 * 1024 ** 3)
+    real_run = subprocess.run
+    monkeypatch.setattr(sw.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 5, "", "")
+                        if str(cmd[0]).endswith("rclone") else real_run(cmd, **kw))
+    notes: list[str] = []
+    assert sw._drive_mirror(clone, [], notes, data) == "failed"
+    assert any("rclone exit 5" in n for n in notes) and not (data / sw.DRIVE_STATE).exists()
+
+
+def test_drive_partial_upload_then_low_disk_keeps_old_sha(monkeypatch, tmp_path: Path, remote) -> None:
+    _, clone = remote
+    data = tmp_path / "data"
+    data.mkdir()
+    _drive_repo(clone, 250)
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+    monkeypatch.setattr(sw, "DRIVE_STAGE_BYTES", 1)
+    free = iter([100 * 1024 ** 3, 1024 ** 3])  # room for the first piece, then the disk fills
+    monkeypatch.setattr(sw, "_free_bytes", lambda path: next(free, 1024 ** 3))
+    uploads: list[int] = []
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        if str(cmd[0]).endswith("rclone"):
+            uploads.append(sum(1 for p in Path(cmd[2]).rglob("*") if p.is_file()))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(sw.subprocess, "run", fake_run)
+    notes: list[str] = []
+    big = write(tmp_path / "big.csv", size=10)
+    monkeypatch.setattr(sw, "_gitleaks", lambda: None)
+    assert sw._drive_mirror(clone, [(big, "bots/b/work/big.csv")], notes, data) == "failed"
+    assert uploads == [100] and not (data / sw.DRIVE_STATE).exists()
+    assert any("large file not copied" in n for n in notes)  # large files are still tried while paused
+
+
+def test_drive_export_is_pinned_to_one_commit(tmp_path: Path, remote) -> None:
+    _, clone = remote
+    _drive_repo(clone, 3)
+    pinned = git(clone, "rev-parse", "HEAD").strip()
+    git(clone, "rm", "-q", "bots/b/saved/p/f000.md")
+    write(clone / "bots/b/saved/p/later.md")
+    git(clone, "add", "-A")
+    git(clone, "commit", "-qm", "later")  # HEAD moved on while the export was running
+    dest = tmp_path / "out"
+    dest.mkdir()
+    assert sw._export_committed(clone, None, dest, rev=pinned) == 3
+    assert sorted(p.name for p in dest.rglob("*.md")) == ["f000.md", "f001.md", "f002.md"]
+
+
+def test_rclone_timeout_in_flush_is_reported(monkeypatch, tmp_path: Path, remote) -> None:
+    _, clone = remote
+    data = tmp_path / "data"
+    data.mkdir()
+    _drive_repo(clone, 2)
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+    monkeypatch.setattr(sw, "_free_bytes", lambda path: 100 * 1024 ** 3)
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        if str(cmd[0]).endswith("rclone"):
+            raise subprocess.TimeoutExpired(cmd, 3600)
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(sw.subprocess, "run", fake_run)
+    notes: list[str] = []
+    assert sw._drive_mirror(clone, [], notes, data) == "failed"
+    assert any("rclone did not finish: TimeoutExpired" in n for n in notes)
+
+
+def test_stale_drive_temp_dirs_are_removed(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(sw.tempfile, "gettempdir", lambda: str(tmp_path))
+    old, fresh, other = tmp_path / "bo-drive-old", tmp_path / "bo-drive-new", tmp_path / "keep-me"
+    for d in (old, fresh, other):
+        write(d / "x.md")
+    past = time.time() - sw.DRIVE_STALE_TMP_SECONDS - 60
+    os.utime(old, (past, past))
+    os.utime(other, (past, past))
+    notes: list[str] = []
+    sw._clean_stale_drive_tmp(notes)
+    assert not old.exists() and fresh.exists() and other.exists()
+    assert notes == ["removed a stale Drive temp dir bo-drive-old"]
 
 
 def test_drive_mirror_skips_a_large_file_the_scan_flags(monkeypatch, tmp_path: Path) -> None:
@@ -513,3 +768,439 @@ def test_healthz_reports_shared_work_enums(api_setup) -> None:
     client = api_setup[0]
     body = client.get("/healthz").json()
     assert body["shared_work"] == {"state": "off", "drive": "off"}
+
+
+def _large_fake(monkeypatch, calls: list[list[str]]):
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1 if cmd[1:2] == ["rev-parse"] else 0, "", "")  # git: no HEAD
+
+    monkeypatch.setattr(sw.subprocess, "run", fake_run)
+    monkeypatch.setattr(sw, "_gitleaks", lambda: "/usr/bin/gitleaks")
+
+
+def test_unchanged_large_files_are_not_copied_again(monkeypatch, tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+    _large_fake(monkeypatch, calls)
+    data = tmp_path / "data"
+    a, b = write(tmp_path / "a.csv", size=10), write(tmp_path / "b.csv", size=10)
+    large = [(a, "bots/x/a.csv"), (b, "bots/x/b.csv")]
+    assert sw._drive_mirror(tmp_path, large, [], data) == "ok"
+    assert sum(c[1] == "copyto" for c in calls) == 2
+    calls.clear()
+    assert sw._drive_mirror(tmp_path, large, [], data) == "ok"
+    assert not any(c[1] in ("copyto", "dir") for c in calls)  # no scan, no copy
+    write(b, size=20)
+    assert sw._drive_mirror(tmp_path, large, [], data) == "ok"
+    assert [c[-1].rsplit("/", 1)[-1] for c in calls if c[1] == "copyto"] == ["b.csv"]
+
+
+def test_failed_large_copy_is_retried_next_pass(monkeypatch, tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+    monkeypatch.setattr(sw, "_gitleaks", lambda: "/usr/bin/gitleaks")
+    fail = {"on": True}
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[1:2] == ["copyto"] and fail["on"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "boom")
+        return subprocess.CompletedProcess(cmd, 1 if cmd[1:2] == ["rev-parse"] else 0, "", "")
+
+    monkeypatch.setattr(sw.subprocess, "run", fake_run)
+    data = tmp_path / "data"
+    a = write(tmp_path / "a.csv", size=10)
+    notes: list[str] = []
+    assert sw._drive_mirror(tmp_path, [(a, "bots/x/a.csv")], notes, data) == "failed"
+    assert "drive copy of a large file failed: bots/x/a.csv" in notes
+    fail["on"] = False
+    calls.clear()
+    assert sw._drive_mirror(tmp_path, [(a, "bots/x/a.csv")], [], data) == "ok"
+    assert sum(c[1] == "copyto" for c in calls) == 1
+
+
+def test_large_file_step_stops_at_its_time_budget(monkeypatch, tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+    _large_fake(monkeypatch, calls)
+    monkeypatch.setattr(sw, "DRIVE_LARGE_SECONDS", -1)  # already over budget: nothing copied this pass
+    data = tmp_path / "data"
+    files = [(write(tmp_path / f"f{i}.csv", size=10), f"bots/x/f{i}.csv") for i in range(3)]
+    notes: list[str] = []
+    assert sw._drive_mirror(tmp_path, files, notes, data) == "ok"
+    assert not any(c[1] == "copyto" for c in calls)
+    assert notes == ["drive: 3 large files left for the next pass (time budget)"]
+    monkeypatch.setattr(sw, "DRIVE_LARGE_SECONDS", 600)
+    assert sw._drive_mirror(tmp_path, files, [], data) == "ok"
+    assert sum(c[1] == "copyto" for c in calls) == 3
+
+
+def test_flagged_large_file_is_never_uploaded_nor_rescanned(monkeypatch, tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+    monkeypatch.setattr(sw, "_gitleaks", lambda: "/usr/bin/gitleaks")
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1 if cmd[1:2] in (["dir"], ["rev-parse"]) else 0, "", "")
+
+    monkeypatch.setattr(sw.subprocess, "run", fake_run)
+    data = tmp_path / "data"
+    a = write(tmp_path / "a.csv", size=10)
+    for _ in range(2):
+        notes: list[str] = []
+        sw._drive_mirror(tmp_path, [(a, "bots/x/a.csv")], notes, data)
+        assert notes == ["large file not copied to Drive (secret scan flagged): bots/x/a.csv"]
+    assert sum(c[1] == "dir" for c in calls) == 1 and not any(c[1] == "copyto" for c in calls)
+    state = json.loads((data / sw.DRIVE_LARGE_STATE).read_text())
+    assert state["copied"] == {} and "bots/x/a.csv" in state["flagged"]
+
+
+def test_scan_timeout_skips_the_file_without_failing_the_pass(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+    monkeypatch.setattr(sw, "_gitleaks", lambda: "/usr/bin/gitleaks")
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[1:2] == ["dir"]:
+            raise subprocess.TimeoutExpired(cmd, 900)
+        return subprocess.CompletedProcess(cmd, 1 if cmd[1:2] == ["rev-parse"] else 0, "", "")
+
+    monkeypatch.setattr(sw.subprocess, "run", fake_run)
+    notes: list[str] = []
+    a = write(tmp_path / "a.csv", size=10)
+    assert sw._drive_mirror(tmp_path, [(a, "bots/x/a.csv")], notes, tmp_path / "data") == "ok"
+    assert notes == ["large file not copied to Drive (secret scan failed): bots/x/a.csv"]
+    assert not any(c[1] == "copyto" for c in calls)
+
+
+def test_large_copy_is_unconditional_and_mtime_change_recopies(monkeypatch, tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+    _large_fake(monkeypatch, calls)
+    data = tmp_path / "data"
+    a = write(tmp_path / "a.csv", size=10)
+    sw._drive_mirror(tmp_path, [(a, "bots/x/a.csv")], [], data)
+    past = time.time() - 86400
+    os.utime(a, (past, past))  # same size, older mtime (e.g. restored with cp -p)
+    sw._drive_mirror(tmp_path, [(a, "bots/x/a.csv")], [], data)
+    copies = [c for c in calls if c[1] == "copyto"]
+    assert len(copies) == 2 and not any("--update" in c for c in copies)
+
+
+def test_budget_running_out_mid_loop_keeps_what_was_copied(monkeypatch, tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+    _large_fake(monkeypatch, calls)
+    clock = {"t": 0.0}
+    monkeypatch.setattr(sw.time, "monotonic", lambda: clock["t"])
+    real = sw.subprocess.run
+
+    def ticking(cmd, **kwargs):
+        if cmd[1:2] == ["copyto"]:
+            clock["t"] += sw.DRIVE_LARGE_SECONDS + 1  # the first upload uses up the whole budget
+        return real(cmd, **kwargs)
+
+    monkeypatch.setattr(sw.subprocess, "run", ticking)
+    data = tmp_path / "data"
+    files = [(write(tmp_path / f"f{i}.csv", size=10), f"bots/x/f{i}.csv") for i in range(3)]
+    notes: list[str] = []
+    assert sw._drive_mirror(tmp_path, files, notes, data) == "ok"
+    assert notes == ["drive: 2 large files left for the next pass (time budget)"]
+    assert list(json.loads((data / sw.DRIVE_LARGE_STATE).read_text())["copied"]) == ["bots/x/f0.csv"]
+    calls.clear()
+    monkeypatch.setattr(sw.subprocess, "run", real)
+    sw._drive_mirror(tmp_path, files, [], data)
+    assert [c[-1].rsplit("/", 1)[-1] for c in calls if c[1] == "copyto"] == ["f1.csv", "f2.csv"]
+
+
+# ---------------------------------------------------------------- 1.0.20.2: the Drive step in the background
+
+def _blocking_mirror(monkeypatch):
+    """Replace _drive_mirror with one that waits until released; returns (calls, release event, started event)."""
+    import threading
+
+    calls: list[dict] = []
+    release, started = threading.Event(), threading.Event()
+
+    def fake(clone, large, notes, data_dir=None, head=None):
+        calls.append({"clone": clone, "head": head})
+        started.set()
+        assert release.wait(30)
+        notes.append("fake copy done")
+        return "ok"
+
+    monkeypatch.setattr(sw, "_drive_mirror", fake)
+    return calls, release, started
+
+
+def test_drive_copy_runs_in_the_background_and_is_not_started_twice(monkeypatch, tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    calls, release, started = _blocking_mirror(monkeypatch)
+    try:
+        first = sw.Result()
+        sw._start_drive(tmp_path, [], data, "abc123", first)
+        assert started.wait(10) and sw.drive_busy()
+        assert first.drive == "running" and sw.status(data)["drive"] == "running"
+        second = sw.Result()
+        sw._start_drive(tmp_path, [], data, "def456", second)
+        assert "drive: previous copy still running" in second.notes and len(calls) == 1
+    finally:
+        release.set()
+    assert sw.wait_for_drive(10)
+    assert calls == [{"clone": tmp_path, "head": "abc123"}]
+    record = json.loads((data / sw.DRIVE_STATUS_FILE).read_text())
+    assert record["state"] == record["last"] == "ok" and record["sha"] == "abc123"
+    assert record["notes"] == ["fake copy done"] and record["finished"]
+    assert sw.status(data)["drive"] == "ok"
+    third = sw.Result()
+    sw._start_drive(tmp_path, [], data, "def456", third, inline=True)  # done: a new copy starts again
+    assert third.drive == "ok" and len(calls) == 2 and not sw.drive_busy()
+
+
+def test_drive_copy_failure_is_recorded(monkeypatch, tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+
+    def broken(clone, large, notes, data_dir=None, head=None):
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(sw, "_drive_mirror", broken)
+    result = sw.Result()
+    sw._start_drive(tmp_path, [], data, "abc", result, inline=True)
+    record = json.loads((data / sw.DRIVE_STATUS_FILE).read_text())
+    assert record["last"] == "failed" and record["notes"] == ["drive copy failed (OSError)"]
+    assert result.drive == "failed" and not sw.drive_busy()
+    sw._write_json(data / sw.STATUS_FILE, {"state": "ok", "finished_epoch": time.time(), "drive": "ok"})
+    assert sw.status(data)["drive"] == "failed"
+
+
+def test_stale_running_record_is_not_reported_as_running(tmp_path: Path) -> None:
+    sw._write_json(tmp_path / sw.DRIVE_STATUS_FILE, {"state": "running", "pid": 2 ** 22 + 12345, "last": "ok"})
+    assert sw.drive_run(tmp_path)["state"] == "ok" and sw.status(tmp_path)["drive"] == "ok"
+
+
+@needs_gitleaks
+def test_sync_returns_while_the_drive_copy_runs(monkeypatch, tmp_path: Path, remote) -> None:
+    bare, clone = remote
+    data = tmp_path / "data"
+    data.mkdir()
+    src = tmp_path / "reports"
+    write(src / "ms-lead" / "notes.md", "# Notes\n")
+    monkeypatch.setattr(sw, "REPO", "owner/work")  # health() needs a repo configured
+    calls, release, started = _blocking_mirror(monkeypatch)
+    try:
+        result = sw.sync(clone, data, [(src, "reports")], check_private=lambda: True, repo=repo_of(bare))
+        assert result.state == "ok", result.detail
+        assert not sw.busy() and sw.drive_busy() and started.wait(10)  # the pass is over, the copy runs on
+        assert calls[0]["head"] == git(clone, "rev-parse", "HEAD").strip()  # pinned to what the pass pushed
+        assert json.loads((data / sw.STATUS_FILE).read_text())["drive"] == "running"
+        again = sw.sync(clone, data, [(src, "reports")], check_private=lambda: True, repo=repo_of(bare))
+        assert again.state == "ok" and "drive: previous copy still running" in again.notes and len(calls) == 1
+    finally:
+        release.set()
+    assert sw.wait_for_drive(10)
+    assert sw.status(data)["drive"] == "ok" and sw.health(data, clone, 30)["drive"] == "ok"
+    inline = sw.sync(clone, data, [(src, "reports")], check_private=lambda: True, repo=repo_of(bare),
+                     drive_inline=True)
+    assert inline.drive == "ok" and len(calls) == 2 and not sw.drive_busy()
+
+
+def test_drive_flush_timeout_is_three_hours() -> None:
+    assert sw.DRIVE_FLUSH_TIMEOUT == 3 * 3600
+
+
+# ---------------------------------------------------------------- 1.0.20.2 review: stuck, interrupted, timeouts
+
+def _set_up_repo(monkeypatch, tmp_path: Path) -> Path:
+    """A clone dir health() accepts (REPO set, .git present)."""
+    clone = tmp_path / "clone"
+    (clone / ".git").mkdir(parents=True)
+    monkeypatch.setattr(sw, "REPO", "owner/work")
+    return clone
+
+
+def test_interrupted_first_copy_reports_failed_not_running(monkeypatch, tmp_path: Path) -> None:
+    clone = _set_up_repo(monkeypatch, tmp_path)
+    sw._write_json(tmp_path / sw.STATUS_FILE, {"state": "ok", "finished_epoch": time.time(), "drive": "running"})
+    sw._write_json(tmp_path / sw.DRIVE_STATUS_FILE, {"state": "running", "pid": 2 ** 22 + 12345,
+                                                     "started_epoch": time.time() - 60})
+    run = sw.drive_run(tmp_path)
+    assert run["state"] == "failed" and run["interrupted"] is True
+    status = sw.status(tmp_path)
+    assert status["drive"] == "failed" and status["drive_detail"].startswith("interrupted")
+    assert sw.health(tmp_path, clone, 30)["drive"] == "failed"
+
+
+def test_copy_running_past_the_maximum_age_is_stuck(monkeypatch, tmp_path: Path) -> None:
+    clone = _set_up_repo(monkeypatch, tmp_path)
+    data = tmp_path / "data"
+    data.mkdir()
+    calls, release, started = _blocking_mirror(monkeypatch)
+    try:
+        sw._start_drive(tmp_path, [], data, "abc123", sw.Result())
+        assert started.wait(10)
+        assert not sw.drive_run(data).get("stuck") and sw.health(data, clone, 30)["drive"] == "ok"
+        record = json.loads((data / sw.DRIVE_STATUS_FILE).read_text())
+        assert record["state"] == "running" and isinstance(record["started_epoch"], float)
+        record["started_epoch"] = time.time() - sw.DRIVE_MAX_RUN_SECONDS - 60
+        sw._write_json(data / sw.DRIVE_STATUS_FILE, record)
+        assert sw.drive_run(data)["stuck"] is True
+        status = sw.status(data)
+        assert status["drive"] == "failed" and status["drive_detail"].startswith("stuck")
+        assert sw.health(data, clone, 30)["drive"] == "failed"
+        again = sw.Result()  # the old thread is still alive: no second copy
+        sw._start_drive(tmp_path, [], data, "def456", again)
+        assert again.drive == "failed" and len(calls) == 1
+        assert any(note.startswith("drive: previous copy still running (stuck") for note in again.notes)
+    finally:
+        release.set()
+    assert sw.wait_for_drive(10)
+    assert sw.status(data)["drive"] == "ok" and "drive_detail" not in sw.status(data)
+
+
+def test_flag_left_by_a_dead_thread_does_not_block_the_next_copy(monkeypatch, tmp_path: Path) -> None:
+    import threading
+
+    data = tmp_path / "data"
+    data.mkdir()
+    calls: list[str] = []
+
+    def fake(clone, large, notes, data_dir=None, head=None):
+        calls.append(head)
+        return "ok"
+
+    monkeypatch.setattr(sw, "_drive_mirror", fake)
+    dead = threading.Thread(target=lambda: None)
+    dead.start()
+    dead.join()
+    monkeypatch.setattr(sw, "_drive_thread", dead)
+    sw._drive_busy.set()
+    try:
+        result = sw.Result()
+        sw._start_drive(tmp_path, [], data, "abc", result, inline=True)
+        assert calls == ["abc"] and result.drive == "ok" and not sw.drive_busy()
+    finally:
+        sw._drive_busy.clear()
+
+
+def test_every_drive_subprocess_has_a_timeout(monkeypatch, tmp_path: Path, remote) -> None:
+    _, clone = remote
+    data = tmp_path / "data"
+    data.mkdir()
+    _drive_repo(clone, 3)
+    big = tmp_path / "big.bin"
+    big.write_bytes(b"x" * 1024)
+    monkeypatch.setattr(sw, "drive_configured", lambda remote=sw.DRIVE_REMOTE: True)
+    monkeypatch.setattr(sw, "_free_bytes", lambda path: 100 * 1024 ** 3)
+    monkeypatch.setattr(sw, "_gitleaks", lambda: "/usr/bin/gitleaks")
+    seen: list[tuple[str, object]] = []
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        seen.append((Path(str(cmd[0])).name, kwargs.get("timeout")))
+        if str(cmd[0]).endswith(("rclone", "gitleaks")):
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return real_run(cmd, **kwargs)
+
+    head = git(clone, "rev-parse", "HEAD").strip()  # the test's own git call, before the spy
+    monkeypatch.setattr(sw.subprocess, "run", fake_run)
+    assert sw._drive_mirror(clone, [(big, "bots/b/big.bin")], [], data, head=head) == "ok"
+    names = {name for name, _ in seen}
+    assert {"rclone", "gitleaks", "tar"} <= names and any(n.startswith("git") for n in names)
+    assert all(isinstance(timeout, (int, float)) and timeout > 0 for _, timeout in seen), seen
+
+
+# ---------------------------------------------------------------- 1.1.15 seal guard
+
+def test_seal_guard_skips_sealed_paths_and_counts_them(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    write(src / "bot" / "report.md", "# ok\n")
+    write(src / "bot" / "marked" / "SEAL.md", "sealed\n")
+    write(src / "bot" / "marked" / "data.csv", "a\n")
+    write(src / "bot" / "HELDOUT_X.csv", "a\n")
+    write(src / "bot" / "mpg-ti64-check" / "a.md", "a\n")
+    write(src / "bot" / "checks" / "ti64_rows.csv", "a\n")
+    clone = tmp_path / "clone"
+    copier = sw._Copier(clone, {})
+    sw.mirror_sources(copier, [(src, "work")])
+    assert sorted(p.name for p in clone.rglob("*") if p.is_file()) == ["report.md"]
+    assert copier.sealed == 5
+
+
+def test_seal_guard_save_refuses_sealed_path(tmp_path: Path, remote) -> None:
+    _, clone = remote
+    ws = tmp_path / "ws"
+    sealed_file = write(ws / "HELDOUT_Y.csv", "a\n")
+    ok = write(ws / "report.md", "# ok\n")
+    out = sw.save(clone, "MPG Lead (BO)", [str(sealed_file), str(ok)], "p", None, allowed_roots=[ws])
+    assert out["results"][str(sealed_file)] == "refused: sealed test data stays on the VPS"
+    assert out["results"][str(ok)] == "saved"
+    assert not list(clone.rglob("HELDOUT_Y.csv"))
+
+
+def test_seal_guard_big_sealed_file_gets_no_pointer(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    write(src / "bot" / "nist_specimens.csv", size=sw.MAX_FILE_BYTES + 1)
+    write(src / "bot" / "big.csv", size=sw.MAX_FILE_BYTES + 1)
+    clone = tmp_path / "clone"
+    copier = sw._Copier(clone, {})
+    sw.mirror_sources(copier, [(src, "work")])
+    assert [p.name for p in clone.rglob("*.pointer.md")] == ["big.csv.pointer.md"]
+    assert [rel for _, rel in copier.large] == ["bots/bot/work/big.csv"]
+    assert copier.sealed == 1
+
+
+def test_seal_guard_round2_patterns(tmp_path: Path) -> None:
+    root = tmp_path / "ws"
+    for name in ("machinist-forum-post.md", "deterministic.py", "report.md", "holdout_metrics.md"):
+        assert not sw.sealed(root / name, root), name
+    assert not sw.sealed(root / "HOLDOUT_FINAL_PREREG.md", root)
+    assert not sw.sealed(root / "holdout_metrics.json", root)
+    for name in ("nist_specimens.csv", "run-nist-rows.md", "NIST.csv", "data_nist.csv", "holdout_rows.csv",
+                 "hold-out-rows.tsv", "ullah_2020.csv", "Patel.csv", "bagasol.md", "kaschel.csv", "xu2022.csv",
+                 "bjut_data.csv", "brudler.csv", "context_only_bare_plate_1.csv", "heldout_a.csv", "deffley.md"):
+        assert sw.sealed(root / name, root), name
+    assert sw.sealed(root / "check" / "heldback_rows.tsv", root)
+    assert sw.sealed(root / "check" / "x_rows.json", root)
+    assert not sw.sealed(root / "check" / "summary.json", root)
+    for n, marker in enumerate(("Seal.md", ".SEALED", "seal.md", ".Sealed")):
+        folder = root / f"folder{n}"  # a neutral name: the marker file alone must seal it
+        assert not sw.sealed(folder / "a.csv", root)
+        write(folder / marker, "x\n")
+        write(folder / "a.csv", "a\n")
+        assert (folder / marker).exists()
+        assert sw.sealed(folder / "a.csv", root), marker
+
+
+def test_seal_guard_holdout_spellings(tmp_path: Path) -> None:
+    root = tmp_path / "bot"
+    for name in ("holdout_rows.csv", "hold-out-rows.tsv", "held_out.csv", "HELDOUT.csv", "Held-Out.md", "heldout_a.csv"):
+        assert sw.sealed(root / name, root), name
+    for name in ("holdout_metrics.md", "report.md"):
+        assert not sw.sealed(root / name, root), name
+
+
+def test_gitignore_backstop_appends_only_missing_seal_lines(tmp_path: Path) -> None:
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    (clone / ".gitignore").write_text("mine.txt\n*nist*")  # no trailing newline
+    sw.ensure_gitignore(clone)
+    text = (clone / ".gitignore").read_text()
+    assert text.startswith("mine.txt\n*nist*\n") and sw.SEAL_IGNORE_MARKER in text
+    assert "[nN][iI][sS][tT]_*" in text and "*[dD][eE][fF][fF][lL][eE][yY]*" in text
+    sw.ensure_gitignore(clone)  # nothing missing now: unchanged
+    assert (clone / ".gitignore").read_text() == text
+    assert text.count(sw.SEAL_IGNORE_MARKER) == 1
+
+
+def test_save_folder_reports_sealed_count_without_names(tmp_path: Path, remote) -> None:
+    _, clone = remote
+    ws = tmp_path / "ws"
+    write(ws / "run" / "report.md", "# ok\n")
+    write(ws / "run" / "heldout" / "a.csv", "a\n")
+    write(ws / "run" / "heldout" / "b.csv", "a\n")
+    out = sw.save(clone, "MPG Lead (BO)", [str(ws / "run")], "p", None, allowed_roots=[ws])
+    msg = out["results"][str(ws / "run")]
+    assert "2 sealed files skipped" in msg and "heldout" not in msg and "a.csv" not in msg

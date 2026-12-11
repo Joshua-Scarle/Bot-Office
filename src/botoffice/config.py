@@ -54,7 +54,11 @@ class Settings:
     # how far back missed routine runs are looked for (startup and stalled ticks)
     catchup_hours: int = 24
     # jobs that may run at once (one per bot); desktops are leased to them while free
-    run_lanes: int = 3
+    run_lanes: int = 4
+    # 1.1.0: extra lanes that only start the owner's own turns (priority <= 1, scheduler.OWNER_LANE_MAX_PRIORITY: chat,
+    # edits, API jobs, priority messages, task start/reply and approval resumes; never an automatic /compact), so
+    # background wake-ups, inbox, routine, task-loop and compaction turns can never make the owner wait
+    owner_lanes: int = 2
     desktops: tuple[str, ...] = ("desktop-1", "desktop-2")
     # remote-desktop: each bot's own desktop (docs/REMOTE-DESKTOPS.md); "pool" = the old lease only
     desktop_mode: str = "per-bot"
@@ -81,6 +85,9 @@ class Settings:
     # 1.0.11 shared work (shared_work.py): local clone of the private work repo (None = off) and the sync period
     shared_work_dir: Path | None = None
     shared_work_minutes: int = 30
+    # 1.1.16 memory upkeep (memory_upkeep.py): model for the optional nightly pass over changed or stale topics
+    # (e.g. claude-haiku-5-5); empty = off (the deterministic stale check runs either way)
+    memory_upkeep_model: str = ""
     # upper bound of a bot's own turn timeout (bots.job_timeout, 60 s .. this)
     max_turn_timeout: int = 3600
     # 0.11.0: unattended approval requests expire after this many minutes
@@ -112,6 +119,8 @@ class Settings:
             raise ValueError("BOT_OFFICE_CATCHUP_HOURS must be between 1 and 744")
         if not 1 <= self.run_lanes <= 16:
             raise ValueError("BOT_OFFICE_RUN_LANES must be between 1 and 16")
+        if not 0 <= self.owner_lanes <= 8:
+            raise ValueError("BOT_OFFICE_OWNER_LANES must be between 0 and 8")
         if not self.desktops or len(set(self.desktops)) != len(self.desktops) or not all(
             DESKTOP_NAME.fullmatch(name) for name in self.desktops
         ):
@@ -210,7 +219,8 @@ class Settings:
             inbox_global_hourly=int(os.environ.get("BOT_OFFICE_INBOX_HOURLY") or "60"),
             msg_limits=_msg_limits(),
             catchup_hours=int(os.environ.get("BOT_OFFICE_CATCHUP_HOURS") or "24"),
-            run_lanes=int(os.environ.get("BOT_OFFICE_RUN_LANES") or "3"),
+            run_lanes=int(os.environ.get("BOT_OFFICE_RUN_LANES") or "4"),
+            owner_lanes=int(os.environ.get("BOT_OFFICE_OWNER_LANES") or "2"),
             stall_hours=float(os.environ.get("BOT_OFFICE_STALL_HOURS") or "6"),
             stall_sweep_hours=float(os.environ.get("BOT_OFFICE_STALL_SWEEP_HOURS") or "3"),
             stall_sweep_per_hour=int(os.environ.get("BOT_OFFICE_STALL_SWEEP_PER_HOUR") or "6"),
@@ -219,6 +229,7 @@ class Settings:
             shared_work_dir=None if (work_dir := (os.environ.get("BOT_OFFICE_WORK_DIR") or "").strip()).lower() == "off"
             else Path(work_dir or "~/printpilot-bot-work").expanduser(),
             shared_work_minutes=int(os.environ.get("BOT_OFFICE_WORK_MINUTES") or "30"),
+            memory_upkeep_model=(os.environ.get("BOT_OFFICE_MEMORY_UPKEEP_MODEL") or "").strip(),
             max_turn_timeout=int(os.environ.get("BOT_OFFICE_MAX_TURN_TIMEOUT") or "3600"),
             approval_ttl_min=int(os.environ.get("BOT_OFFICE_APPROVAL_TTL_MIN") or "1440"),  # 0.12.45: a day
             trigger_runs_per_hour=int(os.environ.get("BOT_OFFICE_TRIGGER_RUNS_PER_HOUR") or "60"),

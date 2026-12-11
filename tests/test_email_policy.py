@@ -408,16 +408,54 @@ def test_an_upgrade_starts_the_digest_clock_so_no_digest_fires_at_deploy(setting
         assert json.loads(store.get_meta(email_policy.DIGEST_KEY))["baseline"] is True
 
 
-def test_a_resumed_session_is_told_the_email_rule_once(tmp_path):
+def test_a_resumed_session_is_told_which_rules_changed_once(tmp_path):
     from botoffice import workspace
 
-    note = workspace.office_rules_note(tmp_path)
-    assert note.startswith("\nBot-Office added a rule") and "12. The owner gets one daily digest" in note
-    assert "notification_set" in note and "11. " not in note
+    note = workspace.office_rules_note(tmp_path)  # nothing saved: the legacy fallback
+    assert note.startswith("\nBot-Office changed these rules since your session began:")
+    assert "12. The owner gets one daily digest" in note and "notification_set" in note
     workspace.save_rules_snapshot("shared", tmp_path)
-    assert workspace.office_rules_note(tmp_path) == ""
+    assert workspace.office_rules_note(tmp_path) == ""  # unchanged: no note
     assert "notification_set" in workspace.RULES
 
+
+def test_a_changed_rule_is_quoted_and_unchanged_rules_are_not(tmp_path):
+    from botoffice import isolation, safefs, workspace
+
+    workspace.save_rules_snapshot("shared", tmp_path)
+    path = isolation.state_dir(tmp_path) / workspace.OFFICE_RULES_TEXT
+    old = safefs.read_bytes(path).decode()
+    assert "\n2. " in old
+    safefs.write_text(path, old.replace("Keep it under 6,000 tokens", "Keep it under 1,000 characters"),
+                      isolation.file_mode(), dir_mode=isolation.dir_mode())
+    note = workspace.office_rules_note(tmp_path)
+    assert "changed these rules" in note and "2. Tasks and commitments" in note and "6,000 tokens" in note
+    assert "3. If you learned" not in note and "12. " not in note and "1. " not in note.replace("\n12", "")
+
+
+def test_a_new_rule_is_quoted_and_the_per_job_reply_rule_never_counts(tmp_path):
+    from botoffice import isolation, safefs, workspace
+
+    workspace.save_rules_snapshot("shared", tmp_path)
+    path = isolation.state_dir(tmp_path) / workspace.OFFICE_RULES_TEXT
+    old = safefs.read_bytes(path).decode()
+    kept = old[: old.index("\n12. ")].replace("(per-job reply rule)", "some other reply rule")
+    safefs.write_text(path, kept, isolation.file_mode(), dir_mode=isolation.dir_mode())
+    note = workspace.office_rules_note(tmp_path)
+    assert "12. The owner gets one daily digest" in note and "2. Tasks" not in note and "reply rule" not in note
+
+
+def test_a_legacy_hash_only_session_is_told_rules_2_3_and_12(tmp_path):
+    import hashlib
+
+    from botoffice import isolation, safefs, workspace
+
+    state = isolation.state_dir(tmp_path)
+    safefs.write_text(state / workspace.OFFICE_RULES_SNAPSHOT, hashlib.sha256(b"old rules").hexdigest(),
+                      isolation.file_mode(), dir_mode=isolation.dir_mode())
+    note = workspace.office_rules_note(tmp_path)
+    assert "\n2. " in note and "\n3. " in note and "\n12. " in note
+    assert "\n4. " not in note and "\n11. " not in note
 
 
 def test_the_owners_words_must_ask_for_what_is_set_not_just_mention_email(settings):

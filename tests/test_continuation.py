@@ -113,13 +113,14 @@ def test_both_paths_ask_the_one_decide_function(settings, tmp_path, monkeypatch)
 
 @pytest.mark.parametrize("path", ["chat", "task"])
 def test_the_retired_consecutive_setting_stops_neither_path(settings, path):
-    """1.0.6: a saved "consecutive" of 2 is ignored on both paths; the chat stops at its own max (10)."""
+    """1.0.6: a saved "consecutive" of 2 is ignored on both paths. 1.0.14: the chat no longer stops at a max
+    of 10 (nor a saved max of 3); fresh replies run past it, until they repeat (no progress)."""
     if path == "chat":
         store, scheduler, _, bot = chat_setup(settings, fresh(20, "not_done"))
-        save(store, consecutive=2)
+        save(store, consecutive=2, max=3)
         jobs = chat_run_all(store, scheduler)
-        assert len(jobs) == 11  # the owner's turn + max continuations
-        assert "10 continuations in a row (the chat limit)" in system_lines(store, bot)[-1]
+        assert len(jobs) > 11
+        assert not any("the chat limit" in line for line in system_lines(store, bot))
     else:
         store, scheduler, _, bot, item = task_setup(settings, *fresh(20))
         save(store, consecutive=2)
@@ -153,11 +154,11 @@ def test_a_blocked_reply_still_stops_the_task_loop(settings):
     assert "paused, not blocked" in item_["ask"]
 
 
-# --- caps ---
+# --- the office-wide hourly ceiling (1.0.14: pacing only; the per-bot caps are gone) ---
 
-def test_per_bot_daily_cap_defers_the_turn_with_a_line_and_needs_you(settings):
+def test_office_ceiling_defers_the_turn_with_a_line_and_needs_you(settings):
     store, scheduler, _, bot, item = task_setup(settings, *fresh(20))
-    save(store, per_bot_day=2, per_hour=None)
+    save(store, per_hour=2)
     jobs = run_all(store, scheduler)
     assert len(jobs) == 3  # the owner's Start + 2 automatic turns; the third waits
     [held] = task_queued(store, item)
@@ -166,59 +167,69 @@ def test_per_bot_daily_cap_defers_the_turn_with_a_line_and_needs_you(settings):
         first_auto = db.execute("SELECT MIN(started_at) FROM jobs WHERE auto_kind IS NOT NULL AND started_at IS NOT NULL"
                                 ).fetchone()[0]
     assert row["auto_kind"] == "loop" and row["failure_kind"] == continuation.HELD
-    assert row["not_before"] > first_auto  # deferred to when the 24 h window slides, not dropped
+    assert row["not_before"] > first_auto  # deferred to when the hour slides, not dropped
     line = system_lines(store, bot)[-1]
-    assert "per-bot cap of 2 automatic turns a day" in line and "raise the cap in Settings" in line
+    assert "office pacing: all bots together started 2 automatic turns" in line and "Nothing is dropped" in line
     [needs] = [i for i in needs_you(store) if i["kind"] == "auto_cap"]
-    assert "per-bot cap of 2" in needs["ask"] and "Settings" in needs["ask"] and needs["actions"] == ["settings"]
+    assert needs["title"] == "Office pacing" and "hourly ceiling" in needs["ask"] and needs["actions"] == ["settings"]
     assert scheduler.assignments.get(item.id).status == "active"  # nothing lost; it waits
-    # raising the cap releases the held turn at once, with no second line for it
-    save(store, per_bot_day=3)
+    # raising the ceiling releases the held turn at once, with no second line for it
+    save(store, per_hour=3)
     assert run_next(store, scheduler).id == held.id
-    assert run_next(store, scheduler) is None  # the next one is over the new cap
-    assert sum("per-bot cap" in text for text in system_lines(store, bot)) == 2  # held again at the new cap only
+    assert run_next(store, scheduler) is None  # the next one is over the new ceiling
+    # held again at the new one, but the bot's office-pacing line is once a day (1.0.14), so no second line
+    assert sum("office pacing" in text for text in system_lines(store, bot)) == 1
+    assert task_queued(store, item)[0].failure_kind == continuation.HELD
 
 
-@pytest.mark.parametrize("change", ["off", "old"])
-def test_a_held_turn_is_checked_again_when_its_hold_ends(settings, change):
-    """A turn a cap held was decided before it waited: switched-off auto-continue, or a hold older
-    than hold_hours, cancels it with a line when it comes off hold; its task waits for the owner."""
+def test_a_held_turn_is_checked_again_when_its_hold_ends(settings):
+    """A turn the ceiling held was decided before it waited: switched-off auto-continue cancels it with a line
+    when it comes off hold; its task waits for the owner. 1.0.14: how long it waited never cancels it."""
     store, scheduler, _, bot, item = task_setup(settings, *fresh(20))
-    save(store, per_bot_day=2, per_hour=None)
+    save(store, per_hour=2)
     run_all(store, scheduler)
     [held] = task_queued(store, item)
-    if change == "off":
-        save(store, enabled=False)
-    else:
-        with closing(store._connect()) as db:
-            db.execute("UPDATE jobs SET held_at=? WHERE id=?", ((now() - timedelta(hours=13)).isoformat(), str(held.id)))
-    save(store, per_bot_day=50)  # the cap no longer holds it
+    with closing(store._connect()) as db:  # held for 30 hours: still runs once the hold ends
+        db.execute("UPDATE jobs SET held_at=? WHERE id=?", ((now() - timedelta(hours=30)).isoformat(), str(held.id)))
+    save(store, enabled=False)
+    save(store, per_hour=50)  # the ceiling no longer holds it
     assert run_next(store, scheduler) is None
     assert store.get(held.id).status == JobStatus.CANCELLED
     line = system_lines(store, bot)[-1]
     assert line.startswith("A held automatic turn was not run: ") and "Reply to keep it going" in line
-    assert ("now off" if change == "off" else "more than 12 hours") in line
+    assert "now off" in line
     after = scheduler.assignments.get(item.id)
     assert after.status == "waiting_on_user" and after.status_note.startswith("paused, not blocked")
-    assert continuation.get(store)["hold_hours"] == 12
 
 
-def test_all_bots_hourly_cap_counts_every_bot(settings):
+def test_a_long_held_turn_is_not_dropped(settings):
+    store, scheduler, _, _, item = task_setup(settings, *fresh(20))
+    save(store, per_hour=2)
+    run_all(store, scheduler)
+    [held] = task_queued(store, item)
+    with closing(store._connect()) as db:
+        db.execute("UPDATE jobs SET held_at=? WHERE id=?", ((now() - timedelta(hours=30)).isoformat(), str(held.id)))
+    save(store, per_hour=50, hold_hours=1)  # hold_hours is retired and ignored
+    assert run_next(store, scheduler).id == held.id
+
+
+def test_all_bots_hourly_ceiling_counts_every_bot(settings):
     store, scheduler, _, ada = chat_setup(settings, fresh(20, "not_done"))
     save(store, per_hour=1)
     bea = store.create_bot("Bea", "", "codex", None)
     chat_run_one(store, scheduler)  # Ada's own turn
     chat_run_one(store, scheduler)  # Ada's automatic turn 1 (the hour's only one)
     scheduler.turns.post_message(bea, "go")
-    assert chat_run_one(store, scheduler).bot_id == bea.id  # owner turns are never capped
+    assert chat_run_one(store, scheduler).bot_id == bea.id  # owner turns are never held
     assert chat_run_one(store, scheduler) is None  # both continuations wait for the hour
-    assert any("all-bots cap of 1 automatic turns an hour" in t for t in system_lines(store, bea) + system_lines(store, ada))
+    assert any("office pacing: all bots together started 1 automatic turns" in t
+               for t in system_lines(store, bea) + system_lines(store, ada))
     assert {i["bot_name"] for i in needs_you(store) if i["kind"] == "auto_cap"} == {"Ada", "Bea"}
 
 
 def test_owner_message_supersedes_a_held_chat_continuation(settings):
     store, scheduler, _, bot = chat_setup(settings, fresh(20, "not_done"))
-    save(store, per_bot_day=1)
+    save(store, per_hour=1)
     chat_run_all(store, scheduler)
     [held] = chat_queued(store, bot)
     assert held["failure_kind"] == continuation.HELD
@@ -226,36 +237,36 @@ def test_owner_message_supersedes_a_held_chat_continuation(settings):
     assert [q["id"] for q in chat_queued(store, bot)] == [str(mine.id)]
 
 
-def test_unlimited_caps_through_the_settings_api(settings):
+def test_the_ceiling_through_the_settings_api(settings):
     app = create_app(settings, {"codex": FakeAdapter()})
     with TestClient(app) as client:
         got = client.get("/v1/settings", headers=OWNER).json()["auto_continue"]
-        assert got["per_bot_day"] == 80 and got["per_hour"] == 80 and got["evidence"] is True
+        assert got["per_hour"] == 240 and got["evidence"] is True and "per_bot_day" not in got
         assert got["no_progress"] == 3 and "consecutive" not in got  # 1.0.6: retired
         put = client.put("/v1/settings", headers=OWNER, json={"auto_continue": {"per_bot_day": "unlimited",
                                                                                 "per_hour": None}}).json()
-        assert put["auto_continue"]["per_bot_day"] is None and put["auto_continue"]["per_hour"] is None
-        assert put["auto_continue"]["max"] == 10  # untouched keys keep their value
+        assert put["auto_continue"]["per_hour"] is None and "per_bot_day" not in put["auto_continue"]
+        assert put["auto_continue"]["no_progress"] == 3  # untouched keys keep their value
         assert client.put("/v1/settings", headers=OWNER, json={"auto_continue": {"per_hour": 0}}).status_code == 422
         assert client.put("/v1/settings", headers=OWNER, json={"auto_continue": {"no_progress": 0}}).status_code == 422
         assert client.put("/v1/settings", headers=OWNER, json={"auto_continue": {"per_hour": 40}}).json()[
             "auto_continue"]["per_hour"] == 40
 
 
-def test_unlimited_caps_let_the_loop_run_past_20(settings):
+def test_no_ceiling_lets_the_loop_run_past_20(settings):
     store, scheduler, _, _, item = task_setup(settings, *fresh(40))
-    save(store, per_bot_day=None, per_hour=None)
+    save(store, per_hour=None)
     assert len(run_all(store, scheduler)) == 40  # 1.0.6: on to the task's own budget (40 turns)
     assert "budget used" in scheduler.assignments.get(item.id).status_note
 
 
-def test_env_defaults_for_the_caps(monkeypatch):
-    monkeypatch.setenv("BOT_OFFICE_AUTO_TURNS_PER_BOT_DAY", "40")
+def test_env_defaults_for_the_ceiling(monkeypatch):
+    monkeypatch.setenv("BOT_OFFICE_AUTO_TURNS_PER_BOT_DAY", "40")  # retired: ignored
     monkeypatch.setenv("BOT_OFFICE_AUTO_TURNS_PER_HOUR", "unlimited")
     monkeypatch.setenv("BOT_OFFICE_AUTO_NO_PROGRESS", "bogus")
     got = continuation.load(None)
-    assert got["per_bot_day"] == 40 and got["per_hour"] is None and got["no_progress"] == 3
-    assert continuation.load('{"per_bot_day": 5}')["per_bot_day"] == 5  # a saved value wins
+    assert "per_bot_day" not in got and got["per_hour"] is None and got["no_progress"] == 3
+    assert continuation.load('{"per_hour": 5}')["per_hour"] == 5  # a saved value wins
 
 
 # --- chat-only bots ---

@@ -27,10 +27,11 @@ import urllib.request
 PROVIDERS = ("claude", "codex", "cursor", "antigravity", "opencode")
 # kept in sync with botoffice.rules.SECRET_MARKERS (a test checks)
 SECRET_MARKERS = ("agentdesk.sqlite3", "grok_webhook.json", "/data/token", "bot-office/private",
-                  ".config/bot-office/token", "gate-capabilities.json")
+                  ".config/bot-office/token", "gate-capabilities.json", ".config/bot-office/gmail")
 # kept in sync with botoffice.rules.CONTENT_KEYS: file content and search text are not locations
 CONTENT_KEYS = frozenset({"content", "contents", "new_string", "old_string", "new_source", "text", "pattern",
-                          "prompt", "description", "query", "message", "body", "edits", "todos"})
+                          "prompt", "description", "query", "message", "body", "edits", "todos",
+                          "Content", "Edits", "Replacement"})
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
 STDIN_LIMIT = 1024 * 1024
 MODES = ("attended", "unattended", "local")
@@ -57,14 +58,20 @@ def _answer(provider, allow, reason=""):
         print(json.dumps({"permission": "deny", "user_message": reason, "agent_message": reason,
                           "userMessage": reason, "agentMessage": reason}))
         return 2
+    if provider == "antigravity":
+        if allow:
+            print(json.dumps({"decision": "allow"}))
+            return 0
+        # agy hooks require exit 0 with {"decision": "deny", "reason": ...} on stdout; non-zero exits are
+        # treated as hook errors and do not enforce the denial.
+        print(json.dumps({"decision": "deny", "reason": reason}))
+        return 0
     if allow:
         return 0
-    if provider == "antigravity":
-        print(json.dumps({"decision": "deny", "reason": reason}))
-    elif provider in ("claude", "codex"):
+    if provider in ("claude", "codex"):
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                                  "permissionDecisionReason": reason}}))
-    # exit 2 blocks the tool call and feeds stderr back to the model (Claude, Codex, agy hooks)
+    # exit 2 blocks the tool call and feeds stderr back to the model (Claude, Codex)
     sys.stderr.write(reason + "\n")
     return 2
 
@@ -136,14 +143,24 @@ def _local_guard(event):
     """The git guard and the send class without the controller (src/botoffice/git_guard.py): a
     reason to refuse, or None. Never allowed just because the controller cannot be asked."""
     git_guard = _guard()
-    data = event.get("tool_input") or event.get("input") or event.get("toolInput") or {}
+    tool_call = event.get("toolCall") if isinstance(event.get("toolCall"), dict) else {}
+    data = event.get("tool_input") or event.get("input") or event.get("toolInput") or tool_call.get("args") or {}
     if not isinstance(data, dict):
         data = {}
-    command = data.get("command") if "command" in data else event.get("command")
+    tool = str(event.get("tool_name") or event.get("tool") or event.get("toolName") or tool_call.get("name") or "")
+    if tool == "call_mcp_tool":
+        server = data.get("ServerName")
+        mcp_tool = data.get("ToolName")
+        tool = f"mcp__{server}__{mcp_tool}" if (isinstance(server, str) and server and isinstance(mcp_tool, str) and mcp_tool) else "mcp__unknown"
+        mcp_args = data.get("Arguments")
+        data = mcp_args if isinstance(mcp_args, dict) else {}
+    command = data.get("command") or data.get("CommandLine") or event.get("command")
     if isinstance(command, list):
         command = " ".join(str(part) for part in command)
-    tool = str(event.get("tool_name") or event.get("tool") or event.get("toolName") or "")
     cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else None
+    if cwd is None:
+        roots = event.get("workspace_roots") or event.get("workspacePaths")
+        cwd = roots[0] if isinstance(roots, list) and roots and isinstance(roots[0], str) else None
     command = str(command or "")
     guarded = git_guard.classify(tool, command, data, cwd)
     sending = None if guarded else git_guard.send_reason(tool, command, data, cwd)
