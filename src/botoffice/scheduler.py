@@ -331,7 +331,7 @@ class Scheduler:
                 log.exception("reaping finished run tasks failed; the next pass retries")
             if not self._pause_seen:
                 try:  # 1.2.5: an idle bot is compacted shortly before its prompt cache expires
-                    self._cache_expiry_compactions()
+                    await self._cache_expiry_scan()
                 except Exception:
                     log.exception("cache-expiry compaction check failed")
             # 1.1.0: the owner lanes first (they only take the owner's turns, OWNER_LANE_MAX_PRIORITY, never an
@@ -1568,6 +1568,14 @@ class Scheduler:
         return "queued"
 
     # ---- 1.2.5: compact an idle bot just before its prompt cache expires ----
+    async def _cache_expiry_scan(self) -> list[str]:
+        """The run loop's call: the throttle is kept on the loop side, the scan itself (its own database connections)
+        runs in a worker thread so it never blocks claiming turns or the owner lanes."""
+        if time.monotonic() - self._cache_checked_at < CACHE_SCAN_SECONDS:
+            return []
+        self._cache_checked_at = time.monotonic()
+        return await asyncio.to_thread(self._cache_expiry_compactions, force=True)
+
     def _cache_expiry_compactions(self, *, force: bool = False) -> list[str]:
         """Once every CACHE_SCAN_SECONDS: each Claude bot whose last model call was 55 minutes ago (the 1-hour prompt
         cache expires at 60; idle_cache_margin_min) gets one compaction turn while the cache is still warm. The
@@ -1577,6 +1585,15 @@ class Scheduler:
         if not force and time.monotonic() - self._cache_checked_at < CACHE_SCAN_SECONDS:
             return []
         self._cache_checked_at = time.monotonic()
+        started = time.monotonic()
+        try:
+            return self._cache_scan_body()
+        finally:
+            took = time.monotonic() - started
+            if took > 0.25:
+                log.warning("the idle cache-expiry scan took %.0f ms", took * 1000)
+
+    def _cache_scan_body(self) -> list[str]:
         settings = smart_compact.get(self.store)
         if not settings["idle_cache"]:
             return []
@@ -1584,8 +1601,9 @@ class Scheduler:
         low = (current - timedelta(seconds=smart_compact.CACHE_TTL_SECONDS)).isoformat()  # last_model_call is never later than the end
         with contextlib.closing(self.store._connect()) as db:
             bot_ids = [row["bot_id"] for row in db.execute(
-                "SELECT bot_id FROM jobs WHERE bot_id IS NOT NULL AND started_at IS NOT NULL GROUP BY bot_id "
-                "HAVING MAX(COALESCE(finished_at, started_at))>=? AND MAX(CASE WHEN status='running' THEN 1 ELSE 0 END)=0",
+                "SELECT bot_id FROM jobs WHERE bot_id IS NOT NULL AND started_at IS NOT NULL "
+                "AND COALESCE(finished_at, started_at)>=? GROUP BY bot_id "
+                "HAVING MAX(CASE WHEN status='running' THEN 1 ELSE 0 END)=0",
                 (low,)).fetchall()]
         queued: list[str] = []
         for bot_id in bot_ids:

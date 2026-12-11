@@ -274,6 +274,52 @@ def test_a_usage_limit_parked_turn_counts_as_work(settings):
     assert [_trigger(q) for q in _queued(store, bot)] == [None]
 
 
+def _park_usage_limit(store, bot, not_before):
+    with closing(store._connect()) as db:
+        db.execute("INSERT INTO jobs (id,prompt,status,provider,created_at,bot_id,source,priority,failure_kind,not_before) "
+                   "VALUES (?,'x','queued','claude','2026-11-29',?,'chat',0,'usage_limit',?)",
+                   (str(uuid4()), str(bot.id), not_before.isoformat()))
+
+
+def test_cache_compact_names_the_usage_limit_park_beyond_the_hour(settings):
+    _adapter, store, scheduler, bot = _idle_bot(settings)
+    _park_usage_limit(store, bot, now() + timedelta(hours=3))
+    why = scheduler._cache_compact(str(bot.id), smart_compact.get(store), now())
+    assert "parked on a usage limit" in why
+    assert [_trigger(q) for q in _queued(store, bot)] == [None]
+
+
+def test_cache_compact_names_the_usage_limit_park_already_due(settings):
+    _adapter, store, scheduler, bot = _idle_bot(settings)
+    _park_usage_limit(store, bot, now() - timedelta(minutes=5))
+    why = scheduler._cache_compact(str(bot.id), smart_compact.get(store), now())
+    assert "parked on a usage limit" in why
+    assert [_trigger(q) for q in _queued(store, bot)] == [None]
+
+
+def test_the_loop_runs_the_scan_in_a_worker_thread_not_on_the_event_loop(settings):
+    import threading
+    _adapter, store, scheduler, bot = _idle_bot(settings)
+    seen = []
+    real = scheduler._cache_scan_body
+
+    def spy():
+        seen.append(threading.get_ident())
+        return real()
+
+    scheduler._cache_scan_body = spy
+
+    async def go():
+        loop_thread = threading.get_ident()
+        first = await scheduler._cache_expiry_scan()
+        second = await scheduler._cache_expiry_scan()  # throttled on the loop side
+        return loop_thread, first, second
+
+    loop_thread, first, second = asyncio.run(go())
+    assert first == [str(bot.id)] and second == []
+    assert len(seen) == 1 and seen[0] != loop_thread
+
+
 def test_the_cache_age_is_measured_from_the_last_model_call_not_the_end_of_the_turn(settings):
     _adapter, store, scheduler, bot = _idle_bot(settings, idle_minutes=40)  # the turn ended 40 minutes ago ...
     with closing(store._connect()) as db:  # ... but its last event was 56 minutes ago (a long tool ran after it)
