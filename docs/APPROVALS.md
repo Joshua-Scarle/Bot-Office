@@ -95,6 +95,19 @@ Your own classes match a command pattern or a tool-name pattern (regular express
 
 Every bot may use `sudo`; each sudo command is reviewed, not carded. Order: never rules and the secrets tripwire, the git guard, the send class, ask rules, then the sudo step: the hard-stop list (users and sudo rights, SSH, firewall, secrets, deleting data, deploys, push/merge/mail, reboot, networking, Bot-Office itself, over 2000 characters) asks for the owner's card; anything else goes to the reviewer (`claude -p`, no tools), which allows or blocks it against the bot's task. No answer in time: the card. Trigger runs, outbound or nested-agent hits, other enabled classes and bots with `sudo_review` off keep the card. Every sudo command and its outcome is logged in `sudo-review.jsonl` next to the DB. Code: `src/botoffice/sudo_review.py`, `Rules._sudo_route`.
 
+## Script files in an approval (1.0.20.3)
+
+When a shell command runs a script file (`bash deploy.sh`, `python3 job.py`, `./run.sh` with a `#!` line, `source env.sh`, `awk -f x.awk`), the approval is for that file's contents, not only the command line.
+
+- The gate reads the file when it builds the action and puts its sha256 into the action's fingerprint. A grant is bound to that fingerprint, so editing the file after you approved makes the grant unusable and the next attempt asks again with a new card.
+- The card shows the sha256, the file path and size, and the first 3000 characters of the text. A command that names several scripts (up to 4) shows each and one combined hash.
+- A file that cannot be read, or is larger than 256 MiB, is not hashed. The card says so and the fingerprint falls back to path, size and modification time.
+- Inline code (`python -c`, `bash -c`), binaries and commands that name no file are unchanged: their fingerprints are exactly what they were before.
+- Fingerprints only change for commands that ask, so nothing that was allowed outright now asks.
+- A script in a per-turn workspace that moves or is copied between turns fails closed: the resume turn sees a different path or hash and asks with a new card.
+
+Residual risk, not closed by this: only the top-level script named on the command line is hashed, not files it sources, imports or runs (a hashed `run.sh` that calls `python3 helper.py` is judged by `run.sh` alone). Between the check and the run, a process with write access to the file can still change it (the check does not hold the file). The guard that reads commands still does not read script files (see below).
+
 ## The git guard (always asks)
 
 Some actions are not a class and have no switch. In every run kind (chat, routine, wake-up and auto-continue, assignment, bot-to-bot inbox, watcher trigger; strict profile or not), for every bot whatever its CLI access, they stop on an Approve / Deny card first when the guard sees them. It is defence in depth, not an inescapable boundary for bots with full CLI access running as the same Unix user (see [What is and isn't covered](#what-is-and-isnt-covered)):

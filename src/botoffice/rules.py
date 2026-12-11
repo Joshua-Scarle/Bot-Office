@@ -49,7 +49,17 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from . import auto_merge, git_guard, github_access, nested_agents, policy, sudo_review, team, yolo
+from . import (
+    auto_merge,
+    git_guard,
+    github_access,
+    nested_agents,
+    policy,
+    script_files,
+    sudo_review,
+    team,
+    yolo,
+)
 from .domain import Job
 from .store import JobStore, now, task_root
 
@@ -307,6 +317,12 @@ class Action:
     data: dict = field(default_factory=dict)  # the tool's input, for the git guard (connector tools)
     cwd: str | None = None  # the CLI's working directory (the bot's workspace), when the hook says
     workspace: str = ""  # the job's own workspace, <data_dir>/workspaces/<job id> (decide sets it)
+    # C3: the script file a shell command runs (script_files.scan), read when the action is built. The hash is part
+    # of the fingerprint only when set, so every other action keeps its fingerprint (and its grants)
+    script_sha256: str = ""
+    script_text: str = ""    # the script, bounded, for the approval card
+    script_issue: str = ""   # a script that could not be checked (unreadable, too large): stated on the card
+    script_marker: str = ""  # its path/size/mtime, so an unchecked script's grant is not shared with another file
 
     @property
     def detail(self) -> str:
@@ -335,10 +351,26 @@ class Action:
         if _is_shell(self):
             data = {key: value for key, value in data.items() if key not in _SHELL_COSMETIC}
         own, own_command = _own_workspace(self.workspace)
-        body = json.dumps([self.tool.lower(), own_command(self.command.strip()), sorted(own(p) for p in self.paths),
-                           sorted(own(u) for u in self.urls), own(_norm_dir(self.cwd)),
-                           _canonical(_map_strings(data, own))])
-        return hashlib.sha256(body.encode()).hexdigest()
+        parts = [self.tool.lower(), own_command(self.command.strip()), sorted(own(p) for p in self.paths),
+                 sorted(own(u) for u in self.urls), own(_norm_dir(self.cwd)),
+                 _canonical(_map_strings(data, own))]
+        if self.script_sha256:   # C3: a grant is used only while the script still has the approved bytes
+            parts.append(["script", self.script_sha256])
+        elif self.script_marker:
+            parts.append(["script-unchecked", own(self.script_marker)])
+        return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+    def script_card(self) -> str:
+        """What the approval card adds for a script the command runs: its hash and its text (bounded)."""
+        if self.script_issue and not self.script_sha256:
+            return f"\n[script not checked: {self.script_issue}; approve only if you know what it runs]"
+        if not self.script_sha256:
+            return ""
+        note = f"\n[script sha256 {self.script_sha256}; the approval holds only while the file is unchanged]"
+        if self.script_issue:
+            note += f"\n[another script was not checked: {self.script_issue}]"
+        return note + (f"\n--- script text ---\n{self.script_text}" if self.script_text else
+                       "\n(binary or empty file: no text shown)")
 
 
 # shell tool-input fields that do not change what runs (a retry may word them differently)
@@ -475,12 +507,24 @@ def parse_event(event: dict) -> Action:
     if not isinstance(cwd, str):
         roots = event.get("workspace_roots") or event.get("workspacePaths")
         cwd = roots[0] if isinstance(roots, list) and roots and isinstance(roots[0], str) else None
-    return Action(tool=tool, command=command, paths=paths, urls=urls, text="\n".join(strings)[:200_000],
-                  data=data, cwd=cwd)
+    return attach_script(Action(tool=tool, command=command, paths=paths, urls=urls,
+                                text="\n".join(strings)[:200_000], data=data, cwd=cwd))
 
 
 def _is_shell(action: Action) -> bool:
     return bool(action.command) or action.tool.lower() in ("bash", "shell", "exec_command", "run_shell_command", "run_command")
+
+
+def attach_script(action: Action) -> Action:
+    """C3: hash the script file a shell action runs (once, here; Action.fingerprint stays pure). Used by EVERY builder
+    of a shell Action: parse_event, the compound-command parts, the GitHub-ticket check and the remote-approval
+    re-check. A command that runs no script file is left exactly as it was."""
+    if action.command and _is_shell(action):
+        found = script_files.scan(action.command, action.cwd or action.workspace or None)
+        if found is not None:
+            action.script_sha256, action.script_text = found.sha256, found.text
+            action.script_issue, action.script_marker = found.issue, found.marker
+    return action
 
 
 def readable(event: Any) -> bool:
@@ -709,7 +753,7 @@ def _covered(action: Action, hits: list[str], allows: list[sqlite3.Row]) -> bool
         if spaced and any(_runs_code(word) for word in words):
             return False  # `bash <<< 'claude ...'`, `sh -c '...'`, `ssh h '...'`: code in one word
         part = " ".join(words)
-        part_action = Action(tool=action.tool, command=part, cwd=action.cwd, workspace=action.workspace)
+        part_action = attach_script(Action(tool=action.tool, command=part, cwd=action.cwd, workspace=action.workspace))
         part_hits = presets_hit(part_action)
         matched = not spaced and any(_full_match(rule["pattern"], part) for rule in rules)
         if not matched:
@@ -1547,7 +1591,7 @@ class Rules:
             return [], "not a GitHub operation"
         command = git_guard.shlex_join(argv)
         guarded = git_guard.judge("Bash", command, None, cwd)
-        action = Action(tool="Bash", command=command, data={"command": command}, cwd=cwd)
+        action = attach_script(Action(tool="Bash", command=command, data={"command": command}, cwd=cwd))
         effect, preset, why = self.evaluate(job, action)
         forbidden = self._github_merge_refused(action)
         if effect == "never" or forbidden:
@@ -1618,7 +1662,7 @@ class Rules:
         if already asked, re-raised if it timed out within REUSE_HOURS, else new; None when the job already
         has APPROVALS_PER_JOB approvals (Sec 10). The summary is the whole command (at most APPROVAL_LIMIT
         characters), never a shortened form."""
-        summary = f"{action.tool}: {action.detail}"
+        summary = f"{action.tool}: {action.detail}{action.script_card()}"
         bot, key = str(job.bot_id), self._task_key(db, job)
         assignment = str(job.assignment_id) if job.assignment_id else None
         plan_json = json.dumps(plan) if plan else None
@@ -1983,7 +2027,7 @@ class Rules:
                 guarded = git_guard.classify("Bash", command, None, cwd)
                 if guarded:
                     return f"a protected action ({guarded}) is approved in Bot-Office only"
-                action = Action(tool=tool, command=command, cwd=cwd, data={"command": command})
+                action = attach_script(Action(tool=tool, command=command, cwd=cwd, data={"command": command}))
                 if self.workspaces is not None:
                     action.workspace = str(self.workspaces / str(job.id))
                 scope = self.scope(job, action)
