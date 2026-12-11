@@ -231,25 +231,24 @@ def _queue_cache_job(store, scheduler, bot):
 
 @pytest.mark.parametrize("spoil", ["work", "steer", "cold", "task"])
 def test_a_queued_compaction_is_cancelled_at_claim_when_the_bot_got_work_a_steer_or_the_cache_is_gone(settings, spoil):
-    if True:
-        _adapter, store, scheduler, bot = _idle_bot(settings)
-        queued = _queue_cache_job(store, scheduler, bot)
-        with closing(store._connect()) as db:
-            if spoil == "work":
-                db.execute("INSERT INTO jobs (id,prompt,status,provider,created_at,bot_id,source,priority) "
-                           "VALUES (?,'x','queued','claude','2999-01-01',?,'chat',5)", (str(uuid4()), str(bot.id)))
-            elif spoil == "steer":
-                db.execute("INSERT INTO messages (bot_id,role,source,text,created_at,steer_status,attachments) "
-                           "VALUES (?,'user','chat','wait',?,'pending','[]')", (str(bot.id), now().isoformat()))
-            elif spoil == "cold":
-                db.execute("UPDATE jobs SET finished_at=? WHERE slash IS NULL", ((now() - timedelta(minutes=70)).isoformat(),))
-                db.execute("DELETE FROM job_events")
-            else:
-                db.execute("INSERT INTO assignments (id,bot_id,status,title,created_at,updated_at) VALUES ('a1',?,'active','t',?,?)", (str(bot.id), now().isoformat(), now().isoformat()))
-        job = store.claim(("desktop-1",), {"claude"})
-        assert job is None or str(job.id) != queued["id"], spoil
-        row = store.get(queued["id"])
-        assert row.status == JobStatus.CANCELLED and row.error.startswith("not run:"), spoil
+    _adapter, store, scheduler, bot = _idle_bot(settings)
+    queued = _queue_cache_job(store, scheduler, bot)
+    with closing(store._connect()) as db:
+        if spoil == "work":
+            db.execute("INSERT INTO jobs (id,prompt,status,provider,created_at,bot_id,source,priority) "
+                       "VALUES (?,'x','queued','claude','2999-01-01',?,'chat',5)", (str(uuid4()), str(bot.id)))
+        elif spoil == "steer":
+            db.execute("INSERT INTO messages (bot_id,role,source,text,created_at,steer_status,attachments) "
+                       "VALUES (?,'user','chat','wait',?,'pending','[]')", (str(bot.id), now().isoformat()))
+        elif spoil == "cold":
+            db.execute("UPDATE jobs SET finished_at=? WHERE slash IS NULL", ((now() - timedelta(minutes=70)).isoformat(),))
+            db.execute("DELETE FROM job_events")
+        else:
+            db.execute("INSERT INTO assignments (id,bot_id,status,title,created_at,updated_at) VALUES ('a1',?,'active','t',?,?)", (str(bot.id), now().isoformat(), now().isoformat()))
+    job = store.claim(("desktop-1",), {"claude"})
+    assert job is None or str(job.id) != queued["id"], spoil
+    row = store.get(queued["id"])
+    assert row.status == JobStatus.CANCELLED and row.error.startswith("not run:"), spoil
 
 
 def test_a_compaction_turn_never_takes_the_owners_pending_steer(settings):
@@ -310,3 +309,9 @@ def test_the_cache_compaction_is_background_work_never_on_an_owner_lane(settings
     assert store.claim(("desktop-1",), {"claude"}, max_priority=1) is None  # an owner lane never takes it
     job = store.claim(("desktop-1",), {"claude"})
     assert job is not None and str(job.id) == queued["id"]
+
+
+def test_the_stored_slash_carries_the_mark_the_gates_match():
+    from botoffice import slash as slash_mod
+    assert smart_compact.CACHE_SLASH_MARK in slash_mod.encode_slash("compact", "", "raw", trigger="cache")
+    assert smart_compact.CACHE_SLASH_MARK not in slash_mod.encode_slash("compact", "", "raw", trigger="idle")

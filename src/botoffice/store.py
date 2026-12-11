@@ -576,7 +576,8 @@ def assignment_event(db: sqlite3.Connection, assignment_id: str, kind: str, note
 
 def _cache_gate(db: sqlite3.Connection, job_id: str) -> str | None:
     row = db.execute("SELECT bot_id, slash FROM jobs WHERE id=?", (job_id,)).fetchone()
-    if not row or not row["bot_id"] or '"trigger": "cache"' not in (row["slash"] or ""):
+    from . import smart_compact  # late, as in cache_hold
+    if not row or not row["bot_id"] or smart_compact.CACHE_SLASH_MARK not in (row["slash"] or ""):
         return None
     return cache_hold(db, row["bot_id"], job_id, now())
 

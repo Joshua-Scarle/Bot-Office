@@ -94,6 +94,9 @@ IDLE_WAKE_SECONDS = 3600  # a wake after this long idle ...
 IDLE_WAKE_TOKENS = 100_000  # ... with more context than this compacts first
 WAKE_SOURCES = ("wakeup", "routine", "trigger", "inbox")  # turns that wake an idle bot (not the owner's chat)
 PENDING_MAX_SECONDS = 24 * 3600  # a requested compaction still pending after this long is dropped
+# 1.2.5: how a cache-expiry compaction's stored slash reads (slash.encode_slash, json.dumps default separators);
+# the scheduler and the claim gate match it, test_idle_cache_compact pins it
+CACHE_SLASH_MARK = '"trigger": "cache"'
 CACHE_ENGINES = ("claude",)  # the engines that charge for cache writes (Codex, Cursor and Antigravity report none)
 CACHE_TTL_SECONDS = 3600  # Claude Code's extended prompt cache, measured: turns after a gap over 3600 s re-write the context
 CACHE_LAST_CALL_SECONDS = 120  # a compaction started with less than this left would miss the cache

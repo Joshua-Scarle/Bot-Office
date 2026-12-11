@@ -1616,13 +1616,14 @@ class Scheduler:
                           "AND started_at IS NOT NULL AND (slash IS NULL OR slash NOT LIKE '%\"trigger\"%')), '') "
                           "LIMIT 1", (bot_id, bot_id)).fetchone():
                 return "already compacted in this idle period"
-            if db.execute("SELECT COUNT(*) FROM jobs WHERE slash LIKE '%\"trigger\": \"cache\"%' AND created_at>=?",
-                          ((current - timedelta(hours=1)).isoformat(),)).fetchone()[0] >= settings["idle_cache_per_hour"]:
+            if db.execute("SELECT COUNT(*) FROM jobs WHERE slash LIKE ? AND created_at>=?",
+                          (f"%{smart_compact.CACHE_SLASH_MARK}%", (current - timedelta(hours=1)).isoformat())).fetchone()[0] >= settings["idle_cache_per_hour"]:
                 return "rate limit"
             horizon = (current + timedelta(seconds=smart_compact.CACHE_TTL_SECONDS)).isoformat()
             if db.execute("SELECT 1 FROM jobs WHERE bot_id=? AND (status='running' OR (status='queued' AND "
-                          "(not_before IS NULL OR not_before<=?))) LIMIT 1", (bot_id, horizon)).fetchone():
-                return "a turn is running, queued or due within the hour"
+                          "(not_before IS NULL OR not_before<=? OR failure_kind='usage_limit'))) LIMIT 1",
+                          (bot_id, horizon)).fetchone():
+                return "a turn is running, queued (or parked on a usage limit) or due within the hour"
         if self._routine_due(bot_id, current, smart_compact.CACHE_TTL_SECONDS):
             return "a routine is due within the hour"
         # queued turns were judged above (only ones due after the cache is gone remain); an open question or approval
