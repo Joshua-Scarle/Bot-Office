@@ -64,11 +64,11 @@ def test_unknown_line_is_refused(fake, run_cli, job_dir):
 
 
 def test_daily_cap_refuses_with_the_numbers(fake, run_cli, job_dir):
-    put_job(fake, jid("old", 2), 2, hours=1.0, rate=7.0, line=LINE)  # $8.75 with the pad: today (unless just past ET midnight)
+    put_job(fake, jid("old", 2), 2, hours=1.0, rate=7.92, line=LINE)  # $9.90 with the pad: today (unless just past ET midnight); this job's worst case (~$0.6, set by the per-job cap) tips it over $10
     if time.time() - cli.et_midnight() < 3 * H:
         pytest.skip("too close to ET midnight for a launched-2h-ago job to count as today")
     rc, _out, err = launch(run_cli, job_dir, "--line", LINE)
-    assert rc == 2 and "daily cap" in err and "$10" in err and "$8.75" in err
+    assert rc == 2 and "daily cap" in err and "$10" in err and "$9.90" in err
     assert not fake.ran("ec2", "run-instances")
     assert MARKER not in fake.objects  # a daily refusal never pauses
 
@@ -81,7 +81,7 @@ def test_daily_cap_counts_only_today(fake, run_cli, job_dir):
 
 def test_total_cap_refusal_without_pause_when_still_under(fake, run_cli, job_dir, monkeypatch):
     monkeypatch.setitem(cli.LINES[LINE], "daily_usd", 1000.0)
-    put_job(fake, jid("old", 30), 30, hours=1.0, rate=39.0, line=LINE)  # $48.75: under $50 but + worst case > $50
+    put_job(fake, jid("old", 30), 30, hours=1.0, rate=39.9, line=LINE)  # $49.88: under $50 but + this job's worst case (~$0.6) > $50
     rc, _out, err = launch(run_cli, job_dir, "--line", LINE)
     assert rc == 2 and "total cap" in err and "$50" in err
     assert MARKER not in fake.objects
@@ -93,8 +93,8 @@ def test_total_cap_reached_pauses_writes_marker_and_terminates(fake, run_cli, jo
     put_job(fake, jid("big", 30), 30, hours=1.0, rate=45.0, line=LINE)  # $56.25 >= $50
     put_job(fake, jid("live", 1), 1, hours=3.0, rate=0.5, line=LINE, state=None)
     live = jid("live", 1)
-    fake.add_instance(live, hours_left=2.0)
-    fake.add_instance("shared-job", hours_left=2.0)  # another line's instance must survive
+    fake.add_instance(live, itype="c7a.xlarge", hours_left=2.0)  # 4 vCPU each: the 32-vCPU Spot quota must not make the launch wait (rc 75)
+    fake.add_instance("shared-job", itype="c7a.xlarge", hours_left=2.0)  # another line's instance must survive
     put_job(fake, "shared-job", 1, hours=3.0, rate=0.5, state=None)
     rc, _out, err = launch(run_cli, job_dir, "--line", LINE)
     assert rc == 2 and "PAUSED" in err

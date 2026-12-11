@@ -2243,7 +2243,8 @@ def operator_policies(cfg):
         {"Sid": "JobObjects", "Effect": "Allow", "Action": ["s3:PutObject", "s3:DeleteObject"],
          "Resource": f"arn:aws:s3:::{b}/jobs/*"},
         {"Sid": "ControlMarkersWriteOnly", "Effect": "Allow", "Action": "s3:PutObject", "Resource": [
-            f"arn:aws:s3:::{b}/control/KILLSWITCH", f"arn:aws:s3:::{b}/control/approvals-used/*"]},
+            f"arn:aws:s3:::{b}/control/KILLSWITCH", f"arn:aws:s3:::{b}/control/LINE-*-PAUSED",
+            f"arn:aws:s3:::{b}/control/approvals-used/*"]},
         {"Sid": "NeverDeleteControl", "Effect": "Deny",
          "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion"], "Resource": f"arn:aws:s3:::{b}/control/*"},
         {"Sid": "BudgetRead", "Effect": "Allow", "Action": "budgets:ViewBudget",

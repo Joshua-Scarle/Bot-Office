@@ -42,9 +42,11 @@ MAX_USD = 46.75
 MAX_HOURS = 24.0
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{3,63}$")
 TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,31}$")
-ACTIONS = ("launch", "killswitch-reset")
+ACTIONS = ("launch", "killswitch-reset", "line-reset")
 FIELDS = {"launch": {"action", "max_usd", "max_hours", "type", "expires", "note"},
-          "killswitch-reset": {"action", "expires", "note"}}
+          "killswitch-reset": {"action", "expires", "note"},
+          "line-reset": {"action", "line", "expires", "note"}}
+LINE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _euid = os.geteuid  # tests replace this
 
 
@@ -90,6 +92,8 @@ def validate(approval_id, raw, now=None):
         _num(body.get("max_hours"), "max_hours", MAX_HOURS)
         if "type" in body and not (isinstance(body["type"], str) and TYPE_RE.match(body["type"])):
             raise Refused("type must be an instance class or EC2 type name")
+    if action == "line-reset" and not (isinstance(body.get("line"), str) and LINE_RE.match(body["line"])):
+        raise Refused("line must be a budget line name (uppercase letters, digits, dashes)")
     if "note" in body and not (isinstance(body["note"], str) and len(body["note"]) <= 300):
         raise Refused("note must be a string of at most 300 characters")
     return body
