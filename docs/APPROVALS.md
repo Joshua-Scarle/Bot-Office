@@ -23,6 +23,8 @@ Order of decisions: protected secrets are always refused; then the git guard and
 
 Which rules apply (0.12.18): a chat or API run uses the `attended` and `all` rules. A run nobody is watching (routine, wake-up, assignment, bot-to-bot inbox, watcher trigger) uses its own profile's rules (`unattended` under the strict profile, else `attended`) plus `all`, **and also the other scope's `never` and `ask` rules**: the strictest wins, and only its own scope's `allow` rules open anything. So an `unattended` rule set to ask applies to a default bot's wake-ups and routines too.
 
+Strict routines (1.0.20.3): a routine created or edited by a strict run (trigger or webhook) is stored strict, and every run of it, with its resume and auto-continue turns, uses the strict rules. Known limitation: wake-ups, assignments and bot-to-bot messages (`bot-task`, `bot-msg`) that a strict run creates are not themselves strict unless the target bot is gated (`scheduled_runs`); they are judged by the target bot's own profile.
+
 ## Scheduled runs start with no approval (0.12.18)
 
 A wake-up, routine or other scheduled run is judged by the bot's rules when it fires, never by what was approved when it was scheduled:
