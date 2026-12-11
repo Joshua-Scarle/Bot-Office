@@ -8,6 +8,14 @@ from test_bot_desktops import FakePodman, _ready
 from botoffice import bot_desktops as bd
 from botoffice import desk
 
+
+
+@pytest.fixture(autouse=True)
+def _long_test_paths(monkeypatch):
+    # pytest's tmp paths exceed the 100 byte unix-socket limit the real data dir is held to (C1)
+    monkeypatch.setattr(bd, "SOCKET_PATH_MAX", 4096)
+
+
 TURN = {"BOT_OFFICE_JOB_ID": "j1", "BOT_OFFICE_AGENT_TOKEN": "agent-token", "BOT_OFFICE_SLOT": "desktop-1"}
 
 

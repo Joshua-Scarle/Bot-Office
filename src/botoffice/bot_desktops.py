@@ -1,8 +1,9 @@
 """Per-bot desktops (docs/REMOTE-DESKTOPS.md).
 
-Each bot gets its own ``desktop-N`` container (N from FIRST to LAST, so port 5900+N and the existing
-ticketed viewer work unchanged), created on demand from the light desktop image, with its home
-directory on a named volume. Desktops start lazily, stop when idle, and at most ``max_running`` run
+Each bot gets its own ``desktop-N`` container (N from FIRST to LAST), created on demand from the light
+desktop image, with its home directory on a named volume. New desktops serve VNC on a unix socket in a
+bind-mounted directory and publish no host port (label ``bot-office.vnc=unix``); desktops made before that
+carry no label, keep loopback TCP 5900+N and are recreated on their next start. Desktops start lazily, stop when idle, and at most ``max_running`` run
 at once. Numbers 1-9 and any container we did not create are never touched.
 """
 from __future__ import annotations
@@ -28,7 +29,13 @@ FIRST = 10
 LAST = 99
 LABEL_BOT = "bot-office.bot-id"
 LABEL_KIND = "bot-office.kind"
+LABEL_VNC = "bot-office.vnc"   # "unix": serves VNC on a unix socket, publishes no host port (absent = legacy TCP)
+VNC_UNIX = "unix"
 KIND = "per-bot"
+VNC_PARENT = "desktop-vnc"      # <data_dir>/desktop-vnc/desktop-N/rfb.sock, mounted at /run/bo-vnc
+VNC_SOCKET = "rfb.sock"
+VNC_MOUNT = "/run/bo-vnc"
+SOCKET_PATH_MAX = 100           # sun_path is 108 bytes; stay clear of it
 REGISTRY_NAME = "desktops.json"
 READY_TIMEOUT = 20.0
 REAP_INTERVAL = 60.0
@@ -36,13 +43,17 @@ RESERVE_SECONDS = 120.0
 SESSION_GRACE = 5 * 60.0  # a desktop over its session limit by this much is stopped even during a turn   # a desktop just started for someone is not evicted before they can use it
 
 # PID 1 is podman's --init; the shell starts the display stack and waits. Xvfb never listens on TCP;
-# x11vnc listens inside the container's own network namespace, published to the host on 127.0.0.1 only.
+# x11vnc serves RFB on a unix socket in the bind-mounted /run/bo-vnc and nothing is published to the host
+# (no -rfbport: 0 turns its TCP port off; it still opens a listener inside the container's own namespace,
+# which no host port maps to). The socket is group-writable so the controller (same group) can connect.
 START_SCRIPT = r"""
-rm -f /tmp/.X1-lock /tmp/.X11-unix/X1
+rm -f /tmp/.X1-lock /tmp/.X11-unix/X1 /run/bo-vnc/rfb.sock
 Xvfb :1 -screen 0 "${BO_DESKTOP_GEOMETRY}x24" -nolisten tcp +extension GLX +render -noreset &
 i=0; while [ ! -e /tmp/.X11-unix/X1 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done
 DISPLAY=:1 openbox >/tmp/openbox.log 2>&1 &
-x11vnc -display :1 -forever -shared -rfbport 5900 -nopw -listen 0.0.0.0 -xkb -quiet >/tmp/x11vnc.log 2>&1 &
+x11vnc -display :1 -forever -shared -rfbport 0 -unixsock /run/bo-vnc/rfb.sock -nopw -xkb -quiet >/tmp/x11vnc.log 2>&1 &
+i=0; while [ ! -S /run/bo-vnc/rfb.sock ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done
+chmod 0660 /run/bo-vnc/rfb.sock
 wait
 """
 
@@ -206,6 +217,22 @@ async def podman(argv: list[str], timeout: float = 60.0) -> tuple[int, bytes, by
     return code, out, err
 
 
+async def _exec(argv: list[str], timeout: float) -> tuple[int, bytes, bytes]:
+    """Run a launcher-wrapped command (already wrapped by isolation.wrap) and return its result."""
+    options, header = isolation.exec_options()
+    try:
+        proc = await asyncio.create_subprocess_exec(*argv, stdout=asyncio.subprocess.PIPE,
+                                                    stderr=asyncio.subprocess.PIPE, **({"stdin": asyncio.subprocess.DEVNULL} | options))
+    except OSError as exc:
+        return 127, b"", type(exc).__name__.encode()
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(header) if header else proc.communicate(), timeout)
+    except TimeoutError:
+        await _finish(_reap(proc))
+        return 124, b"", b"timed out"
+    return proc.returncode or 0, out, err
+
+
 def desktop_name(number: int) -> str:
     return f"desktop-{number}"
 
@@ -235,8 +262,41 @@ async def _shm_too_small(runner, cid: str) -> bool:
         return False
 
 
+def vnc_dir(settings: Settings, name: str) -> Path:
+    """The host directory bind-mounted at /run/bo-vnc in desktop *name*."""
+    return settings.data_dir / VNC_PARENT / name
+
+
+def vnc_socket(settings: Settings, name: str, check: bool = False) -> Path:
+    path = vnc_dir(settings, name) / VNC_SOCKET
+    if check and len(os.fsencode(path)) >= SOCKET_PATH_MAX:
+        raise DesktopError(f"the VNC socket path {path} is too long for a unix socket (over {SOCKET_PATH_MAX} bytes); "
+                           "use a shorter data directory")
+    return path
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    """Where a desktop's VNC answers: a unix socket (new desktops) or loopback TCP 5900+N (legacy ones)."""
+    kind: str                       # "unix" | "tcp"
+    port: int | None = None
+    path: Path | None = None
+
+
+def endpoint(settings: Settings, name: str, unix: bool) -> Endpoint:
+    if unix:
+        return Endpoint("unix", path=vnc_socket(settings, name))
+    return Endpoint("tcp", port=5900 + (number_of(name) or 0))
+
+
+def labels_unix(labels: object) -> bool:
+    """The container carries our per-bot labels and the unix-socket label."""
+    return (isinstance(labels, dict) and labels.get(LABEL_KIND) == KIND and isinstance(labels.get(LABEL_BOT), str)
+            and labels.get(LABEL_VNC) == VNC_UNIX)
+
+
 def run_argv(name: str, bot_id: str, settings: Settings) -> list[str]:
-    """``podman run`` for a new per-bot desktop: locked down, limited, loopback-only publish."""
+    """``podman run`` for a new per-bot desktop: locked down, limited, no published port (VNC on a unix socket)."""
     number = number_of(name)
     if number is None:
         raise ValueError("not a per-bot desktop name")
@@ -247,9 +307,9 @@ def run_argv(name: str, bot_id: str, settings: Settings) -> list[str]:
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--memory", settings.desktop_memory, "--cpus", f"{settings.desktop_cpus:g}",
         "--pids-limit", "1024", "--shm-size", SHM_SIZE,  # Dec 4: Chrome crashed heavy pages (AP Classroom) at 256m
-        "--publish", f"127.0.0.1:{5900 + number}:5900",
         "--volume", f"{volume_name(bot)}:/root",
-        "--label", f"{LABEL_BOT}={bot}", "--label", f"{LABEL_KIND}={KIND}",
+        "--volume", f"{vnc_dir(settings, name)}:{VNC_MOUNT}",
+        "--label", f"{LABEL_BOT}={bot}", "--label", f"{LABEL_KIND}={KIND}", "--label", f"{LABEL_VNC}={VNC_UNIX}",
         "--env", f"BO_DESKTOP_GEOMETRY={settings.desktop_geometry}",
         settings.desktop_image, "sh", "-c", START_SCRIPT,
     ]
@@ -262,6 +322,7 @@ class Container:
     bot_id: str | None      # set only for containers labelled as our per-bot desktop
     publish_ok: bool        # every published port is on 127.0.0.1
     id: str = ""            # podman's container id: stop/start act on it, never on a name that may be reused
+    unix: bool = False      # labelled bot-office.vnc=unix (ours): VNC on the unix socket; else legacy loopback TCP
 
 
 def parse_ps(raw: bytes) -> dict[str, Container]:
@@ -279,7 +340,8 @@ def parse_ps(raw: bytes) -> dict[str, Container]:
                 cid = item.get("Id")
                 found[name] = Container(name, str(item.get("State", "")).lower() == "running",
                                         labels[LABEL_BOT] if ours else None, publish_ok,
-                                        cid if isinstance(cid, str) and cid.isalnum() else "")
+                                        cid if isinstance(cid, str) and cid.isalnum() else "",
+                                        ours and labels_unix(labels))
     return found
 
 
@@ -395,9 +457,12 @@ def evict_candidate(running: Iterable[str], keep: str, last_used: dict[str, floa
     return min(free, key=lambda name: (last_used.get(name, 0.0), name)) if free else None
 
 
-async def _rfb_ready(port: int) -> bool:
+async def _rfb_ready(target: Endpoint) -> bool:
     try:
-        reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 2)
+        if target.kind == "unix":
+            reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(target.path)), 2)
+        else:
+            reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", target.port), 2)
     except (OSError, TimeoutError):
         return False
     try:
@@ -562,12 +627,14 @@ class SessionLimits:
 class DesktopManager:
     def __init__(self, settings: Settings, *, busy_bots: Callable[[], set[str]] = set,
                  runner: Runner = podman, clock: Callable[[], float] = time.monotonic,
-                 ready: Callable[[int], Awaitable[bool]] = _rfb_ready, registry_path: Path | None = None):
+                 ready: Callable[[Endpoint], Awaitable[bool]] = _rfb_ready, registry_path: Path | None = None,
+                 exec: Runner | None = None):
         self.settings = settings
         self.busy_bots = busy_bots
         self.runner = runner
         self.clock = clock
         self.ready = ready
+        self.exec = exec or _exec   # runs the launcher-wrapped mkdir of the isolated layout
         self.registry = Registry(registry_path or settings.control_dir / REGISTRY_NAME, settings.desktops)
         self.last_used: dict[str, float] = {}
         self.viewers: dict[str, int] = {}
@@ -656,9 +723,11 @@ class DesktopManager:
                 raise DesktopError(f"{name} exists but is not this bot's desktop")
             if current is not None and not current.publish_ok:
                 raise DesktopError(f"{name} publishes a port beyond 127.0.0.1; refusing to use it")
+            unix = current.unix if current is not None else True   # a new or recreated desktop is socket-only
             if current is None or not current.running:
                 await self._make_room(name, containers)
                 if current is None:
+                    await self._prepare_vnc_dir(name)
                     code, out, err = await self.runner(run_argv(name, bot, self.settings), 120)
                     action = "create"
                     cid = out.decode(errors="replace").strip()
@@ -669,25 +738,28 @@ class DesktopManager:
                     if not cid:
                         raise DesktopError(f"{name} is not a desktop Bot-Office manages")
                     recreated = False
-                    if await _shm_too_small(self.runner, cid):
+                    legacy = not current.unix   # made before the unix-socket layout: publishes a TCP port
+                    if legacy or await _shm_too_small(self.runner, cid):
                         # Recreate it with the current settings. Only the home folder (/root: files, browser profile,
                         # sign-ins) is on the bot's named volume; anything installed outside it is reset to the image.
                         # If removal fails, start the old one.
                         rm_code, _, rm_err = await self.runner(["rm", cid], 60)
                         if not rm_code:
                             self._ids.pop(name, None)
-                            log.info("desktop %s had a small /dev/shm; recreating it with %s (home folder kept, the rest "
-                                     "reset to the image)", name, SHM_SIZE)
+                            log.info("desktop %s %s; recreating it (home folder kept, the rest reset to the image)",
+                                     name, "published a TCP port (VNC now uses a unix socket)" if legacy
+                                     else f"had a small /dev/shm (now {SHM_SIZE})")
+                            await self._prepare_vnc_dir(name)
                             code, out, err = await self.runner(run_argv(name, bot, self.settings), 120)
-                            action, recreated = "create", True
+                            action, recreated, unix = "create", True, True
                             cid = out.decode(errors="replace").strip()
                             if not code and cid.isalnum():
                                 self._ids[name] = cid
                             elif code:
-                                log.warning("desktop %s: removed the small-shm container but the new one failed; the "
+                                log.warning("desktop %s: removed the old container but the new one failed; the "
                                             "next start creates it", name)
                         else:
-                            log.warning("desktop %s: could not remove it to grow /dev/shm (%s); starting it as is",
+                            log.warning("desktop %s: could not remove it to recreate it (%s); starting it as is",
                                         name, rm_err.decode(errors="replace")[-200:])
                     if not recreated:
                         code, _, err = await self.runner(["start", cid], 60)
@@ -698,13 +770,42 @@ class DesktopManager:
                 log.info("desktop %s %sed for bot %s", name, action.rstrip("e"), bot)
             self.touch(name)
             self.reserved[name] = self.clock() + RESERVE_SECONDS
-        port = 5900 + (number_of(name) or 0)
+        target = endpoint(self.settings, name, unix)
         deadline = self.clock() + READY_TIMEOUT
-        while not await self.ready(port):
+        while not await self.ready(target):
             if self.clock() >= deadline:
                 raise DesktopError(f"{name} started but its display did not come up in time")
             await asyncio.sleep(0.5)
         return name
+
+    async def _prepare_vnc_dir(self, name: str) -> None:
+        """Make the host directory for desktop *name*'s VNC socket (before ``podman run``). Single-user layout:
+        <data_dir>/desktop-vnc 0700 and the desktop's dir 0700, both the controller's own (only it can connect).
+        Isolated layout: the parent is shared (group bo-share, 2770) and the desktop's dir is made AS THE BOTS USER
+        through the launcher (owner bots user, group bo-share, 2750), because the container's root is the bots
+        user and must create the socket there, while the controller (bo-share) only needs to traverse it."""
+        vnc_socket(self.settings, name, check=True)
+        parent, child = self.settings.data_dir / VNC_PARENT, vnc_dir(self.settings, name)
+        launcher = isolation.active()
+        try:
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if launcher is None:
+                parent.chmod(0o700)
+                child.mkdir(mode=0o700, exist_ok=True)
+                child.chmod(0o700)
+                return
+            isolation.share(parent)
+        except OSError as exc:
+            raise DesktopError(f"cannot make the VNC socket directory for {name}: {type(exc).__name__}") from exc
+        install = launcher.which("install")
+        if not install:
+            raise DesktopError(f"cannot make the VNC socket directory for {name}: no 'install' for the bots user")
+        argv = isolation.wrap([install, "-d", "-m", "2750", "-g", isolation.SHARE_GROUP, str(child)],
+                              env_stdin=True)
+        code, _, err = await self.exec(argv, 30)
+        if code:
+            log.warning("desktop %s: socket directory not made: %s", name, err.decode(errors="replace")[-200:])
+            raise DesktopError(f"cannot make the VNC socket directory for {name}")
 
     async def refresh(self) -> bool:
         """Reconcile the registry with container labels (listing and Start right after a lost registry).
@@ -810,5 +911,5 @@ class DesktopManager:
             await asyncio.sleep(REAP_INTERVAL)
             try:
                 await self.reap_idle()
-            except Exception as exc:  # noqa: BLE001  the reaper must keep running
+            except Exception as exc:
                 log.warning("desktop idle check failed: %s", type(exc).__name__)

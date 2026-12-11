@@ -2298,7 +2298,12 @@ def create_app(
         writer = None
         try:
             try:
-                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                # per container: a desktop labelled bot-office.vnc=unix has no host port; an older one is on loopback TCP
+                listed = next((item for item in await vnc.desktops() if item["name"] == name), None)
+                if listed and listed.get("transport") == "unix":
+                    reader, writer = await asyncio.open_unix_connection(str(bot_desktops.vnc_socket(settings, name)))
+                else:
+                    reader, writer = await asyncio.open_connection("127.0.0.1", port)
             except OSError:
                 await ws.close(code=1011)
                 return

@@ -1,6 +1,8 @@
 import asyncio
 import json
+import tempfile
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -20,11 +22,12 @@ class FakePodman:
         self.calls = []
         self.fail = set()
 
-    def add(self, name, running=True, labels=None, host_ip="127.0.0.1"):
+    def add(self, name, running=True, labels=None, host_ip="127.0.0.1", ports=True):
         self.serial = getattr(self, "serial", 0) + 1
         self.containers[name] = {"running": running, "labels": labels or {}, "id": f"c{self.serial:04d}{name[8:]}",
                                  "shm": 1 << 30,
-                                 "ports": [{"host_ip": host_ip, "host_port": 5900, "container_port": 5900}]}
+                                 "ports": [{"host_ip": host_ip, "host_port": 5900, "container_port": 5900}]
+                                 if ports else []}
 
     async def __call__(self, argv, timeout):
         self.calls.append(argv)
@@ -38,8 +41,10 @@ class FakePodman:
         if verb == "run":
             name = argv[argv.index("--name") + 1]
             labels = dict(argv[i + 1].split("=", 1) for i, a in enumerate(argv) if a == "--label")
-            publish = argv[argv.index("--publish") + 1]
-            self.add(name, True, labels, publish.split(":")[0])
+            if "--publish" in argv:   # the old (TCP) layout; new desktops publish nothing
+                self.add(name, True, labels, argv[argv.index("--publish") + 1].split(":")[0])
+            else:
+                self.add(name, True, labels, ports=False)
             return 0, self.containers[name]["id"].encode() + b"\n", b""
         if verb == "inspect":
             found = next((c for c in self.containers.values() if c["id"] == argv[-1]), None)
@@ -72,12 +77,15 @@ async def _ready(port):
 
 
 def make(tmp_path, busy=(), **over):
-    settings = Settings(data_dir=tmp_path / "data", token="t", **over)
+    # a short data dir: pytest's tmp_path is too long for the unix socket path (100 byte limit, C1)
+    short = tempfile.TemporaryDirectory(prefix="bd")
+    settings = Settings(data_dir=Path(short.name) / "data", token="t", **over)
     podman = FakePodman()
     clock = Clock()
     busy_set = set(busy)
     manager = bd.DesktopManager(settings, busy_bots=lambda: set(busy_set), runner=podman, clock=clock,
                                 ready=_ready, registry_path=tmp_path / "desktops.json")
+    manager._short_dir = short   # removed with the manager
     return manager, podman, clock, busy_set
 
 
@@ -92,10 +100,13 @@ def test_first_use_creates_a_locked_down_desktop(tmp_path):
     argv = next(a for a in podman.calls if a[0] == "run")
     joined = " ".join(argv)
     for flag in ("--cap-drop ALL", "--security-opt no-new-privileges", "--memory 1536m", "--cpus 1.5",
-                 "--pids-limit 1024", "--publish 127.0.0.1:5910:5900", "--restart no", "--init",
+                 "--pids-limit 1024", "--restart no", "--init",
                  f"--volume bo-desktop-home-{BOT_A}:/root", f"--label bot-office.bot-id={BOT_A}",
-                 "--label bot-office.kind=per-bot", "localhost/light-desktop:v1"):
+                 "--label bot-office.kind=per-bot", "--label bot-office.vnc=unix",
+                 f"--volume {manager.settings.data_dir}/desktop-vnc/desktop-10:/run/bo-vnc", "localhost/light-desktop:v1"):
         assert flag in joined, flag
+    assert "--publish" not in argv and "-unixsock /run/bo-vnc/rfb.sock" in argv[-1] and "-rfbport 0" in argv[-1]
+    assert "-listen 0.0.0.0" not in argv[-1]
     assert "--privileged" not in argv and "--network" not in argv and "host" not in argv
     assert "-nolisten tcp" in argv[-1]
 
@@ -188,7 +199,7 @@ def test_foreign_containers_are_skipped_and_never_touched(tmp_path):
 def test_container_with_public_publish_is_refused(tmp_path):
     manager, podman, *_ = make(tmp_path)
     run(manager.ensure(BOT_A))
-    podman.containers["desktop-10"]["ports"][0]["host_ip"] = "0.0.0.0"
+    podman.containers["desktop-10"]["ports"] = [{"host_ip": "0.0.0.0", "host_port": 5910, "container_port": 5900}]
     with pytest.raises(bd.DesktopError, match="127.0.0.1"):
         run(manager.ensure(BOT_A))
 
@@ -363,7 +374,8 @@ def test_lost_registry_is_rebuilt_from_labels(tmp_path):
 # ---------------------------------------------------------------- review round 2
 def test_labels_override_a_stale_registry_entry(tmp_path):
     manager, podman, *_ = make(tmp_path)
-    podman.add("desktop-11", running=False, labels={bd.LABEL_KIND: "per-bot", bd.LABEL_BOT: BOT_A})
+    podman.add("desktop-11", running=False, labels={bd.LABEL_KIND: "per-bot", bd.LABEL_BOT: BOT_A,
+                                                    bd.LABEL_VNC: "unix"})   # a socket-only desktop is started, not recreated
     manager.registry._map = {BOT_A: 15, BOT_B: 11}     # damaged: A points at nothing, B at A's container
     assert run(manager.ensure(BOT_A)) == "desktop-11"
     assert podman.calls[-1] == ["start", podman.containers["desktop-11"]["id"]] and not any(a[0] == "run" for a in podman.calls)

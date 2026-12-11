@@ -5,7 +5,7 @@ from contextlib import closing
 
 import pytest
 from teamkit import MASTER, Desk, run_job
-from test_desk_own_desktop import fake_manager
+from test_desk_own_desktop import _long_test_paths, fake_manager  # noqa: F401  (autouse fixture)
 from test_policy_0_12_45 import judge, office, visibility  # noqa: F401  (fixtures)
 
 from botoffice import bot_desktops as bd
