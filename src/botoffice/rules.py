@@ -1627,7 +1627,7 @@ class Rules:
                          "status='expired' AND resume_job_id IS NULL AND created_at>=? ORDER BY id DESC LIMIT 1",
                          (bot, action.fingerprint, key, (stamp - timedelta(hours=REUSE_HOURS)).isoformat())).fetchone()
         if old and db.execute("UPDATE approvals SET status='pending', decided_at=NULL, expires_at=?, job_id=?, "
-                              "assignment_id=?, source=?, scope=?, push_plan=? "
+                              "assignment_id=?, source=?, scope=?, push_plan=?, reopens=reopens+1 "
                               "WHERE id=? AND status='expired' AND resume_job_id IS NULL",
                               (self._expiry(stamp, unattended), str(job.id), assignment, job.source or "api", scope,
                                plan_json, old["id"])).rowcount:

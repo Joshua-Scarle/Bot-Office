@@ -17,9 +17,10 @@ An ask is open while any of these is (the same sources as needs_you.py, only the
    owner has not written to the bot (quiet.OWNER_MESSAGE_SQL), answered one of its question cards or decided
    one of its approval cards. A turn of a task already listed under 3 is not listed twice.
 
-Nothing here is stored: each ask clears by itself once resolved (the owner answers, approves/denies, replies;
-the bot finishes or changes the task, or a later turn of the bot ends in another state). Opening or reading
-the chat never clears it. Model-free, read-only, a fixed number of queries for any number of bots.
+Each ask clears by itself once resolved (the owner answers, approves/denies, replies; the bot finishes or changes
+the task, or a later turn of the bot ends in another state). Opening or reading the chat never clears it. The only
+stored thing is 1.1.20's ``owner_asks_cleared`` (a bot withdrawing its own reply/task asks). Model-free, read-only
+(clear_own writes), a fixed number of queries for any number of bots.
 """
 from __future__ import annotations
 
@@ -30,7 +31,8 @@ from datetime import UTC, datetime
 from .quiet import OWNER_MESSAGE_SQL
 
 # badge wording, in the order the badge names them (the first open kind is the reason shown)
-REASONS = {"approval": "approval", "question": "question", "task": "decision", "reply": "waiting on you"}
+REASONS = {"approval": "approval", "laptop": "laptop access", "question": "question", "task": "decision",
+           "reply": "waiting on you"}
 PROMPT_ITEMS = 5
 PROMPT_BUDGET = 600  # characters of listed asks in one prompt
 ITEM_CHARS = 400  # one ask's text, cut before its age so the age always shows
@@ -67,7 +69,7 @@ def _scope(column: str, bot_id: str | None) -> tuple[str, tuple]:
 
 
 def open_asks(db: sqlite3.Connection, bot_id: str | None = None,
-              moment: datetime | None = None) -> dict[str, list[dict]]:
+              moment: datetime | None = None, *, with_hidden: bool = False) -> dict[str, list[dict]]:
     """{bot id: [ask, ...]} for every bot (or only *bot_id*), oldest ask first within a kind, kinds in
     REASONS order. Each ask: kind, ref (approval #, question id, task id or job id), what, since, and mid: the id of
     the chat line that shows it (the approval or question card, the turn's reply; None for a task), so a click on
@@ -88,6 +90,11 @@ def open_asks(db: sqlite3.Connection, bot_id: str | None = None,
                           (stamp, *args)):
         add(row["bot_id"], "approval", row["id"], f"approval card #{row['id']}: {_flat(row['summary'], 90)}",
             row["reasked_at"] or row["created_at"], row["mid"])
+    # 1.1.21: a laptop access request waits on the owner's yes/no in the bot's chat (its request line is the mid)
+    for row in db.execute("SELECT id, bot_id, reason, created_at, request_message_id FROM machine_consents "
+                          f"WHERE status='pending' AND expires_at>?{where} ORDER BY id", (stamp, *args)):
+        add(row["bot_id"], "laptop", row["id"], f"laptop access request: {_flat(row['reason'], 90)}",
+            row["created_at"], row["request_message_id"])
     for row in db.execute(f"SELECT id, bot_id, payload, created_at, message_id FROM questions WHERE status='open'{where} "
                           "ORDER BY created_at", args):
         try:
@@ -114,7 +121,9 @@ def open_asks(db: sqlite3.Connection, bot_id: str | None = None,
         "FROM bots b JOIN jobs j ON j.id=(SELECT x.id FROM jobs x WHERE x.bot_id=b.id "
         "AND x.status NOT IN ('queued','running','cancelled') ORDER BY x.created_at DESC, x.id DESC LIMIT 1) "
         f"WHERE 1=1{bots_where}) "
-        "SELECT * FROM latest l WHERE l.outcome LIKE 'waiting_on_user%' "
+        "SELECT l.*, (SELECT a.status FROM assignments a WHERE a.id=l.assignment_id) AS task_status, "
+        "(SELECT a.dismissed_at FROM assignments a WHERE a.id=l.assignment_id) AS task_dismissed "
+        "FROM latest l WHERE l.outcome LIKE 'waiting_on_user%' "
         # unqualified columns resolve to messages (latest has none of them)
         f"AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.bot_id=l.bot_id AND {OWNER_MESSAGE_SQL} "
         # no chat line: compare times as times (julianday reads 'T'/' ', 'Z'/'+00:00'), the same moment counts
@@ -125,14 +134,63 @@ def open_asks(db: sqlite3.Connection, bot_id: str | None = None,
     for row in rows:
         if row["assignment_id"] and row["assignment_id"] in tasks:
             continue
+        # 1.1.20: the task that turn was about is finished or dropped (or dismissed): nobody waits on the owner
+        if row["assignment_id"] and (row["task_status"] in ("done", "dropped") or row["task_dismissed"]):
+            continue
         reason = (row["outcome"] or "").partition(":")[2]
         add(row["bot_id"], "reply", row["id"],
             f"your last turn ended waiting on the owner: {_flat(reason, 110) or 'no reason given'}", row["finished_at"],
             row["line"])
     order = list(REASONS)
-    for items in asks.values():
+    hidden = {} if with_hidden else _bot_cleared(db, bot)
+    for owner, items in list(asks.items()):
+        # 1.1.20: asks the bot itself withdrew (`bot-task asks clear`); a new state of the same task or a new
+        # waiting turn has another "since"/ref, so it shows again
+        items[:] = [item for item in items if hidden.get((owner, item["kind"], item["ref"])) != item["since"]]
+        if not items:
+            del asks[owner]
+            continue
         items.sort(key=lambda item: order.index(item["kind"]))  # stable: oldest first within a kind
     return asks
+
+
+# 1.1.20: what a bot may withdraw itself: its own "reply" (last turn ended waiting_on_user) and "task" asks. Approval
+# and question cards stay the owner's to settle. The row keeps the ask's "since", so a changed task or a new waiting
+# turn is a new ask and shows again.
+BOT_CLEARABLE = ("reply", "task")
+
+
+def _cleared_table(db: sqlite3.Connection) -> None:
+    db.execute("CREATE TABLE IF NOT EXISTS owner_asks_cleared (bot_id TEXT NOT NULL, kind TEXT NOT NULL, "
+               "ref TEXT NOT NULL, since TEXT, cleared_at TEXT NOT NULL, PRIMARY KEY (bot_id, kind, ref))")
+
+
+def _bot_cleared(db: sqlite3.Connection, bot_id: str | None = None) -> dict[tuple[str, str, str], str | None]:
+    where, args = _scope("bot_id", bot_id)
+    try:
+        return {(row[0], row[1], row[2]): row[3] for row in
+                db.execute(f"SELECT bot_id, kind, ref, since FROM owner_asks_cleared WHERE 1=1{where}", args)}
+    except sqlite3.OperationalError:  # nothing was ever cleared: the table does not exist yet
+        return {}
+
+
+def clear_own(db: sqlite3.Connection, bot_id: str) -> dict:
+    """The bot says it no longer needs the owner: hide its own reply and task asks. Returns {"cleared": n,
+    "left": [asks only the owner can settle]}. Only this bot's asks; cards are never touched."""
+    bot = str(bot_id)
+    every = open_asks(db, bot, with_hidden=True).get(bot, [])
+    mine = open_asks(db, bot).get(bot, [])
+    stamp = datetime.now(UTC).isoformat()
+    _cleared_table(db)
+    # forget rows of asks that are gone for good
+    live = {(item["kind"], item["ref"]) for item in every}
+    db.executemany("DELETE FROM owner_asks_cleared WHERE bot_id=? AND kind=? AND ref=?",
+                   [(bot, kind, ref) for (b, kind, ref) in _bot_cleared(db, bot) if b == bot and (kind, ref) not in live])
+    chosen = [item for item in mine if item["kind"] in BOT_CLEARABLE]
+    db.executemany("INSERT OR REPLACE INTO owner_asks_cleared (bot_id, kind, ref, since, cleared_at) VALUES (?,?,?,?,?)",
+                   [(bot, item["kind"], item["ref"], item["since"], stamp) for item in chosen])
+    return {"cleared": len(chosen), "left": [item for item in mine if item["kind"] not in BOT_CLEARABLE],
+            "refs": [(item["kind"], item["ref"]) for item in chosen]}
 
 
 def badge(asks: list[dict]) -> tuple[bool, str | None]:
@@ -173,3 +231,48 @@ def prompt_block(asks: list[dict], moment: datetime | None = None) -> str:
             "(the open card or message already asks). When the owner answers, act on the answer. If one no "
             "longer applies, close it yourself where you can (update or finish the task, say so in your reply); "
             "approval and question cards only the owner can settle.\n")
+
+
+def panel(db: sqlite3.Connection, bot_id: str, items: list[dict]) -> list[dict]:
+    """1.1.20: what the red badge's click shows for one bot: every open ask in the badge's own order, each as a
+    Needs-you-style item (the whole command and Approve/Deny of a card, the options of a question, the task's
+    note, the waiting turn's last reply) plus ``mid`` (the chat line, for "Open in chat"). *items* are the bot's
+    Needs-you items (needs_you.needs_you, cleared ones included: clearing there never hides the badge's list)."""
+    bot = str(bot_id)
+    asks = open_asks(db, bot).get(bot, [])
+    by_ref: dict[tuple[str, str], dict] = {}
+    for item in items:
+        if item.get("kind") == "approval" and item.get("state") == "pending":
+            by_ref[("approval", str(item["approval_id"]))] = item
+        elif item.get("kind") == "question":
+            by_ref[("question", str(item["question_id"]))] = item
+        elif item.get("kind") == "laptop":
+            by_ref[("laptop", str(item["consent_id"]))] = item
+        elif item.get("kind") == "assignment" and item.get("state") in ("waiting_on_user", "blocked"):
+            by_ref[("task", str(item["assignment_id"]))] = item
+    batches = [item for item in items if item.get("kind") == "approval_batch"]
+    shown: list[dict] = []
+    seen_batches: set[str] = set()
+    for ask in asks:
+        key = (ask["kind"], ask["ref"])
+        if ask["kind"] == "reply":
+            line = db.execute("SELECT text FROM messages WHERE id=?", (ask["mid"],)).fetchone() if ask["mid"] else None
+            shown.append({"id": f"o:reply:{ask['ref']}", "kind": "reply", "state": "waiting_on_user",
+                          "bot_id": bot, "title": "Waiting on you", "ask": ask["what"], "mid": ask["mid"],
+                          "text": (line["text"] if line else "")[:1500], "at": ask["since"], "actions": []})
+            continue
+        item = by_ref.get(key)
+        if item is None and ask["kind"] == "approval":
+            batch = next((b for b in batches if int(ask["ref"]) in b.get("approval_ids", [])), None)
+            if batch is not None and str(batch["id"]) not in seen_batches:
+                seen_batches.add(str(batch["id"]))
+                shown.append({**batch, "mid": ask["mid"]})
+                continue
+            if batch is not None:
+                continue
+        if item is None:
+            shown.append({"id": f"o:{ask['kind']}:{ask['ref']}", "kind": ask["kind"], "state": "open", "bot_id": bot,
+                          "title": ask["kind"], "ask": ask["what"], "mid": ask["mid"], "at": ask["since"], "actions": []})
+            continue
+        shown.append({**item, "mid": ask["mid"] or item.get("message_id")})
+    return shown

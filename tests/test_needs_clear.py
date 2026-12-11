@@ -1,8 +1,9 @@
-"""0.12.34: Clear hides a Needs-you notice until it changes; pending cards and questions stay."""
+"""0.12.34: Clear hides a Needs-you notice until it changes. 1.1.20: pending cards and questions are hidden too (hide only,
+nothing is decided), so Clear all clears all."""
 from botoffice import needs_you
 
 
-def test_clear_hides_notices_but_never_pending_cards_or_questions(tmp_path, monkeypatch):
+def test_clear_hides_every_kind_including_pending_cards_and_questions(tmp_path, monkeypatch):
     from botoffice.store import JobStore
     store = JobStore(tmp_path / "db.sqlite3")
     raw = [
@@ -15,10 +16,10 @@ def test_clear_hides_notices_but_never_pending_cards_or_questions(tmp_path, monk
     monkeypatch.setattr(needs_you, "needs_you",
                         lambda s, with_cleared=False: real(s, [dict(item) for item in raw], with_cleared))
     ids = [item["id"] for item in raw] + ["x:unknown"]
-    assert needs_you.clear(store, ids) == 2
-    left = needs_you.needs_you(store)
-    assert [item["id"] for item in left] == ["p:5:pending", "q:9:open"]
-    assert all(item["clearable"] is False for item in left)
+    assert needs_you.clear(store, ids) == 4     # the unknown id is ignored
+    assert needs_you.needs_you(store) == []
+    assert [item["id"] for item in needs_you.needs_you(store, with_cleared=True)] == [i["id"] for i in raw]
+    assert all(item["clearable"] is True for item in needs_you.needs_you(store, with_cleared=True))
     # the same failure with a new job id is a new item: it shows again
     raw[0]["id"] = "r:b:crash:j2"
     assert "r:b:crash:j2" in [item["id"] for item in needs_you.needs_you(store)]

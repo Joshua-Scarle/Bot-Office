@@ -1,4 +1,4 @@
-"""Device companion, server side: pairing, device tokens, laptop leases (1.1.18), action cards, audit."""
+"""Device companion, server side: pairing, device tokens, laptop leases (1.1.21), action cards, audit."""
 import asyncio
 import json
 from contextlib import closing
@@ -151,7 +151,7 @@ def cards(store):
 
 
 def lease(store, job, machine, reason="copy the CAD exports from the laptop's Projects folder", text="yes"):
-    """1.1.18: the bot asks in chat, the owner's own reply opens the job's lease."""
+    """1.1.21: the bot asks in chat, the owner's own reply opens the job's lease."""
     asked = machine_consent.ask(store, job, machine, reason)
     message = store.add_message(job.bot_id, "user", text, job_id=job.id)
     outcome = machine_consent.on_owner_message(store, str(job.bot_id), message.id, text, str(job.id),
@@ -176,7 +176,7 @@ def test_revoke_kills_tokens_leases_and_pending_requests(tmp_path):
         machines.rotate(store, machine["id"])
 
 
-# --- leases (1.1.18: one per job, from the owner's reply in chat) ---
+# --- leases (1.1.21: one per job, from the owner's reply in chat) ---
 
 def test_no_lease_no_call_and_no_card(tmp_path):
     store, bot, machine, job = setup(tmp_path)
@@ -441,7 +441,7 @@ def test_owner_api_and_agent_token_scope(settings):
         assert client.get("/v1/machines", headers=agent).status_code == 401
         assert client.get("/v1/machines/audit", headers=agent).status_code == 401
         assert client.post("/v1/machines/stop-all", headers=agent).status_code == 401
-        # 1.1.18: no lease, no call (refused before the computer is asked), and no card
+        # 1.1.21: no lease, no call (refused before the computer is asked), and no card
         answer = client.post("/v1/agent/machines/requests", headers=agent,
                              json={"tool": "ls", "args": {"path": "/srv"}})
         assert answer.status_code == 403 and answer.json()["detail"] == machine_consent.NO_LEASE

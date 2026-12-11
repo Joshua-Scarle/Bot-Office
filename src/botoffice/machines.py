@@ -14,7 +14,7 @@ Security shape (docs/COMPUTERS.md):
   is compared in constant time. It works only after the owner clicks Activate with the device's
   fingerprint on screen. Rotation keeps the old token for 5 minutes. Revoke ends it at once. The
   master token is never a device token (other prefix, and the WebSocket takes nothing else).
-- 1.1.18 laptop leases (machine_consent.py, docs/COMPUTERS.md): a bot asks in chat with a reason
+- 1.1.21 laptop leases (machine_consent.py, docs/COMPUTERS.md): a bot asks in chat with a reason
   (``machine ask``); only the owner's own chat reply "yes" opens a lease (machine_grants kind "lease",
   scope shell) bound to computer, bot and ONE job. Without a live lease every call is refused (no card).
   Inside it calls run without cards, except the hard guards: a ``run`` that may delete or overwrite files
@@ -152,7 +152,7 @@ def init_tables(db: sqlite3.Connection) -> None:
     db.execute("CREATE INDEX IF NOT EXISTS machine_audit_machine ON machine_audit(machine_id, id)")
     db.execute("CREATE INDEX IF NOT EXISTS machine_audit_job ON machine_audit(job_id)")
     add_columns(db, "approvals", (("machine_id", "TEXT"),))
-    # 1.1.18: leases (kind "lease") carry the owner's consent; machine_cards.request_id marks a per-action card
+    # 1.1.21: leases (kind "lease") carry the owner's consent; machine_cards.request_id marks a per-action card
     add_columns(db, "machine_grants", (("reason", "TEXT"), ("consent_id", "INTEGER"), ("request_message_id", "INTEGER"),
                                        ("approval_message_id", "INTEGER"), ("approval_text", "TEXT"),
                                        ("approved_at", "TEXT"), ("end_message_id", "INTEGER")))
@@ -447,7 +447,7 @@ def update_machine(store: JobStore, machine_id: str, *, name: str | None = None,
         if mode is not None:
             if mode not in PROMPT_MODES:
                 raise MachineError(f"prompt mode is one of {', '.join(PROMPT_MODES)}", 400)
-            # 1.1.18: stored for compatibility only; no mode skips the owner's consent in chat
+            # 1.1.21: stored for compatibility only; no mode skips the owner's consent in chat
             db.execute("UPDATE machines SET prompt_mode=? WHERE id=?", (mode, machine_id))
             audit(db, "prompt_mode", machine_id=machine_id, detail=mode)
     return get_machine(store, machine_id)
@@ -646,7 +646,7 @@ def set_grant_cap(store: JobStore, minutes: object) -> int:
     return minutes
 
 
-# --- grants (1.1.18: leases from the owner's chat reply) ---
+# --- grants (1.1.21: leases from the owner's chat reply) ---
 
 LEASE = "lease"
 TERMINAL = ("succeeded", "failed", "cancelled", "needs_login", "incomplete")
@@ -774,11 +774,11 @@ def _drop_approved(db: sqlite3.Connection, why: str, *, grant_id: int | None = N
                    "AND status IN ('pending','approved')", (why, _stamp(), machine_id))
 
 
-LEGACY_END = "replaced by chat consent (1.1.18)"
+LEGACY_END = "replaced by chat consent (1.1.21)"
 
 
 def sweep(store: JobStore) -> list[int]:
-    """End leases whose job ended (any terminal state) or whose cap passed, and every pre-1.1.18 grant
+    """End leases whose job ended (any terminal state) or whose cap passed, and every pre-1.1.21 grant
     (per-task card grants and remembered ones: consent is always asked in chat now). Returns the ended
     grant ids (the hub cancels their calls)."""
     stamp = _stamp()
@@ -994,7 +994,7 @@ def request_view(item: dict) -> dict:
 
 
 def expire(store: JobStore) -> int:
-    """Cards past their timeout, whose job stopped, or from the pre-1.1.18 per-task flow: expired (a deny),
+    """Cards past their timeout, whose job stopped, or from the pre-1.1.21 per-task flow: expired (a deny),
     with their waiting calls. Allowed calls never started within APPROVED_TTL: expired too. Then the sweep."""
     stamp = _stamp()
     notes: list[tuple[str, int, str]] = []

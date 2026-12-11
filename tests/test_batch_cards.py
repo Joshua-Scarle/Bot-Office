@@ -108,7 +108,7 @@ def test_batch_of_own_cards_is_one_needs_you_item_and_one_click_grants_each_once
     assert len(batches) == 1 and [c["approval_id"] for c in batches[0]["commands"]] == [a, b]
     assert ASKS in batches[0]["command"] and ASKS_B in batches[0]["command"] and "deploy steps" in batches[0]["ask"]
     assert not [i for i in items if i["kind"] == "approval"]             # the cards show only inside the batch
-    assert not needs_you.clearable(batches[0])
+    assert needs_you.clearable(batches[0])   # 1.1.20: Clear all hides it from the list only; the batch stays pending
     store.finish(job.id, JobStatus.INCOMPLETE, outcome=f"waiting_on_user: approval batch #{batch['id']}")
 
     approved = approval_batch.approve(rules, batch["id"], seen=0)

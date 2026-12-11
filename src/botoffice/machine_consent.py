@@ -1,4 +1,4 @@
-"""1.1.18: job-scoped laptop leases from the owner's own chat reply (no approval card).
+"""1.1.21: job-scoped laptop leases from the owner's own chat reply (no approval card).
 
 Owner (Joshua, Dec 10 2026): bots may use his laptop, but each job needs a reason and his *verbal*
 approval in chat, not a card per action.
@@ -305,6 +305,11 @@ def _open_lease(db: sqlite3.Connection, store: JobStore, consent: sqlite3.Row, j
     return int(cursor.lastrowid)
 
 
+# (after this post, a bare yes is no longer his first message since the request, so it says to use Reply)
+NOT_COUNTED_TEXT = ("A yes from this connection doesn't count; reply from the public page, using Reply on the "
+                    "laptop access request.")
+
+
 def on_owner_message(store: JobStore, bot_id: str, message_id: int, text: str, message_job_id: str | None, *,
                      interactive: bool = False, reply_to: int | None = None) -> dict | None:
     """Called ONLY from the owner's chat post (api.post_message, after it is stored). Ends live leases
@@ -315,9 +320,10 @@ def on_owner_message(store: JobStore, bot_id: str, message_id: int, text: str, m
     happened, or None."""
     from . import machines
     bot_id = str(bot_id)
-    verdict = classify(text) if interactive else None
+    said = classify(text)
+    verdict = said if interactive else None
     stop = is_stop(text)
-    if verdict is None and not stop:
+    if said is None and not stop:
         return None
     stamp = _stamp()
     ended: list[int] = []
@@ -345,6 +351,10 @@ def on_owner_message(store: JobStore, bot_id: str, message_id: int, text: str, m
             consent = None  # written before the request: never an answer to it
         if consent is not None and verdict is not None and not stop and not _answers(db, consent, msg, reply_to):
             consent = None  # not his first message since the request, and not a reply to it: left pending
+        if consent is not None and said is not None and verdict is None and not stop and _answers(db, consent, msg, reply_to):
+            # 1.1.21 (review item 11): a yes/no from a connection that cannot answer (the local page or tunnel, a
+            # bearer client) is ignored, but never silently: the route posts NOT_COUNTED_TEXT
+            return {"not_counted": consent["id"], "ended": ended}
         if consent is not None and (stop or verdict == "no"):
             status = "stopped" if stop and verdict != "no" else "denied"
             db.execute("UPDATE machine_consents SET status=?, decided_at=?, decision_message_id=?, decision_job_id=?, "
@@ -401,7 +411,7 @@ def needs_you_items(db: sqlite3.Connection, bots: dict) -> list[dict]:
             continue
         items.append({"id": f"lc:{row['id']}:pending", "kind": "laptop", "state": "pending", "bot_id": row["bot_id"],
                       "bot_name": bot["name"], "notify": bool(bot["notify"]), "consent_id": row["id"],
-                      "job_id": row["job_id"], "title": "Laptop access request",
+                      "job_id": row["job_id"], "title": "Laptop access request", "mid": row["request_message_id"],
                       "ask": (f"{bot['name']} asks for your laptop ({row['machine_name'] or 'computer'}) for this job: "
                               f"{row['reason'][:200]} Reply yes or no in its chat."),
                       "at": row["created_at"], "actions": ["open"]})

@@ -31,7 +31,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from . import approval_batch, approval_classes, attachments, auto_merge, avatars, baseline, continuation, duet_bridge, git_guard, github_access, grok_bridge, health
+from . import approval_batch, approval_classes, attachments, auto_merge, avatars, baseline, continuation, desktop_notify, duet_bridge, git_guard, github_access, grok_bridge, health
 from . import bot_desktops, email_policy, failures, grouping, isolation, needs_you, notify, recall, safefs, team, vnc, yolo
 from . import policy as policy_mod
 from . import machine_consent, machines_api
@@ -2631,12 +2631,35 @@ def create_app(
     async def agent_asks(job: Job = Depends(agent_scope)) -> list[dict]:  # noqa: B008
         """Dec 4: this bot's asks still waiting on the owner (owner_asks.py), live. Read-only: each clears when
         resolved (the owner answers, approves/denies or replies; the bot updates its task or ends a later turn
-        in another state). There is no resolve command: cards are the owner's to settle."""
+        in another state). Read-only; `bot-task asks clear` (POST /v1/agent/asks/clear) withdraws its own reply/task asks;
+        cards are the owner's to settle."""
         from . import owner_asks
         moment = datetime.now(UTC)
         with closing(store._connect()) as db:
             asks = owner_asks.open_asks(db, str(job.bot_id), moment).get(str(job.bot_id), [])
         return [{**item, "age": owner_asks.age(item["since"], moment)} for item in asks]
+
+    @app.post("/v1/agent/asks/clear")
+    async def agent_asks_clear(job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
+        """1.1.20: the bot no longer needs the owner: hides ITS OWN reply and task asks (red badge and Needs-you) and
+        dismisses its own unattended "blocked" / "waiting on you" turns. Approval and question cards are never touched
+        (only the owner settles them); they are listed in "left"."""
+        from . import owner_asks
+        with closing(store._connect()) as db:
+            done = owner_asks.clear_own(db, str(job.bot_id))
+        # a waiting turn can be both a reply ask (ref = job id) and an unattended item: count each turn once
+        seen = {ref for _, ref in done.pop("refs", [])}
+        done["cleared"] += len([j for j in needs_you.dismiss_own_waiting(store, str(job.bot_id)) if j not in seen])
+        return done
+
+    @app.get("/v1/bots/{bot_id}/owner-asks", dependencies=[Depends(auth)])
+    async def bot_owner_asks(bot_id: UUID) -> list[dict]:
+        """1.1.20: the red badge's click: every open ask of this bot (empty = no badge)."""
+        from . import owner_asks
+        _bot(bot_id)
+        mine = [item for item in needs_you.needs_you(store, with_cleared=True) if item.get("bot_id") == str(bot_id)]
+        with closing(store._connect()) as db:
+            return owner_asks.panel(db, str(bot_id), mine)
 
     def _batch_call(fn, *args, **kwargs):
         try:
@@ -3390,7 +3413,7 @@ def create_app(
         return MessagePosted(message=message, job=job, delivery=delivery, delivery_note=note)
 
     def _interactive_owner() -> bool:
-        """1.1.18 fix round 1: the request carries the owner's own signed-in browser session (the identity
+        """1.1.21 fix round 1: the request carries the owner's own signed-in browser session (the identity
         RemoteAccessMiddleware set after checking it: role owner, a person, via the Access JWT or a
         passkey/password session; the public URL's UI always arrives this way). The master bearer token
         (identity None), service tokens, remote clients, bridges and automation are not."""
@@ -3399,7 +3422,7 @@ def create_app(
                 and identity.via in ("jwt", "passkey"))
 
     async def _laptop_consent(bot: Bot, message: Message, job: Job, *, interactive: bool) -> None:
-        """1.1.18: the owner's chat post (this route only, never a bot, an inbox post, a routine or an agent
+        """1.1.21: the owner's chat post (this route only, never a bot, an inbox post, a routine or an agent
         token) may end the bot's laptop lease (stop, from any owner-authenticated caller: the safe direction)
         and, only from an interactive owner session (*interactive*, proved by the route), answer its laptop
         request (yes / no). A failure is never silent: the owner gets a chat line and the log has it."""
@@ -3445,6 +3468,8 @@ def create_app(
             store.add_message(bot.id, "system", "Laptop access refused for this job.", source="chat")
         elif outcome.get("ended"):
             store.add_message(bot.id, "system", "Laptop access ended.", source="chat")
+        elif outcome.get("not_counted"):  # 1.1.21: a yes/no from a connection that cannot answer the request
+            store.add_message(bot.id, "system", machine_consent.NOT_COUNTED_TEXT, source="chat")
 
     async def _laptop_consent_failed(bot: Bot, message: Message) -> None:
         if not (machine_consent.classify(message.text) or machine_consent.is_stop(message.text)):
@@ -3958,6 +3983,11 @@ def create_app(
     @app.get("/v1/needs-you", dependencies=[Depends(auth)])
     async def get_needs_you() -> list[dict]:
         items = needs_you.needs_you(store)
+        if desktop_notify.feed_alive(settings.data_dir):
+            # 1.1.18: the laptop notifier is connected and announces these; the tab must not announce them again
+            for item in items:
+                if desktop_notify.covers(item):
+                    item["notify"] = False
         options: dict[str, list[dict]] = {}
         for item in items:
             if item["kind"] == "usage_limit":
@@ -4328,7 +4358,7 @@ def create_app(
 
     @app.post("/v1/needs-you/clear", dependencies=[Depends(auth)])
     async def clear_needs_you(body: NeedsYouClear) -> dict:
-        """0.12.34: hide these items until they change (pending cards and open questions stay)."""
+        """0.12.34: hide these items until they change. 1.1.20: every kind (a card or question is only hidden here, not decided)."""
         return {"cleared": needs_you.clear(store, body.ids)}
 
     @app.post("/v1/needs-you/dismiss", response_model=Assignment, dependencies=[Depends(auth)])

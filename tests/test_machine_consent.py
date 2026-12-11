@@ -1,4 +1,4 @@
-"""1.1.18: laptop access by the owner's own chat reply, once per job (machine_consent.py).
+"""1.1.21: laptop access by the owner's own chat reply, once per job (machine_consent.py).
 
 Owner (Joshua, Dec 10 2026): "they need a reason and my verbal approval to do so (not an approval card since I
 don't want to approve every action, only approve every general task/job)".
@@ -623,11 +623,31 @@ def test_api_busy_database_once_is_retried_and_succeeds(app, monkeypatch):
     assert not any(m.text == machine_consent.FAILED_TEXT for m in store.list_messages(bot.id))
 
 
+def test_api_non_interactive_yes_gets_one_line_and_no_lease(app):
+    """1.1.21 (review item 11): a yes from the bearer token / local page is ignored but never silently."""
+    client, store, bot, machine, job, agent = app
+    client.post("/v1/agent/machines/consent", headers=agent, json={"reason": REASON})
+    assert client.post(f"/v1/bots/{bot.id}/messages", headers=H, json={"text": "yes"}).status_code == 201
+    assert leases(store) == [] and consents(store)[0]["status"] == "pending"
+    texts = [m.text for m in store.list_messages(bot.id)]
+    assert texts.count(machine_consent.NOT_COUNTED_TEXT) == 1
+    # a plain message (not a yes/no) gets no line, and with no request pending a yes gets none either
+    client.post(f"/v1/bots/{bot.id}/messages", headers=H, json={"text": "how is it going"})
+    assert [m.text for m in store.list_messages(bot.id)].count(machine_consent.NOT_COUNTED_TEXT) == 1
+
+
+def test_non_interactive_yes_with_nothing_pending_says_nothing(office):
+    store, bot, machine, job = office
+    _, outcome = owner(store, job, "yes", interactive=False)
+    assert outcome is None
+
+
 def test_non_interactive_yes_or_no_never_answers_but_stop_does(office):
     store, bot, machine, job = office
     machine_consent.ask(store, job, machine, REASON)
+    asked = consents(store)[0]
     _, outcome = owner(store, job, "yes", interactive=False)
-    assert outcome is None and leases(store) == []
+    assert outcome == {"not_counted": asked["id"], "ended": []} and leases(store) == []  # 1.1.21: said, not silent
     _, outcome = owner(store, job, "no", interactive=False)
     assert outcome is None and consents(store)[0]["status"] == "pending"
     _, outcome = owner(store, job, "stop", interactive=False)
@@ -728,3 +748,57 @@ def test_running_a_file_pushed_in_the_same_job_raises_a_card(office):
         item = machines.record_request(store, job, machine, "run", {**RUN, "argv": None, "sh": None, **args})
         assert item["status"] == "pending" and item["approval_id"], args
     assert machines.record_request(store, job, machine, "run", {**RUN, "argv": ["make", "test"]})["status"] == "approved"
+
+
+# --- 1.1.21: merged onto live 1.1.20 (red badge list, desktop feed, Needs-you clear) ---
+
+def test_laptop_request_shows_on_the_red_badge_and_its_list_until_decided(office):
+    from botoffice import owner_asks
+    store, bot, machine, job = office
+    asked = machine_consent.ask(store, job, machine, REASON)
+    with closing(store._connect()) as db:
+        asks = owner_asks.open_asks(db, str(bot.id))[str(bot.id)]
+    laptop = [a for a in asks if a["kind"] == "laptop"]
+    assert len(laptop) == 1 and laptop[0]["mid"] == asked["message_id"] and laptop[0]["ref"] == str(asked["consent_id"])
+    assert owner_asks.badge(laptop)[1] == "laptop access"
+    with closing(store._connect()) as db:
+        shown = owner_asks.panel(db, str(bot.id), needs_you.needs_you(store, with_cleared=True))
+    item = next(i for i in shown if i["kind"] == "laptop")
+    assert item["actions"] == ["open"] and item["mid"] == asked["message_id"] and item["id"] == f"lc:{asked['consent_id']}:pending"
+    owner(store, job, "no")
+    with closing(store._connect()) as db:
+        assert not [a for a in owner_asks.open_asks(db, str(bot.id)).get(str(bot.id), []) if a["kind"] == "laptop"]
+    assert not [i for i in needs_you.needs_you(store) if i["kind"] == "laptop"]
+
+
+def test_owner_may_clear_a_laptop_request_from_needs_you_and_it_stays_answerable(office):
+    store, bot, machine, job = office
+    asked = machine_consent.ask(store, job, machine, REASON)
+    item_id = f"lc:{asked['consent_id']}:pending"
+    item = next(i for i in needs_you.needs_you(store) if i["id"] == item_id)
+    assert item["clearable"] and item["mid"] == asked["message_id"]
+    assert needs_you.clear(store, [item_id]) == 1
+    assert not [i for i in needs_you.needs_you(store) if i["kind"] == "laptop"]
+    assert consents(store)[0]["status"] == "pending"  # Clear only hides it; the yes in chat still answers
+    _, outcome = owner(store, job, "yes")
+    assert outcome["approved"] == asked["consent_id"] and len(leases(store)) == 1
+
+
+def test_desktop_feed_announces_a_laptop_request_from_its_consent_row_not_an_approval(office):
+    from botoffice import desktop_notify as dn
+    store, bot, machine, job = office
+    # an unrelated decided approval card with the same id as the consent must not hide the request
+    with closing(store._connect()) as db:
+        db.execute("INSERT INTO approvals (id, bot_id, job_id, tool, summary, input_hash, scope, source, status, created_at) "
+                   "VALUES (1,?,?,?,?,?,?,?,?,?)", (str(bot.id), str(job.id), "Bash", "ls", "h", "once", "gate", "denied", now()))
+    asked = machine_consent.ask(store, job, machine, REASON)
+    assert asked["consent_id"] == 1
+    with closing(dn._connect(store.path)) as db:
+        through, events = dn.scan(db, 0)
+    laptop = [e for e in events if REASON[:30] in e["text"]]
+    assert len(laptop) == 1 and laptop[0]["hash"] == f"#bot={bot.id}" and laptop[0]["text"].startswith("Laptop access: ")
+    assert dn.covers({"kind": "laptop", "state": "pending"})
+    owner(store, job, "no")
+    with closing(dn._connect(store.path)) as db:
+        _, events = dn.scan(db, 0)
+    assert not [e for e in events if REASON[:30] in e["text"]]

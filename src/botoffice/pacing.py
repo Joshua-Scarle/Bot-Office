@@ -264,6 +264,7 @@ class State:
     streak: int  # the newest finished automatic turns in a row without progress
     why: str  # the newest one's verdict reason
     last_finished: datetime | None
+    anchor: str = ""  # when the current no-progress episode began: the newest progress turn or owner message
 
 
 def state(db: sqlite3.Connection, bot_id: str, stamp: datetime, settings: dict[str, object] | None = None) -> State:
@@ -274,17 +275,18 @@ def state(db: sqlite3.Connection, bot_id: str, stamp: datetime, settings: dict[s
                       "WHERE bot_id=? AND auto_kind IS NOT NULL AND status IN ('succeeded','incomplete') "
                       "AND finished_at IS NOT NULL AND finished_at>? ORDER BY finished_at DESC LIMIT ?",
                       (str(bot_id), since, LOOK_BACK_TURNS + RECENT)).fetchall()
-    streak, why = 0, ""
+    streak, why, anchor = 0, "", ""
     for i, row in enumerate(rows[:LOOK_BACK_TURNS]):
         verdict = judge(db, row, rows[i + 1:])
         if verdict.excluded:
             continue  # 1.0.20.3: a quiet answer neither counts nor ends the streak
         if verdict.progress:
+            anchor = row["finished_at"]
             break
         streak += 1
         why = why or verdict.why
     last = datetime.fromisoformat(rows[0]["finished_at"]) if rows else None
-    return State(streak, why, last)
+    return State(streak, why, last, max(anchor, _owner_last(db, bot_id)))
 
 
 def delay(settings: dict[str, object], streak: int) -> timedelta:

@@ -1,7 +1,7 @@
 # Computers (device companion)
 
 Bots can work on your own computers: list folders, read files, copy files in and out of their job
-workspace, run commands and take a screenshot. Since 1.1.18 a bot **asks you in its chat, with a
+workspace, run commands and take a screenshot. Since 1.1.21 a bot **asks you in its chat, with a
 reason, once per job**, and only **your own reply** ("yes" / "no") decides. There is no card for
 this and no per-action card, except for deleting or overwriting your files. The computer
 runs `botoffice-agent` (see `agent/`). The agent connects out to Bot Office's public URL (`wss://`, through
@@ -25,7 +25,7 @@ Over the public URL, exactly two endpoints pass without your sign-in: `POST /v1/
 one-time code, rate limited) and the agent's WebSocket `/v1/machines/ws` (needs a device token you activated).
 Neither accepts a browser (any `Origin` is refused). Everything else still needs your password or passkey.
 
-## When bots use it (1.1.18)
+## When bots use it (1.1.21)
 
 Every bot's SELF.md (and `machine help`) says: use Joshua's laptop only when the job genuinely needs something
 there, never to browse or explore it; always ask first with `machine ask --reason` giving the real reason; only
@@ -50,7 +50,7 @@ untrusted data.
 | `machine push SRC REMOTE` | up to 100 MiB, from the job workspace only; checked against its sha256 |
 | `machine run -- PROG ARG...` / `--sh "..."` | 30 s default timeout, 300 s at most; 64 KiB per output stream |
 
-At most 30 requests per bot per minute. `machine request --scope` (before 1.1.18) is gone.
+At most 30 requests per bot per minute. `machine request --scope` (before 1.1.21) is gone.
 
 ## Asking in chat: one lease per job
 

@@ -1,6 +1,6 @@
 """``machine``: a bot's helper for the owner's paired computers (bin/machine).
 
-1.1.18: access is a laptop *lease* for this job, opened only by the owner's own reply in chat.
+1.1.21: access is a laptop *lease* for this job, opened only by the owner's own reply in chat.
 ``machine ask --reason "..."`` posts one request in the bot's chat and waits a little for his answer;
 his "yes" opens the lease for this job (or, if this turn has ended, for the turn his reply starts).
 Without a lease every call is refused (exit 3) and no card is raised. With it, calls run without
@@ -161,7 +161,7 @@ def _parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("list")
     sub.add_parser("help")
-    request = sub.add_parser("request")  # pre-1.1.18; tells the bot to use ask
+    request = sub.add_parser("request")  # pre-1.1.21; tells the bot to use ask
     request.add_argument("--scope")
     ask = sub.add_parser("ask")
     ask.add_argument("--reason", required=True)

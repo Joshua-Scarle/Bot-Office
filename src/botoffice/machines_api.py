@@ -1,7 +1,7 @@
 """HTTP and WebSocket routes for paired computers (see machines.py, machine_consent.py and machine_hub.py).
 
 Owner (master token): /v1/machines... (list, pairing codes, activate, revoke, rotate, flags, live leases
-with End, open laptop requests, Stop all computer access, the grant cap, audit). 1.1.18: a lease opens only
+with End, open laptop requests, Stop all computer access, the grant cap, audit). 1.1.21: a lease opens only
 from the owner's own chat reply (api.post_message -> machine_consent.on_owner_message); the only card left
 is the per-action delete/overwrite card, answered through /v1/approvals/{id}/approve|deny. Unauthenticated: POST /v1/machines/pair
 (rate-limited; it only turns a live code into a computer that still waits for Activate). Device
@@ -276,7 +276,7 @@ def register(app: FastAPI, *, store: JobStore, settings, auth: Callable, agent_s
         if not machines.request_allowed(str(job.bot_id)):
             raise HTTPException(status_code=429, detail="too many computer requests this minute")
         await sweep()
-        if tool == "grant":  # 1.1.18: no card asks for access any more
+        if tool == "grant":  # 1.1.21: no card asks for access any more
             raise HTTPException(status_code=400, detail="machine request is gone: " + machine_consent.NO_LEASE)
         args = call(machines.validate_args, tool, body.get("args"))
         # no lease, no call: refused before the computer is even asked to resolve a path

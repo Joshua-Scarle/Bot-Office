@@ -258,7 +258,7 @@ def desktop_note(job: Job, own_desktop: bool) -> str:
 
 
 # 1.0.9 (owner, Dec 3): the device companion (`machine`, docs/COMPUTERS.md). Every turn, in SELF.md.
-# 1.1.18 (owner, Dec 10): a job-scoped lease from Joshua's own chat reply replaces the per-task card.
+# 1.1.21 (owner, Dec 10): a job-scoped lease from Joshua's own chat reply replaces the per-task card.
 LAPTOP_RULE = ("`machine` reaches Joshua's own laptop. Use it only when the job genuinely needs something there, "
                "never to browse or explore it; do everything else on this server. Always ask first with "
                "`machine ask --reason \"...\"` giving the real reason. Only Joshua's own reply in this chat is "

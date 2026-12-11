@@ -46,8 +46,9 @@ HELP = """bot-task: your assignments, wake-ups and routines (works only inside a
   bot-task approvals skip N [--note WHY]          in the resume turn an approval woke: the approved step is no
         longer needed, so do not run it; closes the card for good (once an hour per step)
 
-  bot-task asks                                   what you are still waiting on the owner for (open cards, tasks
-        waiting on him, your last unanswered waiting_on_user), with ages; each clears once resolved
+  bot-task asks [clear]                           what you are still waiting on the owner for (open cards, tasks
+        waiting on him, your last unanswered waiting_on_user), with ages; each clears once resolved.
+        "clear": you no longer need the owner, so hide your own task/reply asks (cards stay the owner's)
 
   bot-task wake <id>|current|- (--at ISO | --in 2h | --on-change <id>) [--note TEXT]
         wake yourself later (5 min .. 30 days ahead; at most 5 pending, no daily cap: wake-ups of a bot whose
@@ -307,7 +308,14 @@ def main(argv):
                 line += f"  — {item['summary']}"
             print(line)
     elif command == "asks":
-        parser.parse_args(rest)
+        parser.add_argument("action", nargs="?", choices=["clear"])
+        args = parser.parse_args(rest)
+        if args.action == "clear":
+            done = call("POST", "/v1/agent/asks/clear", {})
+            print(f"cleared {done['cleared']} of your asks")
+            for item in done["left"]:
+                print(f"still open (only the owner can settle it): {item['kind']} {item['ref'][:12]}  {item['what']}")
+            sys.exit(0)
         items = call("GET", "/v1/agent/asks")
         if not items:
             print("nothing is waiting on the owner")

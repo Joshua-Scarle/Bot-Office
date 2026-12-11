@@ -1,5 +1,5 @@
 """Device companion end to end: the real app (uvicorn on loopback) and the real agent over a WebSocket,
-driven by bin/machine and the approval API: 1.1.18 laptop leases from the owner's chat reply, the
+driven by bin/machine and the approval API: 1.1.21 laptop leases from the owner's chat reply, the
 delete/overwrite card, End, stop in chat, Stop all, the computer's deny-lists."""
 import asyncio
 import hashlib
@@ -180,7 +180,7 @@ def owner_says(desk, text, job=None):
 
 
 def grant_lease(desk, token=None, job=None):
-    """1.1.18: the bot asks with a reason (agent API), the owner answers yes in chat."""
+    """1.1.21: the bot asks with a reason (agent API), the owner answers yes in chat."""
     status, asked = http(desk["base"], "POST", "/v1/agent/machines/consent", token or desk["agent_token"],
                          {"reason": REASON})
     assert status == 201 and asked["status"] in ("pending", "active"), asked

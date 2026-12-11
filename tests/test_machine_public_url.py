@@ -93,7 +93,7 @@ def _pending_card(store):
     code = machines.create_code(store, "laptop")["code"]
     reply = machines.redeem(store, code, "lap", "Linux", "0.3.0")
     machine = machines.activate(store, reply["machine_id"], reply["fingerprint"])
-    # 1.1.18: the only computer card left is a delete/overwrite action under the owner's chat lease
+    # 1.1.21: the only computer card left is a delete/overwrite action under the owner's chat lease
     from botoffice import machine_consent
     machine_consent.ask(store, job, machine, "tidy the build folder on the laptop for this job")
     message = store.add_message(bot.id, "user", "yes", job_id=job.id)
