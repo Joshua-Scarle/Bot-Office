@@ -574,6 +574,57 @@ def assignment_event(db: sqlite3.Connection, assignment_id: str, kind: str, note
                (assignment_id, kind, note[:2000], job_id, now().isoformat(), actor, assignment_id))
 
 
+def _cache_gate(db: sqlite3.Connection, job_id: str) -> str | None:
+    row = db.execute("SELECT bot_id, slash FROM jobs WHERE id=?", (job_id,)).fetchone()
+    if not row or not row["bot_id"] or '"trigger": "cache"' not in (row["slash"] or ""):
+        return None
+    return cache_hold(db, row["bot_id"], job_id, now())
+
+
+def cache_hold(db: sqlite3.Connection, bot_id: str, job_id: str, current: datetime) -> str | None:
+    """1.2.5: why the bot's cache-expiry compaction (job *job_id*, or the one about to be queued with job_id "")
+    must not run now: the bot has other work (running, queued, a usage-limit parked turn, a pending steer, a task
+    in progress) or its cache is no longer warm. None: it may run."""
+    from . import smart_compact  # late: smart_compact needs the store's settings only at call time
+    horizon = (current + timedelta(seconds=smart_compact.CACHE_TTL_SECONDS)).isoformat()
+    if db.execute("SELECT 1 FROM jobs WHERE bot_id=? AND id!=? AND (status='running' OR (status='queued' AND "
+                  "(not_before IS NULL OR not_before<=? OR failure_kind='usage_limit'))) LIMIT 1",
+                  (bot_id, job_id, horizon)).fetchone():
+        return "the bot has other work"
+    # 1.2.5: queued at background priority, so an owner turn that arrived meanwhile ran first: the bot is active
+    # again (its cache was just renewed), so the compaction no longer pays
+    if db.execute("SELECT 1 FROM jobs WHERE bot_id=? AND id!=? AND started_at IS NOT NULL "
+                  "AND started_at>=(SELECT created_at FROM jobs WHERE id=?) "
+                  "AND (slash IS NULL OR slash NOT LIKE '%\"trigger\"%') LIMIT 1",
+                  (bot_id, job_id, job_id)).fetchone():
+        return "the bot ran a turn since it was queued"
+    if db.execute("SELECT 1 FROM messages WHERE bot_id=? AND steer_status='pending' AND archived_at IS NULL LIMIT 1",
+                  (bot_id,)).fetchone():
+        return "a message is waiting to steer a turn"
+    if db.execute("SELECT 1 FROM assignments WHERE bot_id=? AND status IN ('active','waiting_on_bot') LIMIT 1",
+                  (bot_id,)).fetchone():
+        return "a task is in progress"
+    last = last_model_call(db, bot_id)
+    if last is None or not smart_compact.cache_warm((current - last).total_seconds()):
+        return "the prompt cache is no longer warm"
+    return None
+
+
+def last_model_call(db: sqlite3.Connection, bot_id: str) -> datetime | None:
+    """When the bot's last real (not compaction) turn last made progress: its newest event, else its end. The
+    prompt cache lives from the last model call, which is not the end of a turn that then ran a long tool."""
+    row = db.execute(
+        "SELECT j.id, COALESCE(j.finished_at, j.started_at) AS at FROM jobs AS j WHERE j.bot_id=? AND j.started_at IS NOT NULL "
+        "AND (j.slash IS NULL OR j.slash NOT LIKE '%\"trigger\"%') ORDER BY COALESCE(j.finished_at, j.started_at) DESC "
+        "LIMIT 1", (bot_id,)).fetchone()
+    if not row or not row["at"]:
+        return None
+    # (the scheduler's own start/closing events say nothing about the last model call)
+    event = db.execute("SELECT MAX(created_at) FROM job_events WHERE job_id=? "
+                       "AND kind NOT IN ('start','final','done','memory','steer')", (row["id"],)).fetchone()[0]
+    return datetime.fromisoformat(min(event or row["at"], row["at"]))
+
+
 def _drop_stale_hold(db: sqlite3.Connection, job_id: str, why: str) -> None:
     """A queued automatic turn that should no longer run (continuation.stale_hold) is cancelled with a
     chat line; an active task it belonged to waits for the owner, so it does not stall silently."""
@@ -2217,6 +2268,12 @@ class JobStore:
                 paced = pacing.gate(db, job_id, now())
                 if paced is not None:
                     pacing.hold(db, job_id, paced[0], paced[1], now())
+                    continue
+                kept = _cache_gate(db, job_id)
+                if kept is not None:  # 1.2.5: the cache-expiry compaction no longer pays: cancelled, not run
+                    db.execute("UPDATE jobs SET status=?, finished_at=?, error=? WHERE id=? AND status=?",
+                               (JobStatus.CANCELLED.value, now().isoformat(), f"not run: {kept}", job_id,
+                                JobStatus.QUEUED.value))
                     continue
                 wpaced = weekly_pacing.gate(db, job_id, now())
                 if wpaced is not None:

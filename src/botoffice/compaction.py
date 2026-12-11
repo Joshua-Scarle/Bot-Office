@@ -197,7 +197,9 @@ history, so keep only what the bot needs for its current work and its long-horiz
 - Upcoming or scheduled tasks and precisely how to do them when the time comes (commands, paths, \
 people, conditions, safety rules).
 - Key decisions with a one-line reason, standing rules and constraints from the user.
-- Open questions still waiting on someone.
+- Open questions still waiting on someone, above all questions the bot put to the owner and every owner \
+message not yet fully acted on (keep their substance and the owner's own words where they matter).
+- The ids, paths, URLs and branch or commit names the work above refers to.
 - The last user request and whether it has been answered.
 - Date every state you keep ("as of <date time ET>"): the summary is a snapshot that will age.
 Drop finished tasks and their details, directory listings, file contents, long command or test \

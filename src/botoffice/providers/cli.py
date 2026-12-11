@@ -790,6 +790,8 @@ class CliAdapter:
                 interrupted_at = now
                 self._signal_group(proc, signal.SIGINT)
 
+        compacting = bool(getattr(job, "slash", None) and '"trigger"' in job.slash)
+
         async def feed() -> None:
             nonlocal initial_text
             data = self._stdin(job)
@@ -814,10 +816,14 @@ class CliAdapter:
                             break
                     elif state:
                         messages = pending()
+                        if compacting and messages is not None:
+                            messages = []  # none is sent to a compaction turn, none may keep it open
                         if (messages == [] and state.unparsed_at is not None
                                 and time.monotonic() - state.unparsed_at >= CLAUDE_UNPARSED_GRACE):
                             break  # that line was probably the result
                         for message in messages or []:
+                            # (a compaction turn takes no steer: the message stays pending and the scheduler
+                            # queues it as the owner's next turn when the compaction ends)
                             if message.id not in state.sent:
                                 text = _steer_prompt(message, workspace)
                                 state.sent[message.id] = text

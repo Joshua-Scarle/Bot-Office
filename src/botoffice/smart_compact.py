@@ -58,9 +58,9 @@ from .compaction import (
 )
 
 ENGINES = ("claude", "codex", "antigravity")  # the CLIs Bot Office can compact headless
-TRIGGERS = ("hard", "smart", "bot", "manual", "idle")
+TRIGGERS = ("hard", "smart", "bot", "manual", "idle", "cache")
 TRIGGER_LABELS = {"hard": "auto at the hard limit", "smart": "smart", "bot": "asked by the bot", "manual": "manual",
-                  "idle": "on a wake after an idle hour"}
+                  "idle": "on a wake after an idle hour", "cache": "to save cache cost"}
 KEY = "compaction"
 DEFAULTS: dict[str, Any] = {
     "smart": True,  # compact early at a natural break
@@ -68,12 +68,21 @@ DEFAULTS: dict[str, Any] = {
     "bot_requests": True,  # `desk compact` is honoured
     "cooldown_min": 10,  # no smart compaction this soon after the last compaction of the bot
     "nudge": True,  # 0.12.56: above the threshold, each turn asks the bot to compact or say why not
+    # 1.2.5: an idle Claude bot is compacted shortly before its prompt cache expires (see cache_due)
+    "idle_cache": True,
+    "idle_cache_min_tokens": 40_000,  # a smaller context is not worth a compaction turn (break-even is about 23k)
+    "idle_cache_margin_min": 5,  # compact this long before the cache expires (the cache lives CACHE_TTL_SECONDS)
+    "idle_cache_per_hour": 6,  # at most this many cache-expiry compactions queued per hour, all bots together
 }
-BOOLS = ("smart", "bot_requests", "nudge")
-BOUNDS = {"soft_pct": (1, 95), "cooldown_min": (0, 1440)}
+BOOLS = ("smart", "bot_requests", "nudge", "idle_cache")
+BOUNDS = {"soft_pct": (1, 95), "cooldown_min": (0, 1440), "idle_cache_min_tokens": (5_000, 1_000_000),
+          "idle_cache_margin_min": (4, 30), "idle_cache_per_hour": (1, 100)}
 ENV = {"smart": "BOT_OFFICE_SMART_COMPACT", "soft_pct": "BOT_OFFICE_SMART_COMPACT_PCT",
        "bot_requests": "BOT_OFFICE_BOT_COMPACT", "cooldown_min": "BOT_OFFICE_SMART_COMPACT_COOLDOWN_MIN",
-       "nudge": "BOT_OFFICE_COMPACT_NUDGE"}
+       "nudge": "BOT_OFFICE_COMPACT_NUDGE", "idle_cache": "BOT_OFFICE_IDLE_CACHE_COMPACT",
+       "idle_cache_min_tokens": "BOT_OFFICE_IDLE_CACHE_MIN_TOKENS",
+       "idle_cache_margin_min": "BOT_OFFICE_IDLE_CACHE_MARGIN_MIN",
+       "idle_cache_per_hour": "BOT_OFFICE_IDLE_CACHE_PER_HOUR"}
 BOT_COOLDOWN_SECONDS = 120  # a bot cannot have its session compacted more often than this
 STATE_FILE = "context.json"
 LOG_FILE = "compactions.jsonl"
@@ -85,6 +94,9 @@ IDLE_WAKE_SECONDS = 3600  # a wake after this long idle ...
 IDLE_WAKE_TOKENS = 100_000  # ... with more context than this compacts first
 WAKE_SOURCES = ("wakeup", "routine", "trigger", "inbox")  # turns that wake an idle bot (not the owner's chat)
 PENDING_MAX_SECONDS = 24 * 3600  # a requested compaction still pending after this long is dropped
+CACHE_ENGINES = ("claude",)  # the engines that charge for cache writes (Codex, Cursor and Antigravity report none)
+CACHE_TTL_SECONDS = 3600  # Claude Code's extended prompt cache, measured: turns after a gap over 3600 s re-write the context
+CACHE_LAST_CALL_SECONDS = 120  # a compaction started with less than this left would miss the cache
 MIN_TOKENS = 2 * CODEX_LIMIT_FLOOR  # less than this is not worth a compaction turn
 _lock = threading.Lock()
 
@@ -396,6 +408,12 @@ def status_line(trigger: str, before: int | None, after: int | None, duration_ms
                 *, ran: bool = True, unknown: bool = False) -> str:
     """The one chat line: ``Conversation compacted (smart: 250k → 20k tokens, 41.2s)``."""
     label = TRIGGER_LABELS.get(trigger, trigger)
+    if trigger == "cache" and ran and not unknown:  # 1.2.5: "Compacted to save cache cost (108k → 6k tokens, 31.0s)"
+        details = [f"{tokens_label(before)} → {tokens_label(after)} tokens"] \
+            if isinstance(before, int) and isinstance(after, int) else []
+        if isinstance(duration_ms, int | float) and not isinstance(duration_ms, bool) and duration_ms > 0:
+            details.append(f"{duration_ms / 1000:.1f}s")
+        return "Compacted to save cache cost" + (f" ({', '.join(details)})" if details else "")
     if unknown:
         return f"Compaction turn finished ({label}); the CLI did not report whether it compacted."
     if not ran:
@@ -491,6 +509,14 @@ def decide(trigger: str, *, tokens: int | None, hard: int, settings: dict[str, A
         if since is not None and since < settings["cooldown_min"] * 60:
             return False, "compacted recently"
         return True, "a wake after more than an hour idle"
+    if trigger == "cache":
+        if not settings["idle_cache"]:
+            return False, "cache-expiry compaction is off"
+        if not isinstance(tokens, int) or tokens < settings["idle_cache_min_tokens"]:
+            return False, "the context is too small for a compaction to pay"
+        if since is not None and since < settings["cooldown_min"] * 60:
+            return False, "compacted recently"
+        return True, "the prompt cache is about to expire on an idle bot"
     if trigger == "bot":
         if not settings["bot_requests"]:
             return False, "bot requests are turned off"
@@ -516,6 +542,21 @@ def decide(trigger: str, *, tokens: int | None, hard: int, settings: dict[str, A
     if _thrashing(tokens, soft_limit, hard, last):
         return False, "the last compaction left the context near the threshold"
     return True, f"{tokens_label(tokens)} ≥ soft threshold {tokens_label(soft_limit)}"
+
+
+def cache_warm(idle_seconds: float) -> bool:
+    """The prompt cache is still alive (with CACHE_LAST_CALL_SECONDS to spare) *idle_seconds* after the last call."""
+    return idle_seconds <= CACHE_TTL_SECONDS - CACHE_LAST_CALL_SECONDS
+
+
+def cache_due(idle_seconds: float | None, settings: dict[str, Any]) -> bool:
+    """An idle bot's prompt cache (measured from its last model call) is in the compaction window: from
+    ``idle_cache_margin_min`` before it expires until CACHE_LAST_CALL_SECONDS before, after which the compaction
+    would start on a cache that is gone (and pay the full write it was meant to avoid)."""
+    if idle_seconds is None:
+        return False
+    return CACHE_TTL_SECONDS - settings["idle_cache_margin_min"] * 60 <= idle_seconds \
+        <= CACHE_TTL_SECONDS - CACHE_LAST_CALL_SECONDS
 
 
 def codex_limit(tokens: int | None) -> int:

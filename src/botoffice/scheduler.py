@@ -17,7 +17,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from . import attachments, autocontinue, baseline, continuation, failures, git_guard, isolation, needs_you, procs
 from . import freshness, house_style, quiet, rules_sync, safefs, shared_work, smart_compact, stall_sweep
@@ -37,7 +37,7 @@ from .memory import MAX_MEMORY_BYTES, Memory, Merge
 from .providers.base import ProviderAdapter, RunResult
 from .providers.cli import REPO_BIN, SESSION_ENGINES, CliAdapter, archive_session
 from .rules import Rules, gate_state, github_token, github_token_path, helpers_reachable, is_unattended
-from .store import VIEW_QUEUED_LIMIT, JobStore, RoutineChanged, now
+from .store import SOURCE_PRIORITY, VIEW_QUEUED_LIMIT, JobStore, RoutineChanged, cache_hold, last_model_call, now
 from .streaming import EventSink
 from .turns import InboxLimitError, MessageHeldError, TurnError, Turns
 from .watchers import Watchers
@@ -121,6 +121,9 @@ class _NotABreak(Exception):
     """0.12.54: the natural break ended while a compaction turn was being queued (rolled back)."""
 
 
+CACHE_SCAN_SECONDS = 20.0  # 1.2.5: how often the loop looks for idle bots whose prompt cache is about to expire
+
+
 def _queue_ahead(db, bot_id: str, new_job_id: str, floor: datetime | None) -> None:
     """Usage fixes: date the compaction turn *new_job_id* just before the oldest queued turn of the bot (and *floor*,
     the turn that asked for it), so the claim (oldest first among equal priorities) takes it before them."""
@@ -176,6 +179,7 @@ class Scheduler:
         self._sinks: dict[str, EventSink] = {}
         self._steer_deferrals: dict[str, int] = {}
         self._compact_lines: dict[str, str] = {}  # 0.12.54: a compaction turn's chat line, by job id
+        self._cache_checked_at = 0.0  # 1.2.5: monotonic time of the last cache-expiry compaction scan
         self._idle_checked: set[str] = set()  # usage fixes: queued wake turns already checked for an idle compaction
         self._last_tick = 0.0
         self._last_watchdog = 0.0
@@ -325,6 +329,11 @@ class Scheduler:
             except Exception:
                 # review P3: reaping reads the database and starts finishers; an error there must not end the loop
                 log.exception("reaping finished run tasks failed; the next pass retries")
+            if not self._pause_seen:
+                try:  # 1.2.5: an idle bot is compacted shortly before its prompt cache expires
+                    self._cache_expiry_compactions()
+                except Exception:
+                    log.exception("cache-expiry compaction check failed")
             # 1.1.0: the owner lanes first (they only take the owner's turns, OWNER_LANE_MAX_PRIORITY, never an
             # automatic /compact), then the general lanes (any turn, the owner's first). Owner turns use the owner
             # lanes before they spill onto general lanes, which stay free for background work; and the owner never
@@ -1063,7 +1072,9 @@ class Scheduler:
                 # messages sent while this turn was queued or parked: claimed atomically (the provider's
                 # steer loop never sees them) and part of every attempt's prompt, also a retry's. Known
                 # trade-off: a retry in a resumed provider session may show such a steer a second time.
-                parked, claimed = self.store.take_pending_steers(job.id)
+                # (not on a compaction turn: Claude only sees "/compact", so the steer would be marked delivered
+                # and lost; it stays pending for the owner's next turn)
+                parked, claimed = ([], []) if compact_trigger else self.store.take_pending_steers(job.id)
                 for message_id, stamp in claimed:  # right away: a failing prompt build must not hide them
                     sink.emit("steer", message_id=message_id, status="delivered", delivered_at=stamp)
                 prompt, bot_memory, shared = prepare_bot_workspace(
@@ -1555,6 +1566,124 @@ class Scheduler:
         log.info("queued an idle-wake compaction for bot %s before job %s (%.0f s idle, %s tokens)", bot_id, job_id,
                  idle, tokens)
         return "queued"
+
+    # ---- 1.2.5: compact an idle bot just before its prompt cache expires ----
+    def _cache_expiry_compactions(self, *, force: bool = False) -> list[str]:
+        """Once every CACHE_SCAN_SECONDS: each Claude bot whose last model call was 55 minutes ago (the 1-hour prompt
+        cache expires at 60; idle_cache_margin_min) gets one compaction turn while the cache is still warm. The
+        compaction then reads the context at the cache-read price and writes only a summary, where the next wake
+        would have re-written the whole context at the 2x write price (or compacted it on a cold cache, which
+        costs the same write). Returns the bots queued (for tests)."""
+        if not force and time.monotonic() - self._cache_checked_at < CACHE_SCAN_SECONDS:
+            return []
+        self._cache_checked_at = time.monotonic()
+        settings = smart_compact.get(self.store)
+        if not settings["idle_cache"]:
+            return []
+        current = self.clock().astimezone(UTC)
+        low = (current - timedelta(seconds=smart_compact.CACHE_TTL_SECONDS)).isoformat()  # last_model_call is never later than the end
+        with contextlib.closing(self.store._connect()) as db:
+            bot_ids = [row["bot_id"] for row in db.execute(
+                "SELECT bot_id FROM jobs WHERE bot_id IS NOT NULL AND started_at IS NOT NULL GROUP BY bot_id "
+                "HAVING MAX(COALESCE(finished_at, started_at))>=? AND MAX(CASE WHEN status='running' THEN 1 ELSE 0 END)=0",
+                (low,)).fetchall()]
+        queued: list[str] = []
+        for bot_id in bot_ids:
+            try:
+                if self._cache_compact(bot_id, settings, current) == "queued":
+                    queued.append(bot_id)
+            except Exception:
+                log.exception("cache-expiry compaction check failed for bot %s", bot_id)
+        return queued
+
+    def _cache_compact(self, bot_id: str, settings: dict, current: datetime) -> str:
+        """Queue the compaction for *bot_id* if it is idle, its cache is in the window and it pays; why not otherwise."""
+        bot = self.store.get_bot(bot_id)
+        if bot is None or bot.default_provider not in smart_compact.CACHE_ENGINES or bot.cli_access != "full":
+            return "not an engine that charges for cache writes"
+        with contextlib.closing(self.store._connect()) as db:
+            last = db.execute("SELECT provider FROM jobs WHERE bot_id=? AND started_at IS NOT NULL "
+                              "ORDER BY COALESCE(finished_at, started_at) DESC LIMIT 1", (bot_id,)).fetchone()
+            called = last_model_call(db, bot_id)
+            if not last or called is None or last["provider"] != bot.default_provider:
+                return "no earlier turn"
+            idle = (current - called).total_seconds()
+            if not smart_compact.cache_due(idle, settings):
+                return "the cache is not about to expire"
+            # one per idle period: a compaction (or a failed one) after the last real turn is the period's
+            if db.execute("SELECT 1 FROM jobs WHERE bot_id=? AND slash LIKE '%\"trigger\"%' AND started_at IS NOT NULL "
+                          "AND started_at>=COALESCE((SELECT MAX(COALESCE(finished_at, started_at)) FROM jobs WHERE bot_id=? "
+                          "AND started_at IS NOT NULL AND (slash IS NULL OR slash NOT LIKE '%\"trigger\"%')), '') "
+                          "LIMIT 1", (bot_id, bot_id)).fetchone():
+                return "already compacted in this idle period"
+            if db.execute("SELECT COUNT(*) FROM jobs WHERE slash LIKE '%\"trigger\": \"cache\"%' AND created_at>=?",
+                          ((current - timedelta(hours=1)).isoformat(),)).fetchone()[0] >= settings["idle_cache_per_hour"]:
+                return "rate limit"
+            horizon = (current + timedelta(seconds=smart_compact.CACHE_TTL_SECONDS)).isoformat()
+            if db.execute("SELECT 1 FROM jobs WHERE bot_id=? AND (status='running' OR (status='queued' AND "
+                          "(not_before IS NULL OR not_before<=?))) LIMIT 1", (bot_id, horizon)).fetchone():
+                return "a turn is running, queued or due within the hour"
+        if self._routine_due(bot_id, current, smart_compact.CACHE_TTL_SECONDS):
+            return "a routine is due within the hour"
+        # queued turns were judged above (only ones due after the cache is gone remain); an open question or approval
+        # card stays in the database and the compaction summary keeps it (COMPACT_POLICY); a pending steer, or a
+        # task in progress (mid-task), does hold it back
+        blockers = [why for why in self.store.compaction_blockers(bot_id)
+                    if why not in ("a question is open", "an approval is pending", "another turn is queued or running")]
+        bot_dir = self.memory.bot_dir(bot.id)
+        state = smart_compact.read_state(bot_dir)
+        same = state.get("engine") == bot.default_provider
+        tokens = state.get("tokens") if same else None
+        # 1.2.5: live's compaction ladder (1.1.5) wins where they meet: a bot that chose to keep its context to a
+        # later rung (+50k deferral) is not compacted behind its back
+        deferred = state.get("defer_until_tokens") if same else None
+        if isinstance(deferred, int) and not isinstance(deferred, bool) and deferred > 0:
+            return "the bot deferred its compaction to a later rung"
+        go, why = smart_compact.decide("cache", tokens=tokens, hard=0, settings=settings, blockers=blockers,
+                                       last=state.get("last"), now=current)
+        if not go:
+            return why
+        adapter = self.providers.get(bot.default_provider)
+        probe = Job(id=uuid4(), prompt="", status=JobStatus.QUEUED, created_at=now(), bot_id=bot.id,
+                    provider=bot.default_provider, cli_access=bot.cli_access)
+        if adapter is None or not getattr(adapter, "_can_resume", lambda j: False)(probe) \
+                or not getattr(adapter, "_saved_session", lambda w, j: None)(
+                    self.settings.data_dir / "workspaces" / str(probe.id), probe):
+            return "no resumable session"
+        encoded = slash_mod.encode_slash("compact", "", "raw", trigger="cache")
+
+        def mark(db, new_job: Job) -> None:
+            # inside the enqueue transaction: nothing may have been queued or started for the bot meanwhile, no
+            # steer or task appeared, and the cache is still warm (store.cache_hold)
+            held = cache_hold(db, bot_id, str(new_job.id), current)
+            if held:
+                raise _NotABreak(held)
+            # 1.2.5: background work (a wake-up's priority, never the owner's chat 0); like every automatic compaction
+            # it never runs on an owner lane (store.claim)
+            db.execute("UPDATE jobs SET slash=?, priority=? WHERE id=?",
+                       (encoded, SOURCE_PRIORITY["wakeup"], str(new_job.id)))
+            new_job.slash = encoded
+            db.execute("UPDATE messages SET hidden=1 WHERE job_id=? AND role='user'", (str(new_job.id),))
+
+        try:
+            # kick=False (1.1.0): an automatic compaction never wakes the run loop for an owner lane
+            self.turns.post_message(bot, "/compact", source="chat", sender="Bot-Office", prompt="/compact", hook=mark,
+                                    kick=False)
+        except (_NotABreak, TurnError, InboxLimitError, MessageHeldError) as exc:
+            return f"not queued ({exc})"
+        log.info("queued a cache-expiry compaction for bot %s (%.0f s idle, %s tokens)", bot_id, idle, tokens)
+        return "queued"
+
+    def _routine_due(self, bot_id: str, current: datetime, seconds: int) -> bool:
+        """An enabled routine of the bot fires within the next *seconds*."""
+        routines = [r for r in self.store.list_routines(bot_id) if r.enabled]
+        minute = current.replace(second=0, microsecond=0)
+        for routine in routines:
+            for ahead in range(1, seconds // 60 + 1):
+                with contextlib.suppress(ValueError):
+                    if cron_matches(routine.cron, to_cron_time(minute + timedelta(minutes=ahead))):
+                        return True
+        return False
 
     def _record_refusals(self, job: Job) -> None:
         """fix3 #4: what the gate, the shims and the pre-push check refused a job with no bot (it

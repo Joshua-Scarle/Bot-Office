@@ -255,6 +255,10 @@ class CompactionBody(BaseModel):
     bot_requests: bool | None = None
     cooldown_min: int | None = None
     nudge: bool | None = None  # 0.12.56
+    idle_cache: bool | None = None  # 1.2.5: compact an idle bot just before its prompt cache expires
+    idle_cache_min_tokens: int | None = None
+    idle_cache_margin_min: int | None = None
+    idle_cache_per_hour: int | None = None
 
 
 class AgentCompactRequest(BaseModel):
