@@ -10,7 +10,7 @@ its entry in the notification tray) opens that bot in Bot Office in the default 
     bo-notifier.py --test-local    show a local notification only (checks notify-send and the click action)
     bo-notifier.py --test-remote   ask the server for its test event and show it (checks the whole path)
 
-Config: ~/.config/bot-office-notifier/config.json  {"host", "user", "key", "base_url"}
+Config: ~/.config/bot-office-notifier/config.json  {"host", "user", "key", "base_url", optional "known_hosts"}
 State:  ~/.local/state/bot-office-notifier/cursor  (last sequence number seen)
 No secret is stored here beyond the restricted SSH key named in the config (mode 600).
 """
@@ -44,6 +44,7 @@ def load_config() -> dict:
     if key.stat().st_mode & 0o077:
         raise SystemExit(f"bo-notifier: {key} must not be readable by others (chmod 600)")
     cfg["key"] = str(key)
+    cfg["known_hosts"] = str(Path(cfg.get("known_hosts") or CONFIG.parent / "known_hosts").expanduser())
     return cfg
 
 
@@ -103,7 +104,7 @@ class Notifier:
 def ssh_cmd(cfg: dict, remote: str) -> list[str]:
     return ["ssh", "-i", cfg["key"], "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
             "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=15",
-            "-o", "StrictHostKeyChecking=yes", "-T", f"{cfg['user']}@{cfg['host']}", remote]
+            "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={cfg['known_hosts']}", "-T", f"{cfg['user']}@{cfg['host']}", remote]
 
 
 def handle(line: str, notifier: Notifier) -> int | None:
