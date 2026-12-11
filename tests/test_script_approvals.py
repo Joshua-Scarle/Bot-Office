@@ -377,3 +377,10 @@ def test_consumers_that_parse_the_summary_as_a_command_never_see_the_script_text
     assert "git push" not in rules_mod._short(card)
     readings = rules_mod.Rules._remote_commands({"tool": "Bash", "summary": card})
     assert all("git push" not in command for command, _ in readings)
+
+
+def test_batch_prompts_never_carry_the_script_text():
+    from botoffice import approval_batch
+    card = {"id": 7, "summary": "Bash: bash x.sh" + script_files.TEXT_MARK + "    | SECRET-BODY", "status": "pending"}
+    assert "SECRET-BODY" not in approval_batch.batch_resume_prompt(1, [card], None)
+    assert "SECRET-BODY" not in approval_batch.batch_deny_prompt(1, [card], None)

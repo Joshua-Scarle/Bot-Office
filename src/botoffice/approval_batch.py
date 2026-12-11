@@ -23,7 +23,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
 
-from . import git_guard, policy, sudo_review, yolo
+from . import git_guard, policy, script_files, sudo_review, yolo
 from .rules import (
     APPROVAL_LIMIT,
     GRANT_HOURS,
@@ -383,19 +383,19 @@ def skip(rules, job, approval_id: int, note: str | None = None) -> dict:
 # ---- the owner decides ----
 
 def batch_resume_prompt(batch_id: int, cards: list[dict], workspace: str | None) -> str:
-    lines = " ".join(f"({n}) approval #{c['id']}: {c['summary']}." for n, c in enumerate(cards, 1))
+    lines = " ".join(f"({n}) approval #{c['id']}: {script_files.command_part(c['summary'])}." for n, c in enumerate(cards, 1))
     return (f"Approval batch #{batch_id} granted by the owner. Bot-Office resumed your task so the approved steps run "
             f"now: {lines} First check each is still needed (it may have been done another way since, or the state "
             "may have changed); run each one still needed exactly as written, once, as its own command (each grant "
             "covers only that command, once, within 24 hours). For each one no longer needed, do not run it: run "
             "`bot-task approvals skip N --note WHY` with its approval number and say why (its card then closes and is "
             "not offered to the owner again). "
-            f"{resume_where(workspace, ' '.join(c['summary'] for c in cards))} Then carry the task forward to the end.")
+            f"{resume_where(workspace, ' '.join(script_files.command_part(c['summary']) for c in cards))} Then carry the task forward to the end.")
 
 
 def batch_deny_prompt(batch_id: int, cards: list[dict], note: str | None) -> str:
     said = f" The owner's note: {note.strip()}" if note and note.strip() else ""
-    lines = " ".join(f"#{c['id']}: {c['summary']}." for c in cards)
+    lines = " ".join(f"#{c['id']}: {script_files.command_part(c['summary'])}." for c in cards)
     return (f"Approval batch #{batch_id} was denied by the owner: {lines}{said} Do not run or ask for those exact "
             f"commands again in this turn (they are refused without a card). {KEEP_GOING} {STOP_LINE}")
 
