@@ -88,8 +88,8 @@ def _has(words: list[str], phrases: tuple[str, ...]) -> bool:
 def classify(text: str) -> str | None:
     """"yes", "no" or None (neither: the request stays pending and this is just a message)."""
     words = _words(text)
-    if not words:
-        return None
+    if not words or not re.match(r"\s*[^\W\d_]", text or ""):
+        return None  # must begin with a word: "> yes" (a quote) or "- yes" is not his answer
     if _starts_with(words, NO_STARTS):
         return "no"
     if "?" in (text or ""):
@@ -117,7 +117,8 @@ def check_reason(raw: object) -> str:
     if len(reason) > REASON_MAX:
         raise ConsentError(f"the reason is at most {REASON_MAX} characters", 400)
     letters = re.sub(r"[^a-z]", "", reason.lower())
-    if reason.lower().strip(" .!") in _PLACEHOLDERS or len(set(letters)) < 5 or len(reason.split()) < 3:
+    if (reason.lower().strip(" .!") in _PLACEHOLDERS or len(set(letters)) < 5
+            or len({word.lower() for word in reason.split()}) < 3):
         raise ConsentError("that reason is a placeholder: say what this job needs from the laptop and why", 400)
     return reason
 
@@ -186,39 +187,50 @@ def ask(store: JobStore, job, machine: dict, raw_reason: object) -> dict:
         lease = live_lease(db, machine["id"], bot_id, job_id)
         if lease is not None:
             return {"status": "active", "grant_id": lease["id"], "consent_id": lease.get("consent_id")}
-        if _denied_in_job(db, bot_id, job_id) or _stopped_in_job(db, bot_id, job_id):
+        refused = _denied_in_job(db, bot_id, job_id) or _stopped_in_job(db, bot_id, job_id)
+        if refused:
             machines.audit(db, "consent_refused", machine_id=machine["id"], bot_id=bot_id, job_id=job_id,
                            detail="asked again after a no in the same job")
-            raise ConsentError(f"{OWNER_NAME} said no (or stop) to laptop access in this job: do not ask again in "
-                               "this job; carry on without the laptop", 403)
-        same = db.execute("SELECT * FROM machine_consents WHERE bot_id=? AND job_id=? AND status='pending'",
-                          (bot_id, job_id)).fetchone()
-        if same is not None:
-            return {"status": "pending", "consent_id": same["id"], "already_asked": True,
-                    "expires_at": same["expires_at"]}
-        # one open request per bot: an older one (another, finished job) is withdrawn
-        for old in db.execute("SELECT id, machine_id, job_id FROM machine_consents WHERE bot_id=? AND status='pending'",
-                              (bot_id,)).fetchall():
-            db.execute("UPDATE machine_consents SET status='superseded', decided_at=? WHERE id=?", (stamp.isoformat(), old["id"]))
-            machines.audit(db, "consent_superseded", machine_id=old["machine_id"], bot_id=bot_id, job_id=old["job_id"],
-                           detail=json.dumps({"consent": old["id"]}))
-        text = REQUEST_TEXT.format(machine=machine["name"], reason=reason)
-        source = db.execute("SELECT source FROM jobs WHERE id=?", (job_id,)).fetchone()["source"] or "chat"
-        message_id = int(db.execute(
-            "INSERT INTO messages (bot_id,role,source,text,job_id,created_at,kind) VALUES (?,?,?,?,?,?,'say')",
-            (bot_id, "assistant", source, text, job_id, stamp.isoformat())).lastrowid)
-        cursor = db.execute(
-            "INSERT INTO machine_consents (machine_id,bot_id,job_id,reason,request_message_id,status,created_at,expires_at) "
-            "VALUES (?,?,?,?,?,'pending',?,?)",
-            (machine["id"], bot_id, job_id, reason, message_id, stamp.isoformat(), (stamp + PENDING_TTL).isoformat()))
-        consent_id = int(cursor.lastrowid)
-        # the notify path (push / digest) picks it up like any approval waiting on the owner; same key as the
-        # Needs-you item, and the Worker's known "approval_pending" kind (it cannot be redeployed from here)
-        db.execute("INSERT OR IGNORE INTO notify_events (key, cls, bot_id, ref, kind, created_at) VALUES (?,?,?,?,?,?)",
-                   (f"lc:{consent_id}:pending", "needs_you", bot_id, job_id, "approval_pending",
-                    stamp.strftime("%Y-%m-%dT%H:%M:%SZ")))
-        machines.audit(db, "consent_requested", machine_id=machine["id"], bot_id=bot_id, job_id=job_id,
-                       detail=json.dumps({"consent": consent_id, "reason": reason, "message": message_id}))
+            out = None
+        else:
+            out = _ask_open(db, store, job, machine, reason, stamp)
+    if refused:  # raised after the commit, so the audit row stays
+        raise ConsentError(f"{OWNER_NAME} said no (or stop) to laptop access in this job: do not ask again in "
+                           "this job; carry on without the laptop", 403)
+    return out
+
+
+def _ask_open(db: sqlite3.Connection, store: JobStore, job, machine: dict, reason: str, stamp) -> dict:
+    from . import machines
+    bot_id, job_id = str(job.bot_id), str(job.id)
+    same = db.execute("SELECT * FROM machine_consents WHERE bot_id=? AND job_id=? AND status='pending'",
+                      (bot_id, job_id)).fetchone()
+    if same is not None:
+        return {"status": "pending", "consent_id": same["id"], "already_asked": True,
+                "expires_at": same["expires_at"]}
+    # one open request per bot: an older one (another, finished job) is withdrawn
+    for old in db.execute("SELECT id, machine_id, job_id FROM machine_consents WHERE bot_id=? AND status='pending'",
+                          (bot_id,)).fetchall():
+        db.execute("UPDATE machine_consents SET status='superseded', decided_at=? WHERE id=?", (stamp.isoformat(), old["id"]))
+        machines.audit(db, "consent_superseded", machine_id=old["machine_id"], bot_id=bot_id, job_id=old["job_id"],
+                       detail=json.dumps({"consent": old["id"]}))
+    text = REQUEST_TEXT.format(machine=machine["name"], reason=reason)
+    source = db.execute("SELECT source FROM jobs WHERE id=?", (job_id,)).fetchone()["source"] or "chat"
+    message_id = int(db.execute(
+        "INSERT INTO messages (bot_id,role,source,text,job_id,created_at,kind) VALUES (?,?,?,?,?,?,'say')",
+        (bot_id, "assistant", source, text, job_id, stamp.isoformat())).lastrowid)
+    cursor = db.execute(
+        "INSERT INTO machine_consents (machine_id,bot_id,job_id,reason,request_message_id,status,created_at,expires_at) "
+        "VALUES (?,?,?,?,?,'pending',?,?)",
+        (machine["id"], bot_id, job_id, reason, message_id, stamp.isoformat(), (stamp + PENDING_TTL).isoformat()))
+    consent_id = int(cursor.lastrowid)
+    # the notify path (push / digest) picks it up like any approval waiting on the owner; same key as the
+    # Needs-you item, and the Worker's known "approval_pending" kind (it cannot be redeployed from here)
+    db.execute("INSERT OR IGNORE INTO notify_events (key, cls, bot_id, ref, kind, created_at) VALUES (?,?,?,?,?,?)",
+               (f"lc:{consent_id}:pending", "needs_you", bot_id, job_id, "approval_pending",
+                stamp.strftime("%Y-%m-%dT%H:%M:%SZ")))
+    machines.audit(db, "consent_requested", machine_id=machine["id"], bot_id=bot_id, job_id=job_id,
+                   detail=json.dumps({"consent": consent_id, "reason": reason, "message": message_id}))
     return {"status": "pending", "consent_id": consent_id, "message_id": message_id,
             "expires_at": (stamp + PENDING_TTL).isoformat()}
 
