@@ -6265,7 +6265,7 @@ function needsRow(item, inPanel) {
   const row = el("div", "needs-item");
   const ask = el("button", "needs-ask", item.ask);
   ask.type = "button";
-  ask.onclick = () => { if (item.bot_id) selectBot(item.bot_id); };  // a job with no bot has no chat
+  ask.onclick = () => { if (inPanel) $("owner-asks-dialog").close(); if (item.bot_id) selectBot(item.bot_id); };  // a job with no bot has no chat
   const bar = el("div", "tools-bar");
   // #10: "switch" is one "Retry on <provider>" button per enabled, signed-in other provider
   const actions = item.actions.flatMap((action) => action === "switch"
@@ -6300,6 +6300,23 @@ function needsRow(item, inPanel) {
       const list = el("ul", "needs-options");
       for (const option of step.options) list.append(el("li", "", option));
       parts.push(list);
+    }
+    if (inPanel && item.kind === "question" && (item.answer_options || []).length) {  // one single-choice step: answer here
+      const choices = el("div", "tools-bar");
+      for (const option of item.answer_options) {
+        const pick = el("button", "", option.label);
+        pick.type = "button";
+        pick.onclick = async () => {
+          try {
+            await api("/v1/bots/" + item.bot_id + "/questions/" + item.question_id + "/answer",
+              {method: "POST", body: JSON.stringify({steps: [{selected: [option.value], custom: ""}]})});
+            state.msgSig = ""; await loadMessages();
+          } catch (err) { setStatus(err.message, true); }
+          if (ownerAsksBot && $("owner-asks-dialog").open) await showOwnerAsks(ownerAsksBot);
+        };
+        choices.append(pick);
+      }
+      parts.push(choices);
     }
   }
   if (item.kind === "reply" && item.text) parts.push(el("pre", "needs-reply", item.text));
@@ -6356,7 +6373,7 @@ try { setNeedsOpen(localStorage.getItem(NEEDS_OPEN_KEY) === "1", false); } catch
 $("needs-clear-all").onclick = async () => {
   if (!needsClearable.length) return;
   if (!confirm("Clear all " + needsClearable.length + " item(s) from this list? Approval cards and questions are not approved, denied or answered: " +
-    "they stay in the bot's chat and under its red badge. Each item shows again if it changes or is asked again.")) return;
+    "they stay in the bot's chat, and cleared items stay under the bot's red badge until they are settled. Each item shows again if it changes or is asked again.")) return;
   const ids = needsClearable.slice();  // the API takes at most 500 ids per call
   try {
     for (let i = 0; i < ids.length; i += 500)

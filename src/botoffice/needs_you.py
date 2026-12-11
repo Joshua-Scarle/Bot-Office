@@ -86,6 +86,9 @@ def needs_you(store: JobStore, *, with_cleared: bool = False) -> list[dict]:
                               "steps": [{"prompt": step["prompt"], "options": [o["label"] for o in step.get("options", [])]}
                                         for step in steps],
                               "message_id": row["message_id"],
+                              # one single-choice step: its options can be answered right from the red badge list
+                              "answer_options": ([{"label": o["label"], "value": o["value"]} for o in steps[0].get("options", [])]
+                                                 if len(steps) == 1 and not steps[0].get("multiSelect") else []),
                               "at": row["created_at"], "actions": ["answer", "skip"]})
         for row in db.execute("SELECT * FROM assignments WHERE status NOT IN ('done','dropped') "
                               "AND dismissed_at IS NULL ORDER BY updated_at DESC"):
@@ -161,7 +164,13 @@ def needs_you(store: JobStore, *, with_cleared: bool = False) -> list[dict]:
         # automatic turns that wait: 1.0.14 pacing (the bot made no progress) or the office-wide hourly ceiling.
         # Nothing is dropped; the item is gone once they run. (kind "auto_cap" kept for older clients)
         for row in db.execute("SELECT bot_id, COUNT(*) AS held, MIN(error) AS why, MIN(not_before) AS until, "
-                              "MIN(created_at) AS at FROM jobs WHERE status='queued' AND failure_kind=? GROUP BY bot_id",
+                              "MIN(created_at) AS at, "
+                              # the episode anchor: the bot's last turn with progress or an owner message. Held turns
+                              # being released one by one does not move it, so a cleared item stays cleared
+                              "(SELECT MAX(j2.finished_at) FROM jobs j2 WHERE j2.bot_id=jobs.bot_id "
+                              "AND j2.status IN ('succeeded','incomplete') "
+                              "AND (j2.source='chat' OR j2.outcome LIKE 'done%')) AS anchor "
+                              "FROM jobs WHERE status='queued' AND failure_kind=? GROUP BY bot_id",
                               (continuation.HELD,)):
             bot = bots.get(row["bot_id"])
             if bot is None:
@@ -170,7 +179,7 @@ def needs_you(store: JobStore, *, with_cleared: bool = False) -> list[dict]:
             why = (row["why"] or "").removeprefix("held: ")
             paced = why.startswith("paced: ")
             items.append({
-                "id": f"c:{row['bot_id']}:{row['at']}", "kind": "auto_cap", "state": "paced" if paced else "held",
+                "id": f"c:{row['bot_id']}:{row['anchor'] or 'start'}", "kind": "auto_cap", "state": "paced" if paced else "held",
                 "bot_id": row["bot_id"], "bot_name": bot["name"], "notify": bool(bot["notify"]),
                 "title": "Paced: no progress" if paced else "Office pacing",
                 "ask": f"{bot['name']}'s automatic work is slowed, not stopped: {why.removeprefix('paced: ')}; "
@@ -212,11 +221,25 @@ def _cleared_table(db: sqlite3.Connection) -> None:
     db.execute("CREATE TABLE IF NOT EXISTS needs_cleared (item_id TEXT PRIMARY KEY, cleared_at TEXT NOT NULL)")
 
 
+def _card_key(item_id: str) -> str | None:
+    """'p:7' for the ids of approval card 7 (p:7:pending, p:7:expired:r1 ...), else None."""
+    hit = re.match(r"p:(\d+):", item_id)
+    return hit.group(0)[:-1] if hit else None
+
+
+def _covered(item_id: str, hidden: set[str], cards: set[str]) -> bool:
+    # a card the owner cleared while pending stays cleared when it then times out (same card, nothing new; a re-ask
+    # has an ":rN" suffix and shows again)
+    key = _card_key(item_id)
+    return item_id in hidden or (key in cards and ":expired" in item_id and not re.search(r":r\d+$", item_id))
+
+
 def _without_cleared(store: JobStore, items: list[dict], with_cleared: bool = False) -> list[dict]:
     with closing(store._connect()) as db:
         _cleared_table(db)
         hidden = {row[0] for row in db.execute("SELECT item_id FROM needs_cleared")}
-    kept = items if with_cleared else [item for item in items if not (clearable(item) and item["id"] in hidden)]
+    cards = {key for key in map(_card_key, hidden) if key}
+    kept = items if with_cleared else [item for item in items if not (clearable(item) and _covered(item["id"], hidden, cards))]
     for item in kept:
         item["clearable"] = clearable(item)
     return kept
@@ -231,7 +254,9 @@ def clear(store: JobStore, item_ids: list[str]) -> int:
     with closing(store._connect()) as db:
         _cleared_table(db)
         alive = {item["id"] for item in listed}
-        gone = [(row[0],) for row in db.execute("SELECT item_id FROM needs_cleared") if row[0] not in alive]
+        alive_cards = {key for key in map(_card_key, alive) if key}  # p:7:pending cleared, p:7:expired now listed
+        gone = [(row[0],) for row in db.execute("SELECT item_id FROM needs_cleared")
+                if row[0] not in alive and _card_key(row[0]) not in alive_cards]
         db.executemany("DELETE FROM needs_cleared WHERE item_id=?", gone)
         db.executemany("INSERT OR REPLACE INTO needs_cleared (item_id, cleared_at) VALUES (?, ?)",
                        [(item_id, stamp.isoformat()) for item_id in chosen])
@@ -332,6 +357,11 @@ def _approvals(db, bots: dict, items: list[dict], store: JobStore | None = None)
         # 0.12.73: a card decided once and asked again (pending, decisions > 0) is granted only by an explicit
         # Re-run (approve with rerun + seen); a plain Approve would be a no-op and leave the bot parked
         expired = row["status"] == "expired"
+        # a timed-out card whose bot has finished a turn since is stale (it moved on); Re-run stays in its chat card
+        if expired and db.execute("SELECT 1 FROM jobs WHERE bot_id=? AND status NOT IN ('queued','running','cancelled') "
+                                  "AND finished_at>COALESCE(?, ?) LIMIT 1",
+                                  (row["bot_id"], row["expires_at"], row["created_at"])).fetchone():
+            continue
         if row["source"] == "machine":  # E6-1: one card per task asks for a scope on a computer
             items.append({
                 "id": f"p:{row['id']}:{row['status']}", "kind": "approval", "state": row["status"],
@@ -446,6 +476,18 @@ def dismiss_job(store: JobStore, job_id: str) -> bool:
     return True
 
 
+def dismiss_own_waiting(store: JobStore, bot_id: str) -> int:
+    """1.1.18: the bot says it no longer needs the owner: dismiss ITS OWN open unattended "blocked" / "waiting on you"
+    ends (never approval or question cards). Returns how many turns were dismissed."""
+    stamp = now()
+    with closing(store._connect()) as db:
+        ids = [row["id"] for row, category, _ in _bad_ends(db, stamp)
+               if str(row["bot_id"]) == str(bot_id) and category in ("blocked", "waiting_on_user")]
+        if ids:
+            db.execute(f"UPDATE jobs SET dismissed_at=? WHERE id IN ({','.join('?' * len(ids))})", (stamp.isoformat(), *ids))
+    return len(ids)
+
+
 def last_desk_job(store: JobStore, desktop: str) -> str | None:
     """The latest bot turn that ran on *desktop* (for "Hand back")."""
     with closing(store._connect()) as db:
@@ -521,6 +563,13 @@ def _bad_ends(db: sqlite3.Connection, stamp: datetime) -> list[tuple[sqlite3.Row
         "SELECT bot_id, source, routine_id, assignment_id, watcher_id, outcome, verified, finished_at FROM jobs "
         "WHERE status='succeeded' AND finished_at>=? AND bot_id IS NOT NULL ORDER BY finished_at",
         (min(row["finished_at"] for row, _, _ in bad),)).fetchall()
+    # 1.1.18: the newest turn per bot that ended in any state but blocked / waiting_on_user (done, not_done, continue ...):
+    # the bot moved on, so a "waiting on you" end before it is stale
+    moved = db.execute(
+        "SELECT bot_id, MAX(finished_at) AS at FROM jobs WHERE status IN ('succeeded','incomplete') AND finished_at>=? "
+        "AND bot_id IS NOT NULL AND COALESCE(outcome,'') NOT LIKE 'blocked%' AND COALESCE(outcome,'') NOT LIKE 'waiting_on_user%' "
+        "GROUP BY bot_id", (min(row["finished_at"] for row, _, _ in bad),)).fetchall()
+    moved_on = {row["bot_id"]: row["at"] for row in moved}
     # newest success per bot, per series and per series with a status line (one pass, no pairwise compare)
     by_bot: dict[str, str] = {}
     by_series: dict[tuple, str] = {}
@@ -539,11 +588,15 @@ def _bad_ends(db: sqlite3.Connection, stamp: datetime) -> list[tuple[sqlite3.Row
         # a failure of no particular routine, assignment or watcher (key[1][0] == "source") is cleared by any
         # later success of the bot, as before 0.12.15
         login = row["status"] == "needs_login" or (category == "failed" and (
-            row["failure_kind"] in ACTION_KINDS or key[1][0] == "source")) \
-            or category in ("blocked", "waiting_on_user")  # 1.1.18: a later good turn of the bot means it no longer waits
+            row["failure_kind"] in ACTION_KINDS or key[1][0] == "source"))
         # a login or usage problem is fixed for the whole bot; the rest only by the same series running
-        # well again (a missing status line only by a run that has one)
+        # well again (a missing status line only by a run that has one). 1.1.18: "waiting on you" also ends when
+        # the bot's next turn (done, not_done ...) is not waiting any more; "blocked" stays per series
         newest = by_bot if login else {"no_status": by_series_stated, "no_evidence": by_series_checked}.get(category, by_series)
+        if category == "waiting_on_user":
+            if moved_on.get(row["bot_id"], "") <= row["finished_at"]:
+                open_ends.append((row, category, reason))
+            continue
         if newest.get(row["bot_id"] if login else key, "") <= row["finished_at"]:
             open_ends.append((row, category, reason))
     return open_ends

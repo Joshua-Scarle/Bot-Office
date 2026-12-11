@@ -17,9 +17,10 @@ An ask is open while any of these is (the same sources as needs_you.py, only the
    owner has not written to the bot (quiet.OWNER_MESSAGE_SQL), answered one of its question cards or decided
    one of its approval cards. A turn of a task already listed under 3 is not listed twice.
 
-Nothing here is stored: each ask clears by itself once resolved (the owner answers, approves/denies, replies;
-the bot finishes or changes the task, or a later turn of the bot ends in another state). Opening or reading
-the chat never clears it. Model-free, read-only, a fixed number of queries for any number of bots.
+Each ask clears by itself once resolved (the owner answers, approves/denies, replies; the bot finishes or changes
+the task, or a later turn of the bot ends in another state). Opening or reading the chat never clears it. The only
+stored thing is 1.1.18's ``owner_asks_cleared`` (a bot withdrawing its own reply/task asks). Model-free, read-only
+(clear_own writes), a fixed number of queries for any number of bots.
 """
 from __future__ import annotations
 
@@ -67,7 +68,7 @@ def _scope(column: str, bot_id: str | None) -> tuple[str, tuple]:
 
 
 def open_asks(db: sqlite3.Connection, bot_id: str | None = None,
-              moment: datetime | None = None) -> dict[str, list[dict]]:
+              moment: datetime | None = None, *, with_hidden: bool = False) -> dict[str, list[dict]]:
     """{bot id: [ask, ...]} for every bot (or only *bot_id*), oldest ask first within a kind, kinds in
     REASONS order. Each ask: kind, ref (approval #, question id, task id or job id), what, since, and mid: the id of
     the chat line that shows it (the approval or question card, the turn's reply; None for a task), so a click on
@@ -135,7 +136,7 @@ def open_asks(db: sqlite3.Connection, bot_id: str | None = None,
             f"your last turn ended waiting on the owner: {_flat(reason, 110) or 'no reason given'}", row["finished_at"],
             row["line"])
     order = list(REASONS)
-    hidden = _bot_cleared(db, bot)
+    hidden = {} if with_hidden else _bot_cleared(db, bot)
     for owner, items in list(asks.items()):
         # 1.1.18: asks the bot itself withdrew (`bot-task asks clear`); a new state of the same task or a new
         # waiting turn has another "since"/ref, so it shows again
@@ -171,9 +172,14 @@ def clear_own(db: sqlite3.Connection, bot_id: str) -> dict:
     """The bot says it no longer needs the owner: hide its own reply and task asks. Returns {"cleared": n,
     "left": [asks only the owner can settle]}. Only this bot's asks; cards are never touched."""
     bot = str(bot_id)
+    every = open_asks(db, bot, with_hidden=True).get(bot, [])
     mine = open_asks(db, bot).get(bot, [])
     stamp = datetime.now(UTC).isoformat()
     _cleared_table(db)
+    # forget rows of asks that are gone for good
+    live = {(item["kind"], item["ref"]) for item in every}
+    db.executemany("DELETE FROM owner_asks_cleared WHERE bot_id=? AND kind=? AND ref=?",
+                   [(bot, kind, ref) for (b, kind, ref) in _bot_cleared(db, bot) if b == bot and (kind, ref) not in live])
     chosen = [item for item in mine if item["kind"] in BOT_CLEARABLE]
     db.executemany("INSERT OR REPLACE INTO owner_asks_cleared (bot_id, kind, ref, since, cleared_at) VALUES (?,?,?,?,?)",
                    [(bot, item["kind"], item["ref"], item["since"], stamp) for item in chosen])

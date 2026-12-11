@@ -2631,7 +2631,8 @@ def create_app(
     async def agent_asks(job: Job = Depends(agent_scope)) -> list[dict]:  # noqa: B008
         """Dec 4: this bot's asks still waiting on the owner (owner_asks.py), live. Read-only: each clears when
         resolved (the owner answers, approves/denies or replies; the bot updates its task or ends a later turn
-        in another state). There is no resolve command: cards are the owner's to settle."""
+        in another state). Read-only; `bot-task asks clear` (POST /v1/agent/asks/clear) withdraws its own reply/task asks;
+        cards are the owner's to settle."""
         from . import owner_asks
         moment = datetime.now(UTC)
         with closing(store._connect()) as db:
@@ -2640,11 +2641,14 @@ def create_app(
 
     @app.post("/v1/agent/asks/clear")
     async def agent_asks_clear(job: Job = Depends(agent_scope)) -> dict:  # noqa: B008
-        """1.1.18: the bot no longer needs the owner: hides ITS OWN reply and task asks (red badge and Needs-you).
-        Approval and question cards are never touched (only the owner settles them); they are listed in "left"."""
+        """1.1.18: the bot no longer needs the owner: hides ITS OWN reply and task asks (red badge and Needs-you) and
+        dismisses its own unattended "blocked" / "waiting on you" turns. Approval and question cards are never touched
+        (only the owner settles them); they are listed in "left"."""
         from . import owner_asks
         with closing(store._connect()) as db:
-            return owner_asks.clear_own(db, str(job.bot_id))
+            done = owner_asks.clear_own(db, str(job.bot_id))
+        done["cleared"] += needs_you.dismiss_own_waiting(store, str(job.bot_id))
+        return done
 
     @app.get("/v1/bots/{bot_id}/owner-asks", dependencies=[Depends(auth)])
     async def bot_owner_asks(bot_id: UUID) -> list[dict]:
@@ -4284,7 +4288,7 @@ def create_app(
 
     @app.post("/v1/needs-you/clear", dependencies=[Depends(auth)])
     async def clear_needs_you(body: NeedsYouClear) -> dict:
-        """0.12.34: hide these items until they change (pending cards and open questions stay)."""
+        """0.12.34: hide these items until they change. 1.1.18: every kind (a card or question is only hidden here, not decided)."""
         return {"cleared": needs_you.clear(store, body.ids)}
 
     @app.post("/v1/needs-you/dismiss", response_model=Assignment, dependencies=[Depends(auth)])

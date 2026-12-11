@@ -147,7 +147,8 @@ def test_owner_asks_lists_the_waiting_reply_with_its_text(settings, monkeypatch)
     with closing(office.store._connect()) as db:
         shown = owner_asks.panel(db, str(office.bot.id), [])
     assert [i["kind"] for i in shown] == ["reply"] and "pick W1 or W2" in shown[0]["ask"]
-    assert "I need a choice" in shown[0]["text"] and shown[0]["mid"]
+    # the fake engine writes no reply.txt, so the chat line is the status-only stand-in, not the model's words
+    assert "pick W1 or W2" in shown[0]["text"] and shown[0]["mid"]
 
 
 def test_a_batch_shows_once_in_the_list(settings, monkeypatch):
@@ -263,5 +264,134 @@ async function loadBots() { reloaded++; } function handleError(e) { throw e; }
   const rows = $("owner-asks-list").children;
   assert.strictEqual(rows.length, 1); assert.ok(rows[0].textContent.includes("Nothing is waiting on you from Ada"));
   assert.strictEqual(reloaded, 1);                                       // the stale badge is refreshed away
+})().catch((e) => { console.error(e); process.exit(1); });
+''')
+
+
+# ---- fix round (review M1-M3, m1, m2, m6, m10) ----
+
+def test_a_later_not_done_turn_clears_a_waiting_item(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    office.turn("BOT-OFFICE-STATUS: waiting_on_user — which routine?", source="routine")
+    assert any(i["kind"] == "unattended" and i["state"] == "waiting_on_user" for i in needs_you.needs_you(office.store))
+    office.turn("Still on it.\nBOT-OFFICE-STATUS: not_done — working through it", source="inbox")
+    assert not any(i["kind"] == "unattended" for i in needs_you.needs_you(office.store))
+
+
+def test_a_blocked_item_needs_its_own_series_to_succeed(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    office.turn("BOT-OFFICE-STATUS: blocked — no token", source="routine")
+    office.turn("Chat.\nBOT-OFFICE-STATUS: not_done — talking", text="hi")
+    assert [i["state"] for i in needs_you.needs_you(office.store) if i["kind"] == "unattended"] == ["blocked"]
+
+
+def test_pacing_item_id_survives_held_turns_being_released(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    for n in range(2):
+        office.sql("INSERT INTO jobs (id, bot_id, status, source, prompt, provider, created_at, failure_kind, error, not_before) "
+                   "VALUES (?,?,?,?,?,?,?,?,?,?)", (f"held{n}", str(office.bot.id), "queued", "routine", "p", "codex", _iso(minutes=10 - n),
+                                                   "auto_cap", "held: paced: no progress", _iso(minutes=-30)))
+    (first,) = [i for i in needs_you.needs_you(office.store) if i["kind"] == "auto_cap"]
+    assert needs_you.clear(office.store, [first["id"]]) == 1
+    office.sql("DELETE FROM jobs WHERE id='held0'")                    # the oldest held turn is released and gone
+    assert [i for i in needs_you.needs_you(office.store) if i["kind"] == "auto_cap"] == []
+
+
+def test_a_cleared_card_stays_cleared_when_it_times_out(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    card = office.approval()
+    assert needs_you.clear(office.store, [f"p:{card}:pending"]) == 1
+    office.sql("UPDATE approvals SET status='expired', decided_at=?, expires_at=? WHERE id=?", (_iso(seconds=1), _iso(seconds=1), card))
+    assert f"p:{card}:expired" in _ids(office, with_cleared=True)
+    assert f"p:{card}:expired" not in _ids(office)
+    # a re-ask is something new
+    office.sql("UPDATE approvals SET reasks=1, reasked_at=?, status='pending', expires_at=NULL WHERE id=?", (_iso(seconds=0), card))
+    assert f"p:{card}:pending:r1" in _ids(office)
+
+
+def test_an_expired_card_goes_once_the_bot_moved_on(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    card = office.approval(status="expired", expires_at=_iso(hours=2))
+    assert f"p:{card}:expired" in _ids(office)
+    office.turn("All good.\nBOT-OFFICE-STATUS: done — carried on, checked", text="go")
+    assert f"p:{card}:expired" not in _ids(office)
+
+
+def test_bot_clear_also_dismisses_its_unattended_waiting_item(settings, monkeypatch):
+    with TestClient(create_app(settings, {"codex": FakeAdapter(enabled=False)})) as client:
+        store = client.app.state.store
+        ada = store.create_bot("Ada", "", "codex", None)
+        office = Office.__new__(Office)
+        office.store, office.bot = store, ada
+        office.sql("INSERT INTO jobs (id, bot_id, status, source, prompt, provider, created_at, finished_at, outcome) "
+                   "VALUES (?,?,?,?,?,?,?,?,?)", ("w1", str(ada.id), "incomplete", "routine", "p", "codex", _iso(hours=2), _iso(hours=1),
+                                                 "waiting_on_user: which one?"))
+        assert any(i["kind"] == "unattended" for i in needs_you.needs_you(store))
+        job, headers = running_token(store, ada)
+        assert client.post("/v1/agent/asks/clear", headers=headers, json={}).json()["cleared"] == 1
+        assert not any(i["kind"] == "unattended" for i in needs_you.needs_you(store))
+
+
+def test_asks_clear_prunes_rows_of_asks_that_are_gone(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    tid = office.task("waiting_on_user")
+    with closing(office.store._connect()) as db:
+        owner_asks.clear_own(db, str(office.bot.id))
+        assert len(owner_asks._bot_cleared(db, str(office.bot.id))) == 1
+    office.sql("UPDATE assignments SET status='done' WHERE id=?", (tid,))
+    with closing(office.store._connect()) as db:
+        owner_asks.clear_own(db, str(office.bot.id))
+        assert owner_asks._bot_cleared(db, str(office.bot.id)) == {}
+
+
+def test_asks_clear_after_a_cancelled_turn_hides_the_older_waiting_reply(settings, monkeypatch):
+    office = Office(settings, monkeypatch)
+    office.turn("BOT-OFFICE-STATUS: waiting_on_user — pick W1 or W2")
+    office.sql("INSERT INTO jobs (id, bot_id, status, source, prompt, provider, created_at, finished_at) VALUES (?,?,?,?,?,?,?,?)",
+               ("c1", str(office.bot.id), "cancelled", "chat", "p", "codex", _iso(seconds=1), _iso(seconds=1)))
+    assert [a["kind"] for a in office.asks()] == ["reply"]
+    with closing(office.store._connect()) as db:
+        assert owner_asks.clear_own(db, str(office.bot.id))["cleared"] == 1
+    assert office.asks() == []
+    office.turn("BOT-OFFICE-STATUS: waiting_on_user — again?", text="x")
+    assert [a["kind"] for a in office.asks()] == ["reply"]
+
+
+def test_owner_only_endpoints_reject_the_agent_token(settings, monkeypatch):
+    with TestClient(create_app(settings, {"codex": FakeAdapter(enabled=False)})) as client:
+        store = client.app.state.store
+        ada = store.create_bot("Ada", "", "codex", None)
+        job, headers = running_token(store, ada)
+        assert client.get(f"/v1/bots/{ada.id}/owner-asks", headers=headers).status_code in (401, 403)
+        assert client.post("/v1/needs-you/clear", headers=headers, json={"ids": ["x"]}).status_code in (401, 403)
+
+
+def test_a_single_choice_question_can_be_answered_from_the_badge_list():
+    first = PAGE.index("const NEEDS_LABELS")
+    code = PAGE[first:PAGE.index("async function loadNeedsYou()", first)]
+    _run(r'''
+const assert = require("assert");
+function el(tag, cls, text) { const kids = []; const node = { tag, className: cls || "", textContent: text || "", children: kids,
+  append: (...c) => kids.push(...c), prepend: (...c) => kids.unshift(...c), replaceChildren: (...c) => { kids.length = 0; kids.push(...c); },
+  setAttribute() {} }; return node; }
+const nodes = {};
+const $ = (id) => nodes[id] || (nodes[id] = { id, children: [], open: false, textContent: "", append() {}, prepend() {},
+  replaceChildren(...c) { this.children = c; }, showModal() { this.open = true; }, close() { this.open = false; }, addEventListener() {} });
+const state = { selected: "b", msgSig: "x" }; const calls = [];
+async function api(path, opts) { calls.push([path, opts && opts.body]); if (path.endsWith("/owner-asks")) return [
+  { id: "q:2:open", kind: "question", bot_id: "b", question_id: "2", actions: ["answer", "skip"], ask: "asks",
+    steps: [{ prompt: "Ship?", options: ["Yes", "No"] }], answer_options: [{ label: "Yes", value: "yes" }, { label: "No", value: "no" }] }]; return {}; }
+async function loadBots() {} async function loadMessages() {} function setStatus() {} function handleError(e) { throw e; }
+function openAssignments() {} async function jumpToMessage() {} async function selectBot() {} function needsAction() {}
+''' + code + r'''
+(async () => {
+  await showOwnerAsks({ id: "b", name: "Ada" });
+  const flat = (n) => [n, ...(n.children || []).flatMap(flat)];
+  const yes = flat($("owner-asks-list").children[0]).find((n) => n.textContent === "Yes" && n.onclick);
+  assert.ok(yes);
+  await yes.onclick();
+  assert.strictEqual(calls[1][0], "/v1/bots/b/questions/2/answer");
+  assert.deepStrictEqual(JSON.parse(calls[1][1]), { steps: [{ selected: ["yes"], custom: "" }] });
+  assert.strictEqual(calls[2][0], "/v1/bots/b/owner-asks");             // the list reloads
 })().catch((e) => { console.error(e); process.exit(1); });
 ''')
