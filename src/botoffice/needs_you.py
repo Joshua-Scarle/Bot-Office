@@ -555,7 +555,7 @@ def _unattended(db: sqlite3.Connection, bots: dict, items: list[dict], stamp: da
                 "name": what, "first_at": first["finished_at"], "at": job["finished_at"]}
         if category == "failed":
             kind = "needs_login" if job["status"] == "needs_login" else job["failure_kind"]
-            items.append({**item, "id": f"j:{first['id']}:{first['attempts']}", "kind": "job", "state": "failed",
+            items.append({**item, "id": f"j:{first['id']}:{first['attempts']}", "kind": "job", "state": "failed", "failure_kind": kind,
                           "title": f"{job['source'] or 'turn'} failed",
                           "ask": f"{bot['name']}'s {what} failed: {reason or kind}{repeat}",
                           "actions": ["retry", "dismiss"]})

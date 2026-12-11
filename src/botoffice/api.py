@@ -31,7 +31,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from . import approval_batch, approval_classes, attachments, auto_merge, avatars, baseline, continuation, duet_bridge, git_guard, github_access, grok_bridge, health
+from . import approval_batch, approval_classes, attachments, auto_merge, avatars, baseline, continuation, desktop_notify, duet_bridge, git_guard, github_access, grok_bridge, health
 from . import bot_desktops, email_policy, failures, grouping, isolation, needs_you, notify, recall, safefs, team, vnc, yolo
 from . import policy as policy_mod
 from . import machines_api
@@ -3892,6 +3892,11 @@ def create_app(
     @app.get("/v1/needs-you", dependencies=[Depends(auth)])
     async def get_needs_you() -> list[dict]:
         items = needs_you.needs_you(store)
+        if desktop_notify.feed_alive(settings.data_dir):
+            # 1.1.18: the laptop notifier is connected and announces these; the tab must not announce them again
+            for item in items:
+                if desktop_notify.covers(item):
+                    item["notify"] = False
         options: dict[str, list[dict]] = {}
         for item in items:
             if item["kind"] == "usage_limit":

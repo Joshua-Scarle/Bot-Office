@@ -20,6 +20,12 @@ meantime is not announced. Events of one bot and kind found in the same pass col
 After an absence (laptop asleep) a backlog of more than ``CATCH_UP_LIMIT`` collapses into one summary and
 anything older than ``MAX_AGE`` is dropped.
 
+One notification per event: while a laptop notifier is connected and answering (it writes a byte to this
+process's stdin every 15 s), the file ``desktop-feed-alive`` in the data dir is touched, and ``/v1/needs-you``
+then marks the items this feed covers (``covers``) as ``notify: false`` so the browser tab does not announce the
+same thing. When the notifier stops answering the file goes stale within seconds and the tab announces again.
+A bot whose notifications are switched off (``bots.notify``) is announced by neither.
+
 Protocol: JSON lines on stdout. ``hello`` first (carries the newest sequence number), then ``event`` /
 ``summary`` lines and a ``beat`` every ``HEARTBEAT`` seconds; every line carries ``seq``, the scanned-through
 position, so the client can store its cursor. The client's SSH command may only be ``after=<n>``, ``after=now``
@@ -30,6 +36,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import select
 import sqlite3
 import sys
 import time
@@ -45,6 +52,9 @@ BATCH = 200
 MAX_AGE = timedelta(hours=24)
 CATCH_UP_LIMIT = 5
 TEXT_LIMIT = 140
+ALIVE_FILE = "desktop-feed-alive"
+ALIVE_WINDOW = 10.0   # seconds: the file counts as fresh this long after its last touch
+CLIENT_SILENCE = 45.0  # the notifier pings every 15 s; this long without one and it is treated as gone
 
 # notify_events (cls, kind) pairs that announce "this needs you", mapped to the kind shown to the client
 WATCHED: dict[tuple[str, str], str] = {
@@ -139,11 +149,50 @@ PLURAL = {"approval": "approvals", "question": "questions", "waiting": "tasks wa
           "blocked": "tasks blocked on you", "login": "sign-ins needed"}
 
 
+def covers(item: dict) -> bool:
+    """Whether this /v1/needs-you item is one the desktop feed announces (so the tab need not)."""
+    kind, state = item.get("kind"), item.get("state")
+    if kind == "question":
+        return True
+    if kind == "approval":
+        return state == "pending"
+    if kind == "assignment":
+        return state in ("waiting_on_user", "blocked")
+    if kind == "job":
+        return item.get("failure_kind") in ("auth", "needs_login")
+    return False
+
+
+def feed_alive(data: Path, clock: Callable[[], float] = time.time) -> bool:
+    try:
+        return clock() - (data / ALIVE_FILE).stat().st_mtime <= ALIVE_WINDOW
+    except OSError:
+        return False
+
+
+def _touch(data: Path) -> None:
+    try:
+        (data / ALIVE_FILE).touch()
+    except OSError:
+        pass
+
+
+def _listen_stdin(timeout: float) -> bool | None:
+    """Wait up to ``timeout`` for the client: True a ping arrived, False the client closed the pipe, None nothing."""
+    try:
+        ready, _, _ = select.select([0], [], [], timeout)
+        if not ready:
+            return None
+        return bool(os.read(0, 4096))
+    except (OSError, ValueError):
+        return False
+
+
 def scan(db: sqlite3.Connection, after: int, clock: datetime | None = None) -> tuple[int, list[dict]]:
     """(scanned-through seq, announcements) for the events after ``after``. One announcement per (bot, kind)."""
     clock = clock or datetime.now(timezone.utc)
     rows = db.execute(
-        "SELECT e.seq, e.key, e.cls, e.bot_id, e.ref, e.kind, e.created_at, b.name AS bot_name "
+        "SELECT e.seq, e.key, e.cls, e.bot_id, e.ref, e.kind, e.created_at, b.name AS bot_name, b.notify AS bot_notify "
         "FROM notify_events e LEFT JOIN bots b ON b.id = e.bot_id WHERE e.seq > ? ORDER BY e.seq LIMIT ?",
         (after, BATCH)).fetchall()
     through = after
@@ -151,7 +200,7 @@ def scan(db: sqlite3.Connection, after: int, clock: datetime | None = None) -> t
     for row in rows:
         through = row["seq"]
         shown = WATCHED.get((row["cls"], row["kind"]))
-        if shown is None or not _age_ok(row["created_at"], clock):
+        if shown is None or not _age_ok(row["created_at"], clock) or not row["bot_notify"]:
             continue
         info = _still_open(db, row)
         if info is None:
@@ -187,14 +236,18 @@ def _emit(out: TextIO, line: dict) -> None:
 
 def serve(path: Path, after: int | None, out: TextIO, *, sleep: Callable[[float], None] = time.sleep,
           monotonic: Callable[[], float] = time.monotonic, polls: int | None = None,
-          clock: Callable[[], datetime] | None = None) -> None:
-    """Stream until the client goes away (BrokenPipeError). ``after`` None means "from now"; ``polls`` bounds the
-    loop for tests."""
+          clock: Callable[[], datetime] | None = None,
+          listen: Callable[[float], bool | None] | None = None, data: Path | None = None) -> None:
+    """Stream until the client goes away (BrokenPipeError, or its stdin closes). ``after`` None means "from now";
+    ``polls`` bounds the loop for tests. ``listen`` waits for a client ping (default: stdin of this process); with
+    it the loop sleeps in ``listen`` instead of ``sleep``."""
+    data = data or path.parent
     with closing(_connect(path)) as db:
         newest = max_seq(db)
     cursor = newest if after is None or after > newest else after
     _emit(out, {"type": "hello", "seq": cursor, "newest": newest})
     first, last_beat, done = True, monotonic(), 0
+    last_ping: float | None = None
     while polls is None or done < polls:
         done += 1
         with closing(_connect(path)) as db:
@@ -210,13 +263,21 @@ def serve(path: Path, after: int | None, out: TextIO, *, sleep: Callable[[float]
                 _emit(out, event)
         if events:
             last_beat = monotonic()
-        # a window of ignored events still advances the client's cursor on the next beat
         first = False
         if monotonic() - last_beat >= HEARTBEAT:
             _emit(out, {"type": "beat", "seq": cursor})
             last_beat = monotonic()
+        if last_ping is not None and monotonic() - last_ping < CLIENT_SILENCE:
+            _touch(data)
         if polls is None or done < polls:
-            sleep(POLL_SECONDS)
+            if listen is None:
+                sleep(POLL_SECONDS)
+            else:
+                heard = listen(POLL_SECONDS)
+                if heard is False:
+                    return
+                if heard:
+                    last_ping = monotonic()
 
 
 def parse_original(raw: str | None) -> tuple[bool, int | None]:
@@ -250,7 +311,7 @@ def main(argv: list[str] | None = None, out: TextIO | None = None) -> int:
                     "body": "Desktop notifications are working. Click to open Bot Office.", "hash": "#needs"})
         return 0
     try:
-        serve(db_path, after, out)
+        serve(db_path, after, out, listen=_listen_stdin)
     except (BrokenPipeError, KeyboardInterrupt):
         return 0
     except sqlite3.Error as exc:
