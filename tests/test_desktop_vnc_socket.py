@@ -327,7 +327,8 @@ def test_a_symlinked_child_is_refused(vnc_tree):
     link = root / "desktop-vnc" / "desktop-13"
     link.symlink_to(other)
     with pytest.raises(bd.DesktopError, match="not a real directory"):
-        asyncio.run(bd._rfb_ready(bd.Endpoint("unix", path=link / "rfb.sock")))
+        bd.open_vnc_dir(link / "rfb.sock")
+    assert asyncio.run(bd._rfb_ready(bd.Endpoint("unix", path=link / "rfb.sock"))) is False
 
 
 def test_a_symlinked_socket_is_refused(vnc_tree):
@@ -336,7 +337,8 @@ def test_a_symlinked_socket_is_refused(vnc_tree):
     child.mkdir(mode=0o700)
     (child / "rfb.sock").symlink_to(sock)
     with pytest.raises(bd.DesktopError, match="not a socket"):
-        asyncio.run(bd._rfb_ready(bd.Endpoint("unix", path=child / "rfb.sock")))
+        bd.open_vnc_dir(child / "rfb.sock")
+    assert asyncio.run(bd._rfb_ready(bd.Endpoint("unix", path=child / "rfb.sock"))) is False
 
 
 def test_a_regular_file_instead_of_a_socket_is_refused(vnc_tree):
@@ -345,18 +347,20 @@ def test_a_regular_file_instead_of_a_socket_is_refused(vnc_tree):
     child.mkdir(mode=0o700)
     (child / "rfb.sock").write_text("x")
     with pytest.raises(bd.DesktopError, match="not a socket"):
-        asyncio.run(bd._rfb_ready(bd.Endpoint("unix", path=child / "rfb.sock")))
+        bd.open_vnc_dir(child / "rfb.sock")
+    assert asyncio.run(bd._rfb_ready(bd.Endpoint("unix", path=child / "rfb.sock"))) is False
 
 
 def test_a_wrong_owner_is_refused(vnc_tree, monkeypatch):
     sock, _ = vnc_tree
     monkeypatch.setattr(bd, "_child_uid", lambda: os.geteuid() + 1)
     with pytest.raises(bd.DesktopError, match="unexpected owner"):
-        banner(sock)
+        bd.open_vnc_dir(sock)
     monkeypatch.undo()
     monkeypatch.setattr(bd, "_controller_uid", lambda: os.geteuid() + 1)
     with pytest.raises(bd.DesktopError, match="controller owns"):
-        banner(sock)
+        bd.open_vnc_dir(sock)
+    assert banner(sock) is False      # the readiness poll returns False; it does not raise
 
 
 def test_a_socket_owned_by_someone_else_is_refused(vnc_tree, monkeypatch):
@@ -371,7 +375,7 @@ def test_a_socket_owned_by_someone_else_is_refused(vnc_tree, monkeypatch):
         return info
     monkeypatch.setattr(os, "stat", fake)
     with pytest.raises(bd.DesktopError, match="unexpected owner"):
-        banner(sock)
+        bd.open_vnc_dir(sock)
 
 
 def test_a_missing_socket_is_just_not_ready_and_a_refusal_never_falls_back_to_tcp(vnc_tree, monkeypatch):
@@ -386,7 +390,8 @@ def test_a_missing_socket_is_just_not_ready_and_a_refusal_never_falls_back_to_tc
     link = root / "desktop-vnc" / "desktop-16"
     link.symlink_to(sock.parent)
     with pytest.raises(bd.DesktopError):
-        banner(link / "rfb.sock")
+        bd.open_vnc_dir(link / "rfb.sock")
+    assert banner(link / "rfb.sock") is False
     assert not called
 
 
@@ -445,3 +450,40 @@ def test_the_isolated_parent_is_sticky_shared(tmp_path, monkeypatch):
     asyncio.run(manager._prepare_vnc_dir("desktop-12"))
     parent = manager.settings.data_dir / bd.VNC_PARENT
     assert stat.S_IMODE(parent.stat().st_mode) == isolation.shared_dir_mode() & 0o7777
+
+
+def test_a_peer_running_as_another_user_is_refused(vnc_tree, monkeypatch):
+    sock, _ = vnc_tree
+    monkeypatch.setattr(bd, "_peer_uid", lambda writer: os.geteuid() + 1)
+    with pytest.raises(bd.DesktopError, match="not the expected user"):
+        asyncio.run(bd.connect_unix(sock))
+    assert banner(sock) is False
+
+
+def test_the_peer_uid_is_read_from_the_connection(vnc_tree):
+    sock, _ = vnc_tree
+
+    async def go():
+        _reader, writer = await bd.connect_unix(sock)
+        uid = bd._peer_uid(writer)
+        writer.close()
+        return uid
+    assert asyncio.run(go()) == os.geteuid()
+
+
+def test_a_socket_swapped_during_the_connect_is_refused(vnc_tree, monkeypatch):
+    sock, _ = vnc_tree
+    real = asyncio.open_unix_connection
+
+    async def swap_then_connect(path, *a, **kw):
+        replacement = _socket.socket(_socket.AF_UNIX)
+        os.unlink(sock)
+        replacement.bind(str(sock))
+        replacement.listen(1)
+        try:
+            return await real(path, *a, **kw)
+        finally:
+            replacement.close()
+    monkeypatch.setattr(asyncio, "open_unix_connection", swap_then_connect)
+    with pytest.raises(bd.DesktopError, match="replaced while connecting"):
+        asyncio.run(bd.connect_unix(sock))

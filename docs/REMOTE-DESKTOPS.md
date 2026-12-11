@@ -154,7 +154,16 @@ allowlist) or any websocket.
   expected user (the bots user when isolated, else the controller); `rfb.sock` a socket owned by that same user.
   The connection then goes through the directory that was opened and checked (`/proc/self/fd/<fd>/rfb.sock`),
   so a swap after the check cannot redirect it. Any failed check refuses the connection with a clear error and
-  never falls back to TCP. (The child stays bots-owned because rootless podman drops supplementary groups.)
+  never falls back to TCP (the readiness poll treats a refused socket as not ready and logs why). `connect()` resolves the
+  name again, so after connecting the socket must still be the same inode and its peer must run as the expected
+  user (`SO_PEERCRED`: the controller in the single-user layout, the bots user in the isolated one); otherwise the
+  connection is closed and refused. (The child stays bots-owned because rootless podman drops supplementary groups.)
+- **Residual, isolated layout (open).** Every bot's desktop runs as the one bots user, so the owner and peer-uid
+  checks cannot tell one bot's desktop socket from another's. What stops a bot reaching another bot's desktop:
+  only the controller's own gate, since the sockets are in a directory the bots user can traverse; a bot with a
+  shell as the bots user (full CLI access) can connect to any desktop socket, or `podman exec` into any desktop,
+  exactly as before this change. The checks above stop a bot from redirecting the *controller* to another socket
+  or another user's process; they do not separate bots from each other. Per-bot Unix users would be needed for that.
 - VNC password: none. The browser never reaches x11vnc directly: only through the authenticated, ticketed
   websocket proxy (ticket, origin, owner/remote-identity checks and the view-only filter are unchanged). The
   proxy and the readiness probe pick the transport **per container** from the label.

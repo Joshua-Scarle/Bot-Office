@@ -15,7 +15,9 @@ import logging
 import os
 import pwd
 import shutil
+import socket
 import stat as stat_mod
+import struct
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
@@ -347,11 +349,34 @@ def open_vnc_dir(sock: Path) -> tuple[int, str]:
     return fd, f"/proc/self/fd/{fd}/{sock.name}"
 
 
+def _peer_uid(writer) -> int:
+    """The uid of the process on the other end of a connected unix socket (SO_PEERCRED)."""
+    raw = writer.get_extra_info("socket").getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    return struct.unpack("3i", raw)[1]
+
+
 async def connect_unix(sock: Path):
-    """open_unix_connection to a desktop's VNC socket, after open_vnc_dir's checks and through the checked fd."""
+    """open_unix_connection to a desktop's VNC socket: open_vnc_dir's checks, the connect through the checked
+    directory fd, then a check of what was reached. The name is resolved again by connect(), so after it the socket
+    must still be the same inode and its peer must run as the expected user (SO_PEERCRED: the controller in the
+    single-user layout, the bots user in the isolated one); otherwise the connection is closed and refused.
+    Residual: in the isolated layout every bot's desktop runs as that one user, so the uid cannot tell one bot's
+    desktop from another's (see docs/REMOTE-DESKTOPS.md)."""
     fd, target = open_vnc_dir(sock)
     try:
-        return await asyncio.open_unix_connection(target)
+        before = os.stat(sock.name, dir_fd=fd, follow_symlinks=False)
+        reader, writer = await asyncio.open_unix_connection(target)
+        try:
+            after = os.stat(sock.name, dir_fd=fd, follow_symlinks=False)
+            if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
+                raise DesktopError(f"{sock} was replaced while connecting: the VNC socket is refused")
+            peer = _peer_uid(writer)
+            if peer != _child_uid():
+                raise DesktopError(f"the VNC socket {sock} is served by uid {peer}, not the expected user: refused")
+        except BaseException:
+            writer.close()
+            raise
+        return reader, writer
     finally:
         os.close(fd)
 
@@ -529,6 +554,9 @@ async def _rfb_ready(target: Endpoint) -> bool:
         else:
             reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", target.port), 2)
     except (OSError, TimeoutError):
+        return False
+    except DesktopError as exc:   # the socket failed the link / owner / peer checks: not ready, and never TCP
+        log.warning("VNC socket refused: %s", exc)
         return False
     try:
         greeting = await asyncio.wait_for(reader.readexactly(12), 2)
