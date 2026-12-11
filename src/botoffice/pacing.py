@@ -8,9 +8,8 @@ held longer than 12 hours).
 
 How it works (model-free and deterministic; checked in the claim transaction, ``store.claim``):
 
-* Only automatic turns are paced (``jobs.auto_kind``: chat continuations, task steps, checks, evidence turns
-  and wake-ups, which include watch and bot-reply wake-ups). The owner's chat, Start, Reply, routines,
-  watcher runs and bot messages are never paced.
+* Automatic turns and bot-origin inbox turns are paced. The owner's chat, Start, Reply, routines,
+  watcher runs and human-origin inbox messages are never paced.
 * Each of the bot's recent finished automatic turns (since the owner last wrote to it, at most
   ``lookback_hours`` back) is judged ``progress`` or not (``judge``). Progress is any of: a file edit or
   write, a git commit/push/merge, a task event of its own (checkpoint, status, evidence, a new task), or a
@@ -259,6 +258,17 @@ def _owner_last(db: sqlite3.Connection, bot_id: str) -> str:
     return max(said, task)
 
 
+def release_after_owner(db: sqlite3.Connection) -> None:
+    """Recheck paced work when owner activity has reset its bot's streak."""
+    bots = db.execute("SELECT DISTINCT bot_id FROM jobs WHERE status='queued' AND bot_id IS NOT NULL "
+                      "AND failure_kind='auto_cap' AND error LIKE 'held: paced: %' AND held_at IS NOT NULL").fetchall()
+    for bot in bots:
+        last = _owner_last(db, bot["bot_id"])
+        if last:
+            db.execute("UPDATE jobs SET not_before=NULL WHERE bot_id=? AND status='queued' AND failure_kind='auto_cap' "
+                       "AND error LIKE 'held: paced: %' AND held_at<?", (bot["bot_id"], last))
+
+
 @dataclass(frozen=True)
 class State:
     streak: int  # the newest finished automatic turns in a row without progress
@@ -267,13 +277,20 @@ class State:
     anchor: str = ""  # when the current no-progress episode began: the newest progress turn or owner message
 
 
+# An inbox turn from another bot can carry a coalesced reply wake-up. Treat it as
+# automatic both when counting past turns and when deciding whether to hold it.
+_AUTOMATIC = "(j.auto_kind IS NOT NULL OR (j.source='inbox' AND EXISTS (" \
+             "SELECT 1 FROM messages m WHERE m.job_id=j.id AND m.role='user' " \
+             "AND m.source='inbox' AND m.sender LIKE 'bot %')))"
+
+
 def state(db: sqlite3.Connection, bot_id: str, stamp: datetime, settings: dict[str, object] | None = None) -> State:
     """How stuck *bot_id* is now: its automatic turns since the owner last wrote, at most lookback_hours back."""
     settings = settings or read(db)
     since = max((stamp - timedelta(hours=int(settings["lookback_hours"]))).isoformat(), _owner_last(db, bot_id))
-    rows = db.execute("SELECT id, prompt, reply_text, outcome, auto_kind, source, evidence, finished_at FROM jobs "
-                      "WHERE bot_id=? AND auto_kind IS NOT NULL AND status IN ('succeeded','incomplete') "
-                      "AND finished_at IS NOT NULL AND finished_at>? ORDER BY finished_at DESC LIMIT ?",
+    rows = db.execute("SELECT j.id, j.prompt, j.reply_text, j.outcome, j.auto_kind, j.source, j.evidence, j.finished_at "
+                      f"FROM jobs j WHERE j.bot_id=? AND {_AUTOMATIC} AND j.status IN ('succeeded','incomplete') "
+                      "AND j.finished_at IS NOT NULL AND j.finished_at>? ORDER BY j.finished_at DESC LIMIT ?",
                       (str(bot_id), since, LOOK_BACK_TURNS + RECENT)).fetchall()
     streak, why, anchor = 0, "", ""
     for i, row in enumerate(rows[:LOOK_BACK_TURNS]):
@@ -300,8 +317,8 @@ def delay(settings: dict[str, object], streak: int) -> timedelta:
 def gate(db: sqlite3.Connection, job_id: str, stamp: datetime) -> tuple[str, datetime, int] | None:
     """(why, until, streak) when the automatic job *job_id* must wait because its bot makes no progress,
     else None. Claim-time, inside the claim transaction."""
-    job = db.execute("SELECT bot_id, auto_kind FROM jobs WHERE id=?", (job_id,)).fetchone()
-    if job is None or not job["auto_kind"] or not job["bot_id"]:
+    job = db.execute(f"SELECT j.bot_id FROM jobs j WHERE j.id=? AND {_AUTOMATIC}", (job_id,)).fetchone()
+    if job is None or not job["bot_id"]:
         return None
     settings = read(db)
     if not settings["enabled"]:
@@ -331,8 +348,9 @@ def hold(db: sqlite3.Connection, job_id: str, why: str, until: datetime, stamp: 
     from . import continuation  # late: continuation does not import pacing
     row = db.execute("SELECT bot_id, source, failure_kind FROM jobs WHERE id=?", (job_id,)).fetchone()
     db.execute("UPDATE jobs SET not_before=?, held_kind=CASE WHEN failure_kind=? THEN held_kind ELSE failure_kind END, "
-               "failure_kind=?, error=?, held_at=COALESCE(held_at, ?) WHERE id=?",
-               (until.isoformat(), continuation.HELD, continuation.HELD, f"held: {PREFIX}{why}", stamp.isoformat(),
+               "held_at=CASE WHEN failure_kind=? THEN COALESCE(held_at, ?) ELSE ? END, failure_kind=?, error=? WHERE id=?",
+               (until.isoformat(), continuation.HELD, continuation.HELD, stamp.isoformat(), stamp.isoformat(),
+                continuation.HELD, f"held: {PREFIX}{why}",
                 job_id))
     bot = db.execute("SELECT name FROM bots WHERE id=?", (row["bot_id"],)).fetchone()
     if bot is None:

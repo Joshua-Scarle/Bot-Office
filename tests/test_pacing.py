@@ -256,8 +256,25 @@ def test_the_owner_writing_ends_the_pacing(store):
     wake = queue_wake(store, bot)
     assert store.claim(["desktop-1"], {"codex"}) is None
     store.add_message(bot.id, "user", "try the other build server", source="chat")
-    continuation.release_held(store)
     assert str(store.claim(["desktop-1"], {"codex"}).id) == wake  # a held wake-up is kept, not dropped
+
+
+def test_new_hold_after_owner_message_is_not_released_by_old_message(store):
+    bot = store.create_bot("Ada", "", "codex", None)
+    wake = queue_wake(store, bot)
+    stamp = now()
+    with closing(store._connect()) as db:
+        pacing.hold(db, wake, "no progress", stamp + timedelta(minutes=5), stamp - timedelta(minutes=1))
+        db.commit()
+    store.add_message(bot.id, "user", "continue", source="chat")
+    with closing(store._connect()) as db:
+        pacing.release_after_owner(db)
+        assert db.execute("SELECT not_before FROM jobs WHERE id=?", (wake,)).fetchone()[0] is None
+        continuation.unhold(db, wake)
+        later = now() + timedelta(seconds=1)
+        pacing.hold(db, wake, "no progress", later + timedelta(minutes=5), later)
+        pacing.release_after_owner(db)
+        assert db.execute("SELECT not_before FROM jobs WHERE id=?", (wake,)).fetchone()[0] is not None
 
 
 @pytest.mark.parametrize("reply,tools,outcome,prompt,why", [

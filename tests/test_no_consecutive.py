@@ -64,15 +64,9 @@ def test_a_two_bot_reply_ping_pong_is_paced_not_dropped(settings):
     says so once."""
     count = iter(range(1000))
 
-    peer_started = []
-
     def both(job):
         me = desk.store.get_bot(job.bot_id)
         other = desk.peer_bot if str(me.id) == str(desk.asker_bot.id) else desk.asker_bot
-        if job.source == "inbox" and (me.id != desk.peer_bot.id or peer_started):
-            return "Answered.\nBOT-OFFICE-STATUS: done — checked the answer against the source, it matches"
-        if job.source == "inbox":
-            peer_started.append(1)
         with closing(desk.store._connect()) as db:  # past the 10-second gap between two messages to one bot
             db.execute("UPDATE agent_messages SET created_at=?", ((now() - timedelta(seconds=20)).isoformat(),))
             db.commit()
@@ -84,16 +78,20 @@ def test_a_two_bot_reply_ping_pong_is_paced_not_dropped(settings):
     save(desk.store, per_hour=None)  # no office ceiling: only pacing is left to slow it
     desk.start_chat()
     desk.all(limit=200)
-    for bot in (desk.asker_bot, desk.peer_bot):
-        wakes = desk.jobs_of(bot, source="wakeup")
-        held = [job for job in wakes if job.status == JobStatus.QUEUED]
-        assert len(held) == 1 and held[0].failure_kind == continuation.HELD, (bot.name, len(wakes))
-        assert "no progress" in held[0].error and len(wakes) <= 5
-        assert len([line for line in system_lines(desk.store, bot) if line.startswith("Pacing ")]) == 1
-        assert not any("the chat limit" in line for line in system_lines(desk.store, bot))
+    turns = [job for bot in (desk.asker_bot, desk.peer_bot)
+             for job in desk.jobs_of(bot, source="wakeup") + desk.jobs_of(bot, source="inbox")]
+    held = [job for job in turns if job.status == JobStatus.QUEUED and job.failure_kind == continuation.HELD]
+    assert any(job.source == "inbox" for job in held)
+    assert all("no progress" in job.error for job in held) and len(turns) <= 20
+    held_bot = desk.store.get_bot(held[0].bot_id)
+    assert len([line for line in system_lines(desk.store, held_bot) if line.startswith("Pacing ")]) == 1
     with closing(desk.store._connect()) as db:
         assert db.execute("SELECT COUNT(*) FROM wakeups WHERE status='cancelled'").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM reply_wake_jobs").fetchone()[0] > 0
     assert desk.store.claim(["desktop-1"], {"codex"}) is None  # the ping-pong waits; it is not dropped
+    desk.store.add_message(held_bot.id, "user", "Please continue", source="chat")
+    delivered = desk.next()
+    assert delivered and delivered.id in {job.id for job in held} and delivered.status == JobStatus.SUCCEEDED
 
 
 def test_reply_wakes_have_no_count_limit(settings):

@@ -97,7 +97,7 @@ def judge_evidence(state: str, reason: str) -> tuple[int | None, str]:
     if state != "done":
         return None, ""
     reason = reason.strip()
-    if len(reason.split()) >= MIN_EVIDENCE_WORDS or NO_OP_DONE.match(reason):
+    if len(reason.split()) >= MIN_EVIDENCE_WORDS or NO_OP_DONE.match(re.sub(r"^[\W_]+", "", reason)):
         return 1, reason
     return 0, ""
 

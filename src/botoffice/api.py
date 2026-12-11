@@ -590,6 +590,13 @@ SPEAKABLE_PER_MINUTE = 60
 UPLOAD_SLOT_WAIT_SECONDS = 60.0  # 1.1.17: how long an upload waits for a free slot before a 429
 NON_OWNER_UPLOADS_PER_MINUTE = 30  # 1.1.17: the old limit, for a remote identity that is not the owner
 UPLOAD_IDLE_SECONDS = 60.0  # 1.0.5: an attachment upload that sends nothing for this long is ended (408)
+UPLOAD_WRITE_BYTES = 1024 * 1024  # 1.2.3: an upload body is written to its partial file in pieces of this size ...
+UPLOAD_FLUSH_SECONDS = 30.0  # ... or at least this often, so a slow upload's partial file stays fresh
+UPLOAD_BUSY_RETRY_SECONDS = 5  # 1.2.3: the Retry-After of a "server busy" 429 (no free upload slot)
+
+
+class _UploadCancelled(Exception):
+    """1.2.3: the client went away mid-body; the route answers 499 after the partial file is removed."""
 
 
 def upload_rate_limit() -> int:
@@ -840,6 +847,31 @@ def create_app(
 
     def _refs_if_prune_due() -> dict[str, set[str]] | None:
         return store.attachment_references() if attachments.prune_due(settings.data_dir) else None
+
+    prune_state: dict[str, asyncio.Task | None] = {"task": None}
+
+    def schedule_prune() -> None:
+        """1.2.3: an upload no longer prunes inline (that needs every message's references under the global lock):
+        when a prune is due, one background pass runs under the global lock, so it never overlaps a message post."""
+        task = prune_state["task"]
+        if (task is not None and not task.done()) or not attachments.prune_due(settings.data_dir):
+            return
+
+        async def run() -> None:
+            try:
+                async with attachment_global_lock:
+                    refs = await asyncio.to_thread(_refs_if_prune_due)
+                    if refs is not None:
+                        await attachment_io(attachments.prune_if_due, settings.data_dir, refs)
+            except Exception:
+                log.exception("attachment prune failed")
+        prune_state["task"] = asyncio.create_task(run(), name="botoffice-attachment-prune")
+
+    async def prune_now() -> None:
+        """A bot whose storage looks full may only be full of day-old unsent uploads: free those (then retry once)."""
+        async with attachment_global_lock:
+            refs = await asyncio.to_thread(store.attachment_references)
+            await attachment_io(attachments.prune, settings.data_dir, refs)
 
     async def attachment_io(fn, *args):
         # Keep the lock held until a worker finishes even if its caller is cancelled.
@@ -1601,7 +1633,9 @@ def create_app(
         try:
             await asyncio.wait_for(upload_slots.acquire(), UPLOAD_SLOT_WAIT_SECONDS)
         except TimeoutError as exc:
-            raise HTTPException(status_code=429, detail="the server is busy with other uploads; try this file again in a minute") from exc
+            # 1.2.3: Retry-After tells the page when to try again by itself
+            raise HTTPException(status_code=429, detail="the server is busy with other uploads; try this file again in a minute",
+                                headers={"Retry-After": str(UPLOAD_BUSY_RETRY_SECONDS)}) from exc
         held = 0  # bytes reserved against the disk floor while this upload is in flight (released in finally)
         try:
             # 1.1.17: reserve the size under a lock, so concurrent uploads cannot all pass the same free-space check
@@ -1612,73 +1646,121 @@ def create_app(
             cutoff = time.monotonic() - 60
             recent = [stamp for stamp in attachment_uploads.get(bot_id, []) if stamp > cutoff]
             if len(recent) >= upload_rate_limit():
-                raise HTTPException(status_code=429, detail="too many attachment uploads this minute; wait a moment and retry")
+                wait = max(1, int(recent[0] + 60 - time.monotonic()) + 1)  # 1.2.3: when the minute's window frees
+                raise HTTPException(status_code=429, detail="too many attachment uploads this minute; wait a moment and retry",
+                                    headers={"Retry-After": str(wait)})
             recent.append(time.monotonic())
             attachment_uploads[bot_id] = recent
-            data = bytearray()
-            started = time.monotonic()
-            loop = asyncio.get_running_loop()
             try:
-                # 1.0.5: the page sets no deadline on an upload (a slow uplink may need minutes), so the server ends
-                # one that stalls: no byte for UPLOAD_IDLE_SECONDS frees its upload slot with 408
-                async with asyncio.timeout(UPLOAD_IDLE_SECONDS) as idle:
-                    async for chunk in request.stream():
-                        if len(data) + len(chunk) > limit:
-                            raise HTTPException(status_code=413, detail=too_big)
-                        data.extend(chunk)
-                        idle.reschedule(loop.time() + UPLOAD_IDLE_SECONDS)
-            except ClientDisconnect:
-                # 1.0.5: the browser (or the proxy) gave up mid-body: one line, not a traceback; nothing is stored
-                log.warning("upload cancelled by the client after %d of %s bytes in %.1f s (bot %s)",
-                            len(data), length or "?", time.monotonic() - started, bot_id)
-                return Response(status_code=499)
-            except TimeoutError as exc:
-                log.warning("upload stalled: no data for %.0f s after %d of %s bytes (bot %s)",
-                            UPLOAD_IDLE_SECONDS, len(data), length or "?", bot_id)
-                raise HTTPException(status_code=408, detail="the upload stalled; try again") from exc
-            if not data:
-                raise HTTPException(status_code=400, detail="file is empty" if name else "image is empty")
-            mime = _sniff_image(data)
-            if not mime and not name:
-                raise HTTPException(status_code=415, detail="unsupported image")
-            if mime and len(data) > attachments.MAX_BYTES:
-                raise HTTPException(status_code=413, detail="image too large")
-            if len(data) > held:  # no (or a wrong) Content-Length: reserve what actually arrived
-                attachments.release_disk(held)
-                held = 0
-                if not attachments.reserve_disk(settings.data_dir, len(data)):
-                    raise HTTPException(status_code=507, detail=attachments.DISK_FULL_TEXT)
-                held = len(data)
-            stored_name = name
-            if name and path and not mime:
-                stored_name = attachments.safe_relpath(path, name)  # 1.1.17: keeps the subfolder, never a traversal
-            try:
-                async with attachment_global_lock, attachment_lock(bot_id):
-                    _bot(bot_id)
-                    # 1.1.17: the reference set (a scan of every message) is loaded only when a prune is due
-                    refs = await asyncio.to_thread(_refs_if_prune_due)
-                    if mime:
-                        stored = await attachment_io(attachments.save, settings.data_dir, bot_id, data, mime, refs)
-                    else:
-                        stored = await attachment_io(attachments.save_file, settings.data_dir, bot_id, data, stored_name or "file", refs)
-            except OverflowError as exc:
-                raise HTTPException(status_code=507, detail=str(exc)) from exc
+                # made on the loop (a mkdir and an open): a cancellation cannot land between creating it and cleaning up
+                part = attachments.Upload(settings.data_dir, bot_id, bool(name))
             except (ValueError, OSError) as exc:
                 raise HTTPException(status_code=400, detail="invalid attachment directory") from exc
-            return {"id": stored, "mime": mime or "application/octet-stream", "size": len(data), "kind": "image" if mime else "file",
+            try:
+                stored, size, mime = await _stream_upload(bot_id, request, part, name, path, limit, too_big, length, held)
+            except BaseException:
+                await attachment_io(part.discard)  # idempotent; also covers 413/415/400/507 and a cancelled request
+                raise
+            finally:
+                held = max(held, part.size)  # what _stream_upload reserved on the way is released below
+            schedule_prune()
+            return {"id": stored, "mime": mime or "application/octet-stream", "size": size, "kind": "image" if mime else "file",
                     "name": None if mime else attachments.display_name(stored),
                     "url": f"/v1/bots/{bot_id}/attachments/{stored}"}
+        except _UploadCancelled:
+            return Response(status_code=499)
         finally:
             if held:
                 attachments.release_disk(held)
             upload_slots.release()
 
+    async def _stream_upload(bot_id: UUID, request: Request, part: attachments.Upload, name: str | None, path: str | None,
+                             limit: int, too_big: str, length: str | None, held: int) -> tuple[str, int, str | None]:
+        """1.2.3: the body goes to the partial file in UPLOAD_WRITE_BYTES writes (or every UPLOAD_FLUSH_SECONDS) and is
+        renamed into place under the bot's own lock; only the first bytes stay in memory (for the image sniff).
+        Bytes beyond the declared length are reserved against the disk floor as they arrive (the caller releases
+        ``max(held, part.size)``)."""
+        started = time.monotonic()
+        loop = asyncio.get_running_loop()
+        head = b""
+        pending = bytearray()
+        last_write = loop.time()
+
+        async def flush() -> None:
+            nonlocal last_write
+            grow = part.size + len(pending) - max(held, part.size)
+            if grow > 0 and not attachments.reserve_disk(settings.data_dir, grow):
+                raise HTTPException(status_code=507, detail=attachments.DISK_FULL_TEXT)
+            await attachment_io(part.write, bytes(pending))
+            pending.clear()
+            last_write = loop.time()
+
+        try:
+            # 1.0.5: the page sets no deadline on an upload (a slow uplink may need minutes), so the server ends
+            # one that stalls: no byte for UPLOAD_IDLE_SECONDS frees its upload slot with 408
+            async with asyncio.timeout(UPLOAD_IDLE_SECONDS) as idle:
+                async for chunk in request.stream():
+                    if part.size + len(pending) + len(chunk) > limit:
+                        raise HTTPException(status_code=413, detail=too_big)
+                    if len(head) < attachments.SNIFF_BYTES:
+                        head += chunk[: attachments.SNIFF_BYTES - len(head)]
+                    pending.extend(chunk)
+                    if len(pending) >= UPLOAD_WRITE_BYTES or loop.time() - last_write > UPLOAD_FLUSH_SECONDS:
+                        await flush()
+                        if _sniff_image(head) and part.size > attachments.MAX_BYTES:
+                            raise HTTPException(status_code=413, detail="image too large")
+                    idle.reschedule(loop.time() + UPLOAD_IDLE_SECONDS)
+                if pending:
+                    await flush()
+        except ClientDisconnect:
+            # 1.0.5: the browser (or the proxy) gave up mid-body: one line, not a traceback; nothing is stored
+            log.warning("upload cancelled by the client after %d of %s bytes in %.1f s (bot %s)",
+                        part.size + len(pending), length or "?", time.monotonic() - started, bot_id)
+            raise _UploadCancelled() from None
+        except TimeoutError as exc:
+            log.warning("upload stalled: no data for %.0f s after %d of %s bytes (bot %s)",
+                        UPLOAD_IDLE_SECONDS, part.size + len(pending), length or "?", bot_id)
+            raise HTTPException(status_code=408, detail="the upload stalled; try again") from exc
+        if not part.size:
+            raise HTTPException(status_code=400, detail="file is empty" if name else "image is empty")
+        mime = _sniff_image(head)
+        if not mime and not name:
+            raise HTTPException(status_code=415, detail="unsupported image")
+        if mime and part.size > attachments.MAX_BYTES:
+            raise HTTPException(status_code=413, detail="image too large")
+        stored_name = name
+        if name and path and not mime:
+            stored_name = attachments.safe_relpath(path, name)  # 1.1.17: keeps the subfolder, never a traversal
+        try:
+            for retry in (True, False):
+                try:
+                    # 1.2.3: only this bot's lock: a new upload cannot be referenced yet, so no message lookup and no
+                    # global lock (day-old unsent uploads are pruned in the background, schedule_prune)
+                    async with attachment_lock(bot_id):
+                        _bot(bot_id)
+                        if mime:
+                            stored = await attachment_io(attachments.finish_image, part, mime)
+                        else:
+                            stored = await attachment_io(attachments.finish_file, part, stored_name or "file")
+                    break
+                except attachments.DiskFull:
+                    raise
+                except OverflowError:
+                    if not retry:
+                        raise
+                    await prune_now()  # outside the bot lock (the global lock is always taken first)
+        except OverflowError as exc:
+            raise HTTPException(status_code=507, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail="invalid attachment directory") from exc
+        return stored, part.size, mime
+
     @app.delete("/v1/bots/{bot_id}/attachments/{attachment_id}", status_code=204, dependencies=[Depends(auth)])
     async def delete_attachment(bot_id: UUID, attachment_id: str) -> None:
         async with attachment_global_lock, attachment_lock(bot_id):
             _bot(bot_id)
-            refs = await asyncio.to_thread(store.attachment_references)
-            if attachment_id in refs.get(str(bot_id), set()):
+            # 1.2.3: only this bot's messages are read (no scan of every message)
+            if attachment_id in await asyncio.to_thread(store.bot_attachment_references, bot_id):
                 raise HTTPException(status_code=409, detail="attachment is referenced by a message")
             try:
                 await attachment_io(attachments.delete, settings.data_dir, bot_id, attachment_id)

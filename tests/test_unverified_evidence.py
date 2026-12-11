@@ -18,6 +18,8 @@ def test_judge_evidence():
     assert failures.judge_evidence("done", "ok") == (0, "")
     assert failures.judge_evidence("done", "all done now") == (1, "all done now")  # words, not proof: see below
     assert failures.judge_evidence("done", "nothing new") == (1, "nothing new")
+    for wrapped in ("[nothing new]", "{nothing new}", "(nothing new)", "<nothing new>", "— nothing new."):
+        assert failures.judge_evidence("done", wrapped) == (1, wrapped)
     assert failures.judge_evidence("done", "ran pytest tests/test_x.py: 12 passed") == (1, "ran pytest tests/test_x.py: 12 passed")
     assert failures.judge_evidence("blocked", "need key") == (None, "")
 

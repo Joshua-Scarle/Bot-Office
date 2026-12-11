@@ -423,7 +423,7 @@ def test_an_inbox_chain_that_stops_answers_the_sender_once_as_before(settings, m
     assert len(_wakes(store, lead)) == 1
 
 
-def test_an_inbox_continuation_is_paced_after_no_progress_turns(settings):
+def test_an_inbox_turn_is_paced_after_no_progress_turns_then_delivered(settings):
     from datetime import timedelta
 
     from test_pacing import age, finished
@@ -433,21 +433,37 @@ def test_an_inbox_continuation_is_paced_after_no_progress_turns(settings):
     for n in range(4):  # Ada's last automatic turns made no progress (the same reply, no tool use)
         finished(store, ada, ago=timedelta(minutes=5 - n))
     _run_one(store, scheduler)  # Lead asks
-    first = _run_one(store, scheduler)  # a bot message is never paced: Ada's inbox turn runs
-    assert str(first.bot_id) == str(ada.id) and first.status == JobStatus.INCOMPLETE
+    # a bot-origin inbox turn is automatic, so Ada's streak holds it: paced, queued, not dropped
+    assert _run_one(store, scheduler) is None
     [queued] = _queued(store, ada)
-    # Lead already has the interim reply (and its wake), whatever happens to the continuation
-    assert len(_replies_to(store, lead)) == 1
-    runs = _run_all(store, scheduler)  # Lead's wake runs; Ada's continuation is automatic: paced, held, not dropped
-    assert queued["id"] not in {str(j.id) for j in runs}
     with closing(store._connect()) as db:
         held = dict(db.execute("SELECT * FROM jobs WHERE id=?", (queued["id"],)).fetchone())
     assert held["status"] == "queued" and held["failure_kind"] == continuation.HELD and pacing.is_paced(held["error"])
-    age(store, ada, timedelta(minutes=30))  # past the wait: it runs
+    assert _replies_to(store, lead) == []
+    age(store, ada, timedelta(minutes=30))  # past the wait: it runs and is delivered
     runs = _run_all(store, scheduler)
     assert queued["id"] in {str(j.id) for j in runs}
     interim, final = _replies_to(store, lead)
-    assert "the number is 7" in final.text
+    assert interim.text.startswith("Message not done") and "the number is 7" in final.text
+    assert len(_wakes(store, lead)) == 2
+
+
+def test_the_owner_writing_releases_a_paced_inbox_turn(settings):
+    from datetime import timedelta
+
+    from test_pacing import finished
+
+    store, scheduler, _, lead, ada, _sent = _inbox_setup(settings, [STEP, FINAL])
+    for n in range(4):
+        finished(store, ada, ago=timedelta(minutes=5 - n))
+    _run_one(store, scheduler)
+    assert _run_one(store, scheduler) is None
+    [queued] = _queued(store, ada)
+    store.add_message(ada.id, "user", "carry on", source="chat")  # the owner steps in: the streak ends
+    runs = _run_all(store, scheduler)
+    assert queued["id"] in {str(j.id) for j in runs}
+    interim, final = _replies_to(store, lead)
+    assert interim.text.startswith("Message not done") and "the number is 7" in final.text
     assert len(_wakes(store, lead)) == 2
 
 

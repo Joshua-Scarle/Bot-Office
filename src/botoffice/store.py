@@ -2180,6 +2180,7 @@ class JobStore:
         ceiling_args = () if max_priority is None else (int(max_priority),)
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
+            pacing.release_after_owner(db)  # 1.2.3: the owner wrote since a paced turn was held: it may run now
             busy = {row["slot"] for row in db.execute(
                 "SELECT slot FROM jobs WHERE status=? AND slot IS NOT NULL", (JobStatus.RUNNING.value,))}
             slot = next((name for name in desktops if name not in busy), None)
@@ -3405,6 +3406,16 @@ class JobStore:
         result: dict[str, set[str]] = {}
         for row in rows:
             result.setdefault(row["bot_id"], set()).update(json.loads(row["attachments"]))
+        return result
+
+    def bot_attachment_references(self, bot_id: UUID | str) -> set[str]:
+        """1.2.3: the attachment ids this one bot's messages reference (the delete path; no full-table scan)."""
+        with closing(self._connect()) as db:
+            rows = db.execute("SELECT attachments FROM messages WHERE bot_id=? AND attachments!='[]'",
+                              (str(bot_id),)).fetchall()
+        result: set[str] = set()
+        for row in rows:
+            result.update(json.loads(row["attachments"]))
         return result
 
     def enqueue_message(self, bot: Bot, prompt: str, text: str, reason: str | None,

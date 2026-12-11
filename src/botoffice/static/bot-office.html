@@ -3034,7 +3034,8 @@ function attachmentBox(item) {
   const remove = el("button", "", "×"); remove.type = "button"; remove.setAttribute("aria-label", item.file ? "Remove file " + item.file.name : "Remove image");
   remove.onclick = () => { removeImage(item); updateImages(); };
   const state = itemState(item);
-  const label = state === "failed" ? item.error : state === "done" ? "Ready" : state === "uploading" ? "Uploading…" : "Queued";
+  const label = state === "failed" ? item.error : state === "done" ? "Ready" : state === "uploading"
+    ? (item.retrying ? "Server busy, retrying…" : item.percent > 0 ? "Uploading " + item.percent + "%" : "Uploading…") : "Queued";
   box.append(shown, remove, el("div", state === "failed" ? "bad" : "", label));
   if (state === "failed") {
     const retry = el("button", "attach-retry", "Retry"); retry.type = "button";
@@ -3064,19 +3065,79 @@ function updateImages() {
   // Send waits for every upload that can still finish; a failed one stays on its chip (Retry or ×) and is not sent
   $("send").disabled = sendingImages || pendingImages.some((item) => !item.id && !item.error);
 }
+// 1.2.3: an upload goes by XHR (only XHR reports upload progress; same headers as api()) and shows its percent. A
+// "server busy" or rate-limit answer (429/503) is retried by itself up to UPLOAD_RETRIES times, after the server's
+// Retry-After (else a short, growing pause); × during the pause ends it at once.
+const UPLOAD_RETRIES = 3;
+function sendUpload(item, url) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url);
+    if (getToken()) xhr.setRequestHeader("Authorization", "Bearer " + getToken());
+    if (REMOTE_CSRF) xhr.setRequestHeader("X-Bot-Office-CSRF", REMOTE_CSRF);
+    xhr.setRequestHeader("Content-Type", item.blob.type || "application/octet-stream");
+    xhr.withCredentials = !!REMOTE_OWNER;
+    // 1.0.5: no client deadline (a few MB on a slow uplink takes minutes); × cancels it; the server ends a stalled one (408)
+    xhr.upload.onprogress = (event) => {
+      if (!event.lengthComputable || item.removed) return;
+      const percent = Math.min(99, Math.floor(100 * event.loaded / event.total));
+      if (percent !== item.percent) { item.percent = percent; updateImages(); }
+    };
+    if (item.abort.signal.aborted) { const e = new Error("Cancelled."); e.status = 0; e.cancelled = true; reject(e); return; }
+    item.abort.signal.addEventListener("abort", () => xhr.abort(), {once: true});
+    xhr.onabort = () => { const e = new Error("Cancelled."); e.status = 0; e.cancelled = true; reject(e); };
+    xhr.onerror = () => reject(new Error("Network error while uploading. Check the connection and try again."));
+    xhr.onload = () => {
+      let body = {};
+      try { body = JSON.parse(xhr.responseText); } catch (err) { /* not JSON */ }
+      if (xhr.status === 401) { reject(new AuthError("Token rejected")); return; }
+      if (xhr.status >= 200 && xhr.status < 300) { resolve(body); return; }
+      let detail = body.detail;
+      if (Array.isArray(detail)) detail = detail.map((d) => d.msg).join("; ");
+      const error = new Error(detail || xhr.statusText || ("HTTP " + xhr.status));
+      error.status = xhr.status;
+      error.retryAfter = Number(xhr.getResponseHeader("Retry-After")) || 0;  // seconds
+      reject(error);
+    };
+    xhr.send(item.blob);
+  });
+}
+function retryPause(item, seconds) {
+  return new Promise((done) => {  // × during the pause ends it at once, freeing the upload slot
+    const timer = setTimeout(done, seconds * 1000);
+    item.abort.signal.addEventListener("abort", () => { clearTimeout(timer); done(); }, {once: true});
+  });
+}
+async function runUpload(item, url) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const result = await sendUpload(item, url);
+      item.id = result.id; item.percent = 100;
+      if (item.removed) deleteUpload(item);
+      return;
+    } catch (error) {
+      if (item.removed || error.cancelled) return;
+      if ((error.status === 429 || error.status === 503) && attempt < UPLOAD_RETRIES) {
+        item.retrying = true; updateImages();
+        await retryPause(item, Math.min(65, error.retryAfter || 1.5 * (attempt + 1)));
+        item.retrying = false; item.percent = 0;
+        if (item.removed || item.abort.signal.aborted) return;
+        continue;
+      }
+      item.error = error.message || "Upload failed";
+      return;
+    }
+  }
+}
 // starts queued uploads while fewer than UPLOAD_PARALLEL are running; called after every add, finish and retry
 function pumpUploads() {
   let running = pendingImages.filter((item) => item.uploading).length;
   for (const item of pendingImages) {
     if (running >= UPLOAD_PARALLEL) break;
     if (item.id || item.error || item.uploading || item.removed || !item.blob) continue;
-    item.uploading = true; running++;
+    item.uploading = true; item.percent = 0; running++;
     const url = "/v1/bots/" + item.bot + "/attachments" + (item.isImage ? "" : "?name=" + encodeURIComponent(item.blob.name || "file") + (item.dir ? "&path=" + encodeURIComponent(item.dir) : ""));
-    // 1.0.5: no 30 s deadline: a few MB on a slow uplink (or a busy server) takes longer; × cancels; the server ends a stalled one (408)
-    api(url, {method: "POST", body: item.blob, timeoutMs: UPLOAD_TIMEOUT_MS, signal: item.abort.signal})
-      .then((result) => { item.id = result.id; if (item.removed) deleteUpload(item); })
-      .catch((error) => { if (!item.removed) item.error = error.message || "Upload failed"; })
-      .finally(() => { item.uploading = false; updateImages(); pumpUploads(); });
+    runUpload(item, url).finally(() => { item.uploading = false; item.retrying = false; updateImages(); pumpUploads(); });
   }
   updateImages();
 }

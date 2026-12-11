@@ -709,6 +709,8 @@ def backlog_is_unseen(store):
 def test_first_deploy_pause_aborts_without_stop_or_start_when_a_job_appears(settings, tmp_path):
     import os
     import subprocess
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
     with _client(settings) as client:
         store = client.app.state.store
         bot = store.create_bot("Fdp", "", "codex", None)
@@ -719,14 +721,41 @@ def test_first_deploy_pause_aborts_without_stop_or_start_when_a_job_appears(sett
         calls = tmp_path / "calls"
         (fake / "systemctl").write_text(f'#!/bin/sh\necho "$@" >> {calls}\n')
         (fake / "systemctl").chmod(0o755)
-        env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}", "BOT_OFFICE_DATA_DIR": str(store.path.parent),
-               "BOT_OFFICE_RECHECK_SECONDS": "0", "BOT_OFFICE_QUIESCE_SECONDS": "1"}
-        run = lambda: subprocess.run(["bash", _script("first_deploy_pause.sh")], env=env, capture_output=True, text=True)  # noqa: E731
-        ok = run()
-        assert ok.returncode == 0 and calls.read_text().split("\n")[:2] == ["--user stop bot-office", "--user start bot-office"]
-        calls.unlink()
-        _set(store, "jobs", job.id, status="queued")  # busy: never quiesces
-        bad = run()
-        assert bad.returncode == 1 and not calls.exists()  # neither stop nor start
-        env["BOT_OFFICE_DATA_DIR"] = str(tmp_path / "elsewhere")  # a wrong data dir fails closed too
-        assert run().returncode != 0 and not calls.exists()
+        class Health(BaseHTTPRequestHandler):
+            requests = 0
+            insert_on_second = False
+
+            def do_GET(self):
+                Health.requests += 1
+                if Health.insert_on_second and Health.requests == 2:
+                    _set(store, "jobs", job.id, status="queued", not_before=None, failure_kind=None)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true,"pause_requested":true,"paused":true}')
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Health)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}", "BOT_OFFICE_DATA_DIR": str(store.path.parent),
+                   "BOT_OFFICE_HEALTH_URL": f"http://127.0.0.1:{server.server_port}/healthz",
+                   "BOT_OFFICE_RECHECK_SECONDS": "0", "BOT_OFFICE_QUIESCE_SECONDS": "1"}
+            run = lambda: subprocess.run(["bash", _script("first_deploy_pause.sh")], env=env, capture_output=True, text=True)  # noqa: E731
+            ok = run()
+            assert ok.returncode == 0 and calls.read_text().split("\n")[:2] == ["--user stop bot-office", "--user start bot-office"]
+            calls.unlink()
+            (store.path.parent / "PAUSE").unlink()
+            Health.requests = 0
+            Health.insert_on_second = True
+            bad = run()
+            assert Health.requests == 2 and "second check" in bad.stderr
+            assert bad.returncode == 1 and not calls.exists()  # neither stop nor start
+            env["BOT_OFFICE_DATA_DIR"] = str(tmp_path / "elsewhere")  # a wrong data dir fails closed too
+            assert run().returncode != 0 and not calls.exists()
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()

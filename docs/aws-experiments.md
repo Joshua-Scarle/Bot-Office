@@ -98,14 +98,12 @@ baseline is no worse. Use your own paths; nothing here needs a secret, account I
 2. **SQLite backup** while the service runs, with the online backup API, then verify it:
    `python3 -c "import sqlite3,sys; s=sqlite3.connect(sys.argv[1]); d=sqlite3.connect(sys.argv[2]); s.backup(d); print(d.execute('pragma integrity_check').fetchone()[0])" ~/printpilot-agentdesk/data/agentdesk.sqlite3 ~/backups/agentdesk.sqlite3.pre-aws-experiments-<stamp>`.
    The last line must be `ok`; otherwise stop.
-3. **Busy-jobs check**: no running or queued jobs (`first_deploy_pause.sh` also checks, but check by hand right
-   before any restart). If jobs exist, wait. Never restart over them.
+3. **Busy-jobs check**: no running jobs and no queued jobs due now except held automatic wakes (`first_deploy_pause.sh` also checks). Check immediately before any restart; held and future-scheduled jobs do not block.
 4. **Fast-forward only**: `git -C ~/printpilot-agentdesk merge --ff-only <reviewed commit>` (fetch it from the
    worktree first). If it is not a fast-forward, stop and rebase and re-review; never force or merge through a UI.
 5. **Import check** with the live venv: `~/printpilot-agentdesk/.venv/bin/python -c "import botoffice, agentdesk"`.
 6. **Restart paused**: `cd ~/printpilot-agentdesk && BOT_OFFICE_DATA_DIR=~/printpilot-agentdesk/data ~/printpilot-agentdesk/scripts/first_deploy_pause.sh`. It writes
-   `PAUSE`, waits for zero running or queued jobs, re-checks after a few seconds (aborts before stop if any
-   appeared), stops and starts the unit. The new process starts paused.
+   `PAUSE`, waits for scheduler acknowledgement and zero running or due unheld jobs, then re-checks after a few seconds (aborting before stop if the check fails), stops and starts the unit. The new process starts paused.
 7. **Healthz**: `curl -fsS http://127.0.0.1:8787/healthz` must answer OK and the version must be the new one. Then
    `rm ~/printpilot-agentdesk/data/PAUSE` to resume (after a final recheck that no job is running).
 8. **Machine setup** (not part of the git deploy): the machine-local `~/.config/aws-exp/config.toml`, the
@@ -123,7 +121,7 @@ never reset the code while AWS jobs may still run:
 3. **Only then return the code** to the backup tag: `cd ~/printpilot-agentdesk && git reset --hard <backup tag>` (the
    tag points at the previous HEAD; only on the live checkout whose tree is clean, and never push it). Or check out
    the previous commit in a second directory and point the unit at it.
-4. Recheck for running or queued jobs immediately before each restart, then `systemctl --user restart bot-office`.
+4. Recheck for running jobs or due unheld queued jobs immediately before each restart, then `systemctl --user restart bot-office`.
    `PAUSE` stays in place.
 5. Restore the database only if the new code changed it badly: stop the unit, copy the verified backup over
    `data/agentdesk.sqlite3` (keep the broken file aside, remove stale `-wal`/`-shm` files), start. `PAUSE` stays
