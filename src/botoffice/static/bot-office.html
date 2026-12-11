@@ -184,6 +184,9 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .head-chip.mode-yolo { color: var(--warn); border-color: #5a4f2a; }
 .side-expand { position: fixed; top: 9px; left: 12px; z-index: 30; background: var(--raised); }
 .app.side-collapsed .chat-head { padding-left: 54px; }
+/* a dot on the show-sidebar button while a bot needs the owner or has unread messages (the hidden sidebar would hide that) */
+.side-expand { overflow: visible; }
+.app.side-collapsed:has(.bot-item.has-unread, #needs-count:not([hidden])) .side-expand::after { content: ""; position: absolute; top: -3px; right: -3px; width: 10px; height: 10px; border-radius: 50%; background: var(--needs); border: 2px solid var(--bg); }
 /* the options panel: a large modal over a dimmed, greyed-out page */
 dialog.bot-panel { width: min(900px, calc(100vw - 32px)); height: min(680px, calc(100vh - 48px)); max-height: calc(100vh - 32px); overflow: hidden; background: var(--panel); }
 dialog.bot-panel[open] { display: flex; }
@@ -199,7 +202,7 @@ dialog.bot-panel::backdrop { background: rgba(8, 9, 12, .72); backdrop-filter: g
 .bp-body h3 { margin: 14px 0 4px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
 .bp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
 .bp-tile { text-align: left; padding: 14px 16px; border-radius: 12px; background: var(--raised); font-size: 15px; }
-.bp-tile[aria-pressed="true"] { border-color: var(--accent); }
+.bp-tile[data-on="true"] { border-color: var(--accent); }
 .model-pill { font-size: 12px; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
 .priority-urgent { color: #b42318; border-color: #b42318; }
 .priority-high { color: #b54708; border-color: #b54708; }
@@ -1831,24 +1834,33 @@ const PANEL_TOGGLES = {
 };
 const PANEL_LABELS = { "voice-open": "Voice", "agent-open": "Agent messages", "memory-open": "Memory", "watchers-open": "Watchers", "edit-bot": "Settings" };
 function fillBotPanel() {
-  const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.src : null;
-  for (const [box, ids] of [[$("bp-main"), PANEL_MAIN], [$("bp-more"), PANEL_MORE]]) {
-    const tiles = [];
+  // the page polls and calls renderHeader often: rebuild the tiles only when one changed, so a press is never lost to a rebuild
+  const specs = [];
+  for (const [boxId, ids] of [["bp-main", PANEL_MAIN], ["bp-more", PANEL_MORE]]) {
     for (const id of ids) {
       const src = $(id);
       if (src.hidden) continue;
       const toggle = PANEL_TOGGLES[id];
       const on = src.getAttribute("aria-pressed") === "true";
-      const tile = el("button", "bp-tile", toggle ? toggle(on) : PANEL_LABELS[id] || src.textContent.trim());
-      tile.type = "button"; tile.dataset.src = id;
-      if (src.title) tile.title = src.title;
-      if (toggle) tile.setAttribute("aria-pressed", String(on));
-      // a toggle stays open so its new state shows; anything else closes the panel and opens its own view
-      tile.onclick = toggle ? () => { src.click(); fillBotPanel(); setTimeout(fillBotPanel, 0); } : () => { closeBotPanel(); src.click(); };
-      tiles.push(tile);
+      specs.push({ boxId, id, label: toggle ? toggle(on) : PANEL_LABELS[id] || src.textContent.trim(), title: src.title || "", toggle: Boolean(toggle), on });
     }
-    box.replaceChildren(...tiles);
   }
+  const sig = JSON.stringify(specs);
+  if ($("bot-panel").dataset.sig === sig) return;
+  $("bot-panel").dataset.sig = sig;
+  const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.src : null;
+  const tiles = { "bp-main": [], "bp-more": [] };
+  for (const spec of specs) {
+    const src = $(spec.id);
+    const tile = el("button", "bp-tile", spec.label);
+    tile.type = "button"; tile.dataset.src = spec.id;
+    if (spec.title) tile.title = spec.title;
+    if (spec.toggle) tile.dataset.on = String(spec.on);   // the label already says the state; no aria-pressed, so it is not read twice
+    // a toggle stays open so its new state shows; anything else closes the panel and opens its own view
+    tile.onclick = spec.toggle ? () => { src.click(); fillBotPanel(); setTimeout(fillBotPanel, 0); } : () => { closeBotPanel(); src.click(); };
+    tiles[spec.boxId].push(tile);
+  }
+  for (const boxId of Object.keys(tiles)) $(boxId).replaceChildren(...tiles[boxId]);
   if (focused) { const again = $("bot-panel").querySelector('.bp-tile[data-src="' + focused + '"]'); if (again) again.focus(); }
 }
 function openBotPanel() {
@@ -1884,7 +1896,10 @@ function botMenuItems(botId) {
 function openMoveToGroup(botId) {
   const lay = sidebarLayout(), sec = sectionOfBot(lay, botId);
   if (!sec) return;
-  const anchor = document.querySelector('.bot-row[data-bot="' + botId + '"] .row-menu') || sidebarMenuReturn;
+  const row = document.querySelector('.bot-row[data-bot="' + botId + '"]');
+  let anchor = row && row.querySelector(".row-menu");
+  if (!anchor || !anchor.getClientRects().length) anchor = row && row.querySelector(".bot-item");   // the narrow sidebar hides the ⋯ button
+  if (!anchor) anchor = sidebarMenuReturn;
   const items = [{ label: "Move to group" }];
   for (const target of [...lay.sections, lay.ungrouped]) {
     if (target.id === sec.id) continue;
