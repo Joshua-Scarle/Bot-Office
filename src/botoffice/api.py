@@ -34,7 +34,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from . import approval_batch, approval_classes, attachments, auto_merge, avatars, baseline, continuation, duet_bridge, git_guard, github_access, grok_bridge, health
 from . import bot_desktops, email_policy, failures, grouping, isolation, needs_you, notify, recall, safefs, team, vnc, yolo
 from . import policy as policy_mod
-from . import machines_api
+from . import machine_consent, machines_api
 from . import sections as sections_mod
 from . import slash as slash_mod
 from . import rules as action_rules
@@ -3384,9 +3384,37 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except TurnError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await _laptop_consent(bot, message, job)
         if message.reply_to:
             message = message.model_copy(update={"reply_preview": store.reply_preview(bot_id, message.reply_to)})
         return MessagePosted(message=message, job=job, delivery=delivery, delivery_note=note)
+
+    async def _laptop_consent(bot: Bot, message: Message, job: Job) -> None:
+        """1.1.18: the owner's own chat post (this route only: authenticated as the owner, never a relay or
+        remote client, a bot, an inbox post, a routine or an agent token) may answer the bot's laptop request
+        (yes / no) or end its laptop lease (stop). machine_consent decides from the stored message."""
+        identity = remote_access.current_remote_identity.get()
+        if identity is not None and identity.role != remote_access.ROLE_OWNER:
+            return
+        try:
+            outcome = machine_consent.on_owner_message(store, str(bot.id), message.id, message.text,
+                                                       str(message.job_id or job.id))
+        except Exception:  # noqa: BLE001 - the owner's message is already posted; consent must never break chat
+            log.exception("laptop consent check failed")
+            return
+        if not outcome:
+            return
+        hub = getattr(app.state, "machine_hub", None)
+        for grant_id in outcome.get("ended") or []:
+            if hub is not None:
+                await hub.end_grant(grant_id)
+        if outcome.get("approved"):
+            store.add_message(bot.id, "system", "Laptop access approved for this job (it ends when the job ends, "
+                              "or when you say stop).", source="chat")
+        elif outcome.get("denied"):
+            store.add_message(bot.id, "system", "Laptop access refused for this job.", source="chat")
+        elif outcome.get("ended"):
+            store.add_message(bot.id, "system", "Laptop access ended.", source="chat")
 
     async def _check_attachments(bot_id: UUID, ids: list[str]) -> None:
         def check() -> None:  # 1.1.17: one thread hop, and only the first bytes of an image are read (never the whole file)

@@ -12,7 +12,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
 
-from . import approval_batch, continuation, git_guard, msg_guard
+from . import approval_batch, continuation, git_guard, machine_consent, msg_guard
 from .assignments import utc_time
 from .catalog import ENGINE_LABELS
 from .cron import to_cron_time
@@ -132,6 +132,7 @@ def needs_you(store: JobStore, *, with_cleared: bool = False) -> list[dict]:
                     "actions": ["dismiss"],
                 })
         _approvals(db, bots, items, store)
+        items.extend(machine_consent.needs_you_items(db, bots))  # 1.1.18: laptop requests (answered in chat)
         _refused_without_bot(db, items)
         for row in db.execute(
                 f"SELECT n.*, j.not_before FROM usage_notices n JOIN jobs j ON j.id=n.job_id "
@@ -321,14 +322,14 @@ def _approvals(db, bots: dict, items: list[dict], store: JobStore | None = None)
         # 0.12.73: a card decided once and asked again (pending, decisions > 0) is granted only by an explicit
         # Re-run (approve with rerun + seen); a plain Approve would be a no-op and leave the bot parked
         expired = row["status"] == "expired"
-        if row["source"] == "machine":  # E6-1: one card per task asks for a scope on a computer
+        if row["source"] == "machine":  # 1.1.18: one delete/overwrite action on the owner's computer
             items.append({
                 "id": f"p:{row['id']}:{row['status']}", "kind": "approval", "state": row["status"],
                 "bot_id": row["bot_id"], "bot_name": bot["name"], "notify": bool(bot["notify"]),
                 "approval_id": row["id"], "job_id": row["job_id"], "title": f"Approval #{row['id']}",
                 "class": "Controlling a computer", "ask": row["summary"], "command": row["summary"],
                 "fingerprint": row["input_hash"], "length": len(row["summary"]), "at": row["created_at"], "reasked": False,
-                "actions": ["allow_task", "deny"],
+                "actions": ["approve", "deny"],
             })
             continue
         rerun = expired or int(row["decisions"] or 0) > 0

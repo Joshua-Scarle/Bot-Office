@@ -1,4 +1,4 @@
-"""Device companion, server side: pairing, device tokens, session grants, prompt modes, audit."""
+"""Device companion, server side: pairing, device tokens, laptop leases (1.1.18), action cards, audit."""
 import asyncio
 import json
 from contextlib import closing
@@ -7,7 +7,7 @@ from datetime import timedelta
 import pytest
 from fastapi.testclient import TestClient
 
-from botoffice import approval_classes, machines, needs_you
+from botoffice import approval_classes, machine_consent, machines, needs_you
 from botoffice.api import create_app
 from botoffice.domain import JobStatus
 from botoffice.providers.fake import FakeAdapter
@@ -150,138 +150,74 @@ def cards(store):
     return sql(store, "SELECT id, status FROM approvals WHERE source='machine' ORDER BY id")
 
 
-def test_revoke_kills_tokens_grants_and_pending_requests(tmp_path):
+def lease(store, job, machine, reason="copy the CAD exports from the laptop's Projects folder", text="yes"):
+    """1.1.18: the bot asks in chat, the owner's own reply opens the job's lease."""
+    asked = machine_consent.ask(store, job, machine, reason)
+    message = store.add_message(job.bot_id, "user", text, job_id=job.id)
+    outcome = machine_consent.on_owner_message(store, str(job.bot_id), message.id, text, str(job.id))
+    assert outcome and outcome.get("grant_id"), outcome
+    return asked, machines.get_grant(store, outcome["grant_id"])
+
+
+def test_revoke_kills_tokens_leases_and_pending_requests(tmp_path):
     store, bot, machine, job = setup(tmp_path)
+    lease(store, job, machine)
     item = machines.record_request(store, job, machine, "ls", LS)
-    machines.approve(store, item["approval_id"])
     assert len(machines.list_grants(store)) == 1
     other_job = running(store, bot)
-    other = machines.record_request(store, other_job, machine, "read", READ)
+    pending = machine_consent.ask(store, other_job, machine, "read the build log in ~/work on the laptop")
     machines.revoke(store, machine["id"])
     assert machines.get_machine(store, machine["id"])["status"] == "revoked"
     assert machines.list_grants(store) == []
     assert machines.get_request(store, item["id"])["status"] == "cancelled"
-    assert machines.get_request(store, other["id"])["status"] == "cancelled"
-    assert machines.approval_dict(store, other["approval_id"])["status"] == "denied"
+    assert sql(store, "SELECT status FROM machine_consents WHERE id=?", pending["consent_id"])[0][0] == "cancelled"
     with pytest.raises(machines.MachineError):
         machines.rotate(store, machine["id"])
 
 
-# --- session grants (one card per task) ---
+# --- leases (1.1.18: one per job, from the owner's reply in chat) ---
 
-def test_one_card_per_task_then_calls_run_without_cards(tmp_path):
+def test_no_lease_no_call_and_no_card(tmp_path):
     store, bot, machine, job = setup(tmp_path)
-    first = machines.record_request(store, job, machine, "ls", LS)
-    assert first["status"] == "pending" and first["approval_id"]
-    # more calls while the card waits join the same card
-    second = machines.record_request(store, job, machine, "read", READ)
-    assert second["approval_id"] == first["approval_id"] and len(cards(store)) == 1
-    card = approval_card(store, machines.approval_dict(store, first["approval_id"]))["machine"]
-    assert card["scope"] == "read" and card["task"] == "chat turn: work" and card["cap_minutes"] == 240
-    assert len(card["calls"]) == 2 and card["grant"] is None and not card["full_access"]
-    machines.approve(store, first["approval_id"])
-    assert {machines.get_request(store, r["id"])["status"] for r in (first, second)} == {"approved"}
-    grant = machines.list_grants(store)[0]
-    assert (grant["kind"], grant["scope"], grant["job_id"], grant["task"]) == ("task", "read", str(job.id),
-                                                                             "chat turn: work")
-    # inside the grant: no card, at once
-    for _ in range(5):
-        item = machines.record_request(store, job, machine, "ls", LS)
+    for tool, args in (("ls", LS), ("read", READ), ("run", RUN), ("push", PUSH)):
+        with pytest.raises(machines.MachineError) as err:
+            machines.record_request(store, job, machine, tool, args)
+        assert err.value.status == 403 and err.value.detail == machine_consent.NO_LEASE
+    assert cards(store) == [] and sql(store, "SELECT COUNT(*) FROM machine_requests")[0][0] == 0
+    assert "no_lease" in {row["event"] for row in machines.audit_log(store, job_id=str(job.id))}
+
+
+def test_lease_lets_calls_run_without_cards(tmp_path):
+    store, bot, machine, job = setup(tmp_path)
+    _, grant = lease(store, job, machine)
+    assert (grant["kind"], grant["scope"], grant["job_id"]) == ("lease", "shell", str(job.id))
+    for tool, args in (("ls", LS), ("read", READ), ("run", RUN), ("push", PUSH)):
+        item = machines.record_request(store, job, machine, tool, args)
         assert item["status"] == "approved" and item["approval_id"] is None and item["grant_id"] == grant["id"]
-    assert len(cards(store)) == 1
+    assert cards(store) == []
     claimed = machines.begin_execute(store, item["id"], job)
-    assert claimed["grant"]["id"] == grant["id"] and claimed["args"] == LS
+    assert claimed["grant"]["id"] == grant["id"]
     with pytest.raises(machines.MachineError):
         machines.begin_execute(store, item["id"], job)  # each call row is used once
-    # the grant is this job's: a new job (a new chat turn or task) asks again, another bot too
-    again = machines.record_request(store, running(store, bot), machine, "ls", LS)
-    assert again["status"] == "pending" and again["approval_id"] != first["approval_id"]
+    listed = machines.list_grants(store)[0]
+    assert listed["task"] == "chat turn: work" and listed["approval_text"] == "yes" and listed["reason"]
+    # the lease is this job's: a new job of the same bot, or another bot, has none
+    with pytest.raises(machines.MachineError):
+        machines.record_request(store, running(store, bot), machine, "ls", LS)
     other_bot = store.create_bot("Bo", "", "codex", None)
-    assert machines.record_request(store, running(store, other_bot), machine, "ls", LS)["status"] == "pending"
-    # and another job cannot run this job's call
+    with pytest.raises(machines.MachineError):
+        machines.record_request(store, running(store, other_bot), machine, "ls", LS)
     with pytest.raises(machines.MachineError):
         machines.begin_execute(store, machines.record_request(store, job, machine, "ls", LS)["id"], running(store, bot))
 
 
-def test_a_wider_call_raises_one_widen_card(tmp_path):
-    store, _, machine, job = setup(tmp_path)
-    first = machines.record_request(store, job, machine, "read", READ)
-    machines.approve(store, first["approval_id"])
-    push = machines.record_request(store, job, machine, "push", PUSH)
-    assert push["status"] == "pending"
-    run = machines.record_request(store, job, machine, "run", RUN)
-    # wider than the card on screen: that card is withdrawn and one new card asks for shell, so an
-    # Allow on the "files" card can never grant shell
-    assert run["approval_id"] != push["approval_id"]
-    assert machines.approval_dict(store, push["approval_id"])["status"] == "expired"
-    with pytest.raises(machines.MachineError):
-        machines.approve(store, push["approval_id"])
-    assert machines.get_request(store, push["id"])["approval_id"] == run["approval_id"]  # it waits on the new one
-    with closing(store._connect()) as db:
-        assert db.execute("SELECT COUNT(*) FROM approvals WHERE source='machine' AND status='pending'").fetchone()[0] == 1
-    card = approval_card(store, machines.approval_dict(store, run["approval_id"]))["machine"]
-    assert card["scope"] == "shell" and card["widen_from"] == "read" and card["full_access"]
-    assert "widen its access from read to shell" in machines.approval_dict(store, run["approval_id"])["summary"]
-    # the read grant keeps working while the widen card waits; a call it covers keeps the card
-    assert machines.record_request(store, job, machine, "ls", LS)["status"] == "approved"
-    assert machines.record_request(store, job, machine, "push", PUSH)["approval_id"] == run["approval_id"]
-    machines.approve(store, run["approval_id"])
-    grants = machines.list_grants(store)
-    assert len(grants) == 1 and grants[0]["scope"] == "shell"  # the same grant, widened; its end did not move
-    assert machines.record_request(store, job, machine, "run", RUN)["status"] == "approved"
-    assert machines.get_request(store, push["id"])["status"] == "approved"
-
-
-def test_ending_a_grant_denies_its_waiting_widen_card(tmp_path):
-    store, _, machine, job = setup(tmp_path)
-    first = machines.record_request(store, job, machine, "read", READ)
-    machines.approve(store, first["approval_id"])
-    grant = machines.list_grants(store)[0]
-    widen = machines.record_request(store, job, machine, "run", RUN)
-    machines.end_grant(store, grant["id"])
-    assert machines.approval_dict(store, widen["approval_id"])["status"] == "denied"
-    assert machines.get_request(store, widen["id"])["status"] == "denied"
-    with pytest.raises(machines.MachineError):  # a late Allow opens nothing
-        machines.approve(store, widen["approval_id"])
-    assert machines.list_grants(store) == []
-
-
-def test_a_widen_card_only_widens_the_grant_it_was_raised_for(tmp_path):
-    store, _, machine, job = setup(tmp_path)
-    first = machines.record_request(store, job, machine, "read", READ)
-    machines.approve(store, first["approval_id"])
-    widen = machines.record_request(store, job, machine, "run", RUN)
-    with closing(store._connect()) as db:  # the grant runs out without the sweep seeing it yet
-        db.execute("UPDATE machine_grants SET expires_at='2000-01-01T00:00:00+00:00'")
-    with pytest.raises(machines.MachineError):
-        machines.approve(store, widen["approval_id"])
-    assert machines.list_grants(store) == []
-
-
-def test_request_scope_up_front(tmp_path):
-    store, _, machine, job = setup(tmp_path)
-    ask = machines.record_request(store, job, machine, "grant", {"scope": "files"}, "files")
-    assert ask["status"] == "pending"
-    machines.approve(store, ask["approval_id"])
-    assert machines.get_request(store, ask["id"])["status"] == "done"
-    assert machines.record_request(store, job, machine, "push", PUSH)["status"] == "approved"
-    assert machines.record_request(store, job, machine, "grant", {"scope": "read"}, "read")["status"] == "done"
-    assert machines.record_request(store, job, machine, "run", RUN)["status"] == "pending"
-    assert machines.check_scope("shell") == "shell"
-    with pytest.raises(machines.MachineError):
-        machines.check_scope("root")
-
-
-def test_grant_ends_with_the_job_at_the_cap_and_by_the_owner(tmp_path):
+def test_lease_ends_with_the_job_at_the_cap_and_by_the_owner(tmp_path):
     store, bot, machine, job = setup(tmp_path)
     machines.set_grant_cap(store, 30)
-    first = machines.record_request(store, job, machine, "ls", LS)
-    machines.approve(store, first["approval_id"])
-    grant = machines.list_grants(store)[0]
+    _, grant = lease(store, job, machine)
     assert grant["expires_at"] < (now() + timedelta(minutes=31)).isoformat()
     assert machines.grant_live(store, grant["id"], str(job.id))
     queued = machines.record_request(store, job, machine, "ls", LS)
-    # the cap
     with closing(store._connect()) as db:
         db.execute("UPDATE machine_grants SET expires_at=?", ((now() - timedelta(seconds=1)).isoformat(),))
     assert not machines.grant_live(store, grant["id"], str(job.id))
@@ -291,24 +227,25 @@ def test_grant_ends_with_the_job_at_the_cap_and_by_the_owner(tmp_path):
     assert machines.sweep(store) == [grant["id"]]
     assert machines.get_grant(store, grant["id"])["end_reason"] == "expired"
     assert machines.get_request(store, queued["id"])["status"] == "cancelled"
-    assert machines.record_request(store, job, machine, "ls", LS)["status"] == "pending"  # asks again
-    # the owner's End grant
+    with pytest.raises(machines.MachineError):
+        machines.record_request(store, job, machine, "ls", LS)
+    # the owner's End
     job2 = running(store, bot)
+    _, live = lease(store, job2, machine)
     item = machines.record_request(store, job2, machine, "ls", LS)
-    machines.approve(store, item["approval_id"])
-    live = [g for g in machines.list_grants(store) if g["job_id"] == str(job2.id)][0]
     machines.end_grant(store, live["id"])
     assert not machines.grant_live(store, live["id"], str(job2.id))
     with pytest.raises(machines.MachineError):
         machines.begin_execute(store, item["id"], job2)
-    assert machines.record_request(store, job2, machine, "ls", LS)["status"] == "pending"
+    with pytest.raises(machines.MachineError):
+        machines.record_request(store, job2, machine, "ls", LS)
+    assert "lease_ended" in {row["event"] for row in machines.audit_log(store, job_id=str(job2.id))}
     # the job's end
     job3 = running(store, bot)
-    item = machines.record_request(store, job3, machine, "ls", LS)
-    machines.approve(store, item["approval_id"])
+    lease(store, job3, machine)
     store.finish(job3.id, JobStatus.SUCCEEDED)
     ended = machines.sweep(store)
-    assert len(ended) == 1 and machines.get_grant(store, ended[0])["end_reason"] == "task ended"
+    assert len(ended) == 1 and machines.get_grant(store, ended[0])["end_reason"] == "job ended"
     with pytest.raises(machines.MachineError):
         machines.set_grant_cap(store, 0)
     with pytest.raises(machines.MachineError):
@@ -316,63 +253,63 @@ def test_grant_ends_with_the_job_at_the_cap_and_by_the_owner(tmp_path):
     assert machines.grant_cap_minutes(store) == 30
 
 
-def test_prompt_modes(tmp_path):
+def test_prompt_modes_never_skip_consent(tmp_path):
     store, bot, machine, job = setup(tmp_path)
-    assert machines.PROMPT_MODE_DEFAULT == "ask" and machine["prompt_mode"] in (None, "ask")
-    assert machines.REMEMBER_TTL == timedelta(days=30) and machines.GRANT_CAP_DEFAULT_MIN == 240
-    # remember for this bot: one card, then the next tasks of this bot start without one
-    machines.update_machine(store, machine["id"], mode="remember")
-    machine = machines.get_machine(store, machine["id"])
-    first = machines.record_request(store, job, machine, "read", READ)
-    machines.approve(store, first["approval_id"])
-    remembered = [g for g in machines.list_grants(store) if g["kind"] == "remember"]
-    assert len(remembered) == 1 and remembered[0]["scope"] == "read"
-    assert remembered[0]["expires_at"] > (now() + timedelta(days=29)).isoformat()
-    job2 = running(store, bot)
-    assert machines.record_request(store, job2, machine, "ls", LS)["status"] == "approved"
-    assert machines.record_request(store, job2, machine, "run", RUN)["status"] == "pending"  # wider: a card
-    other_bot = store.create_bot("Bo", "", "codex", None)
-    assert machines.record_request(store, running(store, other_bot), machine, "ls", LS)["status"] == "pending"
-    # back to ask: remembered grants end
-    machines.update_machine(store, machine["id"], mode="ask")
-    machine = machines.get_machine(store, machine["id"])
-    assert not [g for g in machines.list_grants(store) if g["kind"] == "remember"]
-    assert machines.record_request(store, running(store, bot), machine, "ls", LS)["status"] == "pending"
-    # always allow: no card at all, still a task grant with the cap, still in the audit
-    machines.update_machine(store, machine["id"], mode="allow")
-    machine = machines.get_machine(store, machine["id"])
-    job4 = running(store, bot)
-    item = machines.record_request(store, job4, machine, "run", RUN)
-    assert item["status"] == "approved"
-    grant = machines.get_grant(store, item["grant_id"])
-    assert grant["kind"] == "task" and grant["source"] == "always allow" and grant["scope"] == "shell"
-    # End grant by the owner wins over always allow for the rest of that task
-    machines.end_grant(store, grant["id"])
-    assert machines.record_request(store, job4, machine, "ls", LS)["status"] == "pending"
-    assert {"grant_started", "allowed"} <= {row["event"] for row in machines.audit_log(store, job_id=str(job4.id))}
+    assert machines.PROMPT_MODE_DEFAULT == "ask" and machines.GRANT_CAP_DEFAULT_MIN == 240
+    for mode in ("remember", "allow", "ask"):
+        machines.update_machine(store, machine["id"], mode=mode)
+        machine = machines.get_machine(store, machine["id"])
+        with pytest.raises(machines.MachineError) as err:
+            machines.record_request(store, running(store, bot), machine, "ls", LS)
+        assert err.value.detail == machine_consent.NO_LEASE
     with pytest.raises(machines.MachineError):
         machines.update_machine(store, machine["id"], mode="sometimes")
 
 
-def test_deny_timeout_and_ended_job_are_denials(tmp_path):
+def test_pre_118_grants_and_cards_end_at_the_sweep(tmp_path):
     store, bot, machine, job = setup(tmp_path)
-    denied = machines.record_request(store, job, machine, "ls", LS)
+    stamp = now().isoformat()
+    later = (now() + timedelta(hours=1)).isoformat()
+    with closing(store._connect()) as db:
+        db.execute("INSERT INTO machine_grants (machine_id,bot_id,job_id,scope,kind,source,created_at,expires_at) "
+                   "VALUES (?,?,?,'shell','task','card',?,?)", (machine["id"], str(bot.id), str(job.id), stamp, later))
+        db.execute("INSERT INTO machine_grants (machine_id,bot_id,job_id,scope,kind,source,created_at,expires_at) "
+                   "VALUES (?,?,NULL,'shell','remember','card',?,?)", (machine["id"], str(bot.id), stamp, later))
+        approval = db.execute("INSERT INTO approvals (bot_id,job_id,tool,summary,input_hash,scope,source,preset,status,"
+                              "expires_at,created_at,machine_id) VALUES (?,?,'machine.grant','old','x','attended',"
+                              "'machine','computer','pending',?,?,?)",
+                              (str(bot.id), str(job.id), later, stamp, machine["id"])).lastrowid
+        db.execute("INSERT INTO machine_cards (approval_id,machine_id,bot_id,job_id,scope,created_at) VALUES "
+                   "(?,?,?,?,'shell',?)", (approval, machine["id"], str(bot.id), str(job.id), stamp))
+    with pytest.raises(machines.MachineError):  # an old task grant no longer covers a call
+        machines.record_request(store, job, machine, "ls", LS)
+    machines.expire(store)
+    assert sql(store, "SELECT COUNT(*) FROM machine_grants WHERE ended_at IS NULL")[0][0] == 0
+    assert machines.approval_dict(store, approval)["status"] == "expired"
+    with pytest.raises(machines.MachineError):
+        machines.approve(store, approval)
+
+
+def test_action_card_deny_timeout_and_ended_job(tmp_path):
+    store, bot, machine, job = setup(tmp_path)
+    lease(store, job, machine)
+    rm = {**RUN, "argv": ["rm", "old.txt"]}
+    denied = machines.record_request(store, job, machine, "run", rm)
+    assert denied["status"] == "pending" and denied["approval_id"]
     machines.deny(store, denied["approval_id"])
     assert machines.get_request(store, denied["id"])["status"] == "denied"
     with pytest.raises(machines.MachineError):
         machines.begin_execute(store, denied["id"], job)
-    late = machines.record_request(store, job, machine, "ls", LS)
+    late = machines.record_request(store, job, machine, "run", rm)
     with closing(store._connect()) as db:
         db.execute("UPDATE approvals SET expires_at=? WHERE id=?", ((now() - timedelta(seconds=1)).isoformat(),
                                                                    late["approval_id"]))
     assert machines.expire(store) == 1
     assert machines.get_request(store, late["id"])["status"] == "expired"
-    assert machines.approval_dict(store, late["approval_id"])["status"] == "expired"
     with pytest.raises(machines.MachineError):
         machines.approve(store, late["approval_id"])
-    # an expired machine approval offers no Re-run in Needs-you
     assert all(late["approval_id"] not in (item.get("approval_id"), item.get("id")) for item in needs_you.needs_you(store))
-    ended = machines.record_request(store, job, machine, "ls", LS)
+    ended = machines.record_request(store, job, machine, "run", rm)
     store.finish(job.id, JobStatus.SUCCEEDED)
     with pytest.raises(machines.MachineError):
         machines.approve(store, ended["approval_id"])
@@ -380,38 +317,34 @@ def test_deny_timeout_and_ended_job_are_denials(tmp_path):
         machines.record_request(store, job, machine, "ls", LS)  # the job is not running
 
 
-def test_stop_all_ends_grants_denies_cards_and_refuses(tmp_path):
+def test_stop_all_ends_leases_denies_requests_and_refuses(tmp_path):
     store, bot, machine, job = setup(tmp_path)
+    _, grant = lease(store, job, machine)
     item = machines.record_request(store, job, machine, "ls", LS)
-    machines.approve(store, item["approval_id"])
-    waiting = machines.record_request(store, running(store, bot), machine, "ls", LS)
-    grant_id = machines.list_grants(store)[0]["id"]
-    assert machines.stop_all(store) == [grant_id]
+    waiting = machine_consent.ask(store, running(store, bot), machine, "pull the invoice PDFs from ~/Downloads")
+    assert machines.stop_all(store) == [grant["id"]]
     assert not machines.class_enabled(store)
-    assert machines.get_grant(store, grant_id)["end_reason"] == "computer access stopped"
-    assert machines.approval_dict(store, waiting["approval_id"])["status"] == "denied"
+    assert machines.get_grant(store, grant["id"])["end_reason"] == "computer access stopped"
+    assert sql(store, "SELECT status FROM machine_consents WHERE id=?", waiting["consent_id"])[0][0] == "cancelled"
     assert machines.get_request(store, item["id"])["status"] == "cancelled"
     with pytest.raises(machines.MachineError) as err:
         machines.begin_execute(store, item["id"], job)
     assert err.value.status == 403
-    # the gate never matches the computer class: it only covers bin/machine requests
     assert approval_classes.match(store, "Bash", "machine ls /") is None
     machines.resume_all(store)
     assert machines.class_enabled(store)
-    assert machines.record_request(store, job, machine, "ls", LS)["status"] == "pending"
+    with pytest.raises(machines.MachineError):
+        machines.record_request(store, job, machine, "ls", LS)  # a new ask is needed
 
 
 def test_audit_has_every_call_and_no_contents(tmp_path):
     store, bot, machine, job = setup(tmp_path)
-    item = machines.record_request(store, job, machine, "ls", LS)
-    machines.approve(store, item["approval_id"])
-    run = machines.record_request(store, job, machine, "grant", {"scope": "shell"}, "shell")
-    machines.approve(store, run["approval_id"])
+    lease(store, job, machine)
     call = machines.record_request(store, job, machine, "run", RUN)
     machines.begin_execute(store, call["id"], job)
     machines.finish(store, call["id"], ok=True, result={"exit": 0, "stdout": "SECRET-OUTPUT", "stderr": "",
                                                          "sha256": "f" * 64})
-    blocked = machines.record_request(store, job, machine, "run", {**RUN, "argv": ["rm", "-rf", "/"]})
+    blocked = machines.record_request(store, job, machine, "run", {**RUN, "argv": ["shutdown", "now"]})
     machines.begin_execute(store, blocked["id"], job)
     machines.finish(store, blocked["id"], ok=False, error="refused by this computer's command deny-list", blocked=True)
     assert machines.get_request(store, blocked["id"])["status"] == "blocked"
@@ -419,7 +352,7 @@ def test_audit_has_every_call_and_no_contents(tmp_path):
                      why="on this computer's deny-list")
     log = machines.audit_log(store, machine_id=machine["id"], bot_id=str(bot.id), job_id=str(job.id))
     events = [row["event"] for row in log]
-    assert {"card", "grant_allowed", "grant_widened", "allowed", "done", "blocked"} <= set(events)
+    assert {"consent_requested", "consent_approved", "allowed", "done", "blocked"} <= set(events)
     done = next(row for row in log if row["event"] == "done")
     detail = json.loads(done["detail"])
     assert detail["argv"] == ["make", "test"] and detail["exit"] == 0 and detail["stdout_bytes"] == 13
@@ -453,7 +386,7 @@ def test_argument_validation_and_limits():
     assert [machines.TOOL_SCOPE[t] for t in ("ls", "read", "pull", "shot", "push", "run")] == \
         ["read", "read", "read", "read", "files", "shell"]
     assert machines.scope_covers("shell", "read") and not machines.scope_covers("read", "files")
-    assert not machines.scope_covers(None, "read") and machines.wider("files", "read") == "files"
+    assert not machines.scope_covers(None, "read")
 
 
 def test_no_pattern_grants_left():
@@ -507,14 +440,13 @@ def test_owner_api_and_agent_token_scope(settings):
         assert client.get("/v1/machines", headers=agent).status_code == 401
         assert client.get("/v1/machines/audit", headers=agent).status_code == 401
         assert client.post("/v1/machines/stop-all", headers=agent).status_code == 401
-        # offline: refused before any approval is asked
+        # 1.1.18: no lease, no call (refused before the computer is asked), and no card
         answer = client.post("/v1/agent/machines/requests", headers=agent,
                              json={"tool": "ls", "args": {"path": "/srv"}})
-        assert answer.status_code == 409 and sql(store, "SELECT COUNT(*) FROM approvals")[0][0] == 0
+        assert answer.status_code == 403 and answer.json()["detail"] == machine_consent.NO_LEASE
+        assert sql(store, "SELECT COUNT(*) FROM approvals")[0][0] == 0
         assert client.post("/v1/agent/machines/requests", headers=agent,
-                           json={"tool": "grant", "scope": "shell"}).status_code == 409
-        assert client.post("/v1/agent/machines/requests", headers=agent,
-                           json={"tool": "grant", "scope": "root"}).status_code == 400
+                           json={"tool": "grant", "scope": "shell"}).status_code == 400
         assert client.post("/v1/agent/machines/requests", headers=agent,
                            json={"tool": "nope", "args": {}}).status_code == 400
         audit = client.get(f"/v1/machines/{reply['machine_id']}/audit", headers=H).json()
@@ -525,34 +457,31 @@ def test_owner_api_and_agent_token_scope(settings):
         assert client.get("/v1/agent/machines", headers=agent).json() == []
 
 
-def test_machine_card_end_grant_and_stop_all_routes(settings):
+def test_action_card_end_and_stop_all_routes(settings):
     with TestClient(create_app(settings, {"codex": FakeAdapter(enabled=False)})) as client:
         store = client.app.state.store
         machine = machines.get_machine(store, paired(store)["machine_id"])
         bot = store.create_bot("Ada", "", "codex", None)
         job = running(store, bot)
-        item = machines.record_request(store, job, machine, "run", RUN)
+        lease(store, job, machine)
+        item = machines.record_request(store, job, machine, "run", {**RUN, "argv": ["rm", "-r", "build"]})
+        assert item["status"] == "pending"
         card = approval_card(store, machines.approval_dict(store, item["approval_id"]))
-        assert card["machine"]["scope"] == "shell" and card["machine"]["full_access"]
-        assert card["machine"]["calls"] == [item["summary"]]
-        assert "can_always" not in card["machine"]
+        assert card["machine"]["action"] and card["machine"]["calls"] == [item["summary"]]
+        assert card["machine"]["grant"]["reason"]
         assert client.post(f"/v1/approvals/{item['approval_id']}/approve", headers=H).status_code == 200
         assert machines.get_request(store, item["id"])["status"] == "approved"
-        # approving twice is refused, and no resume turn was queued for a machine approval
         assert client.post(f"/v1/approvals/{item['approval_id']}/approve", headers=H).status_code == 409
-        card = approval_card(store, machines.approval_dict(store, item["approval_id"]))
-        assert card["machine"]["grant"]["live"] is True
         grants = client.get("/v1/machine-grants", headers=H).json()
-        assert grants[0]["scope"] == "shell" and grants[0]["task"] == "chat turn: work"
+        assert grants[0]["kind"] == "lease" and grants[0]["task"] == "chat turn: work"
         assert client.post(f"/v1/machine-grants/{grants[0]['id']}/end", headers=H).status_code == 200
         assert client.get("/v1/machine-grants", headers=H).json() == []
         assert client.post("/v1/machine-grants/99999/end", headers=H).status_code == 404
-        assert client.post(f"/v1/machines/approvals/{item['approval_id']}/always", headers=H,
-                           json={"pattern": "/srv/**"}).status_code in (404, 405)
         assert client.post("/v1/machines/stop-all", headers=H).status_code == 200
         assert client.get("/v1/machines", headers=H).json()["computer_access"] is False
         assert client.post("/v1/machines/resume-all", headers=H).status_code == 200
         assert client.get("/v1/machines", headers=H).json()["computer_access"] is True
+
 
 def test_hub_sends_a_push_only_as_far_as_the_agent_granted():
     import asyncio
@@ -673,16 +602,19 @@ def test_hub_sends_nothing_under_a_dead_grant():
     assert caught.value.status == 403 and ws.sent == []
 
 
-def test_ending_a_grant_twice_leaves_a_newer_card_alone(tmp_path):
+def test_ending_a_lease_twice_leaves_a_newer_card_alone(tmp_path):
     store, _, machine, job = setup(tmp_path)
-    first = machines.record_request(store, job, machine, "read", READ)
-    machines.approve(store, first["approval_id"])
-    grant = machines.list_grants(store)[0]
+    _, grant = lease(store, job, machine)
     machines.end_grant(store, grant["id"])
-    fresh = machines.record_request(store, job, machine, "read", READ)  # asks again after End grant
+    with closing(store._connect()) as db:  # a new lease for the same job (asked again after End)
+        db.execute("UPDATE machine_consents SET status='superseded'")
+    _, fresh_lease = lease(store, job, machine)
+    fresh = machines.record_request(store, job, machine, "run", {**RUN, "argv": ["rm", "x"]})
     assert fresh["status"] == "pending"
-    machines.end_grant(store, grant["id"])  # a repeated End grant
+    machines.end_grant(store, grant["id"])  # a repeated End on the old lease
     assert machines.approval_dict(store, fresh["approval_id"])["status"] == "pending"
+    machines.end_grant(store, fresh_lease["id"])  # ending the lease denies its waiting action card
+    assert machines.approval_dict(store, fresh["approval_id"])["status"] == "denied"
 
 
 def test_hub_fails_closed_when_the_grant_check_breaks():
@@ -709,9 +641,8 @@ def test_audit_keeps_command_text_but_not_output_or_contents(tmp_path):
     # by design: the card, the request and the audit show the command the owner allowed (even an inline secret);
     # what the call read, pushed or printed is never stored
     store, bot, machine, job = setup(tmp_path)
-    grant = machines.record_request(store, job, machine, "grant", {"scope": "shell"}, "shell")
-    machines.approve(store, grant["approval_id"])
-    sh = "printf %s INLINE-SECRET > file; cat file"
+    lease(store, job, machine)
+    sh = "printf %s INLINE-SECRET | wc -c"
     call = machines.record_request(store, job, machine, "run", {**RUN, "argv": None, "sh": sh})
     machines.begin_execute(store, call["id"], job)
     machines.finish(store, call["id"], ok=True, result={"exit": 0, "stdout": "STDOUT-SECRET", "stderr": "STDERR-SECRET",

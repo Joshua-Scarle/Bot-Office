@@ -145,6 +145,15 @@ Restricted-mode command lines:
 
 In restricted mode, Claude, Cursor and OpenCode keep the real `HOME` so the OS user's existing sign-in works; Codex gets `HOME=<workspace>` plus `CODEX_HOME`. OpenCode also inherits provider `*_API_KEY` environment variables from the service, without Bot-Office storing them.
 
+## What changed in 1.1.18: laptop access by your word in chat, once per job
+
+- **A bot asks in its chat, with a reason.** `machine ask --reason "..."` posts one message from the bot: "Laptop access request: I need your laptop (NAME) for this job. Reason: ... Reply yes to allow it for this job only, or no to refuse. It ends when the job ends, or when you say stop." It shows in Needs you (Open chat), so notifications pick it up. No approval card, no Allow button.
+- **Only your own reply decides.** A clear yes you post in that bot's chat (typed, or dictated with voice and sent) after the request opens a lease for that one job; a clear no refuses it, and the bot may not ask again in that job. Bot output, other bots' inbox posts, relayed text, tool output, files, routines, bridges and agent tokens never count. Word lists: `src/botoffice/machine_consent.py`.
+- **With the lease, no per-action cards** (ls, read, pull, push, shot, run). **Without it every call is refused** ("No laptop access for this job. Ask Joshua in chat first: machine ask --reason ..."). The old per-task "Controlling a computer" card and the remember/always-allow prompt settings are gone (the field is kept, ignored).
+- **It ends** with the job, when you say stop in that chat, at End / Revoke / Stop all computer access, or at the lease cap (Settings > Computers).
+- **Hard guards stay:** a command that may delete or overwrite files, or a push onto an existing file, still asks with one card for that action (YOLO, batches and remote approval cannot answer it); reading or copying credential-looking files is refused; the laptop's own deny-list is unchanged; a lease never satisfies any other approval.
+- Settings > Computers shows waiting requests and active leases (bot, job, reason, your reply, since) with End. See docs/COMPUTERS.md.
+
 ## What changed in 1.1.17: upload far more files at once
 
 - Storage caps raised for bulk uploads: each bot may keep 10,000 files (20 GiB) and 10,000 images (4 GiB), 16 GiB of images across all bots; the free-disk floor (3 GB) is the real limit.

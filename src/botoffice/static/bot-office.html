@@ -762,7 +762,7 @@ dialog textarea { min-height: 90px; resize: vertical; }
     </section>
     <section class="settings-section" id="set-computers" aria-labelledby="set-computers-title">
       <h3 id="set-computers-title">Computers</h3>
-      <p class="muted">Your own computers that bots can reach through Bot Office (botoffice-agent on the computer; it connects out to Bot Office, never the other way). Bots use it only when you ask or a task needs something that is only there; YOLO never covers it. A bot asks once per task with one card: read (list, read, copy, screenshot), files (also write files) or shell (also run commands). After "Allow for this task" its calls run without more cards until the task ends, you end the grant, or the time cap passes. Revoke cuts a computer off at once; the computer's own deny-list always wins.</p>
+      <p class="muted">Your own computers that bots can reach through Bot Office (botoffice-agent on the computer; it connects out to Bot Office, never the other way). A bot that needs your laptop for a job asks in its chat with a reason; only your own reply there ("yes" or "no") decides, for that one job. With your yes its calls run without cards until the job ends, you say stop in that chat, you press End, or the time cap passes. Deleting or overwriting your files still asks you with a card for that one action, and YOLO never covers it. Credential files are never read or copied. Revoke cuts a computer off at once; the computer's own deny-list always wins.</p>
       <div id="computers-access" class="tools-bar"></div>
       <div id="computers-list"></div>
       <div id="computers-grants"></div>
@@ -3409,26 +3409,22 @@ function computerClock(iso) {
   return iso ? new Date(iso).toLocaleTimeString([], { timeStyle: "short" }) : "";
 }
 function machineApprovalState(a) {
-  const g = a.machine.grant;
   if (a.status === "pending") return "Waiting for you" + (a.expires_at ? " · until " + computerClock(a.expires_at) : "");
-  if (a.status === "approved" && g && g.live) return "Allowed for this task · " + g.scope + " until the task ends, at the latest " + computerClock(g.expires_at);
-  if (a.status === "approved" && g) return "Allowed for this task · grant ended" + (g.end_reason ? " (" + g.end_reason + ")" : "");
-  if (a.status === "approved") return "Allowed for this task";
+  if (a.status === "approved") return "Allowed once";
   if (a.status === "denied") return "Denied";
   return "No answer in time · denied";
 }
 function machineGrantRows(a) {
   const m = a.machine;
   const rows = [["Bot", a.bot_name || ""], ["Computer", m.name + (m.hostname ? " (" + m.hostname + ")" : "")],
-    ["Task", m.task || ""], ["Scope", m.scope + (m.widen_from ? " (widens " + m.widen_from + ")" : "") + ": " + (m.scope_words || "")],
-    ["How long", "until the task ends, at most " + computerHours(m.cap_minutes)]];
-  (m.calls || []).forEach((c, i) => rows.push([i ? "" : "First calls", c]));
+    ["Job", m.task || ""], ["Reason given", (m.grant && m.grant.reason) || ""]];
+  (m.calls || []).forEach((c) => rows.push(["Action", c]));
   const list = el("dl", "machine-args");
   for (const [k, v] of rows) if (v) list.append(el("dt", "", k), el("dd", "", v));
   return list;
 }
 async function endComputerGrant(g, after) {
-  if (!confirm("End this grant now? Calls in flight stop and their commands are killed on " + (g.machine_name || "the computer") + ". The rest of this task asks again.")) return;
+  if (!confirm("End this laptop access now? Calls in flight stop and their commands are killed on " + (g.machine_name || "the computer") + ". The bot must ask you again in chat.")) return;
   try { await api("/v1/machine-grants/" + g.id + "/end", { method: "POST" }); }
   catch (e) { if (e instanceof AuthError) return handleError(e); setStatus(e.message, true); }
   if (after) await after();
@@ -3439,19 +3435,13 @@ function renderMachineApproval(a, bot) {
   const card = el("div", "approval-card " + a.status);
   card.setAttribute("role", "group");
   card.setAttribute("aria-label", "Computer approval " + a.id);
-  card.append(el("strong", "", bot.name + (m.widen_from ? " asks for wider access to " : " asks to use ") + "your computer " + m.name + " for this task"));
+  card.append(el("strong", "", bot.name + " wants to delete or overwrite files on your computer " + m.name));
   card.append(machineGrantRows({ ...a, bot_name: bot.name }));
-  if (m.full_access) card.append(el("div", "approval-warn", "Shell: commands run as you on this computer, with your files and network, unless sandboxing is on. Every call is in the audit; End grant stops them."));
+  card.append(el("div", "approval-warn", "This one action can delete or overwrite your files. Allow only if you expect it."));
   card.append(el("div", "muted", machineApprovalState(a)));
-  const g = m.grant;
-  if (a.status === "approved" && g && g.live) {
-    const bar = el("div", "tools-bar");
-    bar.append(computerButton("End grant", () => endComputerGrant({ id: g.id, machine_name: m.name }, async () => { state.msgSig = ""; await loadMessages(); })));
-    card.append(bar);
-  }
   if (a.status !== "pending") return card;
   const bar = el("div", "tools-bar");
-  const yes = el("button", "primary", "Allow for this task");
+  const yes = el("button", "primary", "Allow once");
   const no = el("button", "", "Deny");
   const act = async (fn) => {
     yes.disabled = no.disabled = true;
@@ -3465,18 +3455,18 @@ function renderMachineApproval(a, bot) {
   card.append(bar);
   return card;
 }
-/* the sidebar banner: every live task grant, with End grant */
+/* the sidebar banner: every live laptop lease, with End */
 async function loadGrantBanner() {
   const box = $("computer-grants-banner");
   let grants = [];
-  try { grants = (await api("/v1/machine-grants")).filter((g) => g.kind === "task"); }
+  try { grants = (await api("/v1/machine-grants")).filter((g) => g.kind === "lease"); }
   catch (e) { if (e instanceof AuthError) throw e; return; }
   box.hidden = !grants.length;
-  box.replaceChildren(...(grants.length ? [el("strong", "", "Computer access live")] : []), ...grants.map((g) => {
+  box.replaceChildren(...(grants.length ? [el("strong", "", "Laptop access live")] : []), ...grants.map((g) => {
     const line = el("div", "grant-line");
-    line.append(el("span", "", (g.bot_name || "a bot") + " · " + g.scope + " on " + (g.machine_name || "") + " · until " + computerClock(g.expires_at)),
-      computerButton("End grant", () => endComputerGrant(g)));
-    line.title = g.task || "";
+    line.append(el("span", "", (g.bot_name || "a bot") + " on " + (g.machine_name || "") + " for this job · at the latest " + computerClock(g.expires_at)),
+      computerButton("End", () => endComputerGrant(g)));
+    line.title = (g.task || "") + (g.reason ? "\nReason: " + g.reason : "");
     return line;
   }));
 }
@@ -5751,9 +5741,6 @@ function computerButton(label, onclick, cls) {
 const COMPUTER_FLAGS = [
   ["sandbox", "Sandbox shell commands (bwrap): run commands read-only, without network, with private folders hidden"],
   ["confirm_local", "Confirm on the computer too: one pop-up there per grant (and per widening)"]];
-const COMPUTER_PROMPTS = [["ask", "Always ask: one card per task (default)"],
-  ["remember", "Remember for this bot: after one card, its next tasks start without one (30 days)"],
-  ["allow", "Always allow: no cards; every call is still audited and capped"]];
 function computerRow(m) {
   const row = el("div", "computer-row " + m.status);
   row.append(el("strong", "", m.name + (m.hostname ? " (" + m.hostname + ")" : "")));
@@ -5782,19 +5769,6 @@ function computerRow(m) {
     computerAction("/v1/machines/" + m.id + "/revoke", { method: "POST" }, "Revoked.");
   }));
   row.append(bar);
-  const mode = el("select");
-  mode.setAttribute("aria-label", "Prompt setting for " + m.name);
-  for (const [value, label] of COMPUTER_PROMPTS) {
-    const o = el("option", "", label); o.value = value; mode.append(o);
-  }
-  mode.value = m.prompt_mode || "ask";
-  mode.onchange = async () => {
-    if (mode.value === "allow" && !confirm("Always allow on " + m.name + "? Bots then use it without any card; only the deny-list on the computer, the audit and the time cap remain.")) { mode.value = m.prompt_mode || "ask"; return; }
-    await computerAction("/v1/machines/" + m.id, { method: "PATCH", body: JSON.stringify({ prompt_mode: mode.value }) }, "Saved for " + m.name + ".");
-  };
-  const modeLabel = el("label", "", "Asking ");
-  modeLabel.append(mode);
-  row.append(modeLabel);
   const flags = m.flags || {}, local = m.local_flags || {};
   for (const [key, label] of COMPUTER_FLAGS) {
     const lab = el("label", "check");
@@ -5823,28 +5797,35 @@ function showComputers(data) {
   const cap = el("input");
   cap.type = "number"; cap.min = "1"; cap.max = "1440"; cap.value = String(data.grant_cap_min || 240);
   cap.setAttribute("aria-label", "Grant time cap in minutes");
-  const capLabel = el("label", "", "Grant cap (minutes) ");
+  const capLabel = el("label", "", "Lease cap (minutes) ");
   capLabel.append(cap);
-  cap.onchange = () => computerAction("/v1/machine-settings", { method: "PATCH", body: JSON.stringify({ grant_cap_min: Number(cap.value) }) }, "Saved: new grants end after " + cap.value + " min at the latest.");
+  cap.onchange = () => computerAction("/v1/machine-settings", { method: "PATCH", body: JSON.stringify({ grant_cap_min: Number(cap.value) }) }, "Saved: new leases end after " + cap.value + " min at the latest.");
   access.replaceChildren(on
     ? computerButton("Stop all computer access", () => {
-      if (!confirm("Stop all computer access? Every grant ends, running commands are killed, waiting cards are denied, and bots cannot use any computer until you resume.")) return;
+      if (!confirm("Stop all computer access? Every lease ends, running commands are killed, waiting requests and cards are denied, and bots cannot use any computer until you resume.")) return;
       computerAction("/v1/machines/stop-all", { method: "POST" }, "All computer access stopped.").then(loadGrantBanner);
     }, "")
     : computerButton("Resume computer access", () => computerAction("/v1/machines/resume-all", { method: "POST" }, "Resumed: bots can ask again."), "primary"),
     el("span", on ? "muted" : "approval-warn", on ? "Computer access is on." : "Computer access is stopped."), capLabel);
   $("computers-list").replaceChildren(...(machines.length ? machines.map(computerRow) : [el("p", "muted", "No computers yet.")]));
   const box = $("computers-grants");
-  box.replaceChildren(el("h4", "", "Live grants"));
-  if (!grants.length) box.append(el("p", "muted", "No live grants."));
+  const consents = data.consents || [];
+  box.replaceChildren(el("h4", "", "Laptop requests waiting for your reply"));
+  if (!consents.length) box.append(el("p", "muted", "None."));
+  for (const c of consents) {
+    const row = el("div", "engine-row");
+    row.append(el("span", "", (c.bot_name || "a bot") + " · " + (c.machine_name || "") + " · " + c.reason + " · asked " + computerTime(c.created_at)),
+      computerButton("Open chat", () => selectBot(c.bot_id)));
+    box.append(row);
+  }
+  box.append(el("h4", "", "Active laptop access"));
+  if (!grants.length) box.append(el("p", "muted", "None."));
   for (const g of grants) {
     const row = el("div", "engine-row");
-    const what = g.kind === "remember"
-      ? g.bot_name + " · remembered " + g.scope + " on " + g.machine_name + " · until " + new Date(g.expires_at).toLocaleDateString()
-      : g.bot_name + " · " + g.scope + " on " + g.machine_name + " · " + (g.task || "") + " · until " + computerClock(g.expires_at);
-    row.append(el("span", "", what), g.kind === "remember"
-      ? computerButton("Forget", () => computerAction("/v1/machine-grants/" + g.id + "/end", { method: "POST" }, "Forgotten: " + g.bot_name + " asks again."))
-      : computerButton("End grant", () => endComputerGrant(g, loadComputers)));
+    const text = el("div", "");
+    text.append(el("div", "", (g.bot_name || "a bot") + " · " + (g.machine_name || "") + " · " + (g.task || "") + " · since " + computerTime(g.approved_at || g.created_at) + " · at the latest " + computerClock(g.expires_at)),
+      el("div", "muted", "Reason: " + (g.reason || "")), el("div", "muted", "Your reply: \u201c" + (g.approval_text || "") + "\u201d"));
+    row.append(text, computerButton("End", () => endComputerGrant(g, loadComputers)));
     box.append(row);
   }
   const pick = (id, items, label) => {
@@ -6191,7 +6172,10 @@ let needsClearable = [];  // ids the Clear all button hides
 function notificationsAllowed() { return typeof Notification !== "undefined" && Notification.permission === "granted"; }
 async function needsAction(item, action) {
   try {
-    if (item.kind === "question" && action === "answer") {
+    if (action === "open") {  // 1.1.18: a laptop request is answered by replying in the bot's chat
+      await selectBot(item.bot_id);
+      return;
+    } else if (item.kind === "question" && action === "answer") {
       await selectBot(item.bot_id);
     } else if (item.kind === "question" && action === "skip") {
       await api("/v1/bots/" + item.bot_id + "/questions/" + item.question_id + "/answer",
@@ -6209,7 +6193,7 @@ async function needsAction(item, action) {
       await api("/v1/assignments/" + item.assignment_id, {method: "PATCH", body: JSON.stringify({status: "done"})});
     } else if (action === "retry") {
       await api("/v1/jobs/" + item.job_id + "/retry", {method: "POST"});
-    } else if (action === "approve" || action === "rerun" || action === "deny" || action === "allow_task") {
+    } else if (action === "approve" || action === "rerun" || action === "deny") {
       // 0.12.65: a double click is a no-op (already_decided), shown as a note, not an error
       const done = await api("/v1/approvals/" + item.approval_id + "/" + (action === "deny" ? "deny" : "approve"),
         {method: "POST", body: JSON.stringify({seen: item.decisions || 0, rerun: action === "rerun"})});
@@ -6252,7 +6236,7 @@ async function loadNeedsYou() {
   $("needs-yolo").textContent = "YOLO actions audited: " + settings.yolo_audit_count;
   const labels = {reply: "Reply", start: "Continue", done: "Done", retry: "Retry", dismiss: "Dismiss",
     approve: "Approve once", deny: "Deny", rerun: "Re-run", approve_batch: "Approve all once", deny_batch: "Deny all", resume: "Resume", allow_exchange: "Allow this exchange", dismiss_exchange: "Dismiss",
-    answer: "Answer", skip: "Skip", keep: "Keep waiting", settings: "Open Settings", clear: "Clear", allow_task: "Allow for this task"};
+    answer: "Answer", skip: "Skip", keep: "Keep waiting", settings: "Open Settings", clear: "Clear", open: "Open chat"};
   $("needs-list").replaceChildren(...items.map((item) => {
     const row = el("div", "needs-item");
     const ask = el("button", "needs-ask", item.ask);

@@ -14,14 +14,16 @@ Security shape (docs/COMPUTERS.md):
   is compared in constant time. It works only after the owner clicks Activate with the device's
   fingerprint on screen. Rotation keeps the old token for 5 minutes. Revoke ends it at once. The
   master token is never a device token (other prefix, and the WebSocket takes nothing else).
-- Session grants (docs/COMPUTERS.md "The card: one per task"): the first call of a bot's job on a
-  computer raises ONE card (bot, computer, task, scope, duration): Allow for this task / Deny.
-  The grant is bound to computer, bot, job id and scope; it ends when the job ends or at the cap
-  (GRANT_CAP_DEFAULT_MIN, Settings), whichever is first. Calls inside it raise no card; a call
-  above its scope (read < files < shell) raises one card to widen it. Each call is still one
-  single-use request row (canonical arguments, re-checked at execution) and one audit row.
-- Per computer, ``prompt_mode``: "ask" (default), "remember" (one grant per bot and scope for
-  REMEMBER_TTL) or "allow" (no card for any bot). The computer's own deny-list wins over all.
+- 1.1.18 laptop leases (machine_consent.py, docs/COMPUTERS.md): a bot asks in chat with a reason
+  (``machine ask``); only the owner's own chat reply "yes" opens a lease (machine_grants kind "lease",
+  scope shell) bound to computer, bot and ONE job. Without a live lease every call is refused (no card).
+  Inside it calls run without cards, except the hard guards: a ``run`` that may delete or overwrite files
+  and a ``push`` onto an existing file raise ONE per-action card (source "machine", so YOLO, batches,
+  remote and re-ask paths never decide it); reads/pulls of credential-looking paths are refused. It ends
+  with the job, when the owner says stop, at End grant / Revoke / Stop all, or at the cap
+  (GRANT_CAP_DEFAULT_MIN, Settings). Each call is one single-use request row and one audit row.
+- ``prompt_mode`` (ask/remember/allow) is kept for compatibility and ignored: consent is always required.
+  The computer's own deny-list wins over all.
 """
 from __future__ import annotations
 
@@ -150,6 +152,13 @@ def init_tables(db: sqlite3.Connection) -> None:
     db.execute("CREATE INDEX IF NOT EXISTS machine_audit_machine ON machine_audit(machine_id, id)")
     db.execute("CREATE INDEX IF NOT EXISTS machine_audit_job ON machine_audit(job_id)")
     add_columns(db, "approvals", (("machine_id", "TEXT"),))
+    # 1.1.18: leases (kind "lease") carry the owner's consent; machine_cards.request_id marks a per-action card
+    add_columns(db, "machine_grants", (("reason", "TEXT"), ("consent_id", "INTEGER"), ("request_message_id", "INTEGER"),
+                                       ("approval_message_id", "INTEGER"), ("approval_text", "TEXT"),
+                                       ("approved_at", "TEXT"), ("end_message_id", "INTEGER")))
+    add_columns(db, "machine_cards", (("request_id", "INTEGER"),))
+    from . import machine_consent
+    machine_consent.init_tables(db)
 
 
 def _stamp() -> str:
@@ -382,8 +391,11 @@ def revoke(store: JobStore, machine_id: str) -> dict:
             raise MachineError("computer not found", 404)
         db.execute("UPDATE machines SET status='revoked', revoked_at=COALESCE(revoked_at, ?), token_hash=NULL, "
                    "prev_token_hash=NULL, prev_expires_at=NULL WHERE id=?", (stamp, machine_id))
-        db.execute("UPDATE machine_grants SET ended_at=?, end_reason='computer revoked' WHERE machine_id=? "
-                   "AND ended_at IS NULL", (stamp, machine_id))
+        for grant in db.execute("SELECT * FROM machine_grants WHERE machine_id=? AND ended_at IS NULL",
+                                (machine_id,)).fetchall():
+            _end(db, grant, "computer revoked", stamp)
+        db.execute("UPDATE machine_consents SET status='cancelled', decided_at=? WHERE machine_id=? AND status='pending'",
+                   (stamp, machine_id))
         db.execute("UPDATE approvals SET status='denied', decided_at=? WHERE machine_id=? AND status='pending'",
                    (stamp, machine_id))
         _drop_approved(db, "computer revoked", machine_id=machine_id)
@@ -435,10 +447,8 @@ def update_machine(store: JobStore, machine_id: str, *, name: str | None = None,
         if mode is not None:
             if mode not in PROMPT_MODES:
                 raise MachineError(f"prompt mode is one of {', '.join(PROMPT_MODES)}", 400)
+            # 1.1.18: stored for compatibility only; no mode skips the owner's consent in chat
             db.execute("UPDATE machines SET prompt_mode=? WHERE id=?", (mode, machine_id))
-            if mode != "remember":  # leaving "remember" forgets what was remembered
-                db.execute("UPDATE machine_grants SET ended_at=?, end_reason='prompt setting changed' WHERE "
-                           "machine_id=? AND kind='remember' AND ended_at IS NULL", (_stamp(), machine_id))
             audit(db, "prompt_mode", machine_id=machine_id, detail=mode)
     return get_machine(store, machine_id)
 
@@ -609,10 +619,6 @@ def scope_covers(granted: str | None, needed: str) -> bool:
     return granted in SCOPES and SCOPES.index(granted) >= SCOPES.index(needed)
 
 
-def wider(first: str | None, second: str) -> str:
-    return second if first not in SCOPES or SCOPES.index(second) > SCOPES.index(first) else first
-
-
 def check_scope(value: object) -> str:
     if value not in SCOPES:
         raise MachineError(f"scope is one of {', '.join(SCOPES)}", 400)
@@ -640,18 +646,18 @@ def set_grant_cap(store: JobStore, minutes: object) -> int:
     return minutes
 
 
-def _hours(minutes: int) -> str:
-    return f"{minutes // 60} h" + (f" {minutes % 60} min" if minutes % 60 else "") if minutes >= 60 else f"{minutes} min"
+# --- grants (1.1.18: leases from the owner's chat reply) ---
 
+LEASE = "lease"
+TERMINAL = ("succeeded", "failed", "cancelled", "needs_login", "incomplete")
 
-# --- grants ---
 
 def _job_row(db: sqlite3.Connection, job_id: str) -> sqlite3.Row | None:
     return db.execute("SELECT id, status, prompt, assignment_id, source FROM jobs WHERE id=?", (job_id,)).fetchone()
 
 
 def _task_label(db: sqlite3.Connection, job_id: str) -> str:
-    """The task a grant is for: the assignment's title, else what the chat turn was asked."""
+    """The job a lease is for: the assignment's title, else what the chat turn was asked."""
     job = _job_row(db, job_id)
     if job is None:
         return f"job {job_id[:8]}"
@@ -663,99 +669,35 @@ def _task_label(db: sqlite3.Connection, job_id: str) -> str:
     return f"{job['source'] or 'chat'} turn: {prompt}" if prompt else f"job {job_id[:8]}"
 
 
-def _live_task_grant(db: sqlite3.Connection, machine_id: str, bot_id: str, job_id: str) -> dict | None:
-    row = db.execute("SELECT * FROM machine_grants WHERE machine_id=? AND bot_id=? AND job_id=? AND kind='task' "
+def _live_lease(db: sqlite3.Connection, machine_id: str, bot_id: str, job_id: str) -> dict | None:
+    row = db.execute("SELECT * FROM machine_grants WHERE machine_id=? AND bot_id=? AND job_id=? AND kind=? "
                      "AND ended_at IS NULL AND expires_at>? ORDER BY id DESC LIMIT 1",
-                     (machine_id, bot_id, job_id, _stamp())).fetchone()
+                     (machine_id, bot_id, job_id, LEASE, _stamp())).fetchone()
     return dict(row) if row else None
-
-
-def _remembered(db: sqlite3.Connection, machine_id: str, bot_id: str) -> dict | None:
-    row = db.execute("SELECT * FROM machine_grants WHERE machine_id=? AND bot_id=? AND kind='remember' "
-                     "AND ended_at IS NULL AND expires_at>? ORDER BY id DESC LIMIT 1",
-                     (machine_id, bot_id, _stamp())).fetchone()
-    return dict(row) if row else None
-
-
-def _owner_ended(db: sqlite3.Connection, machine_id: str, bot_id: str, job_id: str) -> bool:
-    """The owner pressed End grant for this task: it asks again, whatever the prompt setting."""
-    return db.execute("SELECT 1 FROM machine_grants WHERE machine_id=? AND bot_id=? AND job_id=? AND kind='task' "
-                      "AND end_reason='ended by you' LIMIT 1", (machine_id, bot_id, job_id)).fetchone() is not None
-
-
-def _open_task_grant(db: sqlite3.Connection, store: JobStore, machine_id: str, bot_id: str, job_id: str, scope: str,
-                     source: str, approval_id: int | None = None) -> dict:
-    """A new task grant, or the live one widened to *scope*. Its end never moves later."""
-    current = _live_task_grant(db, machine_id, bot_id, job_id)
-    if current is not None:
-        if not scope_covers(current["scope"], scope):
-            db.execute("UPDATE machine_grants SET scope=? WHERE id=?", (scope, current["id"]))
-            audit(db, "grant_widened", machine_id=machine_id, bot_id=bot_id, job_id=job_id, grant_id=current["id"],
-                  detail=json.dumps({"from": current["scope"], "to": scope, "by": source}))
-        return dict(db.execute("SELECT * FROM machine_grants WHERE id=?", (current["id"],)).fetchone())
-    stamp = now()
-    expires = stamp + timedelta(minutes=grant_cap_minutes(store))
-    cursor = db.execute("INSERT INTO machine_grants (machine_id,bot_id,job_id,scope,kind,source,approval_id,created_at,"
-                        "expires_at) VALUES (?,?,?,?,'task',?,?,?,?)",
-                        (machine_id, bot_id, job_id, scope, source, approval_id, stamp.isoformat(), expires.isoformat()))
-    grant_id = int(cursor.lastrowid)
-    audit(db, "grant_started", machine_id=machine_id, bot_id=bot_id, job_id=job_id, grant_id=grant_id,
-          detail=json.dumps({"scope": scope, "by": source, "until": expires.isoformat()}))
-    return dict(db.execute("SELECT * FROM machine_grants WHERE id=?", (grant_id,)).fetchone())
-
-
-def _remember(db: sqlite3.Connection, machine_id: str, bot_id: str, scope: str) -> None:
-    current = _remembered(db, machine_id, bot_id)
-    if current is not None:
-        if not scope_covers(current["scope"], scope):
-            db.execute("UPDATE machine_grants SET scope=? WHERE id=?", (scope, current["id"]))
-            audit(db, "remember_widened", machine_id=machine_id, bot_id=bot_id, grant_id=current["id"],
-                  detail=json.dumps({"from": current["scope"], "to": scope}))
-        return
-    stamp = now()
-    cursor = db.execute("INSERT INTO machine_grants (machine_id,bot_id,job_id,scope,kind,source,created_at,expires_at) "
-                        "VALUES (?,?,NULL,?,'remember','card',?,?)",
-                        (machine_id, bot_id, scope, stamp.isoformat(), (stamp + REMEMBER_TTL).isoformat()))
-    audit(db, "remember_started", machine_id=machine_id, bot_id=bot_id, grant_id=int(cursor.lastrowid),
-          detail=json.dumps({"scope": scope, "until": (stamp + REMEMBER_TTL).isoformat()}))
-
-
-def _automatic(db: sqlite3.Connection, store: JobStore, machine: dict, bot_id: str, job_id: str,
-               scope: str) -> dict | None:
-    """A task grant without a card, when this computer's prompt setting allows it."""
-    mode = prompt_mode(machine)
-    if mode == "ask" or _owner_ended(db, machine["id"], bot_id, job_id):
-        return None
-    if mode == "allow":
-        return _open_task_grant(db, store, machine["id"], bot_id, job_id, scope, "always allow")
-    remembered = _remembered(db, machine["id"], bot_id)
-    if remembered is None or not scope_covers(remembered["scope"], scope):
-        return None
-    return _open_task_grant(db, store, machine["id"], bot_id, job_id, scope, f"remembered #{remembered['id']}")
 
 
 def grant_view(row: dict) -> dict:
     return {key: row.get(key) for key in ("id", "machine_id", "machine_name", "bot_id", "bot_name", "job_id", "scope",
                                           "kind", "source", "created_at", "expires_at", "ended_at", "end_reason",
-                                          "task")}
+                                          "task", "reason", "approval_text", "approval_message_id",
+                                          "request_message_id", "approved_at")}
 
 
 def list_grants(store: JobStore, machine_id: str | None = None) -> list[dict]:
-    """Live grants: task grants (the banner, with End grant) and remembered ones (with Forget)."""
+    """Live leases (Settings > Computers and the sidebar banner, with End)."""
     with closing(store._connect()) as db:
         rows = db.execute(
             "SELECT g.*, b.name AS bot_name, m.name AS machine_name FROM machine_grants g "
             "LEFT JOIN bots b ON b.id=g.bot_id LEFT JOIN machines m ON m.id=g.machine_id "
-            "WHERE g.ended_at IS NULL AND g.expires_at>? AND (? IS NULL OR g.machine_id=?) ORDER BY g.id DESC",
-            (_stamp(), machine_id, machine_id)).fetchall()
+            "WHERE g.kind=? AND g.ended_at IS NULL AND g.expires_at>? AND (? IS NULL OR g.machine_id=?) ORDER BY g.id DESC",
+            (LEASE, _stamp(), machine_id, machine_id)).fetchall()
         out = []
         for row in rows:
             item = dict(row)
-            if item["kind"] == "task":
-                job = _job_row(db, item["job_id"])
-                if job is None or job["status"] != "running":
-                    continue  # ends at the next sweep
-                item["task"] = _task_label(db, item["job_id"])
+            job = _job_row(db, item["job_id"])
+            if job is None or job["status"] in TERMINAL:
+                continue  # ends at the next sweep
+            item["task"] = _task_label(db, item["job_id"])
             out.append(grant_view(item))
     return out
 
@@ -771,19 +713,26 @@ def get_grant(store: JobStore, grant_id: int) -> dict | None:
     return dict(row) if row else None
 
 
+def _end(db: sqlite3.Connection, row: sqlite3.Row | dict, reason: str, stamp: str) -> bool:
+    if not db.execute("UPDATE machine_grants SET ended_at=?, end_reason=? WHERE id=? AND ended_at IS NULL",
+                      (stamp, reason, row["id"])).rowcount:
+        return False
+    audit(db, "lease_ended" if row["kind"] == LEASE else "grant_ended", machine_id=row["machine_id"],
+          bot_id=row["bot_id"], job_id=row["job_id"], grant_id=row["id"], detail=json.dumps({"reason": reason}))
+    _drop_approved(db, f"the lease ended ({reason})", grant_id=row["id"])
+    _drop_action_cards(db, row["id"], f"the lease ended ({reason})")
+    return True
+
+
 def end_grant(store: JobStore, grant_id: int, reason: str = "ended by you") -> dict:
-    """End grant (a task grant) or Forget (a remembered one). Calls in flight are the hub's part."""
+    """End (a lease). Calls in flight are the hub's part."""
     with _tx(store) as db:
         row = db.execute("SELECT * FROM machine_grants WHERE id=?", (grant_id,)).fetchone()
         if row is None:
             raise MachineError("grant not found", 404)
         if row["ended_at"] is None:
-            db.execute("UPDATE machine_grants SET ended_at=?, end_reason=? WHERE id=? AND ended_at IS NULL",
-                       (_stamp(), reason, grant_id))
-            audit(db, "grant_ended", machine_id=row["machine_id"], bot_id=row["bot_id"], job_id=row["job_id"],
-                  grant_id=grant_id, detail=reason)
-            _drop_cards(db, row, "the grant was ended")
-        _drop_approved(db, "the grant was ended", grant_id=grant_id)
+            _end(db, row, reason, _stamp())
+        _drop_approved(db, "the lease was ended", grant_id=grant_id)
         return dict(db.execute("SELECT * FROM machine_grants WHERE id=?", (grant_id,)).fetchone())
 
 
@@ -796,35 +745,27 @@ def grant_live(store: JobStore, grant_id: int, job_id: str) -> bool:
         row = db.execute("SELECT g.*, j.status AS job_status, m.status AS machine_status FROM machine_grants g "
                          "LEFT JOIN jobs j ON j.id=g.job_id LEFT JOIN machines m ON m.id=g.machine_id WHERE g.id=?",
                          (grant_id,)).fetchone()
-    return (row is not None and row["ended_at"] is None and row["expires_at"] > _stamp() and row["job_id"] == job_id
-            and row["job_status"] == "running" and row["machine_status"] == "active")
+    return (row is not None and row["kind"] == LEASE and row["ended_at"] is None and row["expires_at"] > _stamp()
+            and row["job_id"] == job_id and row["job_status"] == "running" and row["machine_status"] == "active")
 
 
-def _drop_cards(db: sqlite3.Connection, grant: sqlite3.Row, why: str) -> None:
-    """A task grant ended: its waiting widen card is denied with it, so a late Allow cannot open a
-    fresh grant. The bot can ask again (a new card)."""
-    if grant["kind"] != "task":
-        return
+def _drop_action_cards(db: sqlite3.Connection, grant_id: int, why: str) -> None:
+    """A lease ended: its waiting per-action cards are denied with it (a late Allow cannot run them)."""
     stamp = _stamp()
-    rows = db.execute("SELECT a.id FROM machine_cards c JOIN approvals a ON a.id=c.approval_id WHERE c.widens=? "
-                      "AND a.status='pending'", (grant["id"],)).fetchall()
+    rows = db.execute("SELECT a.id, r.id AS request_id, r.machine_id, r.bot_id, r.job_id FROM machine_cards c "
+                      "JOIN approvals a ON a.id=c.approval_id JOIN machine_requests r ON r.id=c.request_id "
+                      "WHERE r.grant_id=? AND a.status='pending'", (grant_id,)).fetchall()
     for row in rows:
-        db.execute("UPDATE approvals SET status='denied', decided_at=? WHERE id=? AND status='pending'",
-                   (stamp, row["id"]))
-        for item in db.execute("SELECT * FROM machine_requests WHERE approval_id=? AND status='pending'",
-                               (row["id"],)).fetchall():
-            db.execute("UPDATE machine_requests SET status='denied', error=?, decided_at=?, finished_at=? WHERE id=?",
-                       (why, stamp, stamp, item["id"]))
-            if item["tool"] != "grant":
-                audit(db, "refused", machine_id=item["machine_id"], bot_id=item["bot_id"], job_id=item["job_id"],
-                      request_id=item["id"], detail=why)
-        audit(db, "grant_denied", machine_id=grant["machine_id"], bot_id=grant["bot_id"], job_id=grant["job_id"],
-              grant_id=grant["id"], detail=json.dumps({"approval": row["id"], "why": why}))
+        db.execute("UPDATE approvals SET status='denied', decided_at=? WHERE id=? AND status='pending'", (stamp, row["id"]))
+        if db.execute("UPDATE machine_requests SET status='denied', error=?, decided_at=?, finished_at=? WHERE id=? "
+                      "AND status='pending'", (why, stamp, stamp, row["request_id"])).rowcount:
+            audit(db, "refused", machine_id=row["machine_id"], bot_id=row["bot_id"], job_id=row["job_id"],
+                  request_id=row["request_id"], detail=why)
 
 
 def _drop_approved(db: sqlite3.Connection, why: str, *, grant_id: int | None = None,
                    machine_id: str | None = None) -> None:
-    """Approved calls not started yet under an ended grant (or on a computer) are cancelled."""
+    """Approved calls not started yet under an ended lease (or on a computer) are cancelled."""
     if grant_id is not None:
         db.execute("UPDATE machine_requests SET status='cancelled', error=?, finished_at=? WHERE grant_id=? "
                    "AND status='approved'", (why, _stamp(), grant_id))
@@ -833,29 +774,28 @@ def _drop_approved(db: sqlite3.Connection, why: str, *, grant_id: int | None = N
                    "AND status IN ('pending','approved')", (why, _stamp(), machine_id))
 
 
+LEGACY_END = "replaced by chat consent (1.1.18)"
+
+
 def sweep(store: JobStore) -> list[int]:
-    """End task grants whose job stopped running or whose cap passed, and remembered grants past
-    their 30 days. Returns the ended task grant ids (the hub cancels their calls)."""
+    """End leases whose job ended (any terminal state) or whose cap passed, and every pre-1.1.18 grant
+    (per-task card grants and remembered ones: consent is always asked in chat now). Returns the ended
+    grant ids (the hub cancels their calls)."""
     stamp = _stamp()
     ended: list[int] = []
     with _tx(store) as db:
         rows = db.execute("SELECT g.*, j.status AS job_status FROM machine_grants g LEFT JOIN jobs j ON j.id=g.job_id "
-                          "WHERE g.ended_at IS NULL AND (g.expires_at<=? OR (g.kind='task' AND "
-                          "(j.status IS NULL OR j.status<>'running')))", (stamp,)).fetchall()
+                          "WHERE g.ended_at IS NULL AND (g.kind<>? OR g.expires_at<=? OR j.status IS NULL OR j.status IN "
+                          f"({','.join('?' * len(TERMINAL))}))", (LEASE, stamp, *TERMINAL)).fetchall()
         for row in rows:
-            reason = "expired" if row["expires_at"] <= stamp else "task ended"
-            if db.execute("UPDATE machine_grants SET ended_at=?, end_reason=? WHERE id=? AND ended_at IS NULL",
-                          (stamp, reason, row["id"])).rowcount:
-                audit(db, "grant_ended", machine_id=row["machine_id"], bot_id=row["bot_id"], job_id=row["job_id"],
-                      grant_id=row["id"], detail=reason)
-                _drop_approved(db, f"the grant {reason}", grant_id=row["id"])
-                _drop_cards(db, row, f"the grant {reason}")
-                if row["kind"] == "task":
-                    ended.append(int(row["id"]))
+            reason = (LEGACY_END if row["kind"] != LEASE else "expired" if row["expires_at"] <= stamp
+                      else "job ended")
+            if _end(db, row, reason, stamp):
+                ended.append(int(row["id"]))
     return ended
 
 
-# --- requests and grant cards ---
+# --- requests and per-action cards ---
 
 def _wait_minutes(store: JobStore) -> int:
     from . import approval_classes
@@ -883,32 +823,25 @@ def request_allowed(bot_id: str) -> bool:
         return True
 
 
-def card_text(db: sqlite3.Connection, store: JobStore, machine: dict, bot_id: str, job_id: str, scope: str,
-              current: str | None) -> str:
-    bot = db.execute("SELECT name FROM bots WHERE id=?", (bot_id,)).fetchone()
-    who = bot["name"] if bot else "a bot"
-    verb = f"widen its access from {current} to {scope}" if current else f"use it with scope {scope}"
-    return (f"{who} asks to {verb} on {machine['name']} ({machine['hostname']}) for this task "
-            f"({_task_label(db, job_id)}): {SCOPE_WORDS[scope]}. Until the task ends, at most "
-            f"{_hours(grant_cap_minutes(store))}.")
+def guard(tool: str, args: dict) -> tuple[str, str] | None:
+    """The hard guards that hold with or without a lease, in every approval mode: ("refuse", why) for a
+    credential-looking read/pull, ("card", why) for a delete/overwrite, else None."""
+    from . import machine_consent
+    if tool in ("read", "pull") and machine_consent.credential_path(args.get("path"), args.get("requested")):
+        return "refuse", ("that path looks like credentials or keys; reading or copying secrets off the laptop "
+                          "is never allowed")
+    if tool == "run":
+        why = machine_consent.destructive_command(args.get("argv"), args.get("sh"))
+        if why:
+            return "card", why
+    if tool == "push" and (args.get("exists") or args.get("overwrite")):
+        return "card", "it replaces a file that already exists there"
+    return None
 
 
-def _card(db: sqlite3.Connection, store: JobStore, job, machine: dict, scope: str) -> int:
-    """The one pending card of this job on this computer, raised now or widened to *scope*."""
+def _action_card(db: sqlite3.Connection, store: JobStore, job, machine: dict, request_id: int, summary: str,
+                 why: str) -> tuple[int, str]:
     bot_id, job_id = str(job.bot_id), str(job.id)
-    current = _live_task_grant(db, machine["id"], bot_id, job_id)
-    existing = db.execute("SELECT c.*, a.id AS approval_id FROM machine_cards c JOIN approvals a ON a.id=c.approval_id "
-                          "WHERE c.machine_id=? AND c.bot_id=? AND c.job_id=? AND a.status='pending' ORDER BY a.id DESC "
-                          "LIMIT 1", (machine["id"], bot_id, job_id)).fetchone()
-    replaced = None
-    if existing is not None:
-        if scope_covers(existing["scope"], scope):
-            return int(existing["approval_id"])
-        # wider than the card on screen: that card is withdrawn (an Allow on it fails) and a new
-        # one asks for the wider scope, so the owner never allows more than the card they saw
-        replaced = int(existing["approval_id"])
-        db.execute("UPDATE approvals SET status='expired', decided_at=? WHERE id=? AND status='pending'",
-                   (_stamp(), replaced))
     pending = db.execute("SELECT COUNT(*) FROM approvals WHERE bot_id=? AND source='machine' AND status='pending'",
                          (bot_id,)).fetchone()[0]
     if pending >= PENDING_PER_BOT:
@@ -916,73 +849,100 @@ def _card(db: sqlite3.Connection, store: JobStore, job, machine: dict, scope: st
     stamp = now()
     minutes = _wait_minutes(store)
     expires = stamp + (min(timedelta(minutes=minutes), WAIT_CAP) if minutes else WAIT_CAP)
-    summary = card_text(db, store, machine, bot_id, job_id, scope, current["scope"] if current else None)
+    bot = db.execute("SELECT name FROM bots WHERE id=?", (bot_id,)).fetchone()
+    text = (f"{bot['name'] if bot else 'A bot'} wants to {summary}. This can delete or overwrite your files ({why}). "
+            "Allow this one action?")[:SUMMARY_MAX + 300]
     nonce = secrets.token_hex(8)
     cursor = db.execute(
         "INSERT INTO approvals (bot_id,job_id,assignment_id,tool,summary,input_hash,scope,source,preset,status,"
         "expires_at,created_at,machine_id) VALUES (?,?,?,?,?,?,?,'machine',?,'pending',?,?,?)",
-        (bot_id, job_id, str(job.assignment_id) if job.assignment_id else None, "machine.grant", summary,
-         "mg1:" + _sha(f"{machine['id']}:{bot_id}:{job_id}:{nonce}"), "attended", CLASS_KEY, expires.isoformat(),
-         stamp.isoformat(), machine["id"]))
+        (bot_id, job_id, str(job.assignment_id) if getattr(job, "assignment_id", None) else None, "machine.action", text,
+         "ma1:" + _sha(f"{machine['id']}:{bot_id}:{job_id}:{request_id}:{nonce}"), "attended", CLASS_KEY,
+         expires.isoformat(), stamp.isoformat(), machine["id"]))
     approval_id = int(cursor.lastrowid)
-    db.execute("INSERT INTO machine_cards (approval_id,machine_id,bot_id,job_id,scope,widens,created_at) "
-               "VALUES (?,?,?,?,?,?,?)", (approval_id, machine["id"], bot_id, job_id, scope,
-                                          current["id"] if current else None, stamp.isoformat()))
-    short = summary if len(summary) <= 200 else summary[:200] + "…"
+    db.execute("INSERT INTO machine_cards (approval_id,machine_id,bot_id,job_id,scope,widens,created_at,request_id) "
+               "VALUES (?,?,?,?,?,NULL,?,?)", (approval_id, machine["id"], bot_id, job_id, LEASE_SCOPE_NAME,
+                                               stamp.isoformat(), request_id))
+    short = text if len(text) <= 240 else text[:240] + "…"
     db.execute("INSERT INTO messages (bot_id,role,source,text,created_at,approval_id) VALUES (?,?,?,?,?,?)",
                (bot_id, "system", "chat", f"Approval #{approval_id} requested: {short}", stamp.isoformat(), approval_id))
-    audit(db, "card", machine_id=machine["id"], bot_id=bot_id, job_id=job_id,
-          detail=json.dumps({"approval": approval_id, "scope": scope, "widen_from": current["scope"] if current else None,
-                             "replaces": replaced}))
-    if replaced is not None:  # its waiting calls wait on the new card
-        db.execute("UPDATE machine_requests SET approval_id=?, expires_at=? WHERE approval_id=? AND status='pending'",
-                   (approval_id, expires.isoformat(), replaced))
-        db.execute("INSERT INTO messages (bot_id,role,source,text,created_at,approval_id) VALUES (?,?,?,?,?,?)",
-                   (bot_id, "system", "chat", f"Approval #{replaced} was replaced by #{approval_id} (a wider scope).",
-                    stamp.isoformat(), replaced))
-    return approval_id
+    audit(db, "card", machine_id=machine["id"], bot_id=bot_id, job_id=job_id, request_id=request_id,
+          detail=json.dumps({"approval": approval_id, "why": why}))
+    return approval_id, expires.isoformat()
 
 
-def record_request(store: JobStore, job, machine: dict, tool: str, args: dict, scope: str | None = None) -> dict:
-    """One call (or, with tool "grant", only the ask for a scope): allowed at once under a live task
-    grant that covers it, or waiting on the job's one card (raised, or widened, here)."""
+LEASE_SCOPE_NAME = "shell"
+
+
+def require_lease(store: JobStore, job, machine: dict, tool: str) -> dict:
+    """Refuse (403, audited, no card) a call of a bot+job with no live lease on *machine*, before the
+    computer is even asked to resolve a path."""
+    from . import machine_consent
+    with closing(store._connect()) as db:
+        lease = _live_lease(db, machine["id"], str(job.bot_id), str(job.id))
+        if lease is None:
+            audit(db, "no_lease", machine_id=machine["id"], bot_id=str(job.bot_id), job_id=str(job.id),
+                  detail=json.dumps({"tool": str(tool)[:20]}))
+            db.commit()
+    if lease is None:
+        raise MachineError(machine_consent.NO_LEASE, 403)
+    return lease
+
+
+def record_request(store: JobStore, job, machine: dict, tool: str, args: dict) -> dict:
+    """One call: refused without a live lease of this bot+job on this computer (no card); allowed at once
+    under it; a delete/overwrite waits on its own per-action card; a credential path is refused."""
+    from . import machine_consent
     bot_id, job_id = str(job.bot_id), str(job.id)
-    needed = scope if tool == "grant" else TOOL_SCOPE[tool]
-    summary = (f"ask for scope {needed} on {machine['name']} ({machine['hostname']})" if tool == "grant"
-               else describe(tool, args, machine))
+    summary = describe(tool, args, machine)
     if len(summary) > SUMMARY_MAX:
         raise MachineError(f"this {tool} is {len(summary)} characters, over the {SUMMARY_MAX} the audit keeps; "
                            "write a script on the computer first or split it", 400)
     stamp = now()
+    checked: tuple[str, str] | None = None
     with _tx(store) as db:
         job_row = _job_row(db, job_id)
         if job_row is None or job_row["status"] != "running":
             raise MachineError("the bot's job is not running", 409)
-        grant = _live_task_grant(db, machine["id"], bot_id, job_id)
-        if grant is None or not scope_covers(grant["scope"], needed):
-            grant = _automatic(db, store, machine, bot_id, job_id, wider(grant["scope"] if grant else None, needed)) \
-                or grant
-        if grant is not None and scope_covers(grant["scope"], needed):
-            status = "done" if tool == "grant" else "approved"
+        lease = _live_lease(db, machine["id"], bot_id, job_id)
+        detail = json.dumps({"tool": tool, **audit_args(tool, args)}, sort_keys=True)
+        if lease is None:
+            audit(db, "no_lease", machine_id=machine["id"], bot_id=bot_id, job_id=job_id, detail=detail)
+            refusal = machine_consent.NO_LEASE
+        else:
+            refusal = None
+            checked = guard(tool, args)
+            if checked is not None and checked[0] == "refuse":
+                audit(db, "blocked", machine_id=machine["id"], bot_id=bot_id, job_id=job_id, grant_id=lease["id"],
+                      detail=json.dumps({**json.loads(detail), "error": checked[1]}, sort_keys=True))
+                refusal = "refused: " + checked[1]
+    if refusal is not None:  # the audit row above is kept (the transaction committed)
+        raise MachineError(refusal, 403)
+    with _tx(store) as db:
+        lease = _live_lease(db, machine["id"], bot_id, job_id)
+        if lease is None:
+            raise MachineError(machine_consent.NO_LEASE, 403)
+        if checked is None:
             cursor = db.execute(
                 "INSERT INTO machine_requests (machine_id,bot_id,job_id,tool,args_json,summary,grant_id,status,"
-                "expires_at,created_at,decided_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (machine["id"], bot_id, job_id, tool, json.dumps(args, sort_keys=True), summary, grant["id"], status,
+                "expires_at,created_at,decided_at) VALUES (?,?,?,?,?,?,?,'approved',?,?,?)",
+                (machine["id"], bot_id, job_id, tool, json.dumps(args, sort_keys=True), summary, lease["id"],
                  (stamp + APPROVED_TTL).isoformat(), stamp.isoformat(), stamp.isoformat()))
-            approval_id = None
+            request_id = int(cursor.lastrowid)
+            audit(db, "allowed", machine_id=machine["id"], bot_id=bot_id, job_id=job_id, request_id=request_id,
+                  grant_id=lease["id"], detail=detail)
         else:
-            approval_id = _card(db, store, job, machine, needed)
-            expires = db.execute("SELECT expires_at FROM approvals WHERE id=?", (approval_id,)).fetchone()[0]
             cursor = db.execute(
-                "INSERT INTO machine_requests (machine_id,bot_id,job_id,tool,args_json,summary,approval_id,status,"
-                "expires_at,created_at) VALUES (?,?,?,?,?,?,?,'pending',?,?)",
-                (machine["id"], bot_id, job_id, tool, json.dumps(args, sort_keys=True), summary, approval_id, expires,
+                "INSERT INTO machine_requests (machine_id,bot_id,job_id,tool,args_json,summary,grant_id,status,"
+                "created_at) VALUES (?,?,?,?,?,?,?,'pending',?)",
+                (machine["id"], bot_id, job_id, tool, json.dumps(args, sort_keys=True), summary, lease["id"],
                  stamp.isoformat()))
-        request_id = int(cursor.lastrowid)
-        if tool != "grant":
-            audit(db, "allowed" if approval_id is None else "waiting", machine_id=machine["id"], bot_id=bot_id,
-                  job_id=job_id, request_id=request_id, grant_id=grant["id"] if approval_id is None else None,
-                  detail=json.dumps({"tool": tool, **audit_args(tool, args)}, sort_keys=True))
+            request_id = int(cursor.lastrowid)
+            approval_id, expires = _action_card(db, store, job, machine, request_id, summary, checked[1])
+            db.execute("UPDATE machine_requests SET approval_id=?, expires_at=? WHERE id=?",
+                       (approval_id, expires, request_id))
+            audit(db, "waiting", machine_id=machine["id"], bot_id=bot_id, job_id=job_id, request_id=request_id,
+                  grant_id=lease["id"], detail=detail)
     return get_request(store, request_id)
 
 
@@ -1006,15 +966,16 @@ def request_view(item: dict) -> dict:
 
 
 def expire(store: JobStore) -> int:
-    """Cards past their timeout or whose job stopped: expired (a deny), with their waiting calls.
-    Allowed calls never started within APPROVED_TTL: expired too. Then the grant sweep."""
+    """Cards past their timeout, whose job stopped, or from the pre-1.1.18 per-task flow: expired (a deny),
+    with their waiting calls. Allowed calls never started within APPROVED_TTL: expired too. Then the sweep."""
     stamp = _stamp()
     notes: list[tuple[str, int, str]] = []
     with _tx(store) as db:
         cards = db.execute(
             "SELECT a.id, a.bot_id, a.summary FROM approvals a LEFT JOIN jobs j ON j.id=a.job_id "
+            "LEFT JOIN machine_cards c ON c.approval_id=a.id "
             "WHERE a.source='machine' AND a.status='pending' AND (a.expires_at<=? OR j.status IS NULL "
-            "OR j.status<>'running')", (stamp,)).fetchall()
+            "OR j.status<>'running' OR c.request_id IS NULL)", (stamp,)).fetchall()
         for row in cards:
             if db.execute("UPDATE approvals SET status='expired', decided_at=? WHERE id=? AND status='pending'",
                           (stamp, row["id"])).rowcount:
@@ -1022,7 +983,8 @@ def expire(store: JobStore) -> int:
         rows = db.execute(
             "SELECT r.* FROM machine_requests r LEFT JOIN jobs j ON j.id=r.job_id LEFT JOIN approvals a "
             "ON a.id=r.approval_id WHERE r.status IN ('pending','approved') AND (r.expires_at<=? OR j.status IS NULL "
-            "OR j.status<>'running' OR (r.status='pending' AND a.status<>'pending'))", (stamp,)).fetchall()
+            "OR j.status<>'running' OR (r.status='pending' AND (a.id IS NULL OR a.status<>'pending')))",
+            (stamp,)).fetchall()
         for row in rows:
             db.execute("UPDATE machine_requests SET status='expired', finished_at=? WHERE id=? AND status=?",
                        (stamp, row["id"], row["status"]))
@@ -1044,6 +1006,7 @@ def is_machine_approval(store: JobStore, approval_id: int) -> bool:
 
 
 def _decide(db: sqlite3.Connection, store: JobStore, approval_id: int, status: str) -> None:
+    """The owner's click on a per-action card (delete/overwrite): allows or denies that ONE call."""
     stamp = _stamp()
     row = db.execute("SELECT * FROM approvals WHERE id=? AND source='machine'", (approval_id,)).fetchone()
     card = db.execute("SELECT * FROM machine_cards WHERE approval_id=?", (approval_id,)).fetchone()
@@ -1051,42 +1014,36 @@ def _decide(db: sqlite3.Connection, store: JobStore, approval_id: int, status: s
         raise MachineError("approval not found", 404)
     if row["status"] != "pending":
         raise MachineError(f"approval is {row['status']}")
-    grant = None
+    if card["request_id"] is None:
+        raise MachineError("this card is from the old per-task flow; the bot now asks in chat (machine ask)")
+    item = db.execute("SELECT * FROM machine_requests WHERE id=?", (card["request_id"],)).fetchone()
     if status == "approved":
         if row["expires_at"] and row["expires_at"] <= stamp:
             raise MachineError("approval is expired: the bot has stopped waiting")
         job = _job_row(db, card["job_id"])
         if job is None or job["status"] != "running":
-            raise MachineError("the bot's task has ended; it can ask again")
+            raise MachineError("the bot's job has ended")
         machine = db.execute("SELECT * FROM machines WHERE id=?", (card["machine_id"],)).fetchone()
         if machine is None or machine["status"] != "active":
             raise MachineError("the computer is not active")
         if not class_enabled(store):
             raise MachineError("Controlling a computer is switched off in Settings > Approvals", 403)
-        live = _live_task_grant(db, card["machine_id"], card["bot_id"], card["job_id"])
-        if card["widens"] is not None and (live is None or live["id"] != card["widens"]):
-            raise MachineError("the grant this card would widen has ended; the bot can ask again")
-        grant = _open_task_grant(db, store, card["machine_id"], card["bot_id"], card["job_id"], card["scope"], "card",
-                                 approval_id)
-        if prompt_mode(dict(machine)) == "remember":
-            _remember(db, card["machine_id"], card["bot_id"], grant["scope"])
+        lease = _live_lease(db, card["machine_id"], card["bot_id"], card["job_id"])
+        if item is None or lease is None or item["grant_id"] != lease["id"]:
+            raise MachineError("the laptop lease for this job has ended; the bot must ask again in chat")
     db.execute("UPDATE approvals SET status=?, decided_at=? WHERE id=? AND status='pending'", (status, stamp, approval_id))
-    waiting = db.execute("SELECT * FROM machine_requests WHERE approval_id=? AND status='pending'",
-                         (approval_id,)).fetchall()
-    for item in waiting:
-        if grant is not None and scope_covers(grant["scope"], card["scope"]):
-            db.execute("UPDATE machine_requests SET status=?, grant_id=?, decided_at=?, expires_at=? WHERE id=? "
-                       "AND status='pending'", ("done" if item["tool"] == "grant" else "approved", grant["id"], stamp,
-                                                (now() + APPROVED_TTL).isoformat(), item["id"]))
+    if item is not None and item["status"] == "pending":
+        if status == "approved":
+            db.execute("UPDATE machine_requests SET status='approved', decided_at=?, expires_at=? WHERE id=? "
+                       "AND status='pending'", (stamp, (now() + APPROVED_TTL).isoformat(), item["id"]))
         else:
             db.execute("UPDATE machine_requests SET status='denied', decided_at=?, finished_at=? WHERE id=? "
                        "AND status='pending'", (stamp, stamp, item["id"]))
-            if item["tool"] != "grant":
-                audit(db, "refused", machine_id=item["machine_id"], bot_id=item["bot_id"], job_id=item["job_id"],
-                      request_id=item["id"], detail="the owner denied the grant")
-    audit(db, "grant_allowed" if status == "approved" else "grant_denied", machine_id=card["machine_id"],
-          bot_id=card["bot_id"], job_id=card["job_id"], grant_id=grant["id"] if grant else None,
-          detail=json.dumps({"approval": approval_id, "scope": card["scope"]}))
+            audit(db, "refused", machine_id=item["machine_id"], bot_id=item["bot_id"], job_id=item["job_id"],
+                  request_id=item["id"], detail="the owner denied this action")
+    audit(db, "action_allowed" if status == "approved" else "action_denied", machine_id=card["machine_id"],
+          bot_id=card["bot_id"], job_id=card["job_id"], request_id=card["request_id"],
+          detail=json.dumps({"approval": approval_id}))
 
 
 def approve(store: JobStore, approval_id: int) -> dict:
@@ -1139,10 +1096,11 @@ def begin_execute(store: JobStore, request_id: int, job) -> dict:
         if row["expires_at"] and row["expires_at"] <= stamp:
             raise MachineError("the call waited too long after it was allowed; ask again", 403)
         grant = db.execute("SELECT * FROM machine_grants WHERE id=?", (row["grant_id"],)).fetchone()
-        if (grant is None or grant["kind"] != "task" or grant["ended_at"] is not None or grant["expires_at"] <= stamp
+        if (grant is None or grant["kind"] != LEASE or grant["ended_at"] is not None or grant["expires_at"] <= stamp
                 or grant["machine_id"] != row["machine_id"] or grant["bot_id"] != row["bot_id"]
                 or grant["job_id"] != row["job_id"] or not scope_covers(grant["scope"], TOOL_SCOPE[row["tool"]])):
-            raise MachineError("the grant for this task was ended or has expired; ask again", 403)
+            raise MachineError("the laptop lease for this job was ended or has expired; ask again in chat "
+                               "(machine ask --reason)", 403)
         job_row = _job_row(db, row["job_id"])
         if job_row is None or job_row["status"] != "running":
             raise MachineError("the bot's job is not running", 403)
@@ -1200,20 +1158,22 @@ def finish(store: JobStore, request_id: int, *, ok: bool, result: dict | None = 
 
 
 def stop_all(store: JobStore) -> list[int]:
-    """Stop all computer access: the class "computer" off (every call refused), every grant ended
-    and every card denied. Returns the ended task grant ids (the hub cancels their calls)."""
+    """Stop all computer access: the class "computer" off (every call refused), every lease ended, every
+    open request and card denied. Returns the ended grant ids (the hub cancels their calls)."""
     from . import approval_classes
     approval_classes.update(store, enabled={CLASS_KEY: False})
     stamp = _stamp()
+    ids: list[int] = []
     with _tx(store) as db:
-        ids = [int(row[0]) for row in db.execute("SELECT id FROM machine_grants WHERE ended_at IS NULL AND kind='task'")]
-        db.execute("UPDATE machine_grants SET ended_at=?, end_reason='computer access stopped' WHERE ended_at IS NULL",
-                   (stamp,))
+        for row in db.execute("SELECT * FROM machine_grants WHERE ended_at IS NULL").fetchall():
+            if _end(db, row, "computer access stopped", stamp):
+                ids.append(int(row["id"]))
         db.execute("UPDATE approvals SET status='denied', decided_at=? WHERE source='machine' AND status='pending'",
                    (stamp,))
         db.execute("UPDATE machine_requests SET status='cancelled', error='computer access stopped', finished_at=? "
                    "WHERE status IN ('pending','approved')", (stamp,))
-        audit(db, "stopped_all", detail=f"{len(ids)} task grant(s) ended")
+        db.execute("UPDATE machine_consents SET status='cancelled', decided_at=? WHERE status='pending'", (stamp,))
+        audit(db, "stopped_all", detail=f"{len(ids)} lease(s) ended")
     return ids
 
 
@@ -1224,28 +1184,26 @@ def resume_all(store: JobStore) -> None:
 
 
 def card(store: JobStore, item: dict) -> dict:
-    """The machine part of an approval card (store.approval_card): one card per task and computer."""
+    """The machine part of an approval card (store.approval_card): one delete/overwrite action."""
     with closing(store._connect()) as db:
         row = db.execute("SELECT c.*, m.name AS machine_name, m.hostname, m.status AS machine_status FROM machine_cards c "
                          "LEFT JOIN machines m ON m.id=c.machine_id WHERE c.approval_id=?", (item["id"],)).fetchone()
         if row is None:
             return {}
-        widens = db.execute("SELECT scope FROM machine_grants WHERE id=?", (row["widens"],)).fetchone() \
-            if row["widens"] else None
-        grant = db.execute("SELECT * FROM machine_grants WHERE approval_id=? OR id=? ORDER BY id DESC LIMIT 1",
-                           (item["id"], row["widens"] or -1)).fetchone() if item["status"] == "approved" else None
-        calls = [r["summary"] for r in db.execute(
-            "SELECT summary FROM machine_requests WHERE approval_id=? AND tool<>'grant' ORDER BY id LIMIT 3",
-            (item["id"],))]
+        request = db.execute("SELECT summary, grant_id FROM machine_requests WHERE id=?",
+                             (row["request_id"],)).fetchone() if row["request_id"] else None
+        lease = db.execute("SELECT * FROM machine_grants WHERE id=?", (request["grant_id"],)).fetchone() \
+            if request is not None and request["grant_id"] else None
         task = _task_label(db, row["job_id"])
-    live = grant is not None and grant["ended_at"] is None and grant["expires_at"] > _stamp()
+    live = lease is not None and lease["ended_at"] is None and lease["expires_at"] > _stamp()
     return {"machine": {"id": row["machine_id"], "name": row["machine_name"], "hostname": row["hostname"],
-                        "status": row["machine_status"], "scope": row["scope"], "scope_words": SCOPE_WORDS[row["scope"]],
-                        "widen_from": widens["scope"] if widens else None, "task": task, "job_id": row["job_id"],
-                        "cap_minutes": grant_cap_minutes(store), "calls": calls,
-                        "grant": {"id": grant["id"], "scope": grant["scope"], "expires_at": grant["expires_at"],
-                                  "live": live, "end_reason": grant["end_reason"]} if grant is not None else None,
-                        "full_access": row["scope"] == "shell"}}
+                        "status": row["machine_status"], "scope": row["scope"], "scope_words": SCOPE_WORDS.get(row["scope"], ""),
+                        "widen_from": None, "task": task, "job_id": row["job_id"], "action": row["request_id"] is not None,
+                        "cap_minutes": grant_cap_minutes(store), "calls": [request["summary"]] if request is not None else [],
+                        "grant": {"id": lease["id"], "scope": lease["scope"], "expires_at": lease["expires_at"],
+                                  "live": live, "end_reason": lease["end_reason"], "reason": lease["reason"]}
+                        if lease is not None else None,
+                        "full_access": True}}
 
 
 def audit_log(store: JobStore, *, machine_id: str | None = None, bot_id: str | None = None, job_id: str | None = None,
