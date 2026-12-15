@@ -282,13 +282,11 @@ def test_opencode_2x_flags(tmp_path):
     result = asyncio.run(adapter.run(job, workspace, tmp_path / "log", 5))
     assert result.status == "succeeded" and result.final_text == "v2 ok", result.error
     seen = json.loads((workspace / "argv.json").read_text())
-    assert seen["argv"] == ["run", "--format", "json", "-m", "opencode-go/deepseek-v4-flash#high",
+    # the effort is not sent on 2.x: a model without that variant fails the run ("Variant unavailable")
+    assert seen["argv"] == ["run", "--format", "json", "-m", "opencode-go/deepseek-v4-flash",
                             "--standalone", "--auto", "--", "hi"]
     assert seen["pwd"] == str(workspace) and seen["cwd"] == str(workspace)
-    # no effort: the plain model id
-    job.effort = None
-    asyncio.run(adapter.run(job, workspace, tmp_path / "log", 5))
-    assert json.loads((workspace / "argv.json").read_text())["argv"][4] == "opencode-go/deepseek-v4-flash"
+    assert "--variant" not in seen["argv"] and not any("#" in arg for arg in seen["argv"])
 
 
 def test_opencode_2x_slash_command_is_sent_as_text(tmp_path):

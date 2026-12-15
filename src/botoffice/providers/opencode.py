@@ -38,7 +38,8 @@ class OpenCodeAdapter(CliAdapter):
     idle_timeout: float | None = 60.0
     # 1.2.15: OpenCode 2.x dropped `run --dir`, `--variant` and `--command` (they now fail with
     # "Unrecognized flag"). The flags of the installed `opencode run` are read from its --help
-    # (cached per binary, read again when the binary changes) and the run is built for that version.
+    # (cached per binary, read again when the binary changes) and the run is built for that version;
+    # on 2.x the effort is not sent (see _exec_args).
     # No answer from --help keeps the 1.x flags, as before.
     _run_flags: tuple[object, frozenset[str]] | None = None
     run_help_timeout: float = 15.0
@@ -105,8 +106,10 @@ class OpenCodeAdapter(CliAdapter):
         model = self._job_model(job) or DEFAULT_MODELS[self.name]
         effort = self._job_effort(job)
         variant_flag = legacy or "--variant" in flags
-        if effort and not variant_flag and "#" not in model:
-            model = f"{model}#{effort}"  # 2.x: the variant (effort) is part of the model id
+        # 2.x takes a variant only as part of the model id (provider/model#variant), and a model
+        # without that variant fails the whole run ("Variant unavailable", provider.no-route; e.g.
+        # opencode-go/deepseek-v4.1-flash has none). `opencode models` does not say which variants a
+        # model has, so on 2.x the effort is not sent (the model runs with its own default).
         args = ["run", "--format", "json", "-m", model]
         if legacy:
             args.extend(["--dir", str(workspace)])
