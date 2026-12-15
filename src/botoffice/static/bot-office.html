@@ -1156,12 +1156,14 @@ function loadChoices() {  // one request at a time: callers share it instead of 
 }
 async function fetchChoices() {
   try {
+    const before = JSON.stringify(state.choices);
     state.choices = await api("/v1/model-choices");
+    const changed = JSON.stringify(state.choices) !== before;
     const n = state.choices.length;
     $("engine-note").textContent = n + (n === 1 ? " engine signed in" : " engines signed in");
     renderBots();
     renderHeader();
-    if ($("bot-dialog").open) fillModelSelect(state.editing);
+    if (changed && $("bot-dialog").open) fillModelSelect(state.editing);
   } catch (err) { if (err instanceof AuthError) handleError(err); else state.choices = state.choices || []; }
 }
 
@@ -5367,7 +5369,9 @@ async function openDialog(bot) {
   updateIconPreview();
   $("bot-dialog").showModal();
   $("f-name").focus();
-  if (!state.choices || !state.choices.length) { await loadChoices(); if ($("bot-dialog").open) fillModelSelect(state.editing); }
+  // reload the list each time the dialog opens, so an engine signed in after the page loaded (OpenCode Go, say)
+  // shows its models without a page reload; the server keeps its own cache, so this is quick
+  await loadChoices();  // refills the open dialog only if the list changed, and keeps a pick made meanwhile
 }
 
 $("edit-bot").onclick = () => { const bot = currentBot(); if (bot) openDialog(bot); };
