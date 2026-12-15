@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from pathlib import Path
 
@@ -10,6 +11,9 @@ from ..domain import Job
 from ..slash import decode_slash
 from .base import RunResult
 from .cli import EXIT_IDLE, CliAdapter
+
+# 1.2.15: the long options `opencode run --help` lists (read once per installed binary)
+_RUN_FLAG = re.compile(r"(?<![\w-])--[a-z][a-z0-9-]*")
 
 
 class OpenCodeAdapter(CliAdapter):
@@ -32,6 +36,13 @@ class OpenCodeAdapter(CliAdapter):
     # `run -s` cannot be used, no session is resumed and the model keeps only that note, not its context.
     # a hung run prints nothing at all: stop it instead of waiting for the job timeout
     idle_timeout: float | None = 60.0
+    # 1.2.15: OpenCode 2.x dropped `run --dir`, `--variant` and `--command` (they now fail with
+    # "Unrecognized flag"). The flags of the installed `opencode run` are read from its --help
+    # (cached per binary, read again when the binary changes) and the run is built for that version.
+    # No answer from --help keeps the 1.x flags, as before.
+    _run_flags: tuple[object, frozenset[str]] | None = None
+    run_help_timeout: float = 15.0
+    _run_help_missed: tuple[object, float] | None = None  # no usable --help: asked again after 10 min
 
     def _remember_models(self, output: str) -> None:
         models = [(mid, label) for mid, label in parse_model_listing(output) if not model_error(self.name, mid)]
@@ -51,22 +62,79 @@ class OpenCodeAdapter(CliAdapter):
         # A model run is the authoritative authentication check.
         return "ok"
 
+    def _binary_stamp(self) -> object:
+        try:
+            info = os.stat(self.executable or "")
+        except OSError:
+            return None
+        return (self.executable, info.st_mtime_ns, info.st_size)
+
+    async def _load_run_flags(self) -> frozenset[str]:
+        stamp = self._binary_stamp()
+        if self._run_flags is not None and self._run_flags[0] == stamp:
+            return self._run_flags[1]
+        missed = self._run_help_missed
+        if missed is not None and missed[0] == stamp and time.monotonic() - missed[1] < 600:
+            return frozenset()
+        got = await self.capture_bytes(("run", "--help"), timeout=self.run_help_timeout)
+        flags: frozenset[str] = frozenset()
+        if got is not None:
+            _code, out, err = got
+            flags = frozenset(_RUN_FLAG.findall((out + b"\n" + err).decode(errors="replace")))
+        if "--format" in flags:  # a real help text: keep it for this binary
+            self._run_flags = (stamp, flags)
+            return flags
+        self._run_help_missed = (stamp, time.monotonic())
+        return frozenset()
+
+    def _known_flags(self) -> frozenset[str]:
+        return self._run_flags[1] if self._run_flags is not None else frozenset()
+
+    def _env(self, workspace: Path | None = None, job: Job | None = None) -> dict[str, str]:
+        env = super()._env(workspace, job)
+        if workspace is not None:
+            # OpenCode 2.x takes the project from the working directory (and reads PWD); without
+            # --dir an inherited PWD would point it at the controller's own directory
+            env["PWD"] = str(self._cwd(workspace, job))
+        return env
+
     def _exec_args(self, workspace: Path, job: Job | None = None, session: str | None = None) -> list[str]:
         assert job is not None
-        args = ["run", "--format", "json", "-m", self._job_model(job) or DEFAULT_MODELS[self.name],
-                "--dir", str(workspace)]
+        flags = self._known_flags()
+        legacy = not flags or "--dir" in flags  # 1.x, or a version we could not read: the old flags
+        model = self._job_model(job) or DEFAULT_MODELS[self.name]
+        effort = self._job_effort(job)
+        variant_flag = legacy or "--variant" in flags
+        if effort and not variant_flag and "#" not in model:
+            model = f"{model}#{effort}"  # 2.x: the variant (effort) is part of the model id
+        args = ["run", "--format", "json", "-m", model]
+        if legacy:
+            args.extend(["--dir", str(workspace)])
+        elif "--standalone" in flags:
+            # 2.x: a private server for this run, not the shared background service (which would
+            # mix up jobs and ignore this run's environment)
+            args.append("--standalone")
         if self._full_access(job):
             args.append("--auto")
-        if effort := self._job_effort(job):
+        if effort and variant_flag:
             args.extend(["--variant", effort])
-        args.extend(f"--file={path}" for path in job.attachment_paths)
+        prompt = job.prompt
+        if job.attachment_paths:
+            if legacy or "--file" in flags:
+                args.extend(f"--file={path}" for path in job.attachment_paths)
+            else:
+                listed = "\n".join(f"- {path}" for path in job.attachment_paths)
+                prompt = f"{prompt}\n\nAttached files (read them from disk):\n{listed}"
         turn = decode_slash(job.slash)
         if turn and turn["mode"] == "command":
-            # 0.11.14: `opencode run --command <name> <args>`; the job prompt is the arguments
-            args.extend(["--command", turn["name"]])
-            args.extend(["--", job.prompt] if job.prompt.strip() else [])
-            return args
-        args.extend(["--", job.prompt])
+            if legacy or "--command" in flags:
+                # 0.11.14: `opencode run --command <name> <args>`; the job prompt is the arguments
+                args.extend(["--command", turn["name"]])
+                args.extend(["--", prompt] if prompt.strip() else [])
+                return args
+            # 2.x has no --command: send the command as the message text
+            prompt = f"/{turn['name']} {prompt}".rstrip()
+        args.extend(["--", prompt])
         return args
 
     def _stdin(self, job: Job) -> None:
@@ -89,4 +157,5 @@ class OpenCodeAdapter(CliAdapter):
             return RunResult("failed", error="OpenCode provider is disabled")
         if not self.executable:
             return RunResult("failed", error="OpenCode executable not found on PATH")
+        await self._load_run_flags()
         return await super().run(job, workspace, log_path, timeout)
