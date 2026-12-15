@@ -251,3 +251,50 @@ def test_opencode_parser_records_step_finish_usage_and_context():
         "cache_creation_input_tokens": 500,
         "cost_usd": 0.03,
     }
+
+
+V2_SCRIPT = '''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+if sys.argv[1:] == ["run", "--help"]:
+    print("opencode run [message..]\\n  --format  --model, -m  --agent  --session  --auto  --standalone  --server  --file")
+    sys.exit(0)
+for bad in ("--dir", "--variant", "--command"):
+    if bad in sys.argv:
+        print("Unrecognized flag: " + bad + " in command opencode run", file=sys.stderr)
+        sys.exit(1)
+Path("argv.json").write_text(json.dumps({"argv": sys.argv[1:], "pwd": os.environ.get("PWD"), "cwd": os.getcwd()}))
+print(json.dumps({"type":"text","sessionID":"ses_2","part":{"type":"text","text":"v2 ok"}}))
+print(json.dumps({"type":"step_finish","sessionID":"ses_2","part":{"reason":"stop"}}))
+'''
+
+
+def test_opencode_2x_flags(tmp_path):
+    """1.2.15: OpenCode 2.x dropped --dir/--variant/--command; the run is built from `run --help`."""
+    script = tmp_path / "opencode"
+    script.write_text(V2_SCRIPT)
+    script.chmod(0o755)
+    workspace = tmp_path / "workspaces" / "job"
+    workspace.mkdir(parents=True)
+    job = Job(id=uuid4(), bot_id=uuid4(), prompt="hi", status=JobStatus.RUNNING,
+              created_at=datetime.now(), provider="opencode", model="opencode-go/deepseek-v4-flash", effort="high")
+    adapter = OpenCodeAdapter(executable=str(script))
+    result = asyncio.run(adapter.run(job, workspace, tmp_path / "log", 5))
+    assert result.status == "succeeded" and result.final_text == "v2 ok", result.error
+    seen = json.loads((workspace / "argv.json").read_text())
+    # the effort is not sent on 2.x: a model without that variant fails the run ("Variant unavailable")
+    assert seen["argv"] == ["run", "--format", "json", "-m", "opencode-go/deepseek-v4-flash",
+                            "--standalone", "--auto", "--", "hi"]
+    assert seen["pwd"] == str(workspace) and seen["cwd"] == str(workspace)
+    assert "--variant" not in seen["argv"] and not any("#" in arg for arg in seen["argv"])
+
+
+def test_opencode_2x_slash_command_is_sent_as_text(tmp_path):
+    from botoffice.slash import encode_slash
+    adapter = OpenCodeAdapter(executable=str(tmp_path / "opencode"))
+    adapter._run_flags = (None, frozenset({"--format", "--model", "--auto", "--standalone"}))
+    job = Job(id=uuid4(), prompt="fix it", status=JobStatus.RUNNING, created_at=datetime.now(),
+              provider="opencode", model="opencode/big-pickle")
+    job.slash = encode_slash("review", "fix it", "command")
+    args = adapter._exec_args(tmp_path, job)
+    assert "--command" not in args and "--file" not in " ".join(args) and args[-2:] == ["--", "/review fix it"]

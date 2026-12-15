@@ -239,3 +239,29 @@ assert.strictEqual(list.hidden, true);
 input.listeners.focus(); list.children[1].onmousedown({ preventDefault() {} });
 assert.strictEqual(list.hidden, true); assert.notStrictEqual(p.value, "codex|gpt-6.1-terra");
 ''')
+
+
+def test_dialog_reloads_the_model_list_each_time_it_opens():
+    """An engine signed in after the page loaded (OpenCode Go's paid models) showed only after a page reload:
+    the dialog reloaded the list only when it was empty."""
+    page = CHAT_PAGE.read_text()
+    dialog = _slice("async function openDialog(", '$("edit-bot").onclick')
+    assert "await loadChoices();" in dialog and "!state.choices.length" not in dialog
+    _run(_slice("let choicesLoading", "/* ---- icons ---- */") + r'''
+const assert = require('assert');
+let fills = 0, answer = [{ engine: "opencode", models: [{ id: "opencode/a-free" }] }];
+const state = { choices: null };
+const dialog = { textContent: "", open: true };
+const $ = () => dialog;
+class AuthError extends Error {}
+function renderBots() {} function renderHeader() {} function handleError() {}
+function fillModelSelect() { fills++; }
+async function api() { return JSON.parse(JSON.stringify(answer)); }
+(async () => {
+  await loadChoices(); assert.strictEqual(fills, 1);       // first load fills the open form
+  await loadChoices(); assert.strictEqual(fills, 1);       // same list: the form and any pick in it are left alone
+  answer = [{ engine: "opencode", models: [{ id: "opencode/a-free" }, { id: "opencode-go/b" }] }];
+  await loadChoices(); assert.strictEqual(fills, 2);       // new models: the form is refilled
+  assert.strictEqual(state.choices[0].models.length, 2);
+})().catch((e) => { console.error(e); process.exit(1); });
+''')
