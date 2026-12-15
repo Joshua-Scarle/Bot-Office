@@ -24,11 +24,13 @@ def _no_disk_floor(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _quick_opencode_help(monkeypatch):
+def _quick_opencode_help(monkeypatch, tmp_path):
     # 1.2.15: OpenCode reads `opencode run --help` before a run; the fake scripts never answer it,
     # so the tests wait 1 s for it instead of 15 (a fake that answers --help gets the 2.x flags)
     from botoffice.providers.opencode import OpenCodeAdapter
     monkeypatch.setattr(OpenCodeAdapter, "run_help_timeout", 1.0)
+    # the --help probe runs in the current folder, and some fakes write files there
+    monkeypatch.chdir(tmp_path)
 
 
 def pytest_configure(config):
