@@ -51,6 +51,7 @@ from .desk import DeskError
 log = logging.getLogger("botoffice.duet")
 
 CONFIG_NAME = "duet_mailbox.json"
+TRUST_LEVELS = ("untrusted", "colleague")
 GITHUB_API = "https://api.github.com"
 IN_KINDS = ("task", "question", "result", "fyi")
 OUT_KINDS = ("task", "question", "result", "fyi", "blocker", "error")
@@ -136,6 +137,7 @@ class DuetConfig:
     allowed_authors: tuple[str, ...] = ()
     enabled: bool = True
     senders: tuple[str, ...] = ()  # bots a job token may send as, besides default_bot
+    trust: str = "untrusted"  # "colleague": inbound text is a trusted colleague's request, never owner approval
 
     @property
     def mailbox(self) -> str:
@@ -171,8 +173,11 @@ def parse_config(data: Any) -> DuetConfig:
     senders = data.get("senders") or []
     if not isinstance(senders, list) or not all(isinstance(s, str) and s.strip() and len(s) <= 200 for s in senders):
         raise DuetError("senders must be a list of bot names or ids")
+    trust = data.get("trust", "untrusted")
+    if trust not in TRUST_LEVELS:
+        raise DuetError("trust must be \"untrusted\" or \"colleague\"")
     return DuetConfig(repo, pr, default_bot, interval, tuple(a.strip() for a in authors), enabled,
-                      tuple(s.strip() for s in senders))
+                      tuple(s.strip() for s in senders), trust)
 
 
 def _dir_state(directory: Path) -> tuple[int, ...] | None:
@@ -255,7 +260,7 @@ def install_config(raw: str, control_dir: Path) -> Path:
     config = parse_config(data)
     out = {"repo": config.repo, "pr": config.pr, "default_bot": config.default_bot, "interval": config.interval,
            "allowed_authors": list(config.allowed_authors), "enabled": config.enabled,
-           "senders": list(config.senders)}
+           "senders": list(config.senders), "trust": config.trust}
     path = config_path(control_dir)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if path.parent.is_symlink() or os.stat(path.parent).st_mode & 0o022:
@@ -1094,7 +1099,7 @@ class DuetBridge:
                              attempts=attempts)
                 self._drain_error = "edit_check_failed"
                 continue
-            prompt = self.wrap_inbound(msg_id, thread, row["kind"] or "fyi", text)
+            prompt = self.wrap_inbound(msg_id, thread, row["kind"] or "fyi", text, config.trust)
             with self._gate:  # no repository-check failure can be published between this check and the hand-over
                 self._check_stop()
                 self._batch_still_valid(config, generation)
@@ -1179,10 +1184,14 @@ class DuetBridge:
             raise DuetError("the mailbox config changed during delivery; the batch stopped", 409, "config_changed")
 
     @staticmethod
-    def wrap_inbound(msg_id: str, thread: str, kind: str, text: str) -> str:
+    def wrap_inbound(msg_id: str, thread: str, kind: str, text: str, trust: str = "untrusted") -> str:
         reply = f'desk duet send --reply-to {msg_id}' + (f" --thread {thread}" if thread else "") + ' --text "..."'
         head = f"[Message from {SENDER} via the Duet mailbox: id={msg_id}" + \
                (f" thread={thread}" if thread else "") + f" kind={kind}]"
+        if trust == "colleague":
+            who = f"{SENDER} is the owner's own assistant and writes on his behalf."
+            return "\n".join((head, who, rules.COLLEAGUE_RULE, rules.colleague("claude-duet", text),
+                              f"To reply: {reply}"))
         return "\n".join((head, rules.UNTRUSTED_RULE, rules.untrusted("claude-duet", text),
                           f"To reply: {reply}"))
 
