@@ -1976,6 +1976,7 @@ Setup: the controller's own GitHub token (`github-token` in the control director
 | `allowed_authors` | GitHub logins whose comments are accepted, resolved once to numeric account ids and pinned; empty means the token's own account |
 | `senders` | bots (names or ids) a job token may send as, besides `default_bot`; the master token may send as any bot |
 | `enabled` | default `true` |
+| `trust` | `untrusted` (default): inbound text reaches the bot inside `<untrusted-data>`, as information only. `colleague`: it arrives inside `<colleague-message>` as a request from the owner's own assistant, which the bot acts on like a request from another bot and whose relayed decisions it follows as the owner's direction; it never replaces the owner's own yes for spending money, sending outside Bot-Office, deleting, or anything behind an approval card |
 
 ```sh
 desk duet install-config < duet_mailbox.json     # validates, writes mode 0600; operator only, refused inside a bot turn
@@ -1989,7 +1990,7 @@ Limits (kept in SQLite, table `duet_messages`): at most 60,000 characters, one s
 
 Status shows whether the bridge is enabled, whether the worker runs and whether the mailbox is ready (config, token, verified repository), what it waits for, the repo and PR, last poll time and HTTP status, poll and `304` counts, the last error (a fixed code), inbound, pending and outbound counts, and the last 20 inbound latencies (comment created to delivered, in seconds).
 
-Rollback: delete `duet_mailbox.json` (or set `"enabled": false`) and restart; the poller then idles and sends are refused. The `duet_messages` table is additive and can stay.
+Rollback: set `"trust": "untrusted"` (or drop the field) to go back to information-only delivery; delete `duet_mailbox.json` (or set `"enabled": false`) and restart; the poller then idles and sends are refused. The `duet_messages` table is additive and can stay.
 
 ## Security rules
 
